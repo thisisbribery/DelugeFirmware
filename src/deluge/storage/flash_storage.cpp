@@ -218,6 +218,12 @@ enum Entries {
 190: GlobalMIDICommand::SHIFT channel + 1
 191: GlobalMIDICommand::SHIFT noteCode + 1
 192-195: GlobalMIDICommand::SHIFT product / vendor ids
+196: screensaver mode
+197: screensaver timeout minutes
+198: Bribes default kit instrument
+199: Bribes default synth instrument
+200: USB audio disabled - stored inverted, so a unit that has never saved it (all zeros) has USB audio on
+     (community firmware keeps its USB audio bytes at 198-201; Bribes moves them up 2 past its own 198-199)
 */
 
 uint8_t defaultScale;
@@ -288,6 +294,8 @@ ThresholdRecordingMode defaultThresholdRecordingMode = ThresholdRecordingMode::O
 Polarity defaultPatchCablePolarity = Polarity::BIPOLAR;
 
 bool defaultUseSharps = true;
+
+bool usbAudioEnabled = true;
 
 void resetSettings() {
 
@@ -398,6 +406,8 @@ void resetSettings() {
 	defaultThresholdRecordingMode = ThresholdRecordingMode::OFF;
 
 	defaultUseSharps = true;
+
+	usbAudioEnabled = true;
 }
 
 void factoryReset(bool showPopup) {
@@ -880,6 +890,7 @@ void readSettings() {
 	defaultKitInstrument =
 	    (buffer[198] < util::to_underlying(deluge::dsp::drum_synth::PresetKit::NUM_KITS)) ? buffer[198] : 0;
 	defaultSynthInstrument = (buffer[199] <= deluge::synth_instruments::kNumDefaultSynthInstruments) ? buffer[199] : 0;
+	usbAudioEnabled = (buffer[200] != 1);
 }
 
 /// Sanity-check the pre-c1.3 MIDI-follow block (bytes 126-145) before migrating it. Same checks the deleted
@@ -1150,6 +1161,7 @@ void writeSettings() {
 
 	buffer[198] = defaultKitInstrument;
 	buffer[199] = defaultSynthInstrument;
+	buffer[200] = usbAudioEnabled ? 0 : 1;
 
 	R_SFLASH_EraseSector(0x80000 - 0x1000, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, 1, SPIBSC_OUTPUT_ADDR_24);
 	R_SFLASH_ByteProgram(0x80000 - 0x1000, buffer.data(), 256, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, SPIBSC_1BIT,
