@@ -18,6 +18,7 @@
 #include "storage/flash_storage.h"
 #include "RZA1/cpu_specific.h"
 #include "definitions_cxx.hpp"
+#include "drivers/usb/usb_audio.h"
 #include "dsp/drum_synth/drum_synth.h"
 #include "gui/l10n/l10n.h"
 #include "gui/menu_item/colour.h"
@@ -223,7 +224,8 @@ enum Entries {
 198: Bribes default kit instrument
 199: Bribes default synth instrument
 200: USB audio disabled - stored inverted, so a unit that has never saved it (all zeros) has USB audio on
-     (community firmware keeps its USB audio bytes at 198-201; Bribes moves them up 2 past its own 198-199)
+201: USB input not mixed to outputs (usb_audio::directMonitoring) - stored inverted, so it defaults to on
+202: USB audio output source (usb_audio::OutputSource)
 */
 
 uint8_t defaultScale;
@@ -408,6 +410,8 @@ void resetSettings() {
 	defaultUseSharps = true;
 
 	usbAudioEnabled = true;
+	usb_audio::directMonitoring = true;
+	usb_audio::outputSource = usb_audio::OutputSource::MAIN_MIX;
 }
 
 void factoryReset(bool showPopup) {
@@ -891,6 +895,10 @@ void readSettings() {
 	    (buffer[198] < util::to_underlying(deluge::dsp::drum_synth::PresetKit::NUM_KITS)) ? buffer[198] : 0;
 	defaultSynthInstrument = (buffer[199] <= deluge::synth_instruments::kNumDefaultSynthInstruments) ? buffer[199] : 0;
 	usbAudioEnabled = (buffer[200] != 1);
+	usb_audio::directMonitoring = (buffer[201] != 1);
+	usb_audio::outputSource = (buffer[202] < usb_audio::kNumOutputSources)
+	                              ? static_cast<usb_audio::OutputSource>(buffer[202])
+	                              : usb_audio::OutputSource::MAIN_MIX;
 }
 
 /// Sanity-check the pre-c1.3 MIDI-follow block (bytes 126-145) before migrating it. Same checks the deleted
@@ -1162,6 +1170,8 @@ void writeSettings() {
 	buffer[198] = defaultKitInstrument;
 	buffer[199] = defaultSynthInstrument;
 	buffer[200] = usbAudioEnabled ? 0 : 1;
+	buffer[201] = usb_audio::directMonitoring ? 0 : 1;
+	buffer[202] = util::to_underlying(usb_audio::outputSource);
 
 	R_SFLASH_EraseSector(0x80000 - 0x1000, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, 1, SPIBSC_OUTPUT_ADDR_24);
 	R_SFLASH_ByteProgram(0x80000 - 0x1000, buffer.data(), 256, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, SPIBSC_1BIT,
