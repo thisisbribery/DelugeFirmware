@@ -223,9 +223,11 @@ enum Entries {
 197: screensaver timeout minutes
 198: Bribes default kit instrument
 199: Bribes default synth instrument
-200: USB audio disabled - stored inverted, so a unit that has never saved it (all zeros) has USB audio on
+200: USB audio mode: 0 stereo, 1 off, 2 multitrack - so a unit that has never saved it (all zeros) has stereo USB audio,
+     and firmware that only knows on and off reads multitrack as on
 201: USB input not mixed to outputs (usb_audio::directMonitoring) - stored inverted, so it defaults to on
 202: USB audio output source (usb_audio::OutputSource)
+203: USB audio delay compensation in ms (usb_audio::compensationMs), multitrack mode only
 */
 
 uint8_t defaultScale;
@@ -297,7 +299,7 @@ Polarity defaultPatchCablePolarity = Polarity::BIPOLAR;
 
 bool defaultUseSharps = true;
 
-bool usbAudioEnabled = true;
+uint8_t usbAudioMode = USB_PAUDIO_MODE_STEREO;
 
 void resetSettings() {
 
@@ -409,7 +411,8 @@ void resetSettings() {
 
 	defaultUseSharps = true;
 
-	usbAudioEnabled = true;
+	usbAudioMode = USB_PAUDIO_MODE_STEREO;
+	usb_audio::compensationMs = 0;
 	usb_audio::directMonitoring = true;
 	usb_audio::outputSource = usb_audio::OutputSource::MAIN_MIX;
 }
@@ -894,7 +897,11 @@ void readSettings() {
 	defaultKitInstrument =
 	    (buffer[198] < util::to_underlying(deluge::dsp::drum_synth::PresetKit::NUM_KITS)) ? buffer[198] : 0;
 	defaultSynthInstrument = (buffer[199] <= deluge::synth_instruments::kNumDefaultSynthInstruments) ? buffer[199] : 0;
-	usbAudioEnabled = (buffer[200] != 1);
+	usbAudioMode = (buffer[200] == 1)   ? USB_PAUDIO_MODE_OFF
+	               : (buffer[200] == 2) ? USB_PAUDIO_MODE_MULTITRACK
+	                                    : USB_PAUDIO_MODE_STEREO;
+	// Out of range is a byte nothing wrote - not a delay anyone asked for
+	usb_audio::compensationMs = (buffer[203] <= usb_audio::kCompensationMaxMs) ? buffer[203] : 0;
 	usb_audio::directMonitoring = (buffer[201] != 1);
 	usb_audio::outputSource = (buffer[202] < usb_audio::kNumOutputSources)
 	                              ? static_cast<usb_audio::OutputSource>(buffer[202])
@@ -1169,7 +1176,8 @@ void writeSettings() {
 
 	buffer[198] = defaultKitInstrument;
 	buffer[199] = defaultSynthInstrument;
-	buffer[200] = usbAudioEnabled ? 0 : 1;
+	buffer[200] = (usbAudioMode == USB_PAUDIO_MODE_OFF) ? 1 : (usbAudioMode == USB_PAUDIO_MODE_MULTITRACK) ? 2 : 0;
+	buffer[203] = usb_audio::compensationMs;
 	buffer[201] = usb_audio::directMonitoring ? 0 : 1;
 	buffer[202] = util::to_underlying(usb_audio::outputSource);
 
