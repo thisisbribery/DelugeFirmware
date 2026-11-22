@@ -56,7 +56,7 @@ public:
 	/// With fromFolderStart, from the start of that folder instead of the old instrument's place in its own
 	PresetNavigationResult doPresetNavigation(int32_t offset, Instrument* oldInstrument,
 	                                          Availability availabilityRequirement, bool doBlink,
-	                                          char const* fromFolderStart = nullptr);
+	                                          Clip* displayClip = nullptr, char const* fromFolderStart = nullptr);
 	void setupLoadInstrument(OutputType newOutputType, Instrument* instrumentToReplace_,
 	                         InstrumentClip* instrumentClipToLoadFor_) {
 		Browser::outputTypeToLoad = newOutputType;

@@ -1674,6 +1674,14 @@ ActionResult SoundEditor::potentialShortcutPadAction(int32_t x, int32_t y, bool 
 	if (!on) {
 		endShortcutName(x, y);
 	}
+
+	// Underlying views can forward pads here while the sound editor is open. Apply
+	// this restriction here too, so keyboard/performance shortcuts cannot bypass it.
+	// Settings has no clip parameter context for sound parameter shortcuts.
+	if (isUIOpen(this) && (inSettingsMenu() || inNoteEditor() || inNoteRowEditor())) {
+		return ActionResult::NOT_DEALT_WITH;
+	}
+
 	// a bunch of other views call this, in which case we actually want to know if we *would* edit kit affect entire
 	// if we were to open a menu. There's a weird edge case in kits otherwise where trying to open a kit param that
 	// doesn't exist in the current selected drum row (like if a filter is off or different modfx) otherwise
@@ -1976,11 +1984,9 @@ ActionResult SoundEditor::padAction(int32_t x, int32_t y, int32_t on) {
 
 	RootUI* rootUI = getRootUI();
 
-	if (!inSettingsMenu() && !inNoteEditor() && !inNoteRowEditor()) {
-		ActionResult result = potentialShortcutPadAction(x, y, on);
-		if (result != ActionResult::NOT_DEALT_WITH) {
-			return result;
-		}
+	ActionResult result = potentialShortcutPadAction(x, y, on);
+	if (result != ActionResult::NOT_DEALT_WITH) {
+		return result;
 	}
 
 	if (rootUI == &keyboardScreen) {
@@ -2341,7 +2347,10 @@ doMIDIOrCV:
 
 	// This isn't a very nice solution, but we have to set currentParamManager before calling
 	// checkPermissionToBeginSession(), because in a minority of cases, like "patch cable strength" / "modulation
-	// depth", it needs this.
+	// depth", it needs this. If permission is refused, the menu that's open stays open, so put these back - or it'd
+	// be left reading through another output's ParamManager (E411 if that has no patched params)
+	ParamManagerForTimeline* const previousParamManager = currentParamManager;
+	ModControllableAudio* const previousModControllable = currentModControllable;
 	currentParamManager = newParamManager;
 	// And we also have to set currentModControllable before focusing on the child item in a horizontal menu
 	currentModControllable = newModControllable;
@@ -2359,6 +2368,10 @@ doMIDIOrCV:
 	    horizontal_menu_child->checkPermissionToBeginSession(newModControllable, sourceIndex, &newRange);
 
 	if (result == MenuPermission::NO) {
+		// The browser won't be opened so forget where maybeGetParentMenu() said to go once a file is chosen
+		sampleBrowser.clearMenuHeadingTo();
+		currentParamManager = previousParamManager;
+		currentModControllable = previousModControllable;
 		display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_PARAMETER_NOT_APPLICABLE));
 		return false;
 	}
