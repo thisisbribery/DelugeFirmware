@@ -3684,10 +3684,10 @@ bool runPendingActions() {
 	if (sdRoutineLock) {
 		return pendingMarkerType >= 0 || pendingKnobX >= 0 || pendingCommand >= 0 || pendingClip >= 0
 		       || pendingSection >= 0 || pendingKitRow >= 0 || pendingModButton >= 0 || pendingPanelMask != 0
-		       || pendingBrophetMask != 0;
+		       || pendingBrophetMask != 0 || pendingWaveMask != 0;
 	}
 	bool again = false;
-	if (pendingPanelMask != 0 || pendingBrophetMask != 0) {
+	if (pendingPanelMask != 0 || pendingBrophetMask != 0 || pendingWaveMask != 0) {
 		runPendingPanel();
 	}
 	if (pendingModButton >= 0) {
