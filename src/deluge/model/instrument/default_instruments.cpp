@@ -164,8 +164,9 @@ Instrument* forNewTrack(Song* song, OutputType type) {
 		if (preset == PresetKit::NONE) {
 			return nullptr;
 		}
-		Instrument* instrument =
-		    (preset != PresetKit::GIN) ? firstFreePreset(song, type, preset_kit::folderFor(preset)) : nullptr;
+		Instrument* instrument = (preset != PresetKit::GIN && preset != PresetKit::TRIBE)
+		                             ? firstFreePreset(song, type, preset_kit::folderFor(preset))
+		                             : nullptr;
 		return (instrument != nullptr) ? instrument : blankKit(song, preset);
 	}
 	if (type == OutputType::SYNTH) {

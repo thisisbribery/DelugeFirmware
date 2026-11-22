@@ -291,10 +291,12 @@ public:
 	/// A kit row on an LXR voice from preset, or, given a Cyc engine, on that engine at the note as the Cycles plays
 	/// it, or given a GIN kit sound (or Engine::GIN for the default one), on GIN tuned to that sound, as it sits on
 	/// ginRow of its kit
+	/// tribe: a TRIBE kit row to set up as, in place of the engine's own starting point
 	void setupAsDrumSynth(ParamManagerForTimeline* paramManager, deluge::dsp::drum_synth::Preset preset,
 	                      deluge::dsp::drum_synth::Engine cycEngine = deluge::dsp::drum_synth::Engine::NUM_ENGINES,
 	                      const deluge::dsp::drum_synth::gin::KitSound* ginSound = nullptr,
-	                      deluge::dsp::drum_synth::gin::KitRow ginRow = deluge::dsp::drum_synth::gin::KICK);
+	                      deluge::dsp::drum_synth::gin::KitRow ginRow = deluge::dsp::drum_synth::gin::KICK,
+	                      const deluge::dsp::drum_synth::TribeRow* tribe = nullptr);
 	/// A preset just loaded from a file: a kick drum synth (Cyc Kik, ULTRAKIK, or an LXR drum or GIN sound named as a
 	/// kick) sends full to the sidechain
 	void sendKickToSidechain(char const* name);

@@ -246,8 +246,10 @@ inline void setDrumEngine(Engine engine, uint8_t variant = 0, bool fresh = false
 	}
 
 	deluge::dsp::drum_synth::RowSetup row = deluge::dsp::drum_synth::rowSetupForEngine(engine, variant);
-	// ULTRAKIK on a synth plays at the note, for 808 lines (and glides with portamento); a kit row drops to C2
-	if (deluge::dsp::drum_synth::isUltrakik(engine) && !soundEditor.editingKitRow()) {
+	// ULTRAKIK and TRIBE on a synth play at the note, for 808 lines (and glides with portamento); a kit row drops
+	// them to their place in a kit
+	if ((deluge::dsp::drum_synth::isUltrakik(engine) || deluge::dsp::drum_synth::isTribe(engine))
+	    && !soundEditor.editingKitRow()) {
 		row.transpose = 0;
 	}
 	applyRowSetup(row);
@@ -262,6 +264,9 @@ inline void setDrumEngine(Engine engine, uint8_t variant = 0, bool fresh = false
 	}
 	else if (deluge::dsp::drum_synth::isUltrakik(engine)) {
 		patch.setUltrakikPreset();
+	}
+	else if (deluge::dsp::drum_synth::isTribe(engine)) {
+		patch.setTribe(deluge::dsp::drum_synth::tribeRow(engine));
 	}
 	else if (isRings(engine)) {
 		patch.setRingsModel(static_cast<rings::Model>(variant));
@@ -284,6 +289,11 @@ inline void setDrumEngine(Engine engine, uint8_t variant = 0, bool fresh = false
 	}
 	if (deluge::dsp::drum_synth::isBruno106(engine)) {
 		setupBruno106Sound();
+	}
+	// TRIBE's accent: velocity strikes harder
+	if (deluge::dsp::drum_synth::isTribe(engine)) {
+		setCable(deluge::dsp::drum_synth::kDrumControlParams[DrumControls::TR_ATTACK], PatchSource::VELOCITY,
+		         deluge::dsp::drum_synth::kTribeAccentCable);
 	}
 	setDrumKnobs(sound, engine);
 	soundEditor.markInstrumentAsEdited();
@@ -384,6 +394,28 @@ public:
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
 		       && deluge::dsp::drum_synth::isUltrakik(sound->sources[0].drumPatch.engine());
 	}
+};
+
+/// A knob of TRIBE, named the way the current voice names it
+class TribeControl final : public Control {
+public:
+	TribeControl(l10n::String name, DrumControls::Slot slot) : Control(name, slot), slot_(slot) {}
+
+	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
+		const auto* sound = static_cast<Sound*>(modControllable);
+		return sound->sources[0].oscType == OscType::DRUM_SYNTH
+		       && deluge::dsp::drum_synth::isTribe(sound->sources[0].drumPatch.engine());
+	}
+	[[nodiscard]] std::string_view getName() const override { return l10n::getView(currentName()); }
+	[[nodiscard]] std::string_view getTitle() const override { return l10n::getView(currentName()); }
+
+private:
+	[[nodiscard]] l10n::String currentName() const {
+		const Sound* sound = soundEditor.currentSound;
+		return deluge::dsp::drum_synth::tribeKnobName(
+		    (sound != nullptr) ? sound->sources[0].drumPatch.engine() : Engine::TR_KICK, slot_);
+	}
+	DrumControls::Slot slot_;
 };
 
 /// A continuous setting of RINGS

@@ -232,18 +232,24 @@ void Sound::setupAsSample(ParamManagerForTimeline* paramManager) {
 void Sound::setupAsDrumSynth(ParamManagerForTimeline* paramManager, deluge::dsp::drum_synth::Preset preset,
                              deluge::dsp::drum_synth::Engine cycEngine,
                              const deluge::dsp::drum_synth::gin::KitSound* ginSound,
-                             deluge::dsp::drum_synth::gin::KitRow ginRow) {
+                             deluge::dsp::drum_synth::gin::KitRow ginRow,
+                             const deluge::dsp::drum_synth::TribeRow* tribe) {
 	using deluge::dsp::drum_synth::Preset;
 	const bool gin = ginSound != nullptr || deluge::dsp::drum_synth::isGin(cycEngine);
 	const bool cyc = deluge::dsp::drum_synth::isCyc(cycEngine);
 	const bool ultrakik = deluge::dsp::drum_synth::isUltrakik(cycEngine);
+	const deluge::dsp::drum_synth::TribeRow* tribeRow = (tribe != nullptr) ? tribe
+	                                                    : deluge::dsp::drum_synth::isTribe(cycEngine)
+	                                                        ? &deluge::dsp::drum_synth::tribeRow(cycEngine)
+	                                                        : nullptr;
 	const deluge::dsp::drum_synth::gin::KitSound& ginKitSound =
 	    (ginSound != nullptr) ? *ginSound : deluge::dsp::drum_synth::gin::defaultSound();
 
 	const deluge::dsp::drum_synth::RowSetup row =
-	    gin                 ? deluge::dsp::drum_synth::rowSetupForGinSound(ginKitSound, ginRow)
-	    : (cyc || ultrakik) ? deluge::dsp::drum_synth::rowSetupForEngine(cycEngine)
-	                        : deluge::dsp::drum_synth::rowSetupFor(preset);
+	    gin                     ? deluge::dsp::drum_synth::rowSetupForGinSound(ginKitSound, ginRow)
+	    : (tribeRow != nullptr) ? deluge::dsp::drum_synth::rowSetupForTribe(*tribeRow)
+	    : (cyc || ultrakik)     ? deluge::dsp::drum_synth::rowSetupForEngine(cycEngine)
+	                            : deluge::dsp::drum_synth::rowSetupFor(preset);
 
 	polyphonic = row.choke ? PolyphonyMode::CHOKE : PolyphonyMode::AUTO;
 	lpfMode = FilterMode::TRANSISTOR_24DB;
@@ -260,6 +266,9 @@ void Sound::setupAsDrumSynth(ParamManagerForTimeline* paramManager, deluge::dsp:
 	}
 	else if (ultrakik) {
 		sources[0].drumPatch.setUltrakikPreset();
+	}
+	else if (tribeRow != nullptr) {
+		sources[0].drumPatch.setTribe(*tribeRow);
 	}
 	else {
 		sources[0].drumPatch.setPreset(preset);
@@ -290,8 +299,9 @@ void Sound::setupAsDrumSynth(ParamManagerForTimeline* paramManager, deluge::dsp:
 	}
 
 	// The engine's continuous settings live on Deluge params
-	const auto controls = gin ? deluge::dsp::drum_synth::ginControlsFor(ginKitSound)
-	                          : deluge::dsp::drum_synth::controlsFromPatch(sources[0].drumPatch);
+	const auto controls = gin                     ? deluge::dsp::drum_synth::ginControlsFor(ginKitSound)
+	                      : (tribeRow != nullptr) ? deluge::dsp::drum_synth::tribeControlsFor(*tribeRow)
+	                                              : deluge::dsp::drum_synth::controlsFromPatch(sources[0].drumPatch);
 	for (int32_t i = 0; i < deluge::dsp::drum_synth::DrumControls::NUM_SLOTS; i++) {
 		patchedParams->params[deluge::dsp::drum_synth::kDrumControlParams[i]].setCurrentValueBasicForSetup(
 		    controls.values[i]);
@@ -313,6 +323,14 @@ void Sound::setupAsDrumSynth(ParamManagerForTimeline* paramManager, deluge::dsp:
 	paramManager->getPatchCableSet()->patchCables[0].setup(
 	    PatchSource::VELOCITY, params::LOCAL_VOLUME,
 	    getParamFromUserValue(params::PATCH_CABLE, kSampleDrumVelocityCableUserValue));
+	// TRIBE's accent: velocity also strikes harder, as an accented step on the 808 and 909 does
+	if (tribeRow != nullptr) {
+		paramManager->getPatchCableSet()->numPatchCables = 2;
+		paramManager->getPatchCableSet()->patchCables[1].setup(
+		    PatchSource::VELOCITY,
+		    deluge::dsp::drum_synth::kDrumControlParams[deluge::dsp::drum_synth::DrumControls::TR_ATTACK],
+		    getParamFromUserValue(params::PATCH_CABLE, deluge::dsp::drum_synth::kTribeAccentCable));
+	}
 
 	setupDefaultExpressionPatching(paramManager);
 
@@ -459,7 +477,8 @@ void Sound::sendKickToSidechain(char const* name) {
 	// The LXR drum voice and GIN play toms and more too, so those go by name, as kick samples do
 	const bool named =
 	    name != nullptr && (strcasestr(name, "kick") || strcasestr(name, "kik") || strcasestr(name, "bd"));
-	if (engine == Engine::CYC_KIK || isUltrakik(engine) || ((engine == Engine::DRUM || isGin(engine)) && named)) {
+	if (engine == Engine::CYC_KIK || engine == Engine::TR_KICK || isUltrakik(engine)
+	    || ((engine == Engine::DRUM || isGin(engine)) && named)) {
 		sideChainSendLevel = kSideChainSendFull;
 	}
 }
@@ -519,6 +538,17 @@ void Sound::setDrumSynthKnobs(deluge::dsp::drum_synth::Engine engine) {
 	case Engine::ULTRAKIK:
 		// The sweep, then fold and grit
 		layout = {DrumControls::UK_SWEEP_TIME, DrumControls::UK_SWEEP, DrumControls::UK_FOLD, DrumControls::UK_GRIT};
+		break;
+	case Engine::TR_KICK:
+	case Engine::TR_SNARE:
+	case Engine::TR_CLAP:
+	case Engine::TR_TOM:
+	case Engine::TR_RIM:
+	case Engine::TR_HAT:
+	case Engine::TR_CYMBAL:
+	case Engine::TR_COWBELL:
+		// TRIBE, as the Cycles: the sweep, then MORPH and TONE
+		layout = {DrumControls::TR_SWEEP_TIME, DrumControls::TR_SWEEP, DrumControls::TR_MORPH, DrumControls::TR_TONE};
 		break;
 	case Engine::RINGS:
 		// Bow and position, then brightness and structure: with damping on the decay knob, all of Rings' knobs
@@ -654,6 +684,9 @@ char const* Sound::getPatchedParamDisplayNameOverride(int32_t p) {
 	}
 	if (deluge::dsp::drum_synth::isUltrakik(engine)) {
 		return deluge::l10n::get(deluge::dsp::drum_synth::ultrakikKnobName(slot));
+	}
+	if (deluge::dsp::drum_synth::isTribe(engine)) {
+		return deluge::l10n::get(deluge::dsp::drum_synth::tribeKnobName(engine, slot));
 	}
 	if (deluge::dsp::drum_synth::isGin(engine)) {
 		return deluge::l10n::get(deluge::dsp::drum_synth::ginKnobName(slot));

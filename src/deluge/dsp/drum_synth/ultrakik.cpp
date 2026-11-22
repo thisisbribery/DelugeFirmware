@@ -4,6 +4,7 @@
  */
 
 #include "dsp/drum_synth/ultrakik.h"
+#include "dsp/drum_synth/sine_q31.h"
 #include <algorithm>
 #include <cmath>
 
@@ -14,39 +15,9 @@ namespace {
 // The body is an integer phase, 2^32 to the cycle, read from a q31 sine table like the Cyc engines'. Everything after
 // it is float, a sample at a time, with the work that doesn't change worked out once per chunk or per settings change.
 
-constexpr int32_t kSineBits = 10; ///< 1024 steps to the cycle, linear interpolation: good to about -106 dB
-constexpr int32_t kSineSize = 1 << kSineBits;
-
-constexpr double taylorSine(double x) {
-	double term = x;
-	double sum = x;
-	for (int32_t n = 1; n < 30; n++) {
-		term *= -x * x / static_cast<double>((2 * n) * (2 * n + 1));
-		sum += term;
-	}
-	return sum;
-}
-
-constexpr std::array<int32_t, kSineSize + 1> makeSineTable() {
-	std::array<int32_t, kSineSize + 1> table{};
-	constexpr double kPi = 3.14159265358979323846;
-	for (int32_t i = 0; i <= kSineSize; i++) {
-		const int32_t folded = (i <= kSineSize / 2) ? i : i - kSineSize; // into [-pi, pi]
-		const double y = taylorSine(2. * kPi * folded / kSineSize) * 2147483647.;
-		table[i] = static_cast<int32_t>(y + ((y >= 0.) ? 0.5 : -0.5));
-	}
-	return table;
-}
-constexpr std::array<int32_t, kSineSize + 1> kSineTable = makeSineTable();
-
 /// sin(2 pi phase / 2^32), -1 to 1
 [[gnu::always_inline]] inline float sine(uint32_t phase) {
-	const uint32_t i = phase >> (32 - kSineBits);
-	const int32_t a = kSineTable[i];
-	const int32_t b = kSineTable[i + 1];
-	const int32_t f = static_cast<int32_t>((phase << kSineBits) >> 1);
-	const int32_t s = a + 2 * static_cast<int32_t>((static_cast<int64_t>(b - a) * f) >> 32);
-	return static_cast<float>(s) * (1.f / 2147483648.f);
+	return sine_q31::sinef(phase); // the drum synth's shared table (sine_q31.h)
 }
 
 /// A phase offset in cycles, under 8 either way, wrapped into the cycle

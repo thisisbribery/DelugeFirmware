@@ -117,6 +117,9 @@ Editor::Layout Editor::layout() const {
 		return {};
 	}
 	const Engine engine = sound->sources[0].drumPatch.engine();
+	if (deluge::dsp::drum_synth::isTribe(engine)) {
+		return layouts_[11];
+	}
 	if (deluge::dsp::drum_synth::isBruno106(engine)) {
 		return layouts_[10];
 	}
@@ -158,6 +161,9 @@ std::string_view Editor::getTitle() const {
 	const Engine engine = sound->sources[0].drumPatch.engine();
 	if (deluge::dsp::drum_synth::isCyc(engine)) {
 		return l10n::getView(deluge::dsp::drum_synth::cycEngineName(engine));
+	}
+	if (deluge::dsp::drum_synth::isTribe(engine)) {
+		return l10n::getView(deluge::dsp::drum_synth::tribeEngineName(engine));
 	}
 	switch (engine) {
 	case Engine::RINGS:

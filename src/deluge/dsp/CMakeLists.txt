@@ -14,6 +14,8 @@ set_source_files_properties(
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/gin_kits.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/ultrakik.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/ultrakik_presets.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/drum_synth/tribe.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/drum_synth/tribe_kits.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/rings.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/brophet.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/bruno106.cpp

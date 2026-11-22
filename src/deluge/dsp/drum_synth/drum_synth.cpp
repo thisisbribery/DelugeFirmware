@@ -267,6 +267,12 @@ void Patch::setBruno106() {
 	params_[BRUNO_HPF] = static_cast<uint8_t>(bruno106::Hpf::FLAT);
 }
 
+void Patch::setTribe(const TribeRow& r) {
+	params_[ENGINE] = static_cast<uint8_t>(r.engine);
+	params_[TR_CRUSH] = r.crush;
+	params_[XIA_PUNCH] = r.punch ? 1 : 0;
+}
+
 void Patch::setCycPreset(Engine engine) {
 	params_[ENGINE] = static_cast<uint8_t>(engine);
 	params_[XIA_PUNCH] = 0;
@@ -392,6 +398,9 @@ DrumControls DrumControls::defaultsFor(Engine engine) {
 	if (isBruno106(engine)) {
 		return bruno106ControlsFor();
 	}
+	if (isTribe(engine)) {
+		return tribeControlsFor(tribeRow(engine));
+	}
 	if (isCyc(engine)) {
 		// The Cyc engines start where the originals do, their own amp decay included
 		const auto& d = kCycDefaults[static_cast<size_t>(cycKind(engine))];
@@ -500,7 +509,9 @@ bool Patch::isUsedBy(Param p, Engine engine) {
 	case TRANS_PITCH:
 		return isLxr(engine);
 	case XIA_PUNCH:
-		return isXia(engine) || isCyc(engine);
+		return isXia(engine) || isCyc(engine) || isTribe(engine);
+	case TR_CRUSH:
+		return isTribe(engine);
 	case PITCH_AMOUNT:
 	case PITCH_DECAY:
 	case PITCH_SLOPE:
@@ -662,6 +673,17 @@ int32_t sharedControlSlot(Engine engine, StandardSlot slot) {
 			return -1;
 		}
 		shared = {-1, -1, DrumControls::BRUNO_SUB, DrumControls::BRUNO_PW};
+		break;
+	case Engine::TR_KICK:
+	case Engine::TR_SNARE:
+	case Engine::TR_CLAP:
+	case Engine::TR_TOM:
+	case Engine::TR_RIM:
+	case Engine::TR_HAT:
+	case Engine::TR_CYMBAL:
+	case Engine::TR_COWBELL:
+		// As the Cycles: Sweep and its time on the pitch envelope's slots, MORPH and TONE as Color and Shape
+		shared = {DrumControls::TR_SWEEP, DrumControls::TR_SWEEP_TIME, DrumControls::TR_MORPH, DrumControls::TR_TONE};
 		break;
 	default: // The Cyc engines: Sweep, Contour, Color, Shape
 		shared = {DrumControls::CYC_MACRO3, DrumControls::CYC_MACRO4, DrumControls::CYC_MACRO1,
@@ -840,6 +862,9 @@ RowSetup rowSetupForEngine(Engine engine, uint8_t variant) {
 	}
 	if (isUltrakik(engine)) {
 		return rowSetupForUltrakik(ultrakik::kDefaultPreset);
+	}
+	if (isTribe(engine)) {
+		return rowSetupForTribe(tribeRow(engine));
 	}
 	if (isRings(engine)) {
 		const DrumControls c = ringsControlsFor(
@@ -1217,15 +1242,30 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 		return;
 	}
 	if (isRings(settings_.engine)) {
-		ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = false;
+		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = false;
 		xiaEngine_ = Engine::DRUM;
 		renderRings(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
+		return;
+	}
+	if (isTribe(settings_.engine)) {
+		if (!tribeReady_) {
+			xia_.tribe.reset();
+			tribeReady_ = true;
+			ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = false;
+			xiaEngine_ = Engine::DRUM;
+		}
+		if (pendingTrigger_) {
+			pendingTrigger_ = false;
+			xia_.tribe.trigger();
+		}
+		renderTribe(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
 		return;
 	}
 	if (isUltrakik(settings_.engine)) {
 		if (!ultrakikReady_) {
 			xia_.ultrakik.reset();
 			ultrakikReady_ = true;
+			tribeReady_ = false;
 			ginReady_ = false;
 			cycReady_ = false;
 			brophetReady_ = false;
@@ -1243,6 +1283,7 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 		if (!ginReady_) {
 			xia_.gin.reset();
 			ginReady_ = true;
+			tribeReady_ = false;
 			ultrakikReady_ = false;
 			cycReady_ = false;
 			brophetReady_ = false;
@@ -1260,6 +1301,7 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 		if (!cycReady_) {
 			xia_.cyc.reset();
 			cycReady_ = true;
+			tribeReady_ = false;
 			ginReady_ = false;
 			ultrakikReady_ = false;
 			brophetReady_ = false;
@@ -1396,6 +1438,9 @@ bool Voice::quiet() const {
 	if (isUltrakik(settings_.engine)) {
 		return ultrakikReady_ && xia_.ultrakik.level() < kQuietLevel;
 	}
+	if (isTribe(settings_.engine)) {
+		return tribeReady_ && xia_.tribe.level() < kQuietLevel;
+	}
 	if (isGin(settings_.engine)) {
 		return ginReady_ && xia_.gin.quiet();
 	}
@@ -1454,6 +1499,7 @@ void Voice::startXia(Engine engine) {
 	ultrakikReady_ = false;
 	brophetReady_ = false;
 	bruno106Ready_ = false;
+	tribeReady_ = false;
 	if (engine == Engine::TIA) {
 		xia::reset(xia_.tia);
 	}
@@ -1866,7 +1912,7 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
                           int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                           int32_t amplitudeIncrement) {
 	if (!brophetReady_) {
-		ultrakikReady_ = ginReady_ = cycReady_ = bruno106Ready_ = false;
+		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = bruno106Ready_ = false;
 		xiaEngine_ = Engine::DRUM;
 		xia_.brophet = brophet::Voice{};
 		brophetReady_ = true;
@@ -1936,7 +1982,7 @@ void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
 	if (!bruno106Ready_) {
-		ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = false;
+		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = false;
 		xiaEngine_ = Engine::DRUM;
 		xia_.bruno106 = bruno106::Voice{};
 		bruno106Ready_ = true;
@@ -1967,6 +2013,92 @@ void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 		out += n;
 		remaining -= n;
 	}
+}
+
+} // namespace deluge::dsp::drum_synth
+
+// TRIBE ---------------------------------------------------------------------------------------------------------------
+
+namespace deluge::dsp::drum_synth {
+
+const TribeRow& tribeRow(Engine engine, int32_t row) {
+	const TribeKit& kit = kTribeKits[0];
+	if (row >= 0 && row < kTribeKitRows) {
+		return kit.rows[row];
+	}
+	for (const TribeRow& r : kit.rows) {
+		if (r.engine == engine) {
+			return r;
+		}
+	}
+	// A voice the first kit leaves out (the cowbell): the first kit that has it
+	for (int32_t k = 1; k < kNumTribeKits; k++) {
+		for (const TribeRow& r : kTribeKits[k].rows) {
+			if (r.engine == engine) {
+				return r;
+			}
+		}
+	}
+	return kit.rows[0];
+}
+
+tribe::Settings tribeSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
+	static_assert(static_cast<int32_t>(DrumControls::TR_MORPH) == tribe::MORPH
+	                  && static_cast<int32_t>(DrumControls::TR_DRIVE) == tribe::DRIVE
+	                  && static_cast<int32_t>(DrumControls::TR_DECAY) == tribe::DECAY
+	                  && static_cast<int32_t>(DrumControls::TR_CHARACTER) == tribe::CHARACTER,
+	              "TRIBE's knobs sit on the control slots in their own order");
+	tribe::Settings s;
+	for (int32_t i = 0; i < tribe::NUM_KNOBS; i++) {
+		// The controls' full 8.8 resolution, so automation and cables move them smoothly
+		s.knob[i] =
+		    static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[i]), 0, 0x7F00)) / 0x7F00;
+	}
+	s.crush = static_cast<float>(p[Patch::TR_CRUSH]) / 127.f;
+	s.punch = p[Patch::XIA_PUNCH] != 0;
+	return s;
+}
+
+DrumControls tribeControlsFor(const TribeRow& row) {
+	DrumControls c;
+	for (int32_t i = 0; i < tribe::NUM_KNOBS; i++) {
+		c.values[i] = DrumControls::fromValue(row.knobs[i]);
+	}
+	return c;
+}
+
+RowSetup rowSetupForTribe(const TribeRow& row) {
+	tribe::Settings s;
+	for (int32_t i = 0; i < tribe::NUM_KNOBS; i++) {
+		s.knob[i] = static_cast<float>(row.knobs[i]) / 127.f;
+	}
+	const float t60 = tribe::decaySeconds(tribeKind(row.engine), s);
+	RowSetup setup{row.transpose, 30, -1, row.choke, 5, 0, 50, envelopeReleaseFor(t60)};
+	setup.kick = row.engine == Engine::TR_KICK;
+	return setup;
+}
+
+void Voice::renderTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
+                        int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
+                        int32_t amplitudeIncrement) {
+	const tribe::Settings s = tribeSettings(p, controls);
+	const tribe::Kind kind = tribeKind(static_cast<Engine>(p[Patch::ENGINE]));
+	constexpr int32_t kChunk = 64;
+	std::array<int32_t, kChunk> chunk;
+	int32_t* out = buffer;
+	int32_t remaining = numSamples;
+	while (remaining > 0) {
+		const int32_t n = std::min(remaining, kChunk);
+		xia_.tribe.render(kind, s, basePhaseIncrement, static_cast<float>(kSampleRate), chunk.data(), n);
+		for (int32_t i = 0; i < n; i++) {
+			amplitude += amplitudeIncrement;
+			// Halved like the Cyc engines, which leaves it q30 like the LXR engines'
+			out[i] += multiply_32x32_rshift32(chunk[i] >> 1, amplitude) << 2;
+		}
+		out += n;
+		remaining -= n;
+	}
+	xiaFinished_ = xia_.tribe.finished();
 }
 
 } // namespace deluge::dsp::drum_synth

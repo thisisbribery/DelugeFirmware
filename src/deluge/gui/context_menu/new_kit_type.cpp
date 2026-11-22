@@ -40,7 +40,7 @@ char const* NewKitType::getTitle() {
 
 namespace {
 // The options, in order: sample kit, the three preset kits, then two engines that go on one row only
-enum Option : int32_t { kSample, kCycles, kLxr, kGin, kUltrakik, kXia, kNumOptions };
+enum Option : int32_t { kSample, kTribe, kCycles, kLxr, kGin, kUltrakik, kXia, kNumOptions };
 
 /// ULTRAKIK or XIA on the kit's selected row only (made a sample kit first if this isn't a kit), opening SYNTH MODE
 /// on it so the engine can be changed from there
@@ -75,6 +75,7 @@ std::span<char const*> NewKitType::getOptions() {
 	using enum l10n::String;
 	static char const* options[kNumOptions];
 	options[kSample] = l10n::get(STRING_FOR_SAMPLE_KIT);
+	options[kTribe] = l10n::get(STRING_FOR_TRIBE_KIT);
 	options[kCycles] = l10n::get(STRING_FOR_CYCLES_KIT);
 	options[kLxr] = l10n::get(STRING_FOR_LXR_KIT);
 	options[kGin] = l10n::get(STRING_FOR_GIN_KIT);
@@ -88,6 +89,7 @@ bool NewKitType::setupFor(dsp::drum_synth::PresetKit kit) {
 	currentOption = (kit == PresetKit::LXR)      ? kLxr
 	                : (kit == PresetKit::CYCLES) ? kCycles
 	                : (kit == PresetKit::GIN)    ? kGin
+	                : (kit == PresetKit::TRIBE)  ? kTribe
 	                                             : kSample;
 	scrollPos = currentOption;
 	return true;
@@ -105,6 +107,7 @@ bool NewKitType::acceptCurrentOption() {
 	const PresetKit chosen = (option == kLxr)      ? PresetKit::LXR
 	                         : (option == kCycles) ? PresetKit::CYCLES
 	                         : (option == kGin)    ? PresetKit::GIN
+	                         : (option == kTribe)  ? PresetKit::TRIBE
 	                                               : PresetKit::NONE;
 	const PresetKit current =
 	    (getCurrentOutputType() == OutputType::KIT) ? preset_kit::typeOf(getCurrentKit()) : PresetKit::NONE;
@@ -130,6 +133,7 @@ bool NewKitType::acceptCurrentOption() {
 	case PresetKit::LXR:
 	case PresetKit::CYCLES:
 	case PresetKit::GIN:
+	case PresetKit::TRIBE:
 		// Then straight into its presets, playing the top one
 		if (instrumentClipView.createNewDrumSynthKit(chosen) && kitPresets.setup(chosen)) {
 			openUI(&kitPresets);

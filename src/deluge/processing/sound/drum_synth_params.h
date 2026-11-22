@@ -116,6 +116,94 @@ inline deluge::l10n::String cycKnobName(Engine engine, int32_t slot) {
 	}
 }
 
+/// The display name of a TRIBE voice
+inline deluge::l10n::String tribeEngineName(Engine engine) {
+	using enum deluge::l10n::String;
+	switch (engine) {
+	case Engine::TR_SNARE:
+		return STRING_FOR_TRIBE_SNARE;
+	case Engine::TR_CLAP:
+		return STRING_FOR_TRIBE_CLAP;
+	case Engine::TR_TOM:
+		return STRING_FOR_TRIBE_TOM;
+	case Engine::TR_RIM:
+		return STRING_FOR_TRIBE_RIM;
+	case Engine::TR_HAT:
+		return STRING_FOR_TRIBE_HAT;
+	case Engine::TR_CYMBAL:
+		return STRING_FOR_TRIBE_CYMBAL;
+	case Engine::TR_COWBELL:
+		return STRING_FOR_TRIBE_COWBELL;
+	default:
+		return STRING_FOR_TRIBE_KICK;
+	}
+}
+
+/// What a TRIBE voice calls the knob on a control slot. Most are the same on every voice; the clap's sweep is its
+/// burst spacing and count, and SPREAD and CHARACTER are each voice's own.
+inline deluge::l10n::String tribeKnobName(Engine engine, int32_t slot) {
+	using enum deluge::l10n::String;
+	switch (slot) {
+	case DrumControls::TR_MORPH:
+		return STRING_FOR_TR_MORPH;
+	case DrumControls::TR_TONE:
+		return STRING_FOR_TR_TONE;
+	case DrumControls::TR_SWEEP:
+		return (engine == Engine::TR_CLAP) ? STRING_FOR_TR_SPACING : STRING_FOR_TR_SWEEP;
+	case DrumControls::TR_SWEEP_TIME:
+		return (engine == Engine::TR_CLAP) ? STRING_FOR_TR_BURSTS : STRING_FOR_TR_SWEEP_TIME;
+	case DrumControls::TR_DRIVE:
+		return STRING_FOR_XIA_DRIVE;
+	case DrumControls::TR_ATTACK:
+		return STRING_FOR_TR_ATTACK;
+	case DrumControls::TR_NOISE:
+		return (engine == Engine::TR_KICK)      ? STRING_FOR_UK_SUB
+		       : (engine == Engine::TR_SNARE)   ? STRING_FOR_TR_SNAPPY
+		       : (engine == Engine::TR_CLAP)    ? STRING_FOR_TR_TAIL
+		       : (engine == Engine::TR_COWBELL) ? STRING_FOR_TR_CLANG
+		                                        : STRING_FOR_TR_NOISE;
+	case DrumControls::TR_NOISE_TONE:
+		return (engine == Engine::TR_KICK)                                     ? STRING_FOR_TR_SUB_TONE
+		       : (engine == Engine::TR_CLAP)                                   ? STRING_FOR_TR_TAIL_TONE
+		       : (engine == Engine::TR_CYMBAL || engine == Engine::TR_COWBELL) ? STRING_FOR_TR_RESONANCE
+		                                                                       : STRING_FOR_TR_NOISE_TONE;
+	case DrumControls::TR_NOISE_DECAY:
+		return (engine == Engine::TR_KICK)      ? STRING_FOR_TR_SUB_OCT
+		       : (engine == Engine::TR_CLAP)    ? STRING_FOR_TR_TAIL_DECAY
+		       : (engine == Engine::TR_CYMBAL)  ? STRING_FOR_TR_LOW_DECAY
+		       : (engine == Engine::TR_COWBELL) ? STRING_FOR_TR_CLANG_DECAY
+		                                        : STRING_FOR_TR_NOISE_DECAY;
+	case DrumControls::TR_DECAY:
+		return STRING_FOR_XIA_DECAY;
+	case DrumControls::TR_SPREAD:
+		switch (engine) {
+		case Engine::TR_KICK:
+			return STRING_FOR_TR_HOLD;
+		case Engine::TR_TOM:
+			return STRING_FOR_TR_OVERTONE;
+		case Engine::TR_CLAP:
+			return STRING_FOR_TR_HUMANISE;
+		default:
+			return STRING_FOR_TR_SPREAD;
+		}
+	default: // CHARACTER
+		switch (engine) {
+		case Engine::TR_KICK:
+			return STRING_FOR_TR_FOLD;
+		case Engine::TR_SNARE:
+			return STRING_FOR_TR_RESONANCE; // the Mutant Snare's snappy resonance
+		case Engine::TR_CLAP:
+			return STRING_FOR_TR_RESONANCE;
+		case Engine::TR_TOM:
+			return STRING_FOR_TR_BEND;
+		case Engine::TR_RIM:
+			return STRING_FOR_TR_CLAVE;
+		default:
+			return STRING_FOR_TR_RING;
+		}
+	}
+}
+
 /// What ULTRAKIK calls the setting on a control slot
 inline deluge::l10n::String ultrakikKnobName(int32_t slot) {
 	using enum deluge::l10n::String;

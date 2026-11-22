@@ -72,8 +72,9 @@ bool KitPresets::setup(preset_kit::PresetKit kit) {
 		options_[o++] = l10n::get(STRING_FOR_KIT_PRESET_CURRENT);
 	}
 	for (int32_t i = 0; i < numBuiltIn_; i++) {
-		options_[o++] = (kit == preset_kit::PresetKit::GIN) ? preset_kit::builtInKitName(kit, i)
-		                                                    : l10n::get(STRING_FOR_KIT_PRESET_DEFAULT);
+		options_[o++] = (kit == preset_kit::PresetKit::GIN || kit == preset_kit::PresetKit::TRIBE)
+		                    ? preset_kit::builtInKitName(kit, i)
+		                    : l10n::get(STRING_FOR_KIT_PRESET_DEFAULT);
 	}
 	for (int32_t i = 0; i < numPresets_; i++) {
 		options_[o++] = labels_[i].data();
@@ -85,7 +86,10 @@ bool KitPresets::setup(preset_kit::PresetKit kit) {
 }
 
 void KitPresets::startOnTopPreset() {
-	const int32_t top = (numPresets_ > 0 && kit_ != preset_kit::PresetKit::GIN) ? firstPresetOption() : defaultOption();
+	// GIN and TRIBE start on their first built in kit, the others on the first preset file
+	const int32_t top = (numPresets_ > 0 && kit_ != preset_kit::PresetKit::GIN && kit_ != preset_kit::PresetKit::TRIBE)
+	                        ? firstPresetOption()
+	                        : defaultOption();
 	currentOption = top;
 	scrollPos = top;
 	preview(top);

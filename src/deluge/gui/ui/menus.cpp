@@ -1644,6 +1644,19 @@ PLACE_SDRAM_BSS drum_synth::UltrakikClickType ukClickTypeMenu{STRING_FOR_UK_CLIC
 PLACE_SDRAM_BSS drum_synth::PatchNumber ukCrushMenu{STRING_FOR_UK_CRUSH, DrumParam::UK_CRUSH};
 PLACE_SDRAM_BSS drum_synth::PatchNumber ukBendTimeMenu{STRING_FOR_UK_BEND_TIME, DrumParam::UK_BEND_TIME};
 PLACE_SDRAM_BSS drum_synth::PatchNumber ukSnapMenu{STRING_FOR_UK_SNAP, DrumParam::UK_SNAP};
+PLACE_SDRAM_BSS drum_synth::TribeControl trMorphMenu{STRING_FOR_TR_MORPH, XiaSlot::TR_MORPH};
+PLACE_SDRAM_BSS drum_synth::TribeControl trToneMenu{STRING_FOR_TR_TONE, XiaSlot::TR_TONE};
+PLACE_SDRAM_BSS drum_synth::TribeControl trSweepMenu{STRING_FOR_TR_SWEEP, XiaSlot::TR_SWEEP};
+PLACE_SDRAM_BSS drum_synth::TribeControl trSweepTimeMenu{STRING_FOR_TR_SWEEP_TIME, XiaSlot::TR_SWEEP_TIME};
+PLACE_SDRAM_BSS drum_synth::TribeControl trDriveMenu{STRING_FOR_XIA_DRIVE, XiaSlot::TR_DRIVE};
+PLACE_SDRAM_BSS drum_synth::TribeControl trAttackMenu{STRING_FOR_TR_ATTACK, XiaSlot::TR_ATTACK};
+PLACE_SDRAM_BSS drum_synth::TribeControl trNoiseMenu{STRING_FOR_TR_NOISE, XiaSlot::TR_NOISE};
+PLACE_SDRAM_BSS drum_synth::TribeControl trNoiseToneMenu{STRING_FOR_TR_NOISE_TONE, XiaSlot::TR_NOISE_TONE};
+PLACE_SDRAM_BSS drum_synth::TribeControl trNoiseDecayMenu{STRING_FOR_TR_NOISE_DECAY, XiaSlot::TR_NOISE_DECAY};
+PLACE_SDRAM_BSS drum_synth::TribeControl trDecayMenu{STRING_FOR_XIA_DECAY, XiaSlot::TR_DECAY};
+PLACE_SDRAM_BSS drum_synth::TribeControl trSpreadMenu{STRING_FOR_TR_SPREAD, XiaSlot::TR_SPREAD};
+PLACE_SDRAM_BSS drum_synth::TribeControl trCharacterMenu{STRING_FOR_TR_RING, XiaSlot::TR_CHARACTER};
+PLACE_SDRAM_BSS drum_synth::PatchNumber trCrushMenu{STRING_FOR_TR_CRUSH, DrumParam::TR_CRUSH};
 PLACE_SDRAM_BSS drum_synth::RingsModel ringsModelMenu{STRING_FOR_RINGS_MODEL};
 PLACE_SDRAM_BSS drum_synth::RingsPoly ringsPolyMenu{STRING_FOR_RINGS_POLY};
 PLACE_SDRAM_BSS drum_synth::RingsControl ringsStructureMenu{STRING_FOR_RINGS_STRUCTURE, XiaSlot::RINGS_STRUCTURE};
@@ -1761,6 +1774,19 @@ PLACE_SDRAM_BSS menu_item::Submenu drumSynthMenu{
         &ukClickToneMenu,
         &ukHoldMenu,
         &ukDecayMenu,
+        &trMorphMenu,
+        &trToneMenu,
+        &trSweepMenu,
+        &trSweepTimeMenu,
+        &trAttackMenu,
+        &trNoiseMenu,
+        &trNoiseToneMenu,
+        &trNoiseDecayMenu,
+        &trSpreadMenu,
+        &trCharacterMenu,
+        &trDriveMenu,
+        &trDecayMenu,
+        &trCrushMenu,
         &ringsModelMenu,
         &ringsPolyMenu,
         &ringsStructureMenu,
@@ -1937,6 +1963,25 @@ PLACE_SDRAM_DATA std::array<DrumColumn, 16> drumEditorUltrakikLayout{{
     {&ukDecayMenu, DrumKind::NUMBER, DrumGroup::XIA_ENVELOPE},
     {&source0TransposeMenu, DrumKind::NUMBER, DrumGroup::SOUND, -2400, 2400, 100, 100},
 }};
+// TRIBE: MORPH and TONE, the sweep, the attack, the noise, the voice's own two, then drive, decay, punch, crush and
+// the tuning
+PLACE_SDRAM_DATA std::array<DrumColumn, 15> drumEditorTribeLayout{{
+    {&trMorphMenu, DrumKind::NUMBER, DrumGroup::MOD},
+    {&trToneMenu, DrumKind::NUMBER, DrumGroup::MOD},
+    {&trSweepMenu, DrumKind::NUMBER, DrumGroup::PITCH},
+    {&trSweepTimeMenu, DrumKind::NUMBER, DrumGroup::PITCH},
+    {&trAttackMenu, DrumKind::NUMBER, DrumGroup::TRANSIENT},
+    {&trNoiseMenu, DrumKind::NUMBER, DrumGroup::NOISE},
+    {&trNoiseToneMenu, DrumKind::NUMBER, DrumGroup::NOISE},
+    {&trNoiseDecayMenu, DrumKind::NUMBER, DrumGroup::NOISE},
+    {&trSpreadMenu, DrumKind::NUMBER, DrumGroup::MOD2},
+    {&trCharacterMenu, DrumKind::NUMBER, DrumGroup::MOD2},
+    {&trDriveMenu, DrumKind::NUMBER, DrumGroup::OSC},
+    {&trDecayMenu, DrumKind::NUMBER, DrumGroup::XIA_ENVELOPE},
+    {&xiaPunchMenu, DrumKind::CHOICE, DrumGroup::XIA_ENVELOPE},
+    {&trCrushMenu, DrumKind::NUMBER, DrumGroup::OSC},
+    {&source0TransposeMenu, DrumKind::NUMBER, DrumGroup::SOUND, -2400, 2400, 100, 100},
+}};
 // RINGS: the model, its four knobs, bow and drive, then the Deluge's tuning, amp envelope and filter
 PLACE_SDRAM_DATA std::array<DrumColumn, 12> drumEditorRingsLayout{{
     {&ringsModelMenu, DrumKind::CHOICE, DrumGroup::OSC},
@@ -2061,6 +2106,15 @@ PLACE_SDRAM_DATA DrumLayout drumLayouts[] = {
       &ukFoldMenu,  &ukGritMenu,      &ukPunchMenu,          &ukSubMenu,       &ukHoldMenu,
       &ukClickMenu, &ukClickTypeMenu, &ukClickToneMenu,      &ukBendMenu,      &ukBendTimeMenu,
       &ukCrushMenu, &ukWaveMenu,      &ukSnapMenu,           &ukDriveTypeMenu, &ukPresetMenu}},
+    // TRIBE, every voice: as the Cycles, sweep and its time on the pitch envelope, MORPH and TONE as the characters
+    // (on Custom 2 / 3), attack on top of MOD1. MOD2 bottom up: the noise (level, tone, decay), the voice's own two
+    // (SPREAD, CHARACTER), punch and crush.
+    {DrumEngine::TR_KICK,
+     DrumEngine::TR_COWBELL,
+     {&trDecayMenu,     &trDriveMenu,  &source0TransposeMenu, &trSweepMenu,     &trSweepTimeMenu,  &trMorphMenu,
+      &trToneMenu,      &trAttackMenu, &trNoiseMenu,          &trNoiseToneMenu, &trNoiseDecayMenu, &trSpreadMenu,
+      &trCharacterMenu, &xiaPunchMenu, &trCrushMenu,          nullptr,          nullptr,           nullptr,
+      nullptr,          nullptr}},
 };
 
 constexpr int32_t kNumModSlots = static_cast<int32_t>(StandardSlot::NUM_MOD_SLOTS);
@@ -2262,7 +2316,7 @@ PLACE_SDRAM_BSS Editor drumSynthEditor{STRING_FOR_DRUM_SYNTH, drumEditorDrumLayo
                                        drumEditorMetalLayout, drumEditorTiaLayout,     drumEditorIiaLayout,
                                        drumEditorCycLayout,   drumEditorGinLayout,     drumEditorUltrakikLayout,
                                        drumEditorRingsLayout, drumEditorBrophetLayout, drumEditorBruno106Layout,
-                                       &drumSynthMenu};
+                                       drumEditorTribeLayout, &drumSynthMenu};
 } // namespace deluge::gui::menu_item::drum_synth
 
 // Not FM

@@ -23,7 +23,7 @@
 
 namespace deluge::gui::menu_item::defaults::ui::clip_type {
 
-/// Which preset kit a new kit track starts as: Off (a stock kit), LXR, Cycles or GIN. Option n is PresetKit n.
+/// Which preset kit a new kit track starts as: Off (a stock kit), LXR, Cycles, GIN or TRIBE. Option n is PresetKit n.
 class DefaultKitInstrument final : public Selection {
 public:
 	using Selection::Selection;
@@ -33,7 +33,7 @@ public:
 		(void)optType;
 		using enum l10n::String;
 		return {l10n::getView(STRING_FOR_OFF), l10n::getView(STRING_FOR_LXR_KIT), l10n::getView(STRING_FOR_CYCLES_KIT),
-		        l10n::getView(STRING_FOR_GIN_KIT)};
+		        l10n::getView(STRING_FOR_GIN_KIT), l10n::getView(STRING_FOR_TRIBE_KIT)};
 	}
 };
 

@@ -19,6 +19,7 @@
 #include "dsp/drum_synth/gin.h"
 #include "dsp/drum_synth/gin_kits.h"
 #include "dsp/drum_synth/rings.h"
+#include "dsp/drum_synth/tribe.h"
 #include "dsp/drum_synth/ultrakik.h"
 #include "dsp/drum_synth/ultrakik_presets.h"
 #include "dsp/drum_synth/xia.h"
@@ -31,7 +32,8 @@ namespace deluge::dsp::drum_synth {
 
 /// The three LXR voice structures, then two engines from the XIA set for the Model:Cycles (see xia.h), then the Cyc
 /// engines (see cyc.h), then GIN (see gin.h), then ULTRAKIK (see ultrakik.h), then RINGS (see rings.h), then BROPHET
-/// (see brophet.h), then BRUNO106 (see bruno106.h). New engines go on the end: the number is saved with the sound.
+/// (see brophet.h), then BRUNO106 (see bruno106.h), then TRIBE's eight voices (see tribe.h). New engines go on the
+/// end: the number is saved with the sound.
 enum class Engine : uint8_t {
 	DRUM,  ///< Kick and toms: main osc, FM or mixed mod osc, pitch envelope
 	SNARE, ///< Pitched osc with pitch envelope, plus filtered sample-and-hold noise
@@ -53,6 +55,14 @@ enum class Engine : uint8_t {
 	          ///< filters (the BROPHET one being Pro-54's own) and envelopes.
 	BRUNO106, ///< KR-106's DCO voice (after the Juno-106): saw, pulse with its width, sub, noise. A synth, through the
 	          ///< Deluge's filters (the BRUNO106 one being KR-106's IR3109) and envelopes.
+	TR_KICK,  ///< TRIBE, the 808 / 909 machine: kick
+	TR_SNARE, ///< TRIBE snare
+	TR_CLAP,  ///< TRIBE clap
+	TR_TOM,   ///< TRIBE tom and conga
+	TR_RIM,   ///< TRIBE rim shot and clave
+	TR_HAT,   ///< TRIBE hat, closed or open by its decay
+	TR_CYMBAL,
+	TR_COWBELL,
 	NUM_ENGINES,
 };
 
@@ -89,6 +99,16 @@ constexpr bool isBrophet(Engine engine) {
 /// Whether an engine is BRUNO106
 constexpr bool isBruno106(Engine engine) {
 	return engine == Engine::BRUNO106;
+}
+
+/// Whether an engine is one of TRIBE's voices
+constexpr bool isTribe(Engine engine) {
+	return engine >= Engine::TR_KICK && engine <= Engine::TR_COWBELL;
+}
+
+/// The TRIBE voice an engine plays (only meaningful when isTribe())
+constexpr tribe::Kind tribeKind(Engine engine) {
+	return static_cast<tribe::Kind>(static_cast<uint8_t>(engine) - static_cast<uint8_t>(Engine::TR_KICK));
 }
 
 /// Whether an engine is one of the three LXR voices
@@ -179,6 +199,19 @@ struct DrumControls {
 		BRUNO_SUB = 1,   ///< Sub level: Custom 2
 		BRUNO_NOISE = 2, ///< Noise level
 		BRUNO_SLOP = 3,  ///< Per note spread of tuning, pulse width and level, as real voices differ
+		// TRIBE: its twelve knobs, in tribe::Knob order, drive and decay on the shared slots
+		TR_MORPH = 0,      ///< 808 to 909: Custom 2
+		TR_TONE = 1,       ///< Custom 3
+		TR_SWEEP = 2,      ///< Mod depth
+		TR_SWEEP_TIME = 3, ///< Mod rate
+		TR_DRIVE = 4,
+		TR_ATTACK = 5,
+		TR_NOISE = 6,
+		TR_NOISE_TONE = 7,
+		TR_NOISE_DECAY = 8,
+		TR_DECAY = 9,
+		TR_SPREAD = 10,
+		TR_CHARACTER = 11,
 		NUM_SLOTS = 12,
 	};
 	/// Raw Deluge param values: the whole int32 range, centre 0
@@ -210,9 +243,10 @@ struct DrumControls {
 /// Every engine has a drive and a decay, on the same pads and gold knobs, though they live on different slots: the
 /// XIA engines kept theirs where they were first saved
 constexpr int32_t driveSlot(Engine engine) {
-	return isXia(engine)                                                               ? DrumControls::DRIVE
-	       : (isCyc(engine) || isGin(engine) || isUltrakik(engine) || isRings(engine)) ? DrumControls::CYC_DRIVE
-	                                                                                   : DrumControls::LXR_DRIVE;
+	return isXia(engine) ? DrumControls::DRIVE
+	       : (isCyc(engine) || isGin(engine) || isUltrakik(engine) || isRings(engine) || isTribe(engine))
+	           ? DrumControls::CYC_DRIVE
+	           : DrumControls::LXR_DRIVE;
 }
 constexpr int32_t decaySlot(Engine engine) {
 	return isXia(engine) ? DrumControls::ENGINE_DECAY : DrumControls::COMMON_DECAY;
@@ -246,7 +280,7 @@ enum class Preset : uint8_t { KICK, SNARE, CLOSED_HAT, OPEN_HAT, LOW_TOM, HIGH_T
 
 /// The kits SHIFT + KIT makes. Each row of one remembers which it came from (saved with the row), so its audition pad
 /// can be tinted and the kit can't be swapped for another once rows have been added to it.
-enum class PresetKit : uint8_t { NONE, LXR, CYCLES, GIN, NUM_KITS };
+enum class PresetKit : uint8_t { NONE, LXR, CYCLES, GIN, TRIBE, NUM_KITS };
 
 /// How a drum synth row sits in a kit, besides the engine's own settings: the same whether it came from a preset kit
 /// or from SYNTH MODE, so an engine picked on any row sounds as it does in its kit. Every engine shapes its own hits
@@ -323,6 +357,8 @@ constexpr uint8_t kTransientSampleFirst = 2;
 constexpr uint8_t kNumTransientSamples = 12;
 constexpr uint8_t kNumTransientModes = kTransientSampleFirst + kNumTransientSamples;
 
+struct TribeRow;
+
 /// The editable settings of one drum synth voice. Everything is stored as a small integer, mostly 0-127 like the
 /// LXR stores its kits, so a whole patch saves as a short run of hex bytes. Settings an engine doesn't use are kept,
 /// so switching engine and back loses nothing.
@@ -388,6 +424,8 @@ public:
 		BRUNO_SAW,   ///< 1 = saw on
 		BRUNO_PULSE, ///< 1 = pulse on
 		BRUNO_HPF,   ///< bruno106::Hpf: the slider, run once per track on the summed voices (see Sound::render)
+		// TRIBE. Its knobs are on Deluge params (see DrumControls); Punch is XIA_PUNCH, as on the Cyc engines.
+		TR_CRUSH, ///< 0-127: sample rate and bit depth, towards the 909's 6-bit cymbal ROMs and past
 		NUM_PARAMS,
 	};
 
@@ -416,6 +454,9 @@ public:
 	/// Switch to BRUNO106 with its switches at their defaults: saw on, pulse off. Its continuous settings are on Deluge
 	/// params: see bruno106ControlsFor().
 	void setBruno106();
+	/// Switch to a TRIBE voice, as one of TRIBE's kit rows has it (see tribeRow()). Its knobs are on Deluge params: see
+	/// tribeControlsFor().
+	void setTribe(const TribeRow& row);
 
 	[[nodiscard]] uint8_t get(Param p) const { return params_[p]; }
 	void set(Param p, uint8_t value);
@@ -501,6 +542,44 @@ DrumControls ginControlsFor(const gin::KitSound& sound);
 /// An ULTRAKIK preset's continuous settings, as controls
 DrumControls ultrakikControlsFor(int32_t preset);
 
+/// One row of a TRIBE kit: its voice, its twelve knobs (tribe::Knob order), crush and punch, and how it sits in the
+/// kit
+struct TribeRow {
+	Engine engine;
+	std::array<uint8_t, tribe::NUM_KNOBS> knobs;
+	uint8_t crush;
+	bool punch;
+	int16_t transpose; ///< Semitones from middle C
+	bool choke;        ///< The hats choke each other
+	char const* name;
+};
+
+/// A TRIBE kit: a name and its eight rows, bottom first
+inline constexpr int32_t kTribeKitRows = 8;
+struct TribeKit {
+	char const* name;
+	std::array<TribeRow, kTribeKitRows> rows;
+};
+/// The TRIBE kits built in, the first being the one SHIFT + KIT makes
+extern const TribeKit kTribeKits[];
+extern const int32_t kNumTribeKits;
+
+/// A TRIBE kit row: the voice's starting point when picked in SYNTH MODE (the first row of the first kit with that
+/// voice) for row -1, else that row of the first kit
+const TribeRow& tribeRow(Engine engine, int32_t row = -1);
+
+/// TRIBE's accent: velocity to ATTACK, as a patch cable user value, on every TRIBE row a kit or SYNTH MODE sets up
+inline constexpr int32_t kTribeAccentCable = 20;
+
+/// TRIBE's settings from its controls and patch
+tribe::Settings tribeSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
+
+/// A TRIBE row's knobs, as controls
+DrumControls tribeControlsFor(const TribeRow& row);
+
+/// A TRIBE row's place in its kit: its tuning, choke, and a release that lets its decay ring out
+RowSetup rowSetupForTribe(const TribeRow& row);
+
 /// Copy the LXR settings back from the controls into the patch, so switching engine and back keeps them
 void storeControlsInPatch(const DrumControls& controls, Patch& patch);
 
@@ -576,6 +655,8 @@ private:
 	                   int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                    int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	void renderTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
+	                 int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 
 	void updateSettings(const Patch& patch, const DrumControls& controls);
 	void startLxr();
@@ -620,6 +701,7 @@ private:
 		ultrakik::Voice ultrakik;
 		brophet::Voice brophet;
 		bruno106::Voice bruno106;
+		tribe::Voice tribe;
 	} xia_{};
 	std::array<int32_t, xia::kBlockSize> xiaBlock_{};
 	int32_t xiaBlockPos_ = xia::kBlockSize;
@@ -629,6 +711,7 @@ private:
 	bool ultrakikReady_ = false;          ///< xia_ holds ULTRAKIK's state
 	bool brophetReady_ = false;           ///< xia_ holds BROPHET's state
 	bool bruno106Ready_ = false;          ///< xia_ holds BRUNO106's state
+	bool tribeReady_ = false;             ///< xia_ holds TRIBE's state
 	int32_t polyModEnvelope_ = INT32_MIN; ///< BROPHET's poly mod envelope, as the Deluge gives it
 	rings::Voice* rings_ = nullptr;       ///< RINGS' state, given by the Deluge voice
 	bool ringsReady_ = false;             ///< rings_ has been reset since it was given

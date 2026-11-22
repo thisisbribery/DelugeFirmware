@@ -40,7 +40,8 @@ struct Row {
 	dsp::drum_synth::Preset preset;
 	dsp::drum_synth::Engine cycEngine; ///< NUM_ENGINES for an LXR voice
 	char const* name;
-	int8_t ginRow = -1; ///< On a GIN kit, which of its kit sounds the row plays
+	int8_t ginRow = -1;   ///< On a GIN kit, which of its kit sounds the row plays
+	int8_t tribeRow = -1; ///< On a TRIBE kit, which of its kit's rows the row plays
 };
 
 /// The rows a preset kit starts with, bottom row first
@@ -49,8 +50,8 @@ std::span<const Row> rowsFor(PresetKit kit);
 /// Where a preset kit's presets are saved on the card
 char const* folderFor(PresetKit kit);
 
-/// The number of kits built into the firmware for a preset kit: GIN's sixteen, or for the others just the one SHIFT +
-/// KIT makes
+/// The number of kits built into the firmware for a preset kit: GIN's sixteen, TRIBE's own, or for the others just the
+/// one SHIFT + KIT makes
 int32_t numBuiltInKits(PresetKit kit);
 
 /// The name of a built in kit

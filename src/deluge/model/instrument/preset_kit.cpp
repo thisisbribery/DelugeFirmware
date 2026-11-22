@@ -65,10 +65,23 @@ constexpr std::array<Row, dsp::drum_synth::gin::kNumKitSounds> kGinRows{{
     {Preset::KICK, Engine::GIN, "CLAP", dsp::drum_synth::gin::CLAP},
     {Preset::KICK, Engine::GIN, "OTHER", dsp::drum_synth::gin::OTHER},
 }};
+// TRIBE's eight: the hats choke each other. Each row takes its sound from the built in kit picked.
+constexpr std::array<Row, dsp::drum_synth::kTribeKitRows> kTribeRows{{
+    {Preset::KICK, Engine::TR_KICK, "KICK", -1, 0},
+    {Preset::KICK, Engine::TR_SNARE, "SNARE", -1, 1},
+    {Preset::KICK, Engine::TR_HAT, "CH", -1, 2},
+    {Preset::KICK, Engine::TR_HAT, "OH", -1, 3},
+    {Preset::KICK, Engine::TR_RIM, "RIM", -1, 4},
+    {Preset::KICK, Engine::TR_TOM, "TOM", -1, 5},
+    {Preset::KICK, Engine::TR_CLAP, "CLAP", -1, 6},
+    {Preset::KICK, Engine::TR_CYMBAL, "CYM", -1, 7},
+}};
 } // namespace
 
 std::span<const Row> rowsFor(PresetKit kit) {
 	switch (kit) {
+	case PresetKit::TRIBE:
+		return kTribeRows;
 	case PresetKit::CYCLES:
 		return kCyclesRows;
 	case PresetKit::GIN:
@@ -84,16 +97,23 @@ char const* folderFor(PresetKit kit) {
 		return "KITS/CYCLES";
 	case PresetKit::GIN:
 		return "KITS/GIN";
+	case PresetKit::TRIBE:
+		return "KITS/TRIBE";
 	default:
 		return "KITS/LXR";
 	}
 }
 
 int32_t numBuiltInKits(PresetKit kit) {
-	return (kit == PresetKit::GIN) ? dsp::drum_synth::gin::kNumKits : 1;
+	return (kit == PresetKit::GIN)     ? dsp::drum_synth::gin::kNumKits
+	       : (kit == PresetKit::TRIBE) ? dsp::drum_synth::kNumTribeKits
+	                                   : 1;
 }
 
 char const* builtInKitName(PresetKit kit, int32_t index) {
+	if (kit == PresetKit::TRIBE) {
+		return dsp::drum_synth::kTribeKits[std::clamp<int32_t>(index, 0, dsp::drum_synth::kNumTribeKits - 1)].name;
+	}
 	return dsp::drum_synth::gin::kKits[std::clamp<int32_t>(index, 0, dsp::drum_synth::gin::kNumKits - 1)].name;
 }
 
@@ -115,11 +135,23 @@ SoundDrum* makeDrum(const Row& row, PresetKit kit, ParamManagerForTimeline& para
 		                       static_cast<dsp::drum_synth::gin::KitRow>(row.ginRow));
 		// The kit's balance is in each sound's GIN level; the row volume stays where the Deluge starts it
 	}
+	else if (row.tribeRow >= 0) {
+		const auto& tribeKit =
+		    dsp::drum_synth::kTribeKits[std::clamp<int32_t>(builtInKit, 0, dsp::drum_synth::kNumTribeKits - 1)];
+		const auto& tribeRow = tribeKit.rows[row.tribeRow];
+		drum->setupAsDrumSynth(&paramManager, row.preset, tribeRow.engine, nullptr, dsp::drum_synth::gin::KICK,
+		                       &tribeRow);
+	}
 	else {
 		drum->setupAsDrumSynth(&paramManager, row.preset, row.cycEngine);
 	}
 	drum->presetKit = kit;
-	drum->drumName = row.name;
+	drum->drumName =
+	    (row.tribeRow >= 0)
+	        ? dsp::drum_synth::kTribeKits[std::clamp<int32_t>(builtInKit, 0, dsp::drum_synth::kNumTribeKits - 1)]
+	              .rows[row.tribeRow]
+	              .name
+	        : row.name;
 	return drum;
 }
 

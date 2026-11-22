@@ -6,6 +6,7 @@
  */
 
 #include "dsp/drum_synth/cyc.h"
+#include "dsp/drum_synth/sine_q31.h"
 #include <algorithm>
 #include <cmath>
 #if defined(__ARM_NEON)
@@ -22,41 +23,8 @@ constexpr float kFullScale = 2147483520.f; ///< The largest float below 2^31, so
 // The oscillators are integer: a phase is a uint32, 2^32 to the cycle, and a sine comes out q31. Phase modulation adds
 // a fixed point offset to the phase, so the 32-bit wrap takes it into the cycle for nothing.
 
-constexpr int32_t kSineBits = 10; ///< 1024 steps to the cycle: linear interpolation between them is good to -106 dB
-constexpr int32_t kSineSize = 1 << kSineBits;
-
-/// sin(x) for x in [-pi, pi], as a Taylor series in double, to build the table at compile time
-constexpr double taylorSine(double x) {
-	double term = x;
-	double sum = x;
-	for (int32_t n = 1; n < 30; n++) {
-		term *= -x * x / static_cast<double>((2 * n) * (2 * n + 1));
-		sum += term;
-	}
-	return sum;
-}
-
-/// One cycle of sine, q31, with the first entry again at the end so interpolation can read one past
-constexpr std::array<int32_t, kSineSize + 1> makeSineTable() {
-	std::array<int32_t, kSineSize + 1> table{};
-	constexpr double kPi = 3.14159265358979323846;
-	for (int32_t i = 0; i <= kSineSize; i++) {
-		const int32_t folded = (i <= kSineSize / 2) ? i : i - kSineSize; // into [-pi, pi]
-		const double y = taylorSine(2. * kPi * folded / kSineSize) * 2147483647.;
-		table[i] = static_cast<int32_t>(y + ((y >= 0.) ? 0.5 : -0.5));
-	}
-	return table;
-}
-constexpr std::array<int32_t, kSineSize + 1> kSineTable = makeSineTable();
-
-/// sin(2 pi phase / 2^32), q31, from the table with linear interpolation
-inline int32_t sine(uint32_t phase) {
-	const uint32_t i = phase >> (32 - kSineBits);
-	const int32_t a = kSineTable[i];
-	const int32_t b = kSineTable[i + 1];
-	const int32_t f = static_cast<int32_t>((phase << kSineBits) >> 1); // the way from a to b, q31
-	return a + 2 * static_cast<int32_t>((static_cast<int64_t>(b - a) * f) >> 32);
-}
+/// sin(2 pi phase / 2^32), q31: the drum synth's shared table (sine_q31.h)
+using sine_q31::sine;
 
 /// q31 to a float, -1 to 1
 inline float toFloat(int32_t x) {

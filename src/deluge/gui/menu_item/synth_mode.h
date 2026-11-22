@@ -166,6 +166,20 @@ public:
 		for (const Entry& e : kDrumEngines) {
 			list.push_back(e);
 		}
+		// TRIBE, the 808 / 909 machine: its eight voices
+		static constexpr std::array<Entry, 8> kTribe{{
+		    {K::DRUM, ::SynthMode::SUBTRACTIVE, Engine::TR_KICK, 0, STRING_FOR_TRIBE_KICK},
+		    {K::DRUM, ::SynthMode::SUBTRACTIVE, Engine::TR_SNARE, 0, STRING_FOR_TRIBE_SNARE},
+		    {K::DRUM, ::SynthMode::SUBTRACTIVE, Engine::TR_HAT, 0, STRING_FOR_TRIBE_HAT},
+		    {K::DRUM, ::SynthMode::SUBTRACTIVE, Engine::TR_RIM, 0, STRING_FOR_TRIBE_RIM},
+		    {K::DRUM, ::SynthMode::SUBTRACTIVE, Engine::TR_TOM, 0, STRING_FOR_TRIBE_TOM},
+		    {K::DRUM, ::SynthMode::SUBTRACTIVE, Engine::TR_CLAP, 0, STRING_FOR_TRIBE_CLAP},
+		    {K::DRUM, ::SynthMode::SUBTRACTIVE, Engine::TR_CYMBAL, 0, STRING_FOR_TRIBE_CYMBAL},
+		    {K::DRUM, ::SynthMode::SUBTRACTIVE, Engine::TR_COWBELL, 0, STRING_FOR_TRIBE_COWBELL},
+		}};
+		for (const Entry& e : kTribe) {
+			list.push_back(e);
+		}
 		return list;
 	}
 
