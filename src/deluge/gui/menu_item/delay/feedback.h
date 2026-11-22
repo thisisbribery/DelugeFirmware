@@ -17,6 +17,10 @@
 #pragma once
 
 #include "gui/menu_item/delay/amount_unpatched.h"
+#include "gui/ui/sound_editor.h"
+#include "model/mod_controllable/mod_controllable_audio.h"
+#include "modulation/params/param_manager.h"
+#include "modulation/params/param_set.h"
 
 namespace deluge::gui::menu_item::delay {
 
@@ -26,5 +30,19 @@ public:
 	using Amount_Unpatched::Amount_Unpatched;
 
 	void getColumnLabel(StringBuf& label) override { label.append(l10n::get(l10n::String::STRING_FOR_FEEDBACK_SHORT)); }
+
+	/// An older song's feedback follows its amount until it's set, so show the amount: turning it then carries on
+	/// from what is heard
+	void readCurrentValue() override {
+		namespace params = deluge::modulation::params;
+		ParamManager* paramManager = soundEditor.currentParamManager;
+		int32_t value = paramManager->getUnpatchedParamSet()->getValue(getP());
+		if (value == ModControllableAudio::kDelayFeedbackFollowsAmount) {
+			value = soundEditor.currentSound != nullptr
+			            ? paramManager->getPatchedParamSet()->getValue(params::GLOBAL_DELAY_FEEDBACK)
+			            : paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_DELAY_AMOUNT);
+		}
+		this->setValue(computeCurrentValueForStandardMenuItem(value));
+	}
 };
 } // namespace deluge::gui::menu_item::delay

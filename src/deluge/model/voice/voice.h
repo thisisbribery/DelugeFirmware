@@ -83,6 +83,8 @@ public:
 	std::array<int32_t, kNumModulators> modulatorAmplitudeLastTime;
 	std::array<uint32_t, kNumSources> sourceWaveIndexesLastTime;
 	std::array<int32_t, kNumSources> lastAppliedStartOffset{};
+	// Samples until a moving start offset may re-seek this source again (it reloads every reader, so not every block)
+	std::array<int32_t, kNumSources> startOffsetSettleSamples{};
 
 	int32_t filterGainLastTime;
 	bool doneFirstRender;

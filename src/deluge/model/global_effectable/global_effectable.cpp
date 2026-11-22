@@ -1156,9 +1156,13 @@ Delay::State GlobalEffectable::createDelayWorkingState(ParamManager& paramManage
 	delayWorkingState.delayAmount = getFinalParameterValueLinear(
 	    paramNeutralValues[params::GLOBAL_DELAY_FEEDBACK],
 	    cableToLinearParamShortcut(unpatchedParams->getValue(params::UNPATCHED_DELAY_AMOUNT)));
-	delayWorkingState.delayFeedbackAmount = getFinalParameterValueLinear(
-	    paramNeutralValues[params::GLOBAL_DELAY_FEEDBACK],
-	    cableToLinearParamShortcut(unpatchedParams->getValue(params::UNPATCHED_DELAY_FEEDBACK)));
+	const int32_t delayFeedbackParam = unpatchedParams->getValue(params::UNPATCHED_DELAY_FEEDBACK);
+	// Older files: the amount is the feedback too, exactly, so the delay stays on its single path
+	delayWorkingState.delayFeedbackAmount =
+	    delayFeedbackParam == kDelayFeedbackFollowsAmount
+	        ? delayWorkingState.delayAmount
+	        : getFinalParameterValueLinear(paramNeutralValues[params::GLOBAL_DELAY_FEEDBACK],
+	                                       cableToLinearParamShortcut(delayFeedbackParam));
 	delayWorkingState.tone = unpatchedParams->getValue(params::UNPATCHED_DELAY_TONE);
 	if (shouldLimitDelayFeedback) {
 		delayWorkingState.delayAmount = std::min(delayWorkingState.delayAmount, (int32_t)(1 << 30) - (1 << 26));
@@ -1193,8 +1197,13 @@ void GlobalEffectable::processFXForGlobalEffectable(std::span<StereoSample> buff
 	// like "depth".
 	// TODO: this saves a tiny amount of memory at the cost of needing allocations during the audio render cycle...
 	// seems kinda dumb
-	if (modFXTypeNow == ModFXType::SHIFT) {
+	// SHIFT keeps its block for as long as it's the chosen type, so depth crossing zero doesn't free and allocate it
+	// again in the render. Resting at zero depth, it starts fresh when it comes back.
+	if (modFXType_ == ModFXType::SHIFT) {
 		modfx.setupShift();
+		if (modFXTypeNow != ModFXType::SHIFT && modfx.freqShift != nullptr) {
+			modfx.freqShift->started = false;
+		}
 	}
 	else {
 		modfx.disableShift();

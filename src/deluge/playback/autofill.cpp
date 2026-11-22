@@ -366,8 +366,24 @@ void Autofill::addRatchet(InstrumentClip* clip, int32_t noteRowId, int64_t stepT
 	}
 }
 
+namespace {
+/// A clip held for a retrigger or a sounding hit may have been deleted since (a bar can pass): only use it if the song
+/// still has it
+bool songStillHas(InstrumentClip const* clip) {
+	if (currentSong == nullptr) {
+		return false;
+	}
+	for (Clip* songClip : AllClips::everywhere(currentSong)) {
+		if (songClip == clip) {
+			return true;
+		}
+	}
+	return false;
+}
+} // namespace
+
 void Autofill::hit(InstrumentClip* clip, int32_t noteRowId, int32_t velocity, int32_t semitones) {
-	if (velocity <= 0 || noteRowId >= clip->noteRows.getNumElements()) {
+	if (velocity <= 0 || !songStillHas(clip) || noteRowId >= clip->noteRows.getNumElements()) {
 		return;
 	}
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
@@ -389,7 +405,7 @@ void Autofill::hit(InstrumentClip* clip, int32_t noteRowId, int32_t velocity, in
 void Autofill::stopSoundingHits() {
 	for (int32_t i = 0; i < numSounding_; i++) {
 		InstrumentClip* clip = sounding_[i].clip;
-		if (sounding_[i].noteRowId < clip->noteRows.getNumElements()) {
+		if (songStillHas(clip) && sounding_[i].noteRowId < clip->noteRows.getNumElements()) {
 			char modelStackMemory[MODEL_STACK_MAX_SIZE];
 			clip->stopAutofillHit(setupModelStackWithTimelineCounter(modelStackMemory, currentSong, clip),
 			                      sounding_[i].noteRowId);

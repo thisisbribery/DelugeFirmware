@@ -70,9 +70,13 @@ public:
 	static bool readParamTagFromFile(Deserializer& reader, char const* tagName, ParamManagerForTimeline* paramManager,
 	                                 int32_t readAutomationUpToPos);
 	static void initParams(ParamManager* paramManager);
-	/// Files from before the separate delay feedback: a delay that was in use gets feedback = its amount, so it
-	/// sounds as it did. Call straight after reading the amount; a saved feedback is read after it and wins.
+	/// Files from before the separate delay feedback: feedback follows the amount, as it did there, until the
+	/// feedback is set. Marks the feedback param with kDelayFeedbackFollowsAmount, which saves and loads like any
+	/// value. Call straight after reading the amount; a saved feedback is read after it and wins.
 	static void setDelayFeedbackFromOldAmount(ParamManager* paramManager, int32_t amount);
+	/// The delay feedback param's value while it follows the delay amount (older files). One step above the minimum,
+	/// which a knob or menu never lands on.
+	static constexpr int32_t kDelayFeedbackFollowsAmount = -2147483647;
 	virtual void wontBeRenderedForAWhile();
 	void beginStutter(ParamManagerForTimeline* paramManager);
 	void endStutter(ParamManagerForTimeline* paramManager);

@@ -48,7 +48,13 @@ void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXTyp
 		*postFXVolume = multiply_32x32_rshift32(*postFXVolume, 1518500250) << 1; // Divide by sqrt(2), as the chorus
 		return;
 	}
-	brunoChorus.started = false;
+	if (brunoChorus.started) {
+		// BRUNO CHORUS kept floats in the shared buffer: the other mod FX would read them as samples, a loud burst
+		if (modFXBuffer != nullptr) {
+			memset(modFXBuffer, 0, kModFXBufferSize * sizeof(StereoSample));
+		}
+		brunoChorus.started = false;
+	}
 	if (modFXType == ModFXType::SHIFT) {
 		if (freqShift == nullptr) {
 			return;

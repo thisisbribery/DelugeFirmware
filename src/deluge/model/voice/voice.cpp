@@ -446,6 +446,7 @@ activenessDetermined:
 			// Apply sample start offset (a patched param, so includes velocity / LFO / p-lock modulation)
 			int32_t startOffsetParam = paramFinalValues[params::LOCAL_OSC_A_START_OFFSET + s];
 			lastAppliedStartOffset[s] = startOffsetParam;
+			startOffsetSettleSamples[s] = 0;
 			applyStartOffsetToGuide(guides[s], *source, startOffsetParam);
 
 			// if (source->repeatMode == SampleRepeatMode::STRETCH) samplesLateHere = 0;
@@ -2269,7 +2270,18 @@ void Voice::renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManage
 	    && (sound.sources[s].repeatMode == SampleRepeatMode::LOOP
 	        || sound.sources[s].repeatMode == SampleRepeatMode::STRETCH)) {
 		int32_t currentOffset = paramFinalValues[params::LOCAL_OSC_A_START_OFFSET + s];
-		if (currentOffset != lastAppliedStartOffset[s]) {
+		// A re-seek drops and reloads every reader, so an LFO, envelope or knob moving the offset only gets one when
+		// it has moved at least 1/1024 of the sample, and at most every 10 ms
+		constexpr int32_t kReseekStep = (1 << 30) >> 10;
+		constexpr int32_t kReseekInterval = 441;
+		if (startOffsetSettleSamples[s] > 0) {
+			startOffsetSettleSamples[s] -= numSamples;
+		}
+		const int64_t offsetMoved = (int64_t)currentOffset - lastAppliedStartOffset[s];
+		const bool offsetGone = currentOffset == 0 && lastAppliedStartOffset[s] != 0;
+		if ((offsetGone || offsetMoved >= kReseekStep || offsetMoved <= -kReseekStep)
+		    && startOffsetSettleSamples[s] <= 0) {
+			startOffsetSettleSamples[s] = kReseekInterval;
 			// Save old start position to compute the byte shift
 			uint32_t oldStartByte = guides[s].startPlaybackAtByte;
 

@@ -161,10 +161,9 @@ void ModControllableAudio::applyLoadedSaturationDrive(ParamManager* paramManager
 }
 
 void ModControllableAudio::setDelayFeedbackFromOldAmount(ParamManager* paramManager, int32_t amount) {
-	if (amount != -2147483648) {
-		paramManager->getUnpatchedParamSet()->params[params::UNPATCHED_DELAY_FEEDBACK].setCurrentValueBasicForSetup(
-		    amount);
-	}
+	(void)amount;
+	paramManager->getUnpatchedParamSet()->params[params::UNPATCHED_DELAY_FEEDBACK].setCurrentValueBasicForSetup(
+	    kDelayFeedbackFollowsAmount);
 }
 
 bool ModControllableAudio::hasBassAdjusted(ParamManager* paramManager) {
@@ -305,10 +304,10 @@ bool ModControllableAudio::isSRREnabled(ParamManager* paramManager) {
 }
 
 void ModControllableAudio::resolveLoadedCrushType(ParamManager* paramManager) {
-	// Files from before the crush types (any firmware) have no crushType: if they use either effect, keep the
-	// original sound
-	if (!crushTypeInFile && paramManager && paramManager->containsAnyMainParamCollections()
-	    && (isBitcrushingEnabled(paramManager) || isSRREnabled(paramManager))) {
+	// Files from before the crush types (any firmware) have no crushType: they keep the original sound whatever the
+	// crush is at now, as it may be off here and automated or knobbed up later
+	(void)paramManager;
+	if (!crushTypeInFile) {
 		crushType = deluge::dsp::CrushType::CLASSIC;
 	}
 	crushTypeInFile = true;

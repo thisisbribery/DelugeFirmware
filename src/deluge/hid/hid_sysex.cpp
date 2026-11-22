@@ -3156,6 +3156,10 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 			if (len < 5) {
 				return;
 			}
+			// Shortcut pads are on the main grid: anything else would index past the shortcut tables
+			if (data[3] >= kDisplayWidth || data[4] >= kDisplayHeight) {
+				return;
+			}
 			pendingKnobX = data[3];
 			pendingKnobY = data[4];
 			break;
@@ -3228,6 +3232,17 @@ void HIDSysex::sendStateIfChanged(bool force) {
 		uiTimerManager.setTimer(TimerName::SYSEX_DISPLAY, 100);
 		return;
 	}
+
+	// Every redraw lands here, and building the state reads every clip, row and the browser. Do it at most every
+	// 25 ms (40 a second, plenty for a screen), leaving the time to the audio; a timer sends whatever changed since.
+	static uint32_t lastBuildTime = 0;
+	constexpr uint32_t kMinBuildGap = kSampleRate / 40;
+	const uint32_t sinceBuild = AudioEngine::audioSampleTimer - lastBuildTime;
+	if (!force && sinceBuild < kMinBuildGap) {
+		uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 1 + (kMinBuildGap - sinceBuild) * 1000 / kSampleRate);
+		return;
+	}
+	lastBuildTime = AudioEngine::audioSampleTimer;
 
 	uint8_t body[96];
 	const int32_t len = buildState(body);

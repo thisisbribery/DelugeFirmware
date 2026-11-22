@@ -3008,9 +3008,13 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	Delay::State delayWorkingState{};
 	// GLOBAL_DELAY_FEEDBACK is the delay amount (wet level); the feedback has its own unpatched param
 	delayWorkingState.delayAmount = paramFinalValues[params::GLOBAL_DELAY_FEEDBACK - params::FIRST_GLOBAL];
-	delayWorkingState.delayFeedbackAmount = getFinalParameterValueLinear(
-	    paramNeutralValues[params::GLOBAL_DELAY_FEEDBACK],
-	    cableToLinearParamShortcut(paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_DELAY_FEEDBACK)));
+	const int32_t delayFeedbackParam = paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_DELAY_FEEDBACK);
+	// Older files: the amount is the feedback too, exactly, so the delay stays on its single path
+	delayWorkingState.delayFeedbackAmount =
+	    delayFeedbackParam == kDelayFeedbackFollowsAmount
+	        ? delayWorkingState.delayAmount
+	        : getFinalParameterValueLinear(paramNeutralValues[params::GLOBAL_DELAY_FEEDBACK],
+	                                       cableToLinearParamShortcut(delayFeedbackParam));
 	delayWorkingState.tone = paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_DELAY_TONE);
 	if (shouldLimitDelayFeedback) {
 		delayWorkingState.delayAmount = std::min(delayWorkingState.delayAmount, (q31_t)(1 << 30) - (1 << 26));
