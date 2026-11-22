@@ -1134,6 +1134,9 @@ void renderSongFX(size_t numSamples) { // LPF and stutter for song (must happen 
 		masterVolumeAdjustmentL = ONE_Q31;
 		masterVolumeAdjustmentR = ONE_Q31;
 		logAction("mastercomp end");
+
+		// Bribes master clipper / limiter: the last thing before the codec (and resampling / stem export)
+		currentSong->masterClip.process(renderingBuffer);
 	}
 }
 void setMonitoringMode() { // Monitoring setup

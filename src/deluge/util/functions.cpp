@@ -908,6 +908,8 @@ char const* fxTypeToString(ModFXType fxType) {
 		return "grainFX";
 	case ModFXType::BRUNO_CHORUS:
 		return "brunoChorus";
+	case ModFXType::SHIFT:
+		return "freqShift";
 
 	case ModFXType::PHASER:
 		return "phaser";
@@ -938,6 +940,9 @@ ModFXType stringToFXType(char const* string) {
 	}
 	else if (!strcmp(string, "brunoChorus")) {
 		return ModFXType::BRUNO_CHORUS;
+	}
+	else if (!strcmp(string, "freqShift")) {
+		return ModFXType::SHIFT;
 	}
 	else if (!strcmp(string, "phaser")) {
 		return ModFXType::PHASER;

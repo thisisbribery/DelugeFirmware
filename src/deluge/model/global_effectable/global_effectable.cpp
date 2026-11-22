@@ -743,7 +743,7 @@ void GlobalEffectable::ensureModFXParamIsValid() {
 		}
 		else if (currentModFXParam == ModFXParam::OFFSET) {
 			if (modFXType_ != ModFXType::CHORUS && modFXType_ != ModFXType::CHORUS_STEREO
-			    && modFXType_ != ModFXType::GRAIN) {
+			    && modFXType_ != ModFXType::GRAIN && modFXType_ != ModFXType::SHIFT) {
 				goto ohNo;
 			}
 		}
@@ -1193,6 +1193,12 @@ void GlobalEffectable::processFXForGlobalEffectable(std::span<StereoSample> buff
 	// like "depth".
 	// TODO: this saves a tiny amount of memory at the cost of needing allocations during the audio render cycle...
 	// seems kinda dumb
+	if (modFXTypeNow == ModFXType::SHIFT) {
+		modfx.setupShift();
+	}
+	else {
+		modfx.disableShift();
+	}
 	if (util::one_of(modFXTypeNow, {ModFXType::CHORUS_STEREO, ModFXType::CHORUS, ModFXType::FLANGER, ModFXType::WARBLE,
 	                                ModFXType::DIMENSION, ModFXType::BRUNO_CHORUS})) {
 		modfx.setupBuffer();
@@ -1226,7 +1232,7 @@ deluge::vector<std::string_view> getModNames() {
 	    l10n::getView(STRING_FOR_WARBLE),
 	    l10n::getView(STRING_FOR_DIMENSION), //<
 	    l10n::getView(STRING_FOR_GRAIN),     //<
-	    l10n::getView(STRING_FOR_BRUNO_CHORUS),
+	    l10n::getView(STRING_FOR_BRUNO_CHORUS),  l10n::getView(STRING_FOR_MODFX_SHIFT),
 	};
 }
 
@@ -1243,6 +1249,19 @@ const char* getParamName(ModFXType type, ModFXParam param, bool shortName) {
 			return l10n::get(shortName ? STRING_FOR_GRAIN_RANDOMNESS_SHORT : STRING_FOR_GRAIN_RANDOMNESS);
 		case ModFXParam::OFFSET:
 			return l10n::get(shortName ? STRING_FOR_GRAIN_DENSITY_SHORT : STRING_FOR_GRAIN_DENSITY);
+		default:
+			return l10n::get(STRING_FOR_NONE);
+		}
+	}
+
+	case ModFXType::SHIFT: {
+		switch (param) {
+		case ModFXParam::DEPTH:
+			return l10n::get(shortName ? STRING_FOR_SHIFT_AMOUNT_SHORT : STRING_FOR_SHIFT_AMOUNT);
+		case ModFXParam::FEEDBACK:
+			return l10n::get(shortName ? STRING_FOR_FEEDBACK_SHORT : STRING_FOR_FEEDBACK);
+		case ModFXParam::OFFSET:
+			return l10n::get(shortName ? STRING_FOR_SHIFT_MORPH_SHORT : STRING_FOR_SHIFT_MORPH);
 		default:
 			return l10n::get(STRING_FOR_NONE);
 		}
@@ -1281,6 +1300,8 @@ const char* modFXToString(ModFXType type) {
 		return l10n::get(STRING_FOR_GRAIN);
 	case ModFXType::BRUNO_CHORUS:
 		return l10n::get(STRING_FOR_BRUNO_CHORUS);
+	case ModFXType::SHIFT:
+		return l10n::get(STRING_FOR_MODFX_SHIFT);
 	case ModFXType::WARBLE:
 		return l10n::get(STRING_FOR_WARBLE);
 	default:

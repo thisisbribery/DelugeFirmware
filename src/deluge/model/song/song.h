@@ -18,6 +18,7 @@
 #pragma once
 
 #include "definitions_cxx.hpp"
+#include "dsp/master_clip.h"
 #include "gui/menu_item/reverb/model.h"
 #include "io/midi/learned_midi.h"
 #include "model/clip/clip.h"
@@ -227,6 +228,7 @@ public:
 	// it's switched off again.
 	bool stumble;
 	deluge::swing_style::Style stumbleStyle; // Never Classic
+	deluge::dsp::MasterClip masterClip;      // Clipper / limiter at the very end of the song chain
 	int8_t stumbleLevel;                     // 0 (straight) to swing_style::kMaxLevel
 
 	Section sections[kMaxNumSections];

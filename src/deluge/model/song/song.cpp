@@ -1244,6 +1244,12 @@ weAreInArrangementEditorOrInClipInstance:
 		writer.writeAttribute("stumbleLevel", stumbleLevel);
 	}
 
+	if (masterClip.type != deluge::dsp::MasterClipType::OFF) {
+		writer.writeAttribute("masterClip", deluge::dsp::MasterClip::getName(masterClip.type));
+		writer.writeAttribute("masterClipDrive", masterClip.driveDb);
+		writer.writeAttribute("masterClipCeiling", masterClip.ceilingDb);
+	}
+
 	if (tripletsOn) {
 		writer.writeAttribute("tripletsLevel", tripletsLevel);
 	}
@@ -1461,6 +1467,9 @@ Error Song::readFromFile(Deserializer& reader) {
 	stumble = false;
 	stumbleStyle = deluge::swing_style::Style::HOPP;
 	stumbleLevel = 0;
+	masterClip.type = deluge::dsp::MasterClipType::OFF;
+	masterClip.driveDb = 0;
+	masterClip.ceilingDb = -1;
 
 	D_PRINTLN("");
 	D_PRINTLN("loading song!!!!!!!!!!!!!!");
@@ -1761,6 +1770,23 @@ unknownTag:
 				stumbleLevel =
 				    std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, deluge::swing_style::kMaxLevel);
 				reader.exitTag("stumbleLevel");
+			}
+
+			else if (!strcmp(tagName, "masterClip")) {
+				masterClip.type = deluge::dsp::MasterClip::fromName(reader.readTagOrAttributeValue());
+				reader.exitTag("masterClip");
+			}
+
+			else if (!strcmp(tagName, "masterClipDrive")) {
+				masterClip.driveDb =
+				    std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, deluge::dsp::MasterClip::kMaxDriveDb);
+				reader.exitTag("masterClipDrive");
+			}
+
+			else if (!strcmp(tagName, "masterClipCeiling")) {
+				masterClip.ceilingDb =
+				    std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), deluge::dsp::MasterClip::kMinCeilingDb, 0);
+				reader.exitTag("masterClipCeiling");
 			}
 
 			else if (!strcmp(tagName, "tripletsLevel")) {

@@ -417,8 +417,9 @@ enum class ModFXType : uint8_t {
 	DIMENSION,
 	GRAIN,        // Look below if you want to add another one
 	BRUNO_CHORUS, // The Juno's BBD chorus, after KR-106 (see dsp/drum_synth/bruno106_chorus.h)
+	SHIFT,        // Three-band frequency shifter, from KALI SMASH (see dsp/freq_shift.h)
 };
-constexpr int32_t kNumModFXTypes = util::to_underlying(ModFXType::BRUNO_CHORUS) + 1;
+constexpr int32_t kNumModFXTypes = util::to_underlying(ModFXType::SHIFT) + 1;
 
 enum class SynthMode : uint8_t {
 	SUBTRACTIVE,

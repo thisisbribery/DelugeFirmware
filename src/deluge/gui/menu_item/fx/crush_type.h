@@ -53,7 +53,8 @@ public:
 		using enum l10n::String;
 		return {l10n::getView(STRING_FOR_CRUSH_CLASSIC), l10n::getView(STRING_FOR_CRUSH_HARD),
 		        l10n::getView(STRING_FOR_CRUSH_VINTAGE), l10n::getView(STRING_FOR_CRUSH_ULAW),
-		        l10n::getView(STRING_FOR_CRUSH_JITTER)};
+		        l10n::getView(STRING_FOR_CRUSH_JITTER),  l10n::getView(STRING_FOR_CRUSH_DECAY),
+		        l10n::getView(STRING_FOR_CRUSH_DATA)};
 	}
 };
 

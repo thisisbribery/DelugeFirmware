@@ -18,6 +18,7 @@
 
 #include "definitions_cxx.hpp"
 #include "dsp/drum_synth/bruno106_chorus.h"
+#include "dsp/freq_shift.h"
 #include "dsp/stereo_sample.h"
 #include "modulation/lfo.h"
 #include "util/containers.h"
@@ -60,6 +61,7 @@ public:
 		if (modFXBuffer) {
 			delugeDealloc(modFXBuffer);
 		}
+		disableShift();
 	}
 	// Phaser
 	StereoSample phaserMemory{0, 0};
@@ -80,6 +82,10 @@ public:
 	void resetMemory();
 	void setupBuffer();
 	void disableBuffer();
+	/// SHIFT keeps its state and delay lines in its own heap block, only while it's the selected type
+	deluge::dsp::FreqShift* freqShift{nullptr};
+	void setupShift();
+	void disableShift();
 	void tickLFO(int32_t numSamples, int32_t phaseIncrement) {
 		// Do Mod FX
 		modFXLFO.tick(numSamples, phaseIncrement);

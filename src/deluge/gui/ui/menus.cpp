@@ -213,6 +213,7 @@
 #include "gui/menu_item/sidechain/volume.h"
 #include "gui/menu_item/sidechain/volume_global.h"
 #include "gui/menu_item/song/configure_macros.h"
+#include "gui/menu_item/song/master_clip.h"
 #include "gui/menu_item/song/midi_learn.h"
 #include "gui/menu_item/source/patched_param/modulator_feedback.h"
 #include "gui/menu_item/source/patched_param/modulator_level.h"
@@ -731,11 +732,19 @@ PLACE_SDRAM_BSS UnpatchedParam globalPitchMenu{STRING_FOR_PITCH, params::UNPATCH
 // Pan
 PLACE_SDRAM_BSS unpatched_param::Pan globalPanMenu{STRING_FOR_PAN, params::UNPATCHED_PAN};
 
+PLACE_SDRAM_BSS song::MasterClipType masterClipTypeMenu{STRING_FOR_MASTER_CLIP, STRING_FOR_MASTER_CLIP};
+PLACE_SDRAM_BSS song::MasterClipDrive masterClipDriveMenu{STRING_FOR_MASTER_CLIP_DRIVE, STRING_FOR_MASTER_CLIP_DRIVE};
+PLACE_SDRAM_BSS song::MasterClipCeiling masterClipCeilingMenu{STRING_FOR_MASTER_CLIP_CEILING,
+                                                              STRING_FOR_MASTER_CLIP_CEILING};
+
 PLACE_SDRAM_BSS HorizontalMenu songMasterMenu{
     STRING_FOR_MASTER,
     {
         &globalLevelMenu,
         &globalPanMenu,
+        &masterClipTypeMenu,
+        &masterClipDriveMenu,
+        &masterClipCeilingMenu,
     },
 };
 

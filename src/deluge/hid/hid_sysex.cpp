@@ -1121,11 +1121,12 @@ bool knobAvailable(KnobRule rule, Sound* sound) {
 		return type != ModFXType::NONE && type != ModFXType::BRUNO_CHORUS;
 	}
 	case KnobRule::MOD_FX_DEPTH:
-		return util::one_of(sound->getModFXType(), {ModFXType::CHORUS, ModFXType::CHORUS_STEREO, ModFXType::GRAIN,
-		                                            ModFXType::PHASER, ModFXType::WARBLE, ModFXType::DIMENSION});
-	case KnobRule::MOD_FX_FB:
 		return util::one_of(sound->getModFXType(),
-		                    {ModFXType::FLANGER, ModFXType::PHASER, ModFXType::GRAIN, ModFXType::WARBLE});
+		                    {ModFXType::CHORUS, ModFXType::CHORUS_STEREO, ModFXType::GRAIN, ModFXType::PHASER,
+		                     ModFXType::WARBLE, ModFXType::DIMENSION, ModFXType::SHIFT});
+	case KnobRule::MOD_FX_FB:
+		return util::one_of(sound->getModFXType(), {ModFXType::FLANGER, ModFXType::PHASER, ModFXType::GRAIN,
+		                                            ModFXType::WARBLE, ModFXType::SHIFT});
 	case KnobRule::OFFSET_A:
 	case KnobRule::OFFSET_B: {
 		// As sample::isSampleModeSample()

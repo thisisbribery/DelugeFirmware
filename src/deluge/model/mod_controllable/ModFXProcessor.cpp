@@ -22,7 +22,9 @@
 #include "modulation/params/param_set.h"
 #include "processing/engines/audio_engine.h"
 #include "util/comparison.h"
+#include <cmath>
 #include <cstdint>
+#include <new>
 
 /// NOT GRAIN! - this only does the comb filter based mod fx
 void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXType& modFXType, int32_t modFXRate,
@@ -47,6 +49,29 @@ void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXTyp
 		return;
 	}
 	brunoChorus.started = false;
+	if (modFXType == ModFXType::SHIFT) {
+		if (freqShift == nullptr) {
+			return;
+		}
+		if (!freqShift->started) {
+			freqShift->reset();
+		}
+		using namespace deluge::modulation::params;
+		deluge::dsp::FreqShift::Controls k;
+		// DEPTH is a volume-curve param: about (knob / 50)^2 of full scale at the top
+		k.amount = std::sqrt(std::clamp(static_cast<float>(modFXDepth) * (1.f / 2147483648.f), 0.f, 1.f));
+		// RATE: 121739 at the middle of the knob, one doubling per 1/16 of the travel
+		k.glide =
+		    std::clamp(0.5f + std::log2(std::max(static_cast<float>(modFXRate), 1.f) / 121739.f) / 16.f, 0.f, 1.f);
+		k.feedback =
+		    static_cast<float>(unpatchedParams->getValue(UNPATCHED_MOD_FX_FEEDBACK)) * (1.f / 4294967296.f) + 0.5f;
+		k.morph = static_cast<float>(unpatchedParams->getValue(UNPATCHED_MOD_FX_OFFSET)) * (1.f / 4294967296.f) + 0.5f;
+		freqShift->process(buffer, k, AudioEngine::renderInStereo, 134217728.f);
+		return;
+	}
+	if (freqShift != nullptr) {
+		freqShift->started = false;
+	}
 	if (modFXType != ModFXType::NONE) {
 
 		LFOType modFXLFOWaveType{};
@@ -92,6 +117,7 @@ void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXTyp
 			break;
 		case ModFXType::GRAIN:
 		case ModFXType::BRUNO_CHORUS: // handled above
+		case ModFXType::SHIFT:
 			break;
 		case ModFXType::DIMENSION:
 			processModFXBuffer<ModFXType::DIMENSION>(buffer, modFXRate, modFXDepth, modFXLFOWaveType, modFXDelayOffset,
@@ -286,6 +312,9 @@ StereoSample ModFXProcessor::processOnePhaserSample(StereoSample sample, int32_t
 
 void ModFXProcessor::resetMemory() {
 	brunoChorus.started = false;
+	if (freqShift != nullptr) {
+		freqShift->started = false;
+	}
 	if (modFXBuffer) {
 		memset(modFXBuffer, 0, kModFXBufferSize * sizeof(StereoSample));
 	}
@@ -302,6 +331,21 @@ void ModFXProcessor::setupBuffer() {
 		if (modFXBuffer) {
 			memset(modFXBuffer, 0, kModFXBufferSize * sizeof(StereoSample));
 		}
+	}
+}
+void ModFXProcessor::setupShift() {
+	if (freqShift == nullptr) {
+		void* memory = delugeAlloc(sizeof(deluge::dsp::FreqShift));
+		if (memory != nullptr) {
+			freqShift = new (memory) deluge::dsp::FreqShift();
+		}
+	}
+}
+void ModFXProcessor::disableShift() {
+	if (freqShift != nullptr) {
+		freqShift->~FreqShift();
+		delugeDealloc(freqShift);
+		freqShift = nullptr;
 	}
 }
 void ModFXProcessor::disableBuffer() {

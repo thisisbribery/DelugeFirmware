@@ -746,6 +746,16 @@ ModFXType Sound::getModFXType() {
 // Returns false if not enough ram
 bool Sound::setModFXType(ModFXType newType) {
 
+	if (newType == ModFXType::SHIFT) {
+		modfx.setupShift();
+		if (modfx.freqShift == nullptr) {
+			return false;
+		}
+	}
+	else {
+		modfx.disableShift();
+	}
+
 	if (util::one_of(newType, {ModFXType::FLANGER, ModFXType::CHORUS, ModFXType::CHORUS_STEREO, ModFXType::WARBLE,
 	                           ModFXType::DIMENSION, ModFXType::BRUNO_CHORUS})) {
 		modfx.setupBuffer();
