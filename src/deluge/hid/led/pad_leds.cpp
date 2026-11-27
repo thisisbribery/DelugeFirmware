@@ -295,8 +295,10 @@ RGB prepareColour(int32_t x, int32_t y, RGB colourSource) {
 		}
 	}
 
+	// Pad Guides: a pulsing drum synth pad stays lit through a greyout (the SHIFT shortcut overlay greys every pad)
 	if ((greyoutRows || greyoutCols)
-	    && ((greyoutRows & (1 << y)) || (greyoutCols & (1 << (kDisplayWidth + kSideBarWidth - 1 - x))))) {
+	    && ((greyoutRows & (1 << y)) || (greyoutCols & (1 << (kDisplayWidth + kSideBarWidth - 1 - x))))
+	    && !InstrumentClipView::isPadGuidesGlowPad(x, y)) {
 		return colourSource.greyOut(greyProportion);
 	}
 	return colourSource;

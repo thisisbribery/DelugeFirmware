@@ -237,8 +237,13 @@ public:
 	static bool presetKitHasAddedRows(Kit* kit);
 	/// Pad Guides: the drum synth whose standard layout pads glow right now, or nullptr
 	static const Sound* padGuidesGlowSound();
-	/// Pad Guides: tint the glowing pads in an image the sound editor drew (its SHIFT shortcut overlay)
+	/// Pad Guides: draw the glowing pads over an image the sound editor drew (its SHIFT shortcut overlay)
 	static void renderPadGuidesGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth]);
+	/// Pad Guides: whether a pad glows right now. Such a pad is left out of any greyout, so it shows at full
+	/// brightness over the greyed shortcut overlay.
+	static bool isPadGuidesGlowPad(int32_t x, int32_t y);
+	/// Pad Guides: move the glowing pads along their pulse
+	static void animatePadGuidesGlow();
 	/// Add a row to a preset kit at the empty row being auditioned, starting on the kit's first engine, and open SYNTH
 	/// MODE on it to choose what it is
 	void addRowToPresetKit(ModelStackWithTimelineCounter* modelStack, Kit* kit);

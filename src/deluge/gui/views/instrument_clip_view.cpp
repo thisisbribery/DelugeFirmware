@@ -17,6 +17,7 @@
 
 #include "gui/views/instrument_clip_view.h"
 #include "definitions_cxx.hpp"
+#include "drivers/pic/pic.h"
 #include "extern.h"
 #include "fatfs.hpp"
 #include "gui/colour/colour.h"
@@ -46,6 +47,7 @@
 #include "gui/ui_timer_manager.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/kit_pattern_mode.h"
+#include "gui/views/session_view.h"
 #include "gui/views/timeline_view.h"
 #include "gui/views/view.h"
 #include "hid/buttons.h"
@@ -109,7 +111,9 @@
 #include <string.h>
 #include <vector>
 
-extern "C" {}
+extern "C" {
+#include "RZA1/uart/sio_char.h"
+}
 
 extern deluge::gui::menu_item::SynthModeSelection synthModeMenu;
 using namespace deluge::gui;
@@ -2028,22 +2032,63 @@ bool presetRowTint(Drum* drum, RGB* tint) {
 	return true;
 }
 
-/// Pad Guides: while SHIFT is held on a drum synth (the synth, or the kit's selected row), the pads of its layout glow,
-/// blended over whatever is on them so notes still show: soft pink on a drum engine, purple on a synth engine (RINGS,
-/// BROPHET)
-void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth]) {
+/// What the Pad Guides glow last drew, so the pulse can redraw just those pads between renders
+struct PadGuidesGlowState {
+	const Sound* sound; ///< Compared, never read: nullptr while nothing glows
+	deluge::dsp::drum_synth::Engine engine;
+	bool overOverlay; ///< Drawn over the SHIFT shortcut overlay, not over the clip
+	bool onPads;      ///< Drawn in the image the pads show, not in a transition's store
+	uint8_t level;    ///< The pulse level the pads were last drawn at
+	RGB glow;
+	uint16_t pads[kDisplayHeight];           ///< Bit x of pads[y]: that pad glows
+	RGB base[kDisplayHeight][kDisplayWidth]; ///< What is under each glowing pad
+};
+PLACE_SDRAM_BSS PadGuidesGlowState padGuidesGlow;
+
+/// A glowing pad at one point of the pulse. Over the shortcut overlay the pad is all glow, dim to full. Over the clip
+/// the glow fades in and out of what is on the pad, so notes still show.
+RGB padGuidesPulseColour(const PadGuidesGlowState& state, RGB base) {
+	if (state.overOverlay) {
+		return state.glow.adjust(state.level, 1);
+	}
+	return RGB::blend(state.glow, base, state.level * 180); // 14% to 70% glow
+}
+
+/// Pad Guides: while SHIFT is held on a drum synth (the synth, or the kit's selected row), the pads of its layout glow
+/// and pulse: soft pink on a drum engine, purple on a synth engine (RINGS, BROPHET, BRUNO106). The pulse is the one a
+/// synth track's section pad has in song view (see beatPulseBrightness), and tells these pads from the stock shortcut
+/// colours when the SHIFT shortcut overlay is on: there the glow is drawn over the overlay (overOverlay) and left out
+/// of its greyout (see isPadGuidesGlowPad). With no overlay it is blended over the clip.
+void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth],
+                              bool overOverlay = false) {
+	PadGuidesGlowState& state = padGuidesGlow;
 	const Sound* sound = InstrumentClipView::padGuidesGlowSound();
 	if (sound == nullptr) {
+		state.sound = nullptr;
 		return;
 	}
-	// In the sound editor the layout's columns are left out of its greyout (see SoundEditor::getGreyoutColsAndRows),
-	// so grey their pads without a setting here, as the rest of the grid is
-	const bool inSoundEditor = getCurrentUI() == &soundEditor;
+	constexpr uint32_t kAllRows = (1 << kDisplayHeight) - 1;
 	constexpr int32_t kFullGreyout = 6500000;
 	constexpr RGB kDrumGlow{255, 40, 90};
 	constexpr RGB kSynthGlow{150, 40, 255};
 	const auto engine = sound->sources[0].drumPatch.engine();
-	const RGB glow = isSynthLayout(engine) ? kSynthGlow : kDrumGlow;
+	const bool sameAsBefore = state.sound == sound && state.engine == engine && state.overOverlay == overOverlay
+	                          && state.onPads == (image == PadLEDs::image);
+	if (!sameAsBefore) {
+		memset(state.pads, 0, sizeof(state.pads));
+	}
+	// Rows drawn on their own join the pulse where the other rows are
+	if (!sameAsBefore || (whichRows & kAllRows) == kAllRows) {
+		state.level = beatPulseBrightness();
+	}
+	state.sound = sound;
+	state.engine = engine;
+	state.overOverlay = overOverlay;
+	state.onPads = image == PadLEDs::image;
+	state.glow = isSynthLayout(engine) ? kSynthGlow : kDrumGlow;
+	// In the sound editor the layout's columns are left out of its greyout (see SoundEditor::getGreyoutColsAndRows),
+	// so grey their empty pads without a setting here, as the rest of the grid is. The overlay greys every pad itself.
+	const bool greyEmptyPads = !overOverlay && getCurrentUI() == &soundEditor;
 	for (int32_t x = 0; x < kDisplayWidth; x++) {
 		if (!drumLayoutColumn(engine, x)) {
 			continue;
@@ -2053,10 +2098,15 @@ void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 				continue;
 			}
 			if (drumLayoutItemAt(engine, x, y) != nullptr) {
-				image[y][x] = RGB::blend(glow, image[y][x], 32768);
+				state.base[y][x] = overOverlay ? deluge::gui::colours::black : image[y][x];
+				state.pads[y] |= (1 << x);
+				image[y][x] = padGuidesPulseColour(state, state.base[y][x]);
 			}
-			else if (inSoundEditor) {
-				image[y][x] = image[y][x].greyOut(kFullGreyout);
+			else {
+				state.pads[y] &= ~(1 << x);
+				if (greyEmptyPads) {
+					image[y][x] = image[y][x].greyOut(kFullGreyout);
+				}
 			}
 		}
 	}
@@ -2064,7 +2114,69 @@ void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 } // namespace
 
 void InstrumentClipView::renderPadGuidesGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth]) {
-	renderDrumSynthShiftGlow(whichRows, image);
+	renderDrumSynthShiftGlow(whichRows, image, true);
+}
+
+bool InstrumentClipView::isPadGuidesGlowPad(int32_t x, int32_t y) {
+	const PadGuidesGlowState& state = padGuidesGlow;
+	return state.sound != nullptr && x >= 0 && x < kDisplayWidth && y >= 0 && y < kDisplayHeight
+	       && (state.pads[y] & (1 << x)) != 0 && padGuidesGlowSound() == state.sound;
+}
+
+// Pad Guides pulse (see renderDrumSynthShiftGlow). Redraws only the glowing pads, from the graphics routine, which
+// only runs while the pads' UART has room, so it can't hold up anything else.
+void InstrumentClipView::animatePadGuidesGlow() {
+	PadGuidesGlowState& state = padGuidesGlow;
+	if (state.sound == nullptr || !state.onPads || PadLEDs::renderingLock) {
+		return;
+	}
+	// Every other routine (about 30 a second) is smooth enough
+	static uint32_t lastTime = 0;
+	if (AudioEngine::audioSampleTimer - lastTime < (kSampleRate / 32)) {
+		return;
+	}
+	// Scrolls, zooms and transitions draw the pads from their own images
+	if (isUIModeActive(UI_MODE_HORIZONTAL_SCROLL) || isUIModeActive(UI_MODE_HORIZONTAL_ZOOM)
+	    || isUIModeActive(UI_MODE_VERTICAL_SCROLL) || isUIModeActive(UI_MODE_NOTEROWS_EXPANDING_OR_COLLAPSING)
+	    || isUIModeActive(UI_MODE_INSTRUMENT_CLIP_EXPANDING) || isUIModeActive(UI_MODE_EXPLODE_ANIMATION)
+	    || isUIModeActive(UI_MODE_ANIMATION_FADE)) {
+		return;
+	}
+	// Nothing to pulse once SHIFT is up or the sound has changed: the render that follows clears it
+	const Sound* sound = padGuidesGlowSound();
+	if (sound != state.sound || sound->sources[0].drumPatch.engine() != state.engine) {
+		return;
+	}
+	// The layouts sit in columns 2 to 5: two column messages
+	if (uartGetTxBufferSpace(UART_ITEM_PIC_PADS) <= kNumBytesInColUpdateMessage * 3) {
+		return;
+	}
+	lastTime = AudioEngine::audioSampleTimer;
+
+	const uint8_t level = beatPulseBrightness();
+	if (level == state.level) {
+		return;
+	}
+	state.level = level;
+	bool anySent = false;
+	for (int32_t pair = 0; pair < kDisplayWidth; pair += 2) {
+		bool any = false;
+		for (int32_t y = 0; y < kDisplayHeight; y++) {
+			for (int32_t x = pair; x < pair + 2; x++) {
+				if ((state.pads[y] & (1 << x)) != 0) {
+					PadLEDs::image[y][x] = padGuidesPulseColour(state, state.base[y][x]);
+					any = true;
+				}
+			}
+		}
+		if (any) {
+			PadLEDs::sortLedsForCol(pair);
+			anySent = true;
+		}
+	}
+	if (anySent) {
+		PIC::flush();
+	}
 }
 
 const Sound* InstrumentClipView::padGuidesGlowSound() {
@@ -2075,7 +2187,9 @@ const Sound* InstrumentClipView::padGuidesGlowSound() {
 	// setting is edited. Not over the drum synth pad editor, which draws its own grid.
 	UI* currentUI = getCurrentUI();
 	if (currentUI == &instrumentClipView) {
-		if (!Buttons::isButtonPressed(deluge::hid::button::SHIFT)) {
+		// SHIFT held, or the shortcut overlay up: sticky SHIFT keeps that up with the button let go
+		if (!Buttons::isButtonPressed(deluge::hid::button::SHIFT)
+		    && !instrumentClipView.shouldRenderShortcutsOverview()) {
 			return nullptr;
 		}
 	}
@@ -7939,6 +8053,8 @@ void InstrumentClipView::graphicsRoutine() {
 		return;
 	}
 
+	animatePadGuidesGlow();
+
 	if (PadLEDs::flashCursor == FLASH_CURSOR_OFF) {
 		return;
 	}
@@ -8142,6 +8258,8 @@ bool InstrumentClipView::renderMainPads(uint32_t whichRows, RGB image[][kDisplay
 	}
 
 	if (maybeRenderShortcutsOverview(whichRows, image, occupancyMask, drawUndefinedArea)) {
+		// Pad Guides: the drum synth's pads pulse over the shortcut overlay
+		renderDrumSynthShiftGlow(whichRows, image, true);
 		return true;
 	}
 

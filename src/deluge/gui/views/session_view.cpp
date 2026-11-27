@@ -1601,6 +1601,16 @@ uint32_t beatPhase(int32_t numBeats) {
 	return (period == 0) ? 0 : static_cast<uint32_t>((position % period) * 256 / period);
 }
 
+} // namespace
+
+uint8_t beatPulseBrightness() {
+	constexpr uint32_t kLow = 50;
+	const uint32_t phase = beatPhase(2);
+	const uint32_t triangle = (phase < 128) ? phase * 2 : (255 - phase) * 2;
+	return kLow + (triangle * triangle / 255) * (255 - kLow) / 255; // Eased, so it breathes
+}
+
+namespace {
 /// Section pads move with the type of track: kits flash on the beat, synths pulse gently, MIDI pings bright and fades
 /// over each beat (a sawtooth), CV and audio stay solid
 uint8_t trackTypeBrightness(OutputType type) {
@@ -1608,11 +1618,8 @@ uint8_t trackTypeBrightness(OutputType type) {
 	switch (type) {
 	case OutputType::KIT:
 		return (beatPhase(1) < 40) ? 255 : kLow;
-	case OutputType::SYNTH: {
-		const uint32_t phase = beatPhase(2);
-		const uint32_t triangle = (phase < 128) ? phase * 2 : (255 - phase) * 2;
-		return kLow + (triangle * triangle / 255) * (255 - kLow) / 255; // Eased, so it breathes
-	}
+	case OutputType::SYNTH:
+		return beatPulseBrightness();
 	case OutputType::MIDI_OUT:
 		return 255 - beatPhase(1) * (255 - kLow) / 255;
 	default:

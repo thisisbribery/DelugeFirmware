@@ -41,6 +41,10 @@ extern float getTransitionProgress();
 
 constexpr uint32_t kGridHeight = kDisplayHeight;
 
+/// The gentle two-beat pulse a synth track's section pad moves with, 50 to 255: on the playhead while playing, else at
+/// the song's tempo. Pad Guides pulse on it too.
+uint8_t beatPulseBrightness();
+
 class SessionView final : public ClipNavigationTimelineView {
 public:
 	SessionView();
