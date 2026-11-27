@@ -833,11 +833,25 @@ void OLED::displayNotification(std::string_view param_title, std::optional<std::
 	const int32_t value_width =
 	    param_value.has_value() ? popup.getStringWidthInPixels(param_value.value().data(), kTextSpacingY) : 0;
 
+	// A value too wide to sit beside any of the title (20 characters up, such as "Bribering sympathetic") is shown
+	// by itself, cut to the bar
+	bool value_only = false;
+	DEF_STACK_STRING_BUF(valueBuf, 32);
+
 	if (value_width > 0) {
-		// Truncate the title string until we have space to display the value
-		while (title_width + padding_left + value_width > OLED_MAIN_WIDTH_PIXELS - 7) {
+		// Truncate the title string until we have space to display the value. Stop once nothing is left of it: with
+		// a value that wide this never ended, and the Deluge hung.
+		while (titleBuf.size() > 0 && title_width + padding_left + value_width > OLED_MAIN_WIDTH_PIXELS - 7) {
 			titleBuf.truncate(titleBuf.size() - 1);
 			title_width = popup.getStringWidthInPixels(titleBuf.data(), kTextSpacingY);
+		}
+		if (titleBuf.size() == 0) {
+			value_only = true;
+			valueBuf.append(param_value.value());
+			while (valueBuf.size() > 0
+			       && popup.getStringWidthInPixels(valueBuf.data(), kTextSpacingY) > OLED_MAIN_WIDTH_PIXELS - 2) {
+				valueBuf.truncate(valueBuf.size() - 1);
+			}
 		}
 	}
 
@@ -847,9 +861,14 @@ void OLED::displayNotification(std::string_view param_title, std::optional<std::
 	const bool no_inversion = FlashStorage::accessibilityMenuHighlighting == MenuHighlighting::NO_INVERSION;
 	constexpr uint8_t title_start_x = padding_left;
 	const uint8_t title_start_y = no_inversion ? start_y : start_y + 1;
-	popup.drawString(titleBuf.data(), title_start_x, title_start_y, kTextSpacingX, kTextSpacingY);
+	if (value_only) {
+		popup.drawString(valueBuf.data(), 1, title_start_y, kTextSpacingX, kTextSpacingY);
+	}
+	else {
+		popup.drawString(titleBuf.data(), title_start_x, title_start_y, kTextSpacingX, kTextSpacingY);
+	}
 
-	if (value_width > 0) {
+	if (value_width > 0 && !value_only) {
 		popup.drawChar(':', title_start_x + title_width, title_start_y, kTextSpacingX, kTextSpacingY);
 		popup.drawString(param_value.value().data(), title_start_x + title_width + 8, title_start_y, kTextSpacingX,
 		                 kTextSpacingY);
