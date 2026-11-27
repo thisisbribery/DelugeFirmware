@@ -1049,6 +1049,20 @@ ModelStackWithAutoParam* View::getModelStackWithParam(int32_t whichModEncoder, b
 	return modelStackWithParam;
 }
 
+int32_t View::companionModKnobPos(int32_t whichModEncoder) {
+	if (!activeModControllableModelStack.modControllable) {
+		return INT32_MIN;
+	}
+	bool noteTailsAllowedBefore;
+	ModelStackWithAutoParam* modelStackWithParam = getModelStackWithParam(whichModEncoder, noteTailsAllowedBefore);
+	if (!modelStackWithParam || !modelStackWithParam->autoParam) {
+		return INT32_MIN;
+	}
+	// As modEncoderAction_existentParam reads it before a turn
+	const int32_t value = modelStackWithParam->autoParam->getValuePossiblyAtPos(modPos, modelStackWithParam);
+	return modelStackWithParam->paramCollection->paramValueToKnobPos(value, modelStackWithParam);
+}
+
 // used to get name of parameter assigned to mod encoder
 void View::getParameterNameFromModEncoder(int32_t whichModEncoder, char* parameterName) {
 	bool noteTailsAllowedBefore;

@@ -157,6 +157,9 @@ public:
 
 	int32_t calculateKnobPosForModEncoderTurn(deluge::modulation::params::Kind kind, int32_t knobPos, int32_t offset);
 
+	/// Companion: where a gold knob sits now, as a turn of it would read it; INT32_MIN if it has no param
+	int32_t companionModKnobPos(int32_t whichModEncoder);
+
 private:
 	void pretendModKnobsUntouchedForAWhile();
 	void instrumentBeenEdited();
