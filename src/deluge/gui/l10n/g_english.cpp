@@ -1340,7 +1340,6 @@ PLACE_SDRAM_DATA Language english{
         {STRING_FOR_CLIP_TANH, "Tanh"},
         {STRING_FOR_CLIP_LIMIT, "Limit"},
         {STRING_FOR_CRUSH_DECAY, "Decay"},
-        {STRING_FOR_CRUSH_DATA, "Data"},
         {STRING_FOR_TRIBE_KIT, "TRIBE"},
         {STRING_FOR_NEW_TRIBE_KIT_CREATED, "New TRIBE kit created"},
         {STRING_FOR_TRIBE_KICK, "TRIBE KICK"},
