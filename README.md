@@ -1,3 +1,9 @@
+> **This is a modified fork: BRIBELUGE (Deluge Bribes).** Branch `bribes` is the Deluge Community Firmware v1.3.0 with unofficial additions by [thisisbribery](https://github.com/thisisbribery). It is not the official community firmware, and it is not supported by the community firmware team or Synthstrom Audible.
+>
+> - **Official firmware:** [delugecommunity.com](https://delugecommunity.com/) and [SynthstromAudible/DelugeFirmware](https://github.com/SynthstromAudible/DelugeFirmware). Everything below this note is their README, unchanged, and the firmware is the work of Synthstrom Audible and [the community firmware's contributors](https://github.com/SynthstromAudible/DelugeFirmware/graphs/contributors).
+> - **What Bribeluge changes:** [every change against v1.3.0](https://github.com/SynthstromAudible/DelugeFirmware/compare/v1.3.0...thisisbribery:DelugeFirmware:bribes). Each release is tagged `bribes-vX`, the exact commit its bin was built from.
+> - **Releases, bins and the manual:** [thisisbribery/deluge-bribes-v1](https://github.com/thisisbribery/deluge-bribes-v1) and [thisisbribery.com/bribeluge](https://www.thisisbribery.com/bribeluge/).
+
 # Deluge Community Firmware
 
 ## Dear Deluge owners
