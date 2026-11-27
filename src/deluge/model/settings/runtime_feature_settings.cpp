@@ -222,6 +222,21 @@ void RuntimeFeatureSettings::init() {
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::ElektronLocks], STRING_FOR_COMMUNITY_FEATURE_ELEKTRON_LOCKS,
 	                  "elektronLocks", RuntimeFeatureStateToggle::Off);
 
+	// SevenSegText: on 7SEG, menu names and options show their full names, flashed then scrolled
+	settings[RuntimeFeatureSettingType::SevenSegText].displayName = STRING_FOR_COMMUNITY_FEATURE_SEVEN_SEG_TEXT;
+	settings[RuntimeFeatureSettingType::SevenSegText].xmlName = "sevenSegText";
+	settings[RuntimeFeatureSettingType::SevenSegText].value = RuntimeFeatureStateSevenSegText::Short;
+	settings[RuntimeFeatureSettingType::SevenSegText].options = {
+	    {
+	        .displayName = "7SEG",
+	        .value = RuntimeFeatureStateSevenSegText::Short,
+	    },
+	    {
+	        .displayName = "SCROLL",
+	        .value = RuntimeFeatureStateSevenSegText::Scroll,
+	    },
+	};
+
 	// AlternativeTapTempoBehaviour
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::AlternativeTapTempoBehaviour],
 	                  STRING_FOR_COMMUNITY_FEATURE_ALTERNATIVE_TAP_TEMPO_BEHAVIOUR, "alternativeTapTempoBehaviour",

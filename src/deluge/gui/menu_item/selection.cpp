@@ -1,4 +1,5 @@
 #include "selection.h"
+#include "gui/l10n/full_text.h"
 #include "gui/menu_item/menu_item.h"
 #include "gui/ui/sound_editor.h"
 #include "hid/display/display.h"
@@ -10,6 +11,8 @@ void Selection::drawValue() {
 		renderUIsForOled();
 	}
 	if (display->have7SEG()) {
+		// 7SEG text = SCROLL: the option's full name (it scrolls when it doesn't fit, as always)
+		deluge::l10n::FullTextLookup fullText;
 		const auto options = this->getOptions();
 		display->setScrollingText(options[this->getValue()].data());
 	}

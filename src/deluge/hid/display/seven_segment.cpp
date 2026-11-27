@@ -256,17 +256,33 @@ NumericLayerScrollingText* SevenSegment::setScrollingText(char const* newText, i
 }
 
 void SevenSegment::setBlinkingScrollingText(std::string_view newText, int32_t flashes) {
+	blinkThenScroll(newText, flashes, true, 255);
+}
+
+void SevenSegment::setFlashScrollText(std::string_view newText, uint8_t drawDot, int32_t flashes) {
+	blinkThenScroll(newText, flashes, false, drawDot);
+}
+
+void SevenSegment::blinkThenScroll(std::string_view newText, int32_t flashes, bool blinkWhenShort, uint8_t drawDot) {
 	void* layerSpace = GeneralMemoryAllocator::get().allocLowSpeed(sizeof(NumericLayerScrollingText));
 	if (!layerSpace) {
-		setText(newText, false, 255, true);
+		setText(newText, false, drawDot, blinkWhenShort);
 		return;
 	}
 	auto* scrolling = new (layerSpace) NumericLayerScrollingText(255);
 	HIDSysex::companionCopyText(scrolling->companionText, newText, scrolling->companionString);
 	scrolling->length = encodeText(newText, scrolling->text, false, {}, false);
 
+	if (scrolling->length <= kNumericDisplayLength && !blinkWhenShort) {
+		// Fits: show it still, like a stock menu name
+		scrolling->~NumericLayerScrollingText();
+		delugeDealloc(scrolling);
+		setText(newText, false, drawDot);
+		return;
+	}
+
 	// Blink it like any menu option
-	setText(newText, false, 255, true);
+	setText(newText, false, (scrolling->length <= kNumericDisplayLength) ? drawDot : 255, true);
 
 	NumericLayer* blinking = topLayer;
 	while (blinking && blinking->next) {

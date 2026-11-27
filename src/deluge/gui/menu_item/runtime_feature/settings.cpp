@@ -36,6 +36,13 @@ public:
 	bool isRelevant(ModControllableAudio*, int32_t) const override { return display->haveOLED(); }
 };
 
+// A Setting only shown while the display is 7SEG, real or emulated
+class SevenSegOnlySetting final : public Setting {
+public:
+	using Setting::Setting;
+	bool isRelevant(ModControllableAudio*, int32_t) const override { return display->have7SEG(); }
+};
+
 // The RoundedCorners toggle additionally pushes its value into the Canvas drawing flag,
 // so the low-level primitives don't have to read runtime feature settings themselves.
 class RoundedCornersSettingToggle final : public OledOnlySettingToggle {
@@ -67,6 +74,7 @@ ShiftIsSticky menuShiftIsSticky{};
 SettingToggle menuLightShiftLed(RuntimeFeatureSettingType::LightShiftLed);
 SettingToggle menuEnableDX7Engine(RuntimeFeatureSettingType::EnableDX7Engine);
 EmulatedDisplay menuEmulatedDisplay{};
+SevenSegOnlySetting menuSevenSegText(RuntimeFeatureSettingType::SevenSegText);
 SettingToggle menuEnableKeyboardViewSidebarMenuExit(RuntimeFeatureSettingType::EnableKeyboardViewSidebarMenuExit);
 SettingToggle menuEnableLaunchEventPlayhead(RuntimeFeatureSettingType::EnableLaunchEventPlayhead);
 SettingToggle menuDisplayChordLayout(RuntimeFeatureSettingType::DisplayChordKeyboard);
@@ -94,6 +102,7 @@ std::array<MenuItem*, RuntimeFeatureSettingType::MaxElement - kNonTopLevelSettin
     &menuLightShiftLed,
     &menuEnableDX7Engine,
     &menuEmulatedDisplay,
+    &menuSevenSegText,
     &menuEnableKeyboardViewSidebarMenuExit,
     &menuEnableLaunchEventPlayhead,
     &menuDisplayChordLayout,

@@ -17,6 +17,7 @@
 
 #include "menu_item.h"
 #include "deluge/model/settings/runtime_feature_settings.h"
+#include "gui/l10n/full_text.h"
 #include "gui/ui/sound_editor.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h" //todo: this probably shouldn't be needed
@@ -41,6 +42,12 @@ void MenuItem::renderOLED() {
 }
 
 void MenuItem::drawName() {
+	// 7SEG text = SCROLL: the full name, flashed then scrolled when it doesn't fit
+	deluge::l10n::FullTextLookup fullText;
+	if (fullText.on()) {
+		display->setFlashScrollText(getName(), shouldDrawDotOnName());
+		return;
+	}
 	display->setText(getName(), false, shouldDrawDotOnName());
 }
 

@@ -44,6 +44,9 @@ enum RuntimeFeatureStateTapTempoAction : uint32_t { TapTempo = 0, AutoFill = 1 }
 
 enum RuntimeFeatureStateEmulatedDisplay : uint32_t { Hardware = 0, Toggle = 1, OnBoot = 2 };
 
+/// 7SEG menu text: the short 4-letter names, or the full names flashed then scrolled
+enum RuntimeFeatureStateSevenSegText : uint32_t { Short = 0, Scroll = 1 };
+
 // Keep the former On value as MenuOnly to preserve existing settings.
 enum class RuntimeFeatureStateShortcutOverlay : uint32_t { Off = 0, MenuOnly = 1, MenuAndClip = 2 };
 
@@ -78,6 +81,7 @@ enum RuntimeFeatureSettingType : uint32_t {
 	EndlessRecord,
 	PadGuides,
 	ElektronLocks,
+	SevenSegText,
 	MaxElement // Keep as boundary
 };
 

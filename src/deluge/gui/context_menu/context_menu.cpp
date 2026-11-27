@@ -18,6 +18,7 @@
 #include "gui/context_menu/context_menu.h"
 #include "definitions_cxx.hpp"
 #include "extern.h"
+#include "gui/l10n/full_text.h"
 #include "gui/ui/ui.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
@@ -197,6 +198,8 @@ probablyAcceptCurrentOption:
 }
 
 void ContextMenu::drawCurrentOption() {
+	// 7SEG text = SCROLL: the option's full name
+	deluge::l10n::FullTextLookup fullText;
 	const auto options = getOptions();
 	if (display->have7SEG()) {
 		indicator_leds::ledBlinkTimeout(0, true);

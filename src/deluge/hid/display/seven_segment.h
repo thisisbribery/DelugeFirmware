@@ -55,6 +55,7 @@ public:
 	NumericLayerScrollingText* setScrollingText(char const* newText, int32_t startAtPos = 0, int32_t initialDelay = 600,
 	                                            int count = -1, uint8_t fixedDot = 255) override;
 	void setBlinkingScrollingText(std::string_view newText, int32_t flashes = 2) override;
+	void setFlashScrollText(std::string_view newText, uint8_t drawDot = 255, int32_t flashes = 2) override;
 	int32_t getEncodedPosFromLeft(int32_t textPos, char const* text, bool* andAHalf) override;
 	void render();
 	void displayLoadingAnimation(bool delayed = false, bool transparent = false);
@@ -91,6 +92,7 @@ public:
 	void disableLowercase() { use_lowercase = false; }
 
 private:
+	void blinkThenScroll(std::string_view newText, int32_t flashes, bool blinkWhenShort, uint8_t drawDot);
 	NumericLayerBasicText popup;
 	NumericLayer* topLayer = nullptr;
 	int8_t nextTransitionDirection = 0;
