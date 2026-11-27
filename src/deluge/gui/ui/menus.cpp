@@ -2290,8 +2290,13 @@ MenuItem* soundShortcutFor(const Sound* sound, int32_t x, int32_t y) {
 	if (usual == reinterpret_cast<MenuItem*>(0xFFFFFFFF)) {
 		return nullptr;
 	}
-	if (usual != nullptr && usual->getParamKind() == params::Kind::PATCHED
-	    && deluge::dsp::drum_synth::drumSlotForParam(usual->getParamIndex()) >= 0) {
+	// A stock pad whose patched param carries a drum control is left empty. The param comes from the pad's entry in
+	// the patched param table, never from the item: this is also asked from clip view (the SHIFT shortcut overlay,
+	// the mod button pad blink), where an unpatched item's getParamKind() would read the sound editor's param
+	// manager, unset until a menu has been opened and left over from the last one after that.
+	const uint32_t patchedParam = params::patchedParamShortcuts[x][y];
+	if (usual != nullptr && patchedParam != params::kNoParamID
+	    && deluge::dsp::drum_synth::drumSlotForParam(static_cast<int32_t>(patchedParam)) >= 0) {
 		return nullptr;
 	}
 	return usual;
