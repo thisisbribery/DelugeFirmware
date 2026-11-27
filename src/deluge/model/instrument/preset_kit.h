@@ -22,15 +22,17 @@
 #include <cstdint>
 #include <span>
 
+class Drum;
 class InstrumentClip;
 class Kit;
 class ParamManagerForTimeline;
 class SoundDrum;
 
-/// The preset kits SHIFT + KIT makes (LXR, Cycles, GIN), and their presets: ordinary kit files saved into KITS/LXR,
-/// KITS/CYCLES or KITS/GIN. GIN also has sixteen kits built in (see dsp/drum_synth/gin_kits.h). A preset only replaces
-/// the sounds of a kit's preset rows, in order from the bottom, so the pattern and any rows added to the kit stay as
-/// they are.
+/// The preset kits SHIFT + KIT makes (TRIBE, Cycles, LXR, GIN), and their presets: ordinary kit files saved into
+/// KITS/TRIBE, KITS/CYCLES, KITS/LXR or KITS/GIN. GIN and TRIBE also have kits built in. Every preset kit has eight
+/// preset rows, in its own fixed order from the bottom, so one swaps for another row for row. A preset, or a swap to
+/// another preset kit, only replaces the sounds of those rows: the pattern, and any rows added under or over them,
+/// stay as they are.
 namespace deluge::preset_kit {
 
 using dsp::drum_synth::PresetKit;
@@ -42,7 +44,11 @@ struct Row {
 	char const* name;
 	int8_t ginRow = -1;   ///< On a GIN kit, which of its kit sounds the row plays
 	int8_t tribeRow = -1; ///< On a TRIBE kit, which of its kit's rows the row plays
+	int8_t transpose = 0; ///< Semitones on top of the engine's own tune, for a second row on one engine
 };
+
+/// The number of preset rows every preset kit has
+constexpr int32_t kNumRows = 8;
 
 /// The rows a preset kit starts with, bottom row first
 std::span<const Row> rowsFor(PresetKit kit);
@@ -63,6 +69,22 @@ SoundDrum* makeDrum(const Row& row, PresetKit kit, ParamManagerForTimeline& para
 
 /// The preset kit a kit was made as, from its rows, or NONE
 PresetKit typeOf(Kit* kit);
+
+/// Whether a drum is one of a preset kit's own rows, not a row added to it
+bool isPresetRow(Drum* drum);
+
+/// The clip's NoteRows that play the kit's preset rows, bottom first. Returns how many, up to rows.size().
+int32_t presetRowsOf(InstrumentClip* clip, PresetKit kit, std::span<int32_t> rows);
+
+/// Bring a preset kit saved with fewer rows (Cycles kits had six, LXR kits seven) up to the eight its type has now.
+/// The missing rows go in straight over its top preset row, under any rows added over the kit, in every Clip of the
+/// Kit, so the rows already there keep their places. Returns whether any were added.
+bool topUp(Kit* kit, InstrumentClip* clip);
+
+/// Swap a preset kit for another type in place: each preset row gets the new kit's sound for that row, as SHIFT + KIT
+/// first makes it, in every Clip of the Kit. Notes stay on their rows and rows added under or over the kit aren't
+/// touched. Returns false, with the kit as it was, if out of RAM.
+bool changeType(Kit* kit, InstrumentClip* clip, PresetKit newType);
 
 /// Read the preset rows' sounds from a preset file in folderFor(kit): the rows saved as preset rows, or if there are
 /// none (a kit made by hand), every sound row, bottom first. Fills drums and paramManagers and returns how many were

@@ -219,6 +219,18 @@ void Patch::setPreset(Preset preset) {
 		params_[TRANS_VOLUME] = 10;
 		break;
 
+	case Preset::PERC:
+		// A short, woody block above the toms: the modulator off the harmonic series, a quick drop and a click
+		params_[MOD_COARSE] = 64 + 16;
+		params_[FM_AMOUNT] = 52;
+		params_[PITCH_DECAY] = 40;
+		params_[PITCH_SLOPE] = 40;
+		params_[PITCH_AMOUNT] = 18;
+		params_[TRANS_MODE] = kTransientSampleFirst + 2;
+		params_[TRANS_VOLUME] = 50;
+		params_[TRANS_PITCH] = 80;
+		break;
+
 	default:
 		break;
 	}
@@ -818,6 +830,8 @@ RowSetup rowSetupFor(Preset preset) {
 		return lxrRow(-17, 95, -1, false); // G2
 	case Preset::HIGH_TOM:
 		return lxrRow(-10, 92, -1, false); // D3
+	case Preset::PERC:
+		return lxrRow(2, 72, -1, false); // D4, about 294 Hz
 	default:
 		return lxrRow(8, 109, 26, false); // Cymbal, G#4
 	}

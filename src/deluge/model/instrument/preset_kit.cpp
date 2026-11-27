@@ -36,7 +36,8 @@ using dsp::drum_synth::Engine;
 using dsp::drum_synth::Preset;
 
 namespace {
-constexpr std::array<Row, 7> kLxrRows{{
+// The LXR's seven voices, and a perc on the drum voice to make eight
+constexpr std::array<Row, kNumRows> kLxrRows{{
     {Preset::KICK, Engine::NUM_ENGINES, "KICK"},
     {Preset::SNARE, Engine::NUM_ENGINES, "SNARE"},
     {Preset::CLOSED_HAT, Engine::NUM_ENGINES, "CH"},
@@ -44,18 +45,23 @@ constexpr std::array<Row, 7> kLxrRows{{
     {Preset::LOW_TOM, Engine::NUM_ENGINES, "LTOM"},
     {Preset::HIGH_TOM, Engine::NUM_ENGINES, "HTOM"},
     {Preset::CYMBAL, Engine::NUM_ENGINES, "CYM"},
+    {Preset::PERC, Engine::NUM_ENGINES, "PERC"},
 }};
-// The Cycles' usual six tracks
-constexpr std::array<Row, 6> kCyclesRows{{
+// The Cycles' usual six tracks, then a clap and a second perc a fifth up to make eight
+constexpr std::array<Row, kNumRows> kCyclesRows{{
     {Preset::KICK, Engine::CYC_KIK, "KIK"},
     {Preset::KICK, Engine::CYC_SNR, "SNR"},
     {Preset::KICK, Engine::CYC_METAL, "METAL"},
     {Preset::KICK, Engine::CYC_TONE, "TONE"},
     {Preset::KICK, Engine::CYC_PERC, "PERC"},
     {Preset::KICK, Engine::CYC_CHORD, "CHORD"},
+    {Preset::KICK, Engine::CLAP_ENG, "CLAP"},
+    {Preset::KICK, Engine::CYC_PERC, "PERC2", -1, -1, 7},
 }};
 // GIN's eight: the hats choke each other
-constexpr std::array<Row, dsp::drum_synth::gin::kNumKitSounds> kGinRows{{
+static_assert(dsp::drum_synth::gin::kNumKitSounds == kNumRows && dsp::drum_synth::kTribeKitRows == kNumRows,
+              "every preset kit has kNumRows rows, so one swaps for another row for row");
+constexpr std::array<Row, kNumRows> kGinRows{{
     {Preset::KICK, Engine::GIN, "KICK", dsp::drum_synth::gin::KICK},
     {Preset::KICK, Engine::GIN, "SNR", dsp::drum_synth::gin::SNARE},
     {Preset::KICK, Engine::GIN, "HAT1", dsp::drum_synth::gin::HAT1},
@@ -66,7 +72,7 @@ constexpr std::array<Row, dsp::drum_synth::gin::kNumKitSounds> kGinRows{{
     {Preset::KICK, Engine::GIN, "OTHER", dsp::drum_synth::gin::OTHER},
 }};
 // TRIBE's eight: the hats choke each other. Each row takes its sound from the built in kit picked.
-constexpr std::array<Row, dsp::drum_synth::kTribeKitRows> kTribeRows{{
+constexpr std::array<Row, kNumRows> kTribeRows{{
     {Preset::KICK, Engine::TR_KICK, "KICK", -1, 0},
     {Preset::KICK, Engine::TR_SNARE, "SNARE", -1, 1},
     {Preset::KICK, Engine::TR_HAT, "CH", -1, 2},
@@ -145,6 +151,7 @@ SoundDrum* makeDrum(const Row& row, PresetKit kit, ParamManagerForTimeline& para
 	else {
 		drum->setupAsDrumSynth(&paramManager, row.preset, row.cycEngine);
 	}
+	drum->sources[0].transpose += row.transpose;
 	drum->presetKit = kit;
 	drum->drumName =
 	    (row.tribeRow >= 0)
@@ -162,6 +169,130 @@ PresetKit typeOf(Kit* kit) {
 		}
 	}
 	return PresetKit::NONE;
+}
+
+bool isPresetRow(Drum* drum) {
+	return drum != nullptr && drum->type == DrumType::SOUND
+	       && static_cast<SoundDrum*>(drum)->presetKit != PresetKit::NONE;
+}
+
+int32_t presetRowsOf(InstrumentClip* clip, PresetKit kit, std::span<int32_t> rows) {
+	int32_t count = 0;
+	for (int32_t i = 0; i < clip->noteRows.getNumElements() && count < static_cast<int32_t>(rows.size()); i++) {
+		Drum* drum = clip->noteRows.getElement(i)->drum;
+		if (isPresetRow(drum) && static_cast<SoundDrum*>(drum)->presetKit == kit) {
+			rows[count++] = i;
+		}
+	}
+	return count;
+}
+
+namespace {
+/// A new NoteRow for drum in one Clip of its Kit, straight over the Clip's top preset row (at the top of the Clip if it
+/// has none). paramManager: the drum's own, for the first Clip; the others (nullptr) clone that Clip's, cloneFrom.
+bool insertRowOverPresetRows(Kit* kit, InstrumentClip* clip, SoundDrum* drum, ParamManagerForTimeline* paramManager,
+                             InstrumentClip* cloneFrom) {
+	int32_t index = clip->noteRows.getNumElements();
+	for (int32_t i = index - 1; i >= 0; i--) {
+		if (isPresetRow(clip->noteRows.getElement(i)->drum)) {
+			index = i + 1;
+			break;
+		}
+	}
+	NoteRow* noteRow = clip->noteRows.insertNoteRowAtIndex(index);
+	if (noteRow == nullptr) {
+		return false;
+	}
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithNoteRow* modelStack = setupModelStackWithTimelineCounter(modelStackMemory, currentSong, clip)
+	                                        ->addNoteRow(clip->getNoteRowId(noteRow, index), noteRow);
+	noteRow->setDrum(drum, kit, modelStack, cloneFrom, paramManager);
+	return true;
+}
+} // namespace
+
+bool topUp(Kit* kit, InstrumentClip* clip) {
+	const PresetKit type = typeOf(kit);
+	if (type == PresetKit::NONE) {
+		return false;
+	}
+	int32_t have = 0;
+	for (Drum* drum = kit->firstDrum; drum != nullptr; drum = drum->next) {
+		have += isPresetRow(drum) ? 1 : 0;
+	}
+	const auto rows = rowsFor(type);
+	bool anyAdded = false;
+	for (int32_t r = have; r < static_cast<int32_t>(rows.size()); r++) {
+		ParamManagerForTimeline paramManager;
+		SoundDrum* drum = makeDrum(rows[r], type, paramManager);
+		if (drum == nullptr) {
+			break;
+		}
+		// Its name could be on a row added to the kit already
+		if (kit->getDrumFromName(drum->drumName) != nullptr) {
+			String name;
+			name.set(drum->drumName.c_str());
+			if (kit->makeDrumNameUnique(&name, 2) == Error::NONE) {
+				drum->drumName = name.get();
+			}
+		}
+		kit->addDrum(drum);
+		if (!insertRowOverPresetRows(kit, clip, drum, &paramManager, nullptr)) {
+			kit->removeDrum(drum);
+			drum->next = nullptr;
+			paramManager.destructAndForgetParamCollections();
+			deleteDrum(drum);
+			break;
+		}
+		for (InstrumentClip* otherClip : InstrumentClips::everywhere(currentSong)) {
+			if (otherClip != clip && otherClip->output == kit) {
+				insertRowOverPresetRows(kit, otherClip, drum, nullptr, clip);
+			}
+		}
+		anyAdded = true;
+	}
+	if (anyAdded) {
+		kit->beenEdited();
+	}
+	return anyAdded;
+}
+
+bool changeType(Kit* kit, InstrumentClip* clip, PresetKit newType) {
+	const PresetKit oldType = typeOf(kit);
+	if (oldType == PresetKit::NONE || newType == PresetKit::NONE || oldType == newType) {
+		return false;
+	}
+	topUp(kit, clip);
+
+	std::array<int32_t, kNumRows> noteRows{};
+	const auto rows = rowsFor(newType);
+	const int32_t count = std::min<int32_t>(presetRowsOf(clip, oldType, noteRows), rows.size());
+
+	// Make every sound before touching the kit, so running out of RAM leaves it as it was
+	std::array<SoundDrum*, kNumRows> drums{};
+	std::array<ParamManagerForTimeline, kNumRows> paramManagers{};
+	for (int32_t r = 0; r < count; r++) {
+		drums[r] = makeDrum(rows[r], newType, paramManagers[r]);
+		if (drums[r] == nullptr) {
+			for (int32_t made = 0; made < r; made++) {
+				paramManagers[made].destructAndForgetParamCollections();
+				deleteDrum(drums[made]);
+			}
+			return false;
+		}
+	}
+	for (int32_t r = 0; r < count; r++) {
+		swapDrum(kit, clip, noteRows[r], drums[r], &paramManagers[r], false);
+	}
+	// A preset row this Clip has no NoteRow for can't be swapped: from here it's a row added to the kit
+	for (Drum* drum = kit->firstDrum; drum != nullptr; drum = drum->next) {
+		if (isPresetRow(drum) && static_cast<SoundDrum*>(drum)->presetKit == oldType) {
+			static_cast<SoundDrum*>(drum)->presetKit = PresetKit::NONE;
+		}
+	}
+	kit->presetName.set("*");
+	kit->beenEdited();
+	return true;
 }
 
 int32_t loadDrums(PresetKit kit, char const* fileName, std::span<SoundDrum*> drums,

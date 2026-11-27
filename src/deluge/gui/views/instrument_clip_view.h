@@ -228,12 +228,14 @@ public:
 	void drawNoteCode(uint8_t yDisplay);
 	bool createNewInstrument(OutputType instrumentType, bool is_fm = false);
 	bool createNewDrumSynthKit(deluge::dsp::drum_synth::PresetKit type);
+	/// Swap the current preset kit for another type in place (see preset_kit::changeType), under a new kit name
+	bool changePresetKitType(deluge::dsp::drum_synth::PresetKit type);
 	/// MKIT: a new kit of sixteen MIDI rows laid out as asked, on an empty clip
 	bool createNewMIDIKit(deluge::midi_kit::Layout layout);
 	/// The MIDI button: this clip to a MIDI track
 	void changeToMIDIOutput();
-	/// Whether kit was made as a preset kit (LXR or Cycles) and has had other rows added since. Swapping it for a new
-	/// kit would leave those rows without their sounds, so SHIFT + KIT refuses.
+	/// Whether kit was made as a preset kit and has had other rows added since. Swapping it for a sample kit would
+	/// leave those rows without their sounds, so SHIFT + KIT refuses. (One preset kit swaps for another in place.)
 	static bool presetKitHasAddedRows(Kit* kit);
 	/// Pad Guides: the drum synth whose standard layout pads glow right now, or nullptr
 	static const Sound* padGuidesGlowSound();

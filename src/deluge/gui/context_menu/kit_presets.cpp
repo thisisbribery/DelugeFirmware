@@ -46,13 +46,13 @@ bool KitPresets::setup(preset_kit::PresetKit kit) {
 	readPresetList();
 
 	InstrumentClip* clip = getCurrentInstrumentClip();
-	numRows_ = 0;
-	for (int32_t i = 0; i < clip->noteRows.getNumElements() && numRows_ < kMaxRows; i++) {
-		Drum* drum = clip->noteRows.getElement(i)->drum;
-		if (drum != nullptr && drum->type == DrumType::SOUND && static_cast<SoundDrum*>(drum)->presetKit == kit) {
-			rows_[numRows_++] = i;
-		}
+	// A kit saved before every preset kit had eight rows gets the rest of them first, so a preset fills them too
+	if (preset_kit::topUp(getCurrentKit(), clip)) {
+		actionLogger.deleteAllLogs();
+		instrumentClipView.recalculateColours();
+		uiNeedsRendering(&instrumentClipView);
 	}
+	numRows_ = preset_kit::presetRowsOf(clip, kit, rows_);
 	if (numRows_ == 0) {
 		return false;
 	}

@@ -657,6 +657,14 @@ ActionResult InstrumentClipView::buttonAction(deluge::hid::Button b, bool on, bo
 						continue;
 					}
 
+					// A preset kit's own rows stay, in their order, so it swaps row for row with the other preset
+					// kits. Rows added to it delete as on any kit.
+					if (deluge::preset_kit::isPresetRow(clip->noteRows.getElement(noteRowIndex)->drum)) {
+						display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_PRESET_KIT_ROW_STAYS));
+						currentUIMode = UI_MODE_NONE;
+						break;
+					}
+
 					if (clip->isActiveOnOutput()) {
 						NoteRow* noteRow = clip->noteRows.getElement(noteRowIndex);
 						if (noteRow->drum) {
@@ -730,7 +738,9 @@ ActionResult InstrumentClipView::buttonAction(deluge::hid::Button b, bool on, bo
 				int32_t i;
 				for (i = clip->noteRows.getNumElements() - 1; i >= 0; i--) {
 					NoteRow* noteRow = clip->noteRows.getElement(i);
-					if (noteRow->hasNoNotes() && clip->noteRows.getNumElements() > 1) {
+					// A preset kit's own rows stay (see the single row delete above)
+					if (noteRow->hasNoNotes() && clip->noteRows.getNumElements() > 1
+					    && !deluge::preset_kit::isPresetRow(noteRow->drum)) {
 						// If the row has not notes and is not the last one
 						clip->deleteNoteRow(modelStack, i);
 					}
@@ -1969,7 +1979,8 @@ void InstrumentClipView::addRowToPresetKit(ModelStackWithTimelineCounter* modelS
 		uiNeedsRendering(this);
 		return;
 	}
-	// An added row, not one of the preset's: it isn't tinted, and the kit can no longer be swapped for another
+	// An added row, not one of the preset's: it isn't tinted, and it stays as it is when the kit's presets or type
+	// change
 	drum->presetKit = PresetKit::NONE;
 	drum->drumName = name.get();
 	currentSong->backUpParamManager(drum, clip, &paramManager, true);
@@ -2250,6 +2261,47 @@ bool InstrumentClipView::createNewDrumSynthKit(deluge::dsp::drum_synth::PresetKi
 	if (firstDrum != nullptr) {
 		setSelectedDrum(firstDrum, true);
 	}
+	display->consoleText(
+	    deluge::l10n::get((type == PresetKit::CYCLES)  ? deluge::l10n::String::STRING_FOR_NEW_CYCLES_KIT_CREATED
+	                      : (type == PresetKit::GIN)   ? deluge::l10n::String::STRING_FOR_NEW_GIN_KIT_CREATED
+	                      : (type == PresetKit::TRIBE) ? deluge::l10n::String::STRING_FOR_NEW_TRIBE_KIT_CREATED
+	                                                   : deluge::l10n::String::STRING_FOR_NEW_DRUM_SYNTH_KIT_CREATED));
+	uiNeedsRendering(this);
+	return true;
+}
+
+bool InstrumentClipView::changePresetKitType(deluge::dsp::drum_synth::PresetKit type) {
+	using deluge::dsp::drum_synth::PresetKit;
+	Kit* kit = getCurrentKit();
+	InstrumentClip* clip = getCurrentInstrumentClip();
+
+	// It's a new kit from here, so it gets a new kit's name: saving it mustn't land on the preset it started from
+	String newName;
+	Error error = Browser::currentDir.set(getInstrumentFolder(OutputType::KIT));
+	if (error == Error::NONE) {
+		error = loadInstrumentPresetUI.getUnusedSlot(OutputType::KIT, &newName, "KIT");
+	}
+	if (error != Error::NONE) {
+		display->displayError(error);
+		return false;
+	}
+
+	// The undo history can't follow sounds being swapped under it
+	actionLogger.deleteAllLogs();
+	if (!deluge::preset_kit::changeType(kit, clip, type)) {
+		display->displayError(Error::INSUFFICIENT_RAM);
+		uiNeedsRendering(this);
+		return false;
+	}
+	if (!newName.isEmpty() && kit->dirPath.set(getInstrumentFolder(OutputType::KIT)) == Error::NONE) {
+		kit->name.set(&newName);
+		kit->mightExistOnCard = false;
+	}
+	kit->editedByUser = true;
+
+	recalculateColours();
+	view.setActiveModControllableTimelineCounter(clip);
+	view.setKnobIndicatorLevels();
 	display->consoleText(
 	    deluge::l10n::get((type == PresetKit::CYCLES)  ? deluge::l10n::String::STRING_FOR_NEW_CYCLES_KIT_CREATED
 	                      : (type == PresetKit::GIN)   ? deluge::l10n::String::STRING_FOR_NEW_GIN_KIT_CREATED

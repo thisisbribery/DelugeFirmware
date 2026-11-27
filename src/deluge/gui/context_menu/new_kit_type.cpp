@@ -123,8 +123,9 @@ bool NewKitType::acceptCurrentOption() {
 		return true;
 	}
 
-	// A preset kit with rows added to it can't be swapped for another kit: the added rows would lose their sounds
-	if (current != PresetKit::NONE && InstrumentClipView::presetKitHasAddedRows(getCurrentKit())) {
+	// A preset kit with rows added to it can't be swapped for a sample kit: the added rows would lose their sounds
+	if (current != PresetKit::NONE && chosen == PresetKit::NONE
+	    && InstrumentClipView::presetKitHasAddedRows(getCurrentKit())) {
 		display->displayPopup(l10n::get(l10n::String::STRING_FOR_PRESET_KIT_HAS_ADDED_ROWS));
 		return true;
 	}
@@ -134,8 +135,11 @@ bool NewKitType::acceptCurrentOption() {
 	case PresetKit::CYCLES:
 	case PresetKit::GIN:
 	case PresetKit::TRIBE:
-		// Then straight into its presets, playing the top one
-		if (instrumentClipView.createNewDrumSynthKit(chosen) && kitPresets.setup(chosen)) {
+		// Then straight into its presets, playing the top one. One preset kit swaps for another in place, row for
+		// row, so the pattern and any rows added under or over the kit stay where they are.
+		if (((current != PresetKit::NONE) ? instrumentClipView.changePresetKitType(chosen)
+		                                  : instrumentClipView.createNewDrumSynthKit(chosen))
+		    && kitPresets.setup(chosen)) {
 			openUI(&kitPresets);
 			kitPresets.startOnTopPreset();
 		}

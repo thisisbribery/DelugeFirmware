@@ -276,10 +276,10 @@ enum class Wave : uint8_t { SINE, TRIANGLE, SAW, SQUARE, NOISE, NUM_WAVES };
 enum class NoiseFilter : uint8_t { LOW_PASS, HIGH_PASS, BAND_PASS, OFF, NUM_FILTERS };
 
 /// Starting points for a drum synth row, in the order a new drum synth kit lays them out
-enum class Preset : uint8_t { KICK, SNARE, CLOSED_HAT, OPEN_HAT, LOW_TOM, HIGH_TOM, CYMBAL, NUM_PRESETS };
+enum class Preset : uint8_t { KICK, SNARE, CLOSED_HAT, OPEN_HAT, LOW_TOM, HIGH_TOM, CYMBAL, PERC, NUM_PRESETS };
 
 /// The kits SHIFT + KIT makes. Each row of one remembers which it came from (saved with the row), so its audition pad
-/// can be tinted and the kit can't be swapped for another once rows have been added to it.
+/// can be tinted, and a preset or another preset kit swapped in fills those rows only, not rows added to the kit.
 enum class PresetKit : uint8_t { NONE, LXR, CYCLES, GIN, TRIBE, NUM_KITS };
 
 /// How a drum synth row sits in a kit, besides the engine's own settings: the same whether it came from a preset kit
