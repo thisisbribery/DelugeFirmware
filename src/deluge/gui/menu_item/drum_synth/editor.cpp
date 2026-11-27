@@ -23,8 +23,10 @@
 #include "gui/menu_item/selection.h"
 #include "gui/ui/sound_editor.h"
 #include "gui/ui/ui.h"
+#include "hid/buttons.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
+#include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
 #include "processing/sound/drum_synth_params.h"
 #include "processing/sound/sound.h"
@@ -191,6 +193,10 @@ std::string_view Editor::getTitle() const {
 
 void Editor::beginSession(MenuItem* navigatedBackwardFrom) {
 	clampSelectedColumn();
+	// SCALE and CROSS SCREEN step through the controls: lit, as on the OLED's menu pages
+	const bool hasColumns = layout().size() > 1;
+	indicator_leds::setLedState(IndicatorLED::SCALE_MODE, hasColumns);
+	indicator_leds::setLedState(IndicatorLED::CROSS_SCREEN_EDIT, hasColumns);
 	PadLEDs::reassessGreyout();
 	uiNeedsRendering(&soundEditor, 0xFFFFFFFF, 0);
 	readValueAgain();
@@ -198,6 +204,8 @@ void Editor::beginSession(MenuItem* navigatedBackwardFrom) {
 
 void Editor::endSession() {
 	MenuItem::endSession();
+	indicator_leds::setLedState(IndicatorLED::SCALE_MODE, false);
+	indicator_leds::setLedState(IndicatorLED::CROSS_SCREEN_EDIT, false);
 	PadLEDs::reassessGreyout();
 	uiNeedsRendering(&soundEditor, 0xFFFFFFFF, 0);
 }
@@ -262,11 +270,31 @@ void Editor::horizontalEncoderAction(int32_t offset) {
 		return;
 	}
 	selectedColumn_ = std::clamp<int32_t>(selectedColumn_ + offset, 0, size - 1);
+	showSelectedColumn();
+}
+
+void Editor::showSelectedColumn() {
 	if (display->have7SEG()) {
 		display->displayPopup(std::string{layout()[selectedColumn_].item->getName()}.c_str());
 	}
 	uiNeedsRendering(&soundEditor, 0xFFFFFFFF, 0);
 	readValueAgain();
+}
+
+ActionResult Editor::buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) {
+	using namespace deluge::hid::button;
+	// With SHIFT held the grid is the shortcut pads' and the buttons keep their own jobs
+	if ((b == SCALE_MODE || b == CROSS_SCREEN_EDIT) && !Buttons::isShiftButtonPressed()) {
+		const int32_t size = static_cast<int32_t>(layout().size());
+		if (on && size > 1) {
+			// Round the ends, as the OLED's menu pages go
+			clampSelectedColumn();
+			selectedColumn_ = (selectedColumn_ + ((b == CROSS_SCREEN_EDIT) ? 1 : size - 1)) % size;
+			showSelectedColumn();
+		}
+		return ActionResult::DEALT_WITH;
+	}
+	return MenuItem::buttonAction(b, on, inCardRoutine);
 }
 
 // Drawing -------------------------------------------------------------------------------------------------------------

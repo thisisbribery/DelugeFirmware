@@ -46,9 +46,9 @@ struct Column {
 };
 
 /// The drum synth's fast editor. While it's open the 16 x 8 pad grid shows one setting per column as a level meter:
-/// tap a pad to set that level, turn SELECT to fine tune the last column touched, and turn the horizontal encoder to
-/// move between columns. The audition pads still play the row. SELECT press opens the full drum synth menu, BACK goes
-/// up to the normal sound menu.
+/// tap a pad to set that level, turn SELECT to fine tune the last column touched, and turn the horizontal encoder (or
+/// press SCALE and CROSS SCREEN, lit while it's open) to move between columns. The audition pads still play the row.
+/// SELECT press opens the full drum synth menu, BACK goes up to the normal sound menu.
 class Editor final : public MenuItem {
 public:
 	using Layout = std::span<const Column>;
@@ -65,6 +65,8 @@ public:
 	void readValueAgain() override;
 	void selectEncoderAction(int32_t offset) override;
 	void horizontalEncoderAction(int32_t offset) override;
+	/// SCALE and CROSS SCREEN step to the control on the left and right, as they page through the OLED's menus
+	ActionResult buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) override;
 	bool selectEncoderActionEditsInstrument() override { return true; }
 	MenuItem* selectButtonPress() override { return fullMenu_; }
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override;
@@ -81,6 +83,7 @@ public:
 private:
 	[[nodiscard]] Layout layout() const;
 	void clampSelectedColumn();
+	void showSelectedColumn();
 	int32_t readColumn(const Column& column);
 	void writeColumn(const Column& column, int32_t value);
 	static int32_t lowest(const Column& column);
