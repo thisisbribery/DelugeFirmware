@@ -1714,6 +1714,10 @@ bool shortcutPadForParam(ModelStackWithAutoParam const* modelStack, int32_t* xOu
 void View::startModButtonBlink(uint8_t whichButton) {
 	stopModButtonBlink();
 	RootUI* rootUI = getRootUI();
+	// Kit mixer: the pad flash would land on a fader
+	if (rootUI == &instrumentClipView && instrumentClipView.kitMixerActive()) {
+		return;
+	}
 	// Not while recording the arrangement: finding the params would clone the clip into it
 	if (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::PadGuides) || getCurrentUI() != rootUI
 	    || rootUI == &performanceView || playbackHandler.recording == RecordingMode::ARRANGEMENT) {

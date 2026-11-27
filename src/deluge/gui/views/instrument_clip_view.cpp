@@ -153,6 +153,9 @@ bool InstrumentClipView::opened() {
 void InstrumentClipView::openedInBackground() {
 	bool rendering_to_store = (currentUIMode == UI_MODE_ANIMATION_FADE);
 
+	// Coming back to a clip from anywhere always shows the step grid
+	kitMixerClip = nullptr;
+
 	recalculateColours();
 
 	AudioEngine::routineWithClusterLoading();
@@ -189,7 +192,13 @@ void InstrumentClipView::displayOrLanguageChanged() {
 }
 
 void InstrumentClipView::setLedStates() {
-	indicator_leds::setLedState(IndicatorLED::KEYBOARD, false);
+	// Kit mixer: KEYBOARD blinks, as LEVEL/PAN + KEYBOARD goes back to the steps
+	if (kitMixerActive()) {
+		indicator_leds::blinkLed(IndicatorLED::KEYBOARD);
+	}
+	else {
+		indicator_leds::setLedState(IndicatorLED::KEYBOARD, false);
+	}
 	InstrumentClipMinder::setLedStates();
 }
 
@@ -340,6 +349,13 @@ ActionResult InstrumentClipView::buttonAction(deluge::hid::Button b, bool on, bo
 	// Keyboard button
 	else if (b == KEYBOARD) {
 		if (on && currentUIMode == UI_MODE_NONE) {
+			// Kit mixer: LEVEL/PAN held + KEYBOARD swaps the step grid for level bars, and back
+			if (getCurrentOutputType() == OutputType::KIT
+			    && Buttons::isButtonPressed(deluge::hid::button::fromXY(modButtonX[0], modButtonY[0]))) {
+				toggleKitMixer();
+				return ActionResult::DEALT_WITH;
+			}
+
 			if (inCardRoutine) {
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
@@ -2387,6 +2403,11 @@ bool InstrumentClipView::changeOutputType(OutputType newOutputType) {
 	}
 
 	if (InstrumentClipMinder::changeOutputType(newOutputType)) {
+		// The kit mixer ends with the kit (the minder's LED update doesn't reach ours)
+		if (kitMixerClip != nullptr) {
+			kitMixerClip = nullptr;
+			setLedStates();
+		}
 		recalculateColours();
 		uiNeedsRendering(getRootUI());
 		return true;
@@ -2501,6 +2522,9 @@ const uint32_t auditionPadActionUIModes[] = {UI_MODE_AUDITIONING,
                                              UI_MODE_HOLDING_LOAD_BUTTON,
                                              0};
 
+// Kit mixer pads work alone or while rows are auditioned
+static const uint32_t kitMixerPadUIModes[] = {UI_MODE_AUDITIONING, 0};
+
 ActionResult InstrumentClipView::padAction(int32_t x, int32_t y, int32_t velocity) {
 
 	// Drum Randomizer
@@ -2516,6 +2540,22 @@ ActionResult InstrumentClipView::padAction(int32_t x, int32_t y, int32_t velocit
 		if (result == ActionResult::DEALT_WITH) {
 			return result;
 		}
+	}
+
+	// Kit mixer: the main pads are level faders, one per row. Nothing reaches the notes. SHIFT shortcuts still work.
+	if (x < kDisplayWidth && kitMixerActive()) {
+		if (sdRoutineLock) {
+			return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+		}
+		if (velocity) {
+			if (Buttons::isShiftButtonPressed()) {
+				soundEditor.potentialShortcutPadAction(x, y, velocity);
+			}
+			else if (isUIModeWithinRange(kitMixerPadUIModes)) {
+				kitMixerPadPress(x, y);
+			}
+		}
+		return ActionResult::DEALT_WITH;
 	}
 
 	// Edit pad action...
@@ -4358,6 +4398,10 @@ ModelStackWithNoteRow* InstrumentClipView::get_note_edit_row(ModelStackWithTimel
 }
 
 bool InstrumentClipView::enterNoteEditor() {
+	// Kit mixer: its pads would edit notes that aren't on screen
+	if (kitMixerActive()) {
+		return false;
+	}
 	// check if you're holding one or more notes and we have a valid left-most note pressed
 	if (numEditPadPresses > 0 && getLeftMostNotePressed()) {
 		dontDeleteNotesOnDepress();
@@ -4526,6 +4570,10 @@ ActionResult InstrumentClipView::handleNoteEditorButtonAction(deluge::hid::Butto
 
 // if you've selected a single note row and pressed the select encoder, you can enter the note row editor menu
 bool InstrumentClipView::enterNoteRowEditor() {
+	// Kit mixer: its pads would edit notes that aren't on screen
+	if (kitMixerActive()) {
+		return false;
+	}
 	if (getNumNoteRowsAuditioning() == 1) {
 		InstrumentClip* clip = getCurrentInstrumentClip();
 
@@ -7104,8 +7152,11 @@ ActionResult InstrumentClipView::verticalEncoderAction(int32_t offset, bool inCa
 	// If encoder button pressed
 	else if (Buttons::isButtonPressed(deluge::hid::button::Y_ENC)) {
 		// User may be trying to move a noteCode...
+		// (not in the kit mixer, where the notes aren't on screen)
 		if (isUIModeActiveExclusively(UI_MODE_AUDITIONING)) {
-			commandEuclidean(offset);
+			if (!kitMixerActive()) {
+				commandEuclidean(offset);
+			}
 		}
 
 		// Or note repeat...
@@ -7417,6 +7468,11 @@ shiftAllColour:
 static const uint32_t noteNudgeUIModes[] = {UI_MODE_NOTES_PRESSED, UI_MODE_HOLDING_HORIZONTAL_ENCODER_BUTTON, 0};
 
 ActionResult InstrumentClipView::horizontalEncoderAction(int32_t offset) {
+	// Kit mixer: no steps on screen, so nothing to scroll, zoom or shift
+	if (kitMixerActive()) {
+		return ActionResult::DEALT_WITH;
+	}
+
 	exitedShortcutOverview = true;
 	uiNeedsRendering(this);
 	if (sdRoutineLock) {
@@ -8107,13 +8163,18 @@ void InstrumentClipView::graphicsRoutine() {
 
 	animatePadGuidesGlow();
 
+	const bool kitMixer = kitMixerActive();
+	if (kitMixer) {
+		refreshKitMixerIfChanged();
+	}
+
 	if (PadLEDs::flashCursor == FLASH_CURSOR_OFF) {
 		return;
 	}
 
 	int32_t newTickSquare;
 
-	bool reallyNoTickSquare = (!playbackHandler.isEitherClockActive() || !currentSong->isClipActive(clip)
+	bool reallyNoTickSquare = (kitMixer || !playbackHandler.isEitherClockActive() || !currentSong->isClipActive(clip)
 	                           || currentUIMode == UI_MODE_EXPLODE_ANIMATION
 	                           || currentUIMode == UI_MODE_IMPLODE_ANIMATION || playbackHandler.ticksLeftInCountIn);
 
@@ -8316,6 +8377,12 @@ bool InstrumentClipView::renderMainPads(uint32_t whichRows, RGB image[][kDisplay
 	}
 
 	PadLEDs::renderingLock = true;
+	if (kitMixerActive()) {
+		renderKitMixer(whichRows, image, occupancyMask);
+		renderDrumSynthShiftGlow(whichRows, image);
+		PadLEDs::renderingLock = false;
+		return true;
+	}
 	performActualRender(whichRows, image[0], occupancyMask, currentSong->xScroll[NAVIGATION_CLIP],
 	                    currentSong->xZoom[NAVIGATION_CLIP], kDisplayWidth, kDisplayWidth + kSideBarWidth,
 	                    drawUndefinedArea);
@@ -9389,4 +9456,132 @@ void InstrumentClipView::adjustMonoCustomVoltage(int32_t offset) {
 		snprintf(text, sizeof(text), "%d.%02d", (int)(millivolts / 1000), (int)(millivolts % 1000 / 10));
 	}
 	display->displayPopup(text);
+}
+
+// Kit mixer -----------------------------------------------------------------------------------------------------------
+// One level bar per kit row in place of its steps: column 0 is the bottom of the LEVEL knob, column 15 the top. A pad
+// sets the row's level exactly as turning its LEVEL gold knob would (undo, popup, MIDI follow, and automation recorded
+// only while recording), and the bars follow whatever else moves the level: the knob, automation, MIDI, the Companion.
+// Notes, automation and p-locks are never touched, and the steps come back as they were.
+
+bool InstrumentClipView::kitMixerActive() {
+	return kitMixerClip != nullptr && getRootUI() == this && kitMixerClip == getCurrentClip()
+	       && getCurrentOutputType() == OutputType::KIT;
+}
+
+void InstrumentClipView::toggleKitMixer() {
+	if (kitMixerActive()) {
+		kitMixerClip = nullptr;
+		display->displayPopup(display->haveOLED() ? "Steps" : "STEP");
+	}
+	else {
+		kitMixerClip = getCurrentClip();
+		memset(kitMixerShown, 255, sizeof(kitMixerShown));
+		display->displayPopup(display->haveOLED() ? "Mixer" : "MIX");
+	}
+	// The LEVEL/PAN pad blink would land on a fader
+	view.stopModButtonBlink();
+	setLedStates();
+	uiNeedsRendering(this, 0xFFFFFFFF, 0);
+}
+
+/// The LEVEL param of the sound row on screen at this row, or nullptr for an empty, MIDI or gate row
+ModelStackWithAutoParam* InstrumentClipView::kitMixerLevel(void* memory, int32_t yDisplay) {
+	InstrumentClip* clip = getCurrentInstrumentClip();
+	ModelStackWithTimelineCounter* modelStack = currentSong->setupModelStackWithCurrentClip(memory);
+	ModelStackWithNoteRow* withNoteRow = clip->getNoteRowOnScreen(yDisplay, modelStack);
+	NoteRow* noteRow = withNoteRow->getNoteRowAllowNull();
+	if (noteRow == nullptr || noteRow->drum == nullptr || noteRow->drum->type != DrumType::SOUND) {
+		return nullptr;
+	}
+	ModelStackWithAutoParam* withParam =
+	    withNoteRow->addOtherTwoThingsAutomaticallyGivenNoteRow()->getPatchedAutoParamFromId(
+	        deluge::modulation::params::GLOBAL_VOLUME_POST_FX);
+	if (withParam == nullptr || withParam->autoParam == nullptr) {
+		return nullptr;
+	}
+	return withParam;
+}
+
+/// The last lit column for this level now, plus 32 if the row is muted
+uint8_t InstrumentClipView::kitMixerBarFor(ModelStackWithAutoParam* modelStack) {
+	int32_t knobPos =
+	    modelStack->paramCollection->paramValueToKnobPos(modelStack->autoParam->getCurrentValue(), modelStack);
+	int32_t column = ((std::clamp<int32_t>(knobPos, -64, 64) + 64) * (kDisplayWidth - 1) + 64) / 128;
+	NoteRow* noteRow = modelStack->getNoteRowAllowNull();
+	return column + ((noteRow != nullptr && noteRow->muted) ? 32 : 0);
+}
+
+void InstrumentClipView::kitMixerPadPress(int32_t x, int32_t yDisplay) {
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithAutoParam* modelStack = kitMixerLevel(modelStackMemory, yDisplay);
+	if (modelStack == nullptr) {
+		return;
+	}
+	// Column 0 is the knob's bottom (-64), column 15 its top (+64)
+	int32_t knobPos = (x * 128 + (kDisplayWidth - 1) / 2) / (kDisplayWidth - 1) - 64;
+	auto kind = modelStack->paramCollection->getParamKind();
+	view.displayModEncoderValuePopup(kind, modelStack->paramId, knobPos);
+	int32_t newValue = modelStack->paramCollection->knobPosToParamValue(knobPos, modelStack);
+	modelStack->autoParam->setCurrentValueInResponseToUserInput(newValue, modelStack);
+	view.sendMidiFollowFeedback(modelStack, knobPos);
+	// The gold knob LEDs, if this row is the one they show
+	view.setKnobIndicatorLevels();
+	uiNeedsRendering(this, 1 << yDisplay, 0);
+}
+
+void InstrumentClipView::renderKitMixer(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth],
+                                        uint8_t occupancyMask[][kDisplayWidth + kSideBarWidth]) {
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	for (int32_t yDisplay = 0; yDisplay < kDisplayHeight; yDisplay++) {
+		if (!(whichRows & (1 << yDisplay))) {
+			continue;
+		}
+		RGB* row = image[yDisplay];
+		std::fill(row, &row[kDisplayWidth], colours::black);
+		if (occupancyMask) {
+			memset(occupancyMask[yDisplay], 0, kDisplayWidth);
+		}
+		ModelStackWithAutoParam* modelStack = kitMixerLevel(modelStackMemory, yDisplay);
+		if (modelStack == nullptr) {
+			kitMixerShown[yDisplay] = 255;
+			continue;
+		}
+		uint8_t bar = kitMixerBarFor(modelStack);
+		kitMixerShown[yDisplay] = bar;
+		int32_t column = bar & 31;
+		bool muted = bar & 32;
+		RGB head = muted ? rowColour[yDisplay].greyOut(6291456) : rowColour[yDisplay];
+		RGB body = muted ? rowTailColour[yDisplay].greyOut(6291456) : rowTailColour[yDisplay];
+		for (int32_t x = 0; x <= column; x++) {
+			row[x] = (x == column) ? head : body;
+			if (occupancyMask) {
+				occupancyMask[yDisplay][x] = 64;
+			}
+		}
+	}
+}
+
+/// Redraws any bar whose level or mute has moved since it was drawn, about 30 times a second
+void InstrumentClipView::refreshKitMixerIfChanged() {
+	static uint32_t lastTime = 0;
+	if (AudioEngine::audioSampleTimer - lastTime < (kSampleRate / 32) || PadLEDs::renderingLock) {
+		return;
+	}
+	lastTime = AudioEngine::audioSampleTimer;
+	if (isUIModeActive(UI_MODE_VERTICAL_SCROLL) || isUIModeActive(UI_MODE_ANIMATION_FADE)) {
+		return;
+	}
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	uint32_t rows = 0;
+	for (int32_t yDisplay = 0; yDisplay < kDisplayHeight; yDisplay++) {
+		ModelStackWithAutoParam* modelStack = kitMixerLevel(modelStackMemory, yDisplay);
+		uint8_t bar = (modelStack == nullptr) ? 255 : kitMixerBarFor(modelStack);
+		if (bar != kitMixerShown[yDisplay]) {
+			rows |= 1 << yDisplay;
+		}
+	}
+	if (rows != 0) {
+		uiNeedsRendering(this, rows, 0);
+	}
 }

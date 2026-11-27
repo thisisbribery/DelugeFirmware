@@ -75,6 +75,8 @@ public:
 	/// the bottom's. From the timer.
 	void blinkModButtonPads();
 	void setKnobIndicatorLevels();
+	/// Stops the held gold knob button's pad flash (the kit mixer turns it off: it would land on a fader)
+	void stopModButtonBlink();
 	void setKnobIndicatorLevel(uint8_t whichModEncoder);
 	int32_t convertPatchCableKnobPosToIndicatorLevel(int32_t knobPos);
 	void setActiveModControllableTimelineCounter(TimelineCounter* playPositionCounter,
@@ -181,7 +183,6 @@ private:
 
 	// Pad Guides: the held gold knob button, and its knobs' pads (bottom knob, then top), kNoSelection for none
 	void startModButtonBlink(uint8_t whichButton);
-	void stopModButtonBlink();
 	int8_t blinkingModButton = -1;
 	int32_t modButtonPadX[2] = {kNoSelection, kNoSelection};
 	int32_t modButtonPadY[2] = {kNoSelection, kNoSelection};

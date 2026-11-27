@@ -383,7 +383,20 @@ public:
 
 	ModControllableAudio* getModControllableAudioOrNone() override;
 
+	// Kit mixer: LEVEL/PAN held + KEYBOARD swaps a kit clip's step grid for one level bar per row, and back
+	bool kitMixerActive();
+	void toggleKitMixer();
+
 private:
+	Clip* kitMixerClip{};                    // The kit clip showing level bars, or nullptr for the step grid
+	uint8_t kitMixerShown[kDisplayHeight]{}; // Each row's bar as last drawn (column, plus 32 if muted)
+	ModelStackWithAutoParam* kitMixerLevel(void* memory, int32_t yDisplay);
+	uint8_t kitMixerBarFor(ModelStackWithAutoParam* modelStack);
+	void kitMixerPadPress(int32_t x, int32_t yDisplay);
+	void renderKitMixer(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth],
+	                    uint8_t occupancyMask[][kDisplayWidth + kSideBarWidth]);
+	void refreshKitMixerIfChanged();
+
 	// Mono CV sequencer
 	void adjustMonoOctave(int32_t offset);
 	/// Turns slide on for the held notes, or off if they all slide already
