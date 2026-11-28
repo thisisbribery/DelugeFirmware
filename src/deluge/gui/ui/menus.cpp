@@ -2273,6 +2273,20 @@ bool isDrumLayoutPad(const Sound* sound, int32_t x, int32_t y) {
 	return isDrumSynth(sound) && layoutOwnsPad(sound->sources[0].drumPatch().engine(), x, y);
 }
 
+MenuItem* companionSettingItem(int32_t which, int32_t& source) {
+	source = which == 2 ? 1 : 0;
+	switch (which) {
+	case 0:
+		return &synthModeMenu;
+	case 1:
+		return &osc0TypeMenu;
+	case 2:
+		return &osc1TypeMenu;
+	default:
+		return nullptr;
+	}
+}
+
 MenuItem* soundShortcutFor(const Sound* sound, int32_t x, int32_t y) {
 	MenuItem* usual = paramShortcutsForSounds[x][y];
 	if (!isDrumSynth(sound)) {

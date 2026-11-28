@@ -118,6 +118,9 @@ extern gui::menu_item::source::patched_param::ModulatorLevel modulator1Volume;
 extern MenuItem* midiOrCVParamShortcuts[kDisplayHeight];
 extern MenuItem* gateDrumParamShortcuts[kDisplayHeight];
 extern MenuItem* paramShortcutsForSounds[kDisplayWidth][kDisplayHeight];
+/// For the companion: a setting it can open on the Deluge (0 SYNTH MODE, 1 osc 1 type, 2 osc 2 type), or nullptr;
+/// source is set to the oscillator it edits
+MenuItem* companionSettingItem(int32_t which, int32_t& source);
 /// In 303 mode, the menu item that takes over a shortcut pad, or nullptr
 MenuItem* tb303ShortcutAt(int32_t x, int32_t y);
 /// Whether a shortcut pad item is the vibrato pad (LFO 1 to pitch)
