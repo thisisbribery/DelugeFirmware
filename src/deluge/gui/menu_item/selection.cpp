@@ -11,8 +11,14 @@ void Selection::drawValue() {
 		renderUIsForOled();
 	}
 	if (display->have7SEG()) {
-		// 7SEG text = SCROLL: the option's full name (it scrolls when it doesn't fit, as always)
-		deluge::l10n::FullTextLookup fullText;
+		// 7SEG text = SCROLL: the 4-letter option flashes, then its full name scrolls when it doesn't fit
+		if (deluge::l10n::sevenSegFullText()) {
+			const std::string shortOption{this->getOptions()[this->getValue()]};
+			deluge::l10n::FullTextLookup fullText;
+			const auto options = this->getOptions();
+			display->setFlashScrollText(shortOption, options[this->getValue()]);
+			return;
+		}
 		const auto options = this->getOptions();
 		display->setScrollingText(options[this->getValue()].data());
 	}

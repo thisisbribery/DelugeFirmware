@@ -198,11 +198,17 @@ probablyAcceptCurrentOption:
 }
 
 void ContextMenu::drawCurrentOption() {
-	// 7SEG text = SCROLL: the option's full name
-	deluge::l10n::FullTextLookup fullText;
-	const auto options = getOptions();
 	if (display->have7SEG()) {
 		indicator_leds::ledBlinkTimeout(0, true);
+		// 7SEG text = SCROLL: the 4-letter option blinks, then its full name scrolls when it doesn't fit
+		if (deluge::l10n::sevenSegFullText()) {
+			const std::string shortOption{getOptions()[currentOption]};
+			deluge::l10n::FullTextLookup fullText;
+			const auto options = getOptions();
+			display->setFlashScrollText(shortOption, options[currentOption], 255, true);
+			return;
+		}
+		const auto options = getOptions();
 		display->setBlinkingScrollingText(options[currentOption]);
 	}
 }

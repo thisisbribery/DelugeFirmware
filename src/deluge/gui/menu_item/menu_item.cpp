@@ -42,10 +42,11 @@ void MenuItem::renderOLED() {
 }
 
 void MenuItem::drawName() {
-	// 7SEG text = SCROLL: the full name, flashed then scrolled when it doesn't fit
-	deluge::l10n::FullTextLookup fullText;
-	if (fullText.on()) {
-		display->setFlashScrollText(getName(), shouldDrawDotOnName());
+	// 7SEG text = SCROLL: the 4-letter name flashes, then the full name scrolls when it doesn't fit
+	if (deluge::l10n::sevenSegFullText()) {
+		const std::string shortName{getName()}; // copied: getName() may reuse its buffer for the full name
+		deluge::l10n::FullTextLookup fullText;
+		display->setFlashScrollText(shortName, getName(), shouldDrawDotOnName());
 		return;
 	}
 	display->setText(getName(), false, shouldDrawDotOnName());

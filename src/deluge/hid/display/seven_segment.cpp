@@ -32,9 +32,11 @@
 #include "model/action/action_logger.h"
 #include "util/cfunctions.h"
 #include "util/functions.h"
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <new>
+#include <string>
 #include <string_view>
 
 extern "C" {
@@ -256,45 +258,84 @@ NumericLayerScrollingText* SevenSegment::setScrollingText(char const* newText, i
 }
 
 void SevenSegment::setBlinkingScrollingText(std::string_view newText, int32_t flashes) {
-	blinkThenScroll(newText, flashes, true, 255);
+	blinkThenScroll(newText, newText, flashes, true, 255);
 }
 
-void SevenSegment::setFlashScrollText(std::string_view newText, uint8_t drawDot, int32_t flashes) {
-	blinkThenScroll(newText, flashes, false, drawDot);
+void SevenSegment::setFlashScrollText(std::string_view flashText, std::string_view scrollText, uint8_t drawDot,
+                                      bool blinkWhenShort, int32_t flashes) {
+	blinkThenScroll(flashText, scrollText, flashes, blinkWhenShort, drawDot);
 }
 
-void SevenSegment::blinkThenScroll(std::string_view newText, int32_t flashes, bool blinkWhenShort, uint8_t drawDot) {
+namespace {
+/// The letters and digits of `text`, upper case: "u-Law" and "ULAW", "LFO 1" and "LFO1" come out the same
+std::string lettersOf(std::string_view text) {
+	std::string letters;
+	for (char c : text) {
+		if (std::isalnum(static_cast<unsigned char>(c))) {
+			letters.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+		}
+	}
+	return letters;
+}
+} // namespace
+
+void SevenSegment::blinkThenScroll(std::string_view flashText, std::string_view scrollText, int32_t flashes,
+                                   bool blinkWhenShort, uint8_t drawDot) {
+	if (flashText != scrollText) {
+		// The full name only says more if it has more to say: when it's the 7SEG name in other case or spacing
+		// (LFO 1 / LFO1, u-Law / ULAW) or fits once its spaces go (18 dB, MPE X), the 7SEG name is shown as it always
+		// was
+		std::string compact{scrollText};
+		std::erase(compact, ' ');
+		uint8_t compactSegments[kNumericDisplayLength * 4]; // room for the up to 8 characters encoded below
+		if (lettersOf(flashText) == lettersOf(scrollText)
+		    || (compact.size() <= kNumericDisplayLength * 2
+		        && encodeText(compact, compactSegments, false, {}, false) <= kNumericDisplayLength)) {
+			scrollText = flashText;
+		}
+	}
+
 	void* layerSpace = GeneralMemoryAllocator::get().allocLowSpeed(sizeof(NumericLayerScrollingText));
 	if (!layerSpace) {
-		setText(newText, false, drawDot, blinkWhenShort);
+		setText(flashText, false, drawDot, blinkWhenShort);
 		return;
 	}
 	auto* scrolling = new (layerSpace) NumericLayerScrollingText(255);
-	HIDSysex::companionCopyText(scrolling->companionText, newText, scrolling->companionString);
-	scrolling->length = encodeText(newText, scrolling->text, false, {}, false);
+	HIDSysex::companionCopyText(scrolling->companionText, scrollText, scrolling->companionString);
+	scrolling->length = encodeText(scrollText, scrolling->text, false, {}, false);
 
-	if (scrolling->length <= kNumericDisplayLength && !blinkWhenShort) {
-		// Fits: show it still, like a stock menu name
+	if (scrolling->length <= kNumericDisplayLength) {
+		// The whole thing fits: show it, still like a stock menu name, or blinking like a menu option
 		scrolling->~NumericLayerScrollingText();
 		delugeDealloc(scrolling);
-		setText(newText, false, drawDot);
+		setText(scrollText, false, drawDot, blinkWhenShort);
 		return;
 	}
 
-	// Blink it like any menu option
-	setText(newText, false, (scrolling->length <= kNumericDisplayLength) ? drawDot : 255, true);
+	uint8_t flashSegments[sizeof(NumericLayerScrollingText::text)]; // as big as the scrolling layer's, for any name
+	if (encodeText(flashText, flashSegments, false, {}, false) > kNumericDisplayLength) {
+		// The short name doesn't fit either, so blinking it would cut it off: just scroll the full one
+		scrolling->currentPos = 0;
+		scrolling->initialDelay = 600;
+		scrolling->scrollsCount = -1;
+		transitionToNewLayer(scrolling);
+		return;
+	}
+
+	// Blink the short name first, so it reads at once like a stock menu name (with its dot)
+	setText(flashText, false, drawDot, true);
 
 	NumericLayer* blinking = topLayer;
 	while (blinking && blinking->next) {
 		blinking = blinking->next;
 	}
-	if (scrolling->length <= kNumericDisplayLength || !blinking) {
+	if (!blinking) {
 		scrolling->~NumericLayerScrollingText();
 		delugeDealloc(scrolling);
 		return;
 	}
 
-	// Too long to read: after a few blinks the blinking layer gives way to the whole name scrolling under it
+	// After a few blinks the blinking layer gives way to the whole name scrolling under it
 	static_cast<NumericLayerBasicText*>(blinking)->blinkCount = flashes * 2;
 	scrolling->currentPos = 0;
 	scrolling->initialDelay = 600;

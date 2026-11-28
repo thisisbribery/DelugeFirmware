@@ -108,10 +108,12 @@ public:
 	virtual void setBlinkingScrollingText(std::string_view newText, int32_t flashes = 2) {
 		setText(newText, false, 255, true);
 	}
-	/// A menu name: on 7SEG, one that fits shows still (with its dot), one too long blinks `flashes` times and then
-	/// scrolls back and forth until it's replaced
-	virtual void setFlashScrollText(std::string_view newText, uint8_t drawDot = 255, int32_t flashes = 2) {
-		setText(newText, false, drawDot);
+	/// 7SEG text = SCROLL: when `scrollText` (the full name) fits it shows still (blinking if `blinkWhenShort`),
+	/// otherwise `flashText` (the 4-letter name, with its dot) blinks `flashes` times and then `scrollText` scrolls
+	/// back and forth until it's replaced
+	virtual void setFlashScrollText(std::string_view flashText, std::string_view scrollText, uint8_t drawDot = 255,
+	                                bool blinkWhenShort = false, int32_t flashes = 3) {
+		setText(scrollText, false, drawDot, blinkWhenShort);
 	}
 	virtual NumericLayerScrollingText* setScrollingText(char const* newText, int32_t startAtPos = 0,
 	                                                    int32_t initialDelay = 600, int count = -1,
