@@ -305,6 +305,16 @@ void KitPresets::remember(int32_t option) {
 	else if (option >= firstPresetOption()) {
 		kit->presetName.set(labels_[option - firstPresetOption()].data());
 	}
+	// The kit takes the preset's name, as the display has just shown it, so the next redraw (an audition, the clip
+	// view, the Companion) doesn't put the old one back. As changing kit type does: no file has that name yet, so the
+	// kit is one of the song's own until it's saved. Default keeps the kit's own name: GIN and TRIBE name their built
+	// in kits, the others' is just "Default".
+	const bool namedBuiltIn = kit_ == preset_kit::PresetKit::GIN || kit_ == preset_kit::PresetKit::TRIBE;
+	if ((option >= firstPresetOption() || (option >= defaultOption() && namedBuiltIn)) && options_[option] != nullptr
+	    && strcmp(kit->name.get(), options_[option]) != 0) {
+		kit->name.set(options_[option]);
+		kit->mightExistOnCard = false;
+	}
 }
 
 bool KitPresets::acceptCurrentOption() {
