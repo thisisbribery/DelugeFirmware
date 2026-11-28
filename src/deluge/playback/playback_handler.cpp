@@ -1555,6 +1555,7 @@ void PlaybackHandler::doSongSwap(bool preservePlayPosition) {
 	deluge::scenes::scenes.songBecameCurrent(); // Its scenes go on from the UI routine
 	AudioEngine::mustUpdateReverbParamsBeforeNextRender = true;
 	preLoadedSong = nullptr;
+	preLoadedSongIsComplete = false;
 	loadSongUI.deletedPartsOfOldSong = false;
 
 	currentSong->sendAllMIDIPGMs();
