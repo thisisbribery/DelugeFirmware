@@ -61,6 +61,11 @@ public:
 	decltype(items)& getItems() { return items; }
 	MenuItem* getCurrentItem() const { return *current_item_; }
 	bool selectEncoderActionEditsInstrument() override;
+	/// For the companion screen: focus a child as its column button would, and with enter open it when it has a view
+	/// of its own (a submenu, a patch cable, a file). A plain value is only focused: the select knob edits it here.
+	void companionFocus(MenuItem* child, bool enter);
+	/// For the companion screen: its knob turns land exactly, so the next turn starts without acceleration
+	static void companionResetAcceleration() { acceleration().reset(); }
 
 protected:
 	Paging paging;

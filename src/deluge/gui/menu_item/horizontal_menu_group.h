@@ -33,6 +33,8 @@ public:
 	void beginSession(MenuItem* navigatedBackwardFrom) override;
 	void endSession() override;
 	bool hasItem(const MenuItem* item) override;
+	int32_t companionItems(MenuItem** out, int32_t max) const override;
+	[[nodiscard]] MenuItem* companionFocused() const override;
 
 protected:
 	void renderMenuItems(std::span<MenuItem*> items, const MenuItem* currentItem) override;

@@ -5,6 +5,7 @@
 #include "gui/context_menu/context_menu.h"
 #include "gui/l10n/l10n.h"
 #include "gui/l10n/language.h"
+#include "gui/menu_item/horizontal_menu.h"
 #include "gui/menu_item/menu_item.h"
 #include "gui/menu_item/multi_range.h"
 #include "gui/menu_item/sample/start_offset.h"
@@ -78,6 +79,45 @@ bool oledDeltaForce = true;
 // Companion screen state (see hid_sysex.h). Kept apart from the display mirror so both can run at once.
 namespace {
 using deluge::dsp::drum_synth::Engine;
+
+/// The open menu as a horizontal menu (OLED with Horizontal Menus on), else nullptr. There the select knob edits the
+/// focused setting in place, and the tablet sees that setting as a value level of its own.
+deluge::gui::menu_item::HorizontalMenu* openHorizontalMenu() {
+	if (getCurrentUI() != &soundEditor) {
+		return nullptr;
+	}
+	MenuItem* item = soundEditor.getCurrentMenuItem();
+	if (item == nullptr || !item->isSubmenu()) {
+		return nullptr;
+	}
+	auto* list = static_cast<deluge::gui::menu_item::Submenu*>(item);
+	if (list->renderingStyle() != deluge::gui::menu_item::Submenu::HORIZONTAL) {
+		return nullptr; // Only a HorizontalMenu draws horizontally
+	}
+	return static_cast<deluge::gui::menu_item::HorizontalMenu*>(list);
+}
+
+/// The setting whose value the select knob is editing: in a horizontal menu its focused setting (none when that is
+/// a submenu), else the open item
+MenuItem* menuEditedItem() {
+	if (auto* across = openHorizontalMenu()) {
+		MenuItem* focused = across->companionFocused();
+		return (focused != nullptr && !focused->isSubmenu()) ? focused : nullptr;
+	}
+	return soundEditor.getCurrentMenuItem();
+}
+
+/// Turn the select knob for the tablet: exact steps (a horizontal menu otherwise speeds up turns close together)
+void companionSelectTurn(int32_t turn) {
+	turn = std::clamp<int32_t>(turn, -63, 63);
+	if (turn == 0) {
+		return;
+	}
+	if (openHorizontalMenu() != nullptr) {
+		deluge::gui::menu_item::HorizontalMenu::companionResetAcceleration();
+	}
+	soundEditor.selectEncoderAction(static_cast<int8_t>(turn));
+}
 
 MIDICable* midiStateCable = nullptr;
 uint32_t midiStateUntil = 0;
@@ -240,8 +280,8 @@ int32_t buildText(uint8_t* out) {
 	}
 	// Editing a menu item: the main text is its value, whatever the display is showing (a 7-seg scrolls the name
 	// first), so the tablet shows the name and the value together
-	if (getCurrentUI() == &soundEditor && soundEditor.getCurrentMenuItem() != nullptr) {
-		soundEditor.getCurrentMenuItem()->getNotificationValue(itemValue);
+	if (getCurrentUI() == &soundEditor && menuEditedItem() != nullptr) {
+		menuEditedItem()->getNotificationValue(itemValue);
 		if (itemValue.size() > 0) {
 			mainText = itemValue.c_str();
 			// The value was just looked up (an option's text) or is a number: only a copy here, so match it against
@@ -255,7 +295,7 @@ int32_t buildText(uint8_t* out) {
 
 	std::string_view menuName;
 	if (getCurrentUI() == &soundEditor) {
-		MenuItem* item = soundEditor.getCurrentMenuItem();
+		MenuItem* item = menuEditedItem() != nullptr ? menuEditedItem() : soundEditor.getCurrentMenuItem();
 		if (item != nullptr) {
 			// Cached per item and name, as this runs on every redraw
 			static MenuItem* cachedItem = nullptr;
@@ -4756,10 +4796,9 @@ uint32_t menuHash(uint8_t const* body, int32_t len) {
 	return h | 1;
 }
 
-/// Build level k's body if what it shows changed, else just its selection
-void buildMenuLevel(int32_t k, int32_t levels) {
+/// Build level k's body (item: what that level shows) if what it shows changed, else just its selection
+void buildMenuLevel(int32_t k, int32_t levels, MenuItem* item) {
 	MenuLevel& c = menuLevels[k];
-	MenuItem* item = soundEditor.menuItemNavigationRecord[k];
 	MenuItem* pathChild = k < soundEditor.navigationDepth ? soundEditor.menuItemNavigationRecord[k + 1] : nullptr;
 	if (pathChild == &deluge::gui::menu_item::multiRangeMenu) {
 		pathChild = deluge::gui::menu_item::multiRangeMenu.menuItemHeadingTo;
@@ -4767,12 +4806,13 @@ void buildMenuLevel(int32_t k, int32_t levels) {
 
 	if (item->isSubmenu()) {
 		auto* list = static_cast<deluge::gui::menu_item::Submenu*>(item);
+		MenuItem* all[kMenuMaxItems];
+		const int32_t total = list->companionItems(all, kMenuMaxItems);
 		MenuItem* found[kMenuMaxItems];
 		int32_t count = 0;
-		for (MenuItem* entry : list->companionItems()) {
-			if (count < kMenuMaxItems
-			    && entry->isRelevant(soundEditor.currentModControllable, soundEditor.currentSourceIndex)) {
-				found[count++] = entry;
+		for (int32_t e = 0; e < total; e++) {
+			if (all[e]->isRelevant(soundEditor.currentModControllable, soundEditor.currentSourceIndex)) {
+				found[count++] = all[e];
 			}
 		}
 		MenuItem* target = pathChild != nullptr ? pathChild : list->companionFocused();
@@ -4869,10 +4909,15 @@ bool sendMenu(MIDICable& cable, bool force) {
 		return true;
 	}
 	menuWasOpen = true;
-	const int32_t levels = soundEditor.navigationDepth + 1;
+	// A horizontal menu edits its focused setting in place: that setting goes as one more level, a value
+	MenuItem* across = openHorizontalMenu() != nullptr ? menuEditedItem() : nullptr;
+	if (soundEditor.navigationDepth + 1 >= kMenuMaxLevels) {
+		across = nullptr;
+	}
+	const int32_t levels = soundEditor.navigationDepth + 1 + (across != nullptr ? 1 : 0);
 	bool ok = true;
 	for (int32_t k = 0; k < levels; k++) {
-		buildMenuLevel(k, levels);
+		buildMenuLevel(k, levels, k <= soundEditor.navigationDepth ? soundEditor.menuItemNavigationRecord[k] : across);
 		MenuLevel& c = menuLevels[k];
 		const uint32_t hash = menuHash(c.body, c.len);
 		// The deepest level also carries a change in how many are open (going back leaves the rest as they were)
@@ -4925,12 +4970,10 @@ bool runPendingMenu() {
 		const int32_t pick = pendingMenuPick;
 		pendingMenuPick = -1;
 		if (getCurrentUI() == &soundEditor && currentUIMode == UI_MODE_NONE) {
-			deluge::gui::menu_item::Selection* sel = soundEditor.getCurrentMenuItem()->asSelection();
+			MenuItem* edited = menuEditedItem();
+			deluge::gui::menu_item::Selection* sel = edited != nullptr ? edited->asSelection() : nullptr;
 			if (sel != nullptr && pick < static_cast<int32_t>(sel->getOptions().size())) {
-				const int32_t turn = std::clamp<int32_t>(pick - sel->getValue(), -63, 63);
-				if (turn != 0) {
-					soundEditor.selectEncoderAction(static_cast<int8_t>(turn));
-				}
+				companionSelectTurn(pick - sel->getValue());
 				if (pendingMenuPickLeave) {
 					pendingMenu = 2; // Then BACK until the menu closes
 					pendingMenuSteps = 0;
@@ -4964,9 +5007,9 @@ bool runPendingMenu() {
 		return false;
 	}
 	if (pendingMenu == 0) {
-		const int32_t turn = std::clamp<int32_t>(pendingMenuTurn, -63, 63);
+		const int32_t turn = pendingMenuTurn;
 		pendingMenuTurn = 0;
-		soundEditor.selectEncoderAction(static_cast<int8_t>(turn));
+		companionSelectTurn(turn);
 		return false;
 	}
 	pendingMenuTurn = 0; // A jump replaces knob turns still waiting
@@ -4985,6 +5028,12 @@ bool runPendingMenu() {
 		return false;
 	}
 	auto* list = static_cast<deluge::gui::menu_item::Submenu*>(item);
+	if (auto* across = openHorizontalMenu()) {
+		// The select knob would edit the focused setting here, not move along: focus the entry itself
+		pendingMenu = 0;
+		across->companionFocus(c.entries[pendingMenuEntry], pendingMenuEnter);
+		return false;
+	}
 	MenuItem* focused = list->companionFocused();
 	int32_t at = -1;
 	for (int32_t e = 0; e < c.count; e++) {

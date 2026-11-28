@@ -661,6 +661,21 @@ bool HorizontalMenu::selectEncoderActionEditsInstrument() {
 	return false;
 }
 
+void HorizontalMenu::companionFocus(MenuItem* child, bool enter) {
+	if (child == nullptr || !focusChild(child) || companionFocused() != child) {
+		return;
+	}
+	const MenuPermission permission = initializeItem(child);
+	if (enter && (child->isSubmenu() || child->allowToBeginSessionFromHorizontalMenu())) {
+		if (permission == MenuPermission::NO) {
+			return;
+		}
+		return handleItemAction(child);
+	}
+	renderUIsForOled();
+	updatePadLights();
+}
+
 MenuPermission HorizontalMenu::initializeItem(MenuItem* menuItem) {
 	// if case the item is of type PatchCableStrength, we need to call this to properly set up a patch cable
 	return menuItem->checkPermissionToBeginSession(soundEditor.currentModControllable, soundEditor.currentSourceIndex,

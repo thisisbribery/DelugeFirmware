@@ -53,6 +53,31 @@ void HorizontalMenuGroup::endSession() {
 	}
 }
 
+int32_t HorizontalMenuGroup::companionItems(MenuItem** out, int32_t max) const {
+	// The group's own list is empty: its menus' items, one after another, as its pages run
+	int32_t n = 0;
+	for (const auto* menu : menus_) {
+		for (MenuItem* item : menu->items) {
+			if (n < max) {
+				out[n++] = item;
+			}
+		}
+	}
+	return n;
+}
+
+MenuItem* HorizontalMenuGroup::companionFocused() const {
+	// current_item_ points into one of the menus' lists
+	for (const auto* menu : menus_) {
+		for (auto it = menu->items.begin(); it != menu->items.end(); ++it) {
+			if (it == current_item_) {
+				return *it;
+			}
+		}
+	}
+	return nullptr;
+}
+
 bool HorizontalMenuGroup::focusChild(const MenuItem* child) {
 	if (child == nullptr) {
 		// Select the first relevant item if the current item is not valid or relevant

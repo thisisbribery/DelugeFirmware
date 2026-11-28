@@ -67,9 +67,17 @@ public:
 	uint32_t getParamIndex() override;
 	[[nodiscard]] int32_t getOccupiedSlots() const override { return 2; };
 	[[nodiscard]] bool showNotification() const override { return false; }
-	/// For the companion screen: the items (relevant or not) and the focused one (nullptr if none)
-	[[nodiscard]] std::span<MenuItem* const> companionItems() const { return {items.data(), items.size()}; }
-	[[nodiscard]] MenuItem* companionFocused() const {
+	/// For the companion screen: the items (relevant or not) into out, how many; and the focused one (nullptr if none)
+	virtual int32_t companionItems(MenuItem** out, int32_t max) const {
+		int32_t n = 0;
+		for (MenuItem* item : items) {
+			if (n < max) {
+				out[n++] = item;
+			}
+		}
+		return n;
+	}
+	[[nodiscard]] virtual MenuItem* companionFocused() const {
 		return (items.size() > 0 && current_item_ >= items.begin() && current_item_ < items.end()) ? *current_item_
 		                                                                                           : nullptr;
 	}
