@@ -99,11 +99,11 @@ size_t typeOf(SoundInstrument* synth) {
 	}
 	const bool dx = synth->sources[0].oscType == OscType::DX7;
 	const bool rings = synth->sources[0].oscType == OscType::DRUM_SYNTH
-	                   && dsp::drum_synth::isRings(synth->sources[0].drumPatch.engine());
+	                   && dsp::drum_synth::isRings(synth->sources[0].drumPatch().engine());
 	const bool brophet = synth->sources[0].oscType == OscType::DRUM_SYNTH
-	                     && dsp::drum_synth::isBrophet(synth->sources[0].drumPatch.engine());
+	                     && dsp::drum_synth::isBrophet(synth->sources[0].drumPatch().engine());
 	const bool bruno106 = synth->sources[0].oscType == OscType::DRUM_SYNTH
-	                      && dsp::drum_synth::isBruno106(synth->sources[0].drumPatch.engine());
+	                      && dsp::drum_synth::isBruno106(synth->sources[0].drumPatch().engine());
 	const bool wavetable =
 	    synth->getSynthMode() == SynthMode::SUBTRACTIVE
 	    && (synth->sources[0].oscType == OscType::WAVETABLE || synth->sources[1].oscType == OscType::WAVETABLE);

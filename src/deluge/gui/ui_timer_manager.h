@@ -43,6 +43,7 @@ enum class TimerName {
 	COMPANION_PICK,  ///< Choose the picker option a companion screen tapped
 	COMPANION_WAVE,  ///< Keep a companion screen's waveform view up to date (scroll, zoom, playhead)
 	COMPANION_PANEL, ///< Keep a companion screen's engine panel up to date with the Deluge's knobs
+	COMPANION_CPU,   ///< Send the CPU stream (0x59) to whoever asked for it
 	METER_INDICATOR_BLINK,
 	SEND_MIDI_FEEDBACK_FOR_AUTOMATION,
 	INTERPOLATION_SHORTCUT_BLINK,

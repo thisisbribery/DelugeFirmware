@@ -39,14 +39,14 @@ using deluge::dsp::drum_synth::Patch;
 
 /// The drum synth always lives on osc 1
 inline Patch& currentPatch() {
-	return soundEditor.currentSound->sources[0].drumPatch;
+	return soundEditor.currentSound->sources[0].editDrumPatch();
 }
 
 /// Shown only when the sound's drum synth engine reads this setting
 inline bool usedBySound(ModControllableAudio* modControllable, Patch::Param param) {
 	// Patched sound menus are only ever opened on a Sound
 	const auto* sound = static_cast<Sound*>(modControllable);
-	return Patch::isUsedBy(param, sound->sources[0].drumPatch.engine());
+	return Patch::isUsedBy(param, sound->sources[0].drumPatch().engine());
 }
 
 using deluge::dsp::drum_synth::DrumControls;
@@ -211,7 +211,7 @@ inline void setDrumEngine(Engine engine, uint8_t variant = 0, bool fresh = false
 	using deluge::dsp::drum_synth::isXia;
 	Sound& sound = *soundEditor.currentSound;
 	Source& source = sound.sources[0];
-	Patch& patch = source.drumPatch;
+	Patch& patch = source.editDrumPatch();
 	const bool wasDrumSynth = source.oscType == OscType::DRUM_SYNTH;
 	const Engine from = patch.engine();
 	using deluge::dsp::drum_synth::isRings;
@@ -306,7 +306,7 @@ inline void leaveDrumSynth() {
 	if (source.oscType != OscType::DRUM_SYNTH) {
 		return;
 	}
-	deluge::dsp::drum_synth::storeControlsInPatch(currentControls(), source.drumPatch);
+	deluge::dsp::drum_synth::storeControlsInPatch(currentControls(), source.editDrumPatch());
 	sound.killAllVoices();
 	source.setOscType(soundEditor.editingKitRow() ? OscType::SAMPLE : OscType::SAW);
 	// GIN's EQ frequency sits on the sample start offset
@@ -342,7 +342,7 @@ public:
 
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
-		const Engine engine = sound->sources[0].drumPatch.engine();
+		const Engine engine = sound->sources[0].drumPatch().engine();
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
 		       && ((engine_ == Engine::NUM_ENGINES) ? deluge::dsp::drum_synth::isXia(engine) : engine == engine_);
 	}
@@ -359,7 +359,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
-		       && deluge::dsp::drum_synth::isCyc(sound->sources[0].drumPatch.engine());
+		       && deluge::dsp::drum_synth::isCyc(sound->sources[0].drumPatch().engine());
 	}
 	[[nodiscard]] std::string_view getName() const override { return l10n::getView(currentName()); }
 	[[nodiscard]] std::string_view getTitle() const override { return l10n::getView(currentName()); }
@@ -367,7 +367,7 @@ public:
 private:
 	[[nodiscard]] l10n::String currentName() const {
 		const Sound* sound = soundEditor.currentSound;
-		return cycKnobName((sound != nullptr) ? sound->sources[0].drumPatch.engine() : Engine::CYC_KIK, slot_);
+		return cycKnobName((sound != nullptr) ? sound->sources[0].drumPatch().engine() : Engine::CYC_KIK, slot_);
 	}
 	DrumControls::Slot slot_;
 };
@@ -380,7 +380,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
-		       && deluge::dsp::drum_synth::isGin(sound->sources[0].drumPatch.engine());
+		       && deluge::dsp::drum_synth::isGin(sound->sources[0].drumPatch().engine());
 	}
 };
 
@@ -392,7 +392,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
-		       && deluge::dsp::drum_synth::isUltrakik(sound->sources[0].drumPatch.engine());
+		       && deluge::dsp::drum_synth::isUltrakik(sound->sources[0].drumPatch().engine());
 	}
 };
 
@@ -404,7 +404,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
-		       && deluge::dsp::drum_synth::isTribe(sound->sources[0].drumPatch.engine());
+		       && deluge::dsp::drum_synth::isTribe(sound->sources[0].drumPatch().engine());
 	}
 	[[nodiscard]] std::string_view getName() const override { return l10n::getView(currentName()); }
 	[[nodiscard]] std::string_view getTitle() const override { return l10n::getView(currentName()); }
@@ -413,7 +413,7 @@ private:
 	[[nodiscard]] l10n::String currentName() const {
 		const Sound* sound = soundEditor.currentSound;
 		return deluge::dsp::drum_synth::tribeKnobName(
-		    (sound != nullptr) ? sound->sources[0].drumPatch.engine() : Engine::TR_KICK, slot_);
+		    (sound != nullptr) ? sound->sources[0].drumPatch().engine() : Engine::TR_KICK, slot_);
 	}
 	DrumControls::Slot slot_;
 };
@@ -426,7 +426,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
-		       && deluge::dsp::drum_synth::isRings(sound->sources[0].drumPatch.engine());
+		       && deluge::dsp::drum_synth::isRings(sound->sources[0].drumPatch().engine());
 	}
 };
 
@@ -438,7 +438,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
-		       && deluge::dsp::drum_synth::isBrophet(sound->sources[0].drumPatch.engine());
+		       && deluge::dsp::drum_synth::isBrophet(sound->sources[0].drumPatch().engine());
 	}
 };
 
@@ -450,7 +450,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
-		       && deluge::dsp::drum_synth::isBruno106(sound->sources[0].drumPatch.engine());
+		       && deluge::dsp::drum_synth::isBruno106(sound->sources[0].drumPatch().engine());
 	}
 };
 
@@ -482,7 +482,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
-		       && deluge::dsp::drum_synth::isLxr(sound->sources[0].drumPatch.engine());
+		       && deluge::dsp::drum_synth::isLxr(sound->sources[0].drumPatch().engine());
 	}
 };
 
@@ -494,7 +494,7 @@ public:
 
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
-		const Engine engine = sound->sources[0].drumPatch.engine();
+		const Engine engine = sound->sources[0].drumPatch().engine();
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH && !deluge::dsp::drum_synth::isXia(engine)
 		       && Patch::isUsedBy(param_, engine);
 	}
@@ -666,7 +666,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		namespace rings = deluge::dsp::drum_synth::rings;
 		const auto* sound = static_cast<Sound*>(modControllable);
-		const auto& patch = sound->sources[0].drumPatch;
+		const auto& patch = sound->sources[0].drumPatch();
 		const auto m = static_cast<rings::Model>(patch.get(Patch::RINGS_MODEL));
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH && deluge::dsp::drum_synth::isRings(patch.engine())
 		       && (m == rings::Model::SYMPATHETIC || m == rings::Model::CHORD);
@@ -769,7 +769,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
-		       && deluge::dsp::drum_synth::isGin(sound->sources[0].drumPatch.engine());
+		       && deluge::dsp::drum_synth::isGin(sound->sources[0].drumPatch().engine());
 	}
 	MenuItem* selectButtonPress() override {
 		namespace gin = deluge::dsp::drum_synth::gin;
@@ -828,7 +828,7 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
-		       && deluge::dsp::drum_synth::isUltrakik(sound->sources[0].drumPatch.engine());
+		       && deluge::dsp::drum_synth::isUltrakik(sound->sources[0].drumPatch().engine());
 	}
 
 	deluge::vector<std::string_view> getOptions(OptType optType) override {

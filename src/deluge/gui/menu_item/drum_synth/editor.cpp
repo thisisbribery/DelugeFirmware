@@ -118,7 +118,7 @@ Editor::Layout Editor::layout() const {
 	if (sound == nullptr) {
 		return {};
 	}
-	const Engine engine = sound->sources[0].drumPatch.engine();
+	const Engine engine = sound->sources[0].drumPatch().engine();
 	if (deluge::dsp::drum_synth::isTribe(engine)) {
 		return layouts_[11];
 	}
@@ -160,7 +160,7 @@ std::string_view Editor::getTitle() const {
 	if (sound == nullptr) {
 		return l10n::getView(STRING_FOR_DRUM_SYNTH);
 	}
-	const Engine engine = sound->sources[0].drumPatch.engine();
+	const Engine engine = sound->sources[0].drumPatch().engine();
 	if (deluge::dsp::drum_synth::isCyc(engine)) {
 		return l10n::getView(deluge::dsp::drum_synth::cycEngineName(engine));
 	}

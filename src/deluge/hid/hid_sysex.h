@@ -24,6 +24,9 @@ void sendPanelIfChanged();
 void companionCopyText(char* dest, std::string_view text, int16_t& stringIndex);
 /// Remember the OLED's popup text, for the companion screen in OLED mode
 void companionNoteOledPopup(char const* text);
+/// CPU stream: host 03 12 <period x 10 ms> (0 stops; repeat about once a second, it stops 3 s after the last) gets
+/// 0x59 CPU with raw render time totals, voices, culls and free on-chip RAM. Runs from the COMPANION_CPU UI timer.
+void sendCpu();
 /// Run what the tablet tapped (picker option or browser action), from the COMPANION_PICK UI timer
 void runPendingPick();
 } // namespace HIDSysex

@@ -32,6 +32,17 @@
 #include "util/functions.h"
 #include <cstring>
 
+const deluge::dsp::drum_synth::Patch Source::kDefaultDrumPatch{};
+
+deluge::dsp::drum_synth::Patch& Source::editDrumPatch() {
+	if (auto* patch = drumPatch_.getOrMake()) [[likely]] {
+		return *patch;
+	}
+	static deluge::dsp::drum_synth::Patch scratch;
+	scratch = kDefaultDrumPatch;
+	return scratch;
+}
+
 Source::Source() {
 
 	transpose = 0;

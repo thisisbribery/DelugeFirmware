@@ -51,11 +51,11 @@ public:
 		for (size_t i = 0; i < list.size(); i++) {
 			const Entry& e = list[i];
 			const bool match = (source.oscType == OscType::DRUM_SYNTH)
-			                       ? (e.kind == Entry::Kind::DRUM && e.engine == source.drumPatch.engine()
+			                       ? (e.kind == Entry::Kind::DRUM && e.engine == source.drumPatch().engine()
 			                          && (!dsp::drum_synth::isXia(e.engine)
-			                              || e.variant == source.drumPatch.get(dsp::drum_synth::Patch::XIA_VARIANT))
+			                              || e.variant == source.drumPatch().get(dsp::drum_synth::Patch::XIA_VARIANT))
 			                          && (!dsp::drum_synth::isRings(e.engine)
-			                              || e.variant == source.drumPatch.get(dsp::drum_synth::Patch::RINGS_MODEL)))
+			                              || e.variant == source.drumPatch().get(dsp::drum_synth::Patch::RINGS_MODEL)))
 			                   : (sound.synthMode == ::SynthMode::TB303)
 			                       ? e.kind == Entry::Kind::TB303
 			                       : (e.kind == Entry::Kind::MODE && e.mode == sound.synthMode);

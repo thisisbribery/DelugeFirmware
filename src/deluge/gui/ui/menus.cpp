@@ -2270,7 +2270,7 @@ static bool layoutOwnsPad(deluge::dsp::drum_synth::Engine engine, int32_t x, int
 }
 
 bool isDrumLayoutPad(const Sound* sound, int32_t x, int32_t y) {
-	return isDrumSynth(sound) && layoutOwnsPad(sound->sources[0].drumPatch.engine(), x, y);
+	return isDrumSynth(sound) && layoutOwnsPad(sound->sources[0].drumPatch().engine(), x, y);
 }
 
 MenuItem* soundShortcutFor(const Sound* sound, int32_t x, int32_t y) {
@@ -2278,7 +2278,7 @@ MenuItem* soundShortcutFor(const Sound* sound, int32_t x, int32_t y) {
 	if (!isDrumSynth(sound)) {
 		return usual;
 	}
-	const auto engine = sound->sources[0].drumPatch.engine();
+	const auto engine = sound->sources[0].drumPatch().engine();
 	if (layoutOwnsPad(engine, x, y)) {
 		return drumLayoutItemAt(engine, x, y);
 	}

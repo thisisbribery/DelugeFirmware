@@ -52,6 +52,7 @@
 #include "playback/mode/session.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/engines/cpu_meter.h"
 #include "processing/sound/drum_synth_params.h"
 #include "processing/sound/sound_drum.h"
 #include "processing/sound/sound_instrument.h"
@@ -164,7 +165,7 @@ uint8_t engineCode(Sound* sound) {
 	const Source& source = sound->sources[0];
 	switch (source.oscType) {
 	case OscType::DRUM_SYNTH:
-		return static_cast<uint8_t>(source.drumPatch.engine()) & 0x7F;
+		return static_cast<uint8_t>(source.drumPatch().engine()) & 0x7F;
 	case OscType::DX7:
 		return kCodeDx7;
 	case OscType::SAMPLE:
@@ -178,7 +179,7 @@ uint8_t engineSubCode(Sound* sound) {
 	if (sound == nullptr || sound->sources[0].oscType != OscType::DRUM_SYNTH) {
 		return 0;
 	}
-	const auto& patch = sound->sources[0].drumPatch;
+	const auto& patch = sound->sources[0].drumPatch();
 	if (patch.engine() == Engine::RINGS) {
 		return patch.get(deluge::dsp::drum_synth::Patch::RINGS_MODEL) & 0x7F;
 	}
@@ -1230,7 +1231,7 @@ int32_t buildParams(uint8_t* out) {
 	numEngineNames = 0;
 	if (drumEngine && patched != nullptr) {
 		// Drum and synth engines: every pad of the engine's layout that holds one of its controls
-		const auto engine = sound->sources[0].drumPatch.engine();
+		const auto engine = sound->sources[0].drumPatch().engine();
 		uint32_t seen = 0;
 		for (int32_t x = 0; x < kDisplayWidth && engineCount < kMaxEngineKnobs; x++) {
 			for (int32_t y = 0; y < kDisplayHeight && engineCount < kMaxEngineKnobs; y++) {
@@ -1281,7 +1282,7 @@ int32_t buildParams(uint8_t* out) {
 		// BRUNO106's switches
 		if (engine == Engine::BRUNO106) {
 			using deluge::dsp::drum_synth::Patch;
-			const auto& patch = sound->sources[0].drumPatch;
+			const auto& patch = sound->sources[0].drumPatch();
 			const bool saw = patch.get(Patch::BRUNO_SAW) != 0;
 			const bool pulse = patch.get(Patch::BRUNO_PULSE) != 0;
 			const int32_t hpf = patch.get(Patch::BRUNO_HPF);
@@ -1552,7 +1553,7 @@ void panelForgetFlags() {
 
 bool isBrunoSound(Sound* sound) {
 	return sound->sources[0].oscType == OscType::DRUM_SYNTH
-	       && deluge::dsp::drum_synth::isBruno106(sound->sources[0].drumPatch.engine());
+	       && deluge::dsp::drum_synth::isBruno106(sound->sources[0].drumPatch().engine());
 }
 
 int32_t panelFromStandard(int32_t value) {
@@ -1622,7 +1623,7 @@ void readPanel(Sound* sound, ParamManagerForTimeline* params, int32_t* v) {
 	using deluge::dsp::drum_synth::Patch;
 	PatchedParamSet* patched = params->getPatchedParamSet();
 	PatchCableSet* cables = cablesOf(params);
-	const auto& patch = sound->sources[0].drumPatch;
+	const auto& patch = sound->sources[0].drumPatch();
 	panelFlagsFor(sound);
 
 	v[PANEL_LFO_RATE] = panelFromStandard(patched->getValue(P::GLOBAL_LFO_FREQ_1));
@@ -1834,7 +1835,7 @@ void applyPanel(ModelStackWithThreeMainThings* modelStack, Sound* sound, ParamMa
 	using deluge::dsp::drum_synth::Patch;
 	PatchedParamSet* patched = params->getPatchedParamSet();
 	PatchCableSet* cables = cablesOf(params);
-	auto& patch = sound->sources[0].drumPatch;
+	auto& patch = sound->sources[0].editDrumPatch();
 	pos = std::clamp<int32_t>(pos, 0, kPanelMax);
 	// A cable's new amount, keeping the way it points (remembered through 0, see readPanel)
 	auto signed_ = [&](int32_t which, PatchSource source, int32_t param, int32_t amount) {
@@ -2142,7 +2143,7 @@ uint64_t pendingBrophetMask = 0;
 
 bool isBrophetSound(Sound* sound) {
 	return sound->sources[0].oscType == OscType::DRUM_SYNTH
-	       && deluge::dsp::drum_synth::isBrophet(sound->sources[0].drumPatch.engine());
+	       && deluge::dsp::drum_synth::isBrophet(sound->sources[0].drumPatch().engine());
 }
 
 /// A cable's sign, remembered through 0 (the Deluge deletes a cable at 0)
@@ -2159,7 +2160,7 @@ void readBrophetPanel(Sound* sound, ParamManagerForTimeline* params, int32_t* v)
 	PatchedParamSet* patched = params->getPatchedParamSet();
 	UnpatchedParamSet* unpatched = params->getUnpatchedParamSet();
 	PatchCableSet* cables = cablesOf(params);
-	const auto& patch = sound->sources[0].drumPatch;
+	const auto& patch = sound->sources[0].drumPatch();
 	panelFlagsFor(sound);
 	for (int32_t id = 0; id < kNumBrophetPanel; id++) {
 		const BrophetControl& c = kBrophet[id];
@@ -2207,7 +2208,7 @@ void readBrophetPanel(Sound* sound, ParamManagerForTimeline* params, int32_t* v)
 void applyBrophet(ModelStackWithThreeMainThings* modelStack, Sound* sound, ParamManagerForTimeline* params, int32_t id,
                   int32_t pos) {
 	const BrophetControl& c = kBrophet[id];
-	auto& patch = sound->sources[0].drumPatch;
+	auto& patch = sound->sources[0].editDrumPatch();
 	pos = std::clamp<int32_t>(pos, 0, kPanelMax);
 	switch (c.kind) {
 	case BKind::STANDARD:
@@ -2654,7 +2655,7 @@ uint8_t drumPanelKind(Sound* sound) {
 	namespace ds = deluge::dsp::drum_synth;
 	const Source& source = sound->sources[0];
 	if (source.oscType == OscType::DRUM_SYNTH) {
-		const auto engine = source.drumPatch.engine();
+		const auto engine = source.drumPatch().engine();
 		return ds::isTribe(engine)      ? 4
 		       : ds::isCyc(engine)      ? 5
 		       : ds::isLxr(engine)      ? 6
@@ -2721,7 +2722,7 @@ DrumPanelControl drumPanelControl(Sound* sound, uint8_t kind, int32_t id) {
 	if (id < 0 || id >= drumPanelCount(kind)) {
 		return {DKind::NONE};
 	}
-	const Engine engine = sound->sources[0].drumPatch.engine();
+	const Engine engine = sound->sources[0].drumPatch().engine();
 	switch (kind) {
 	case 4:
 		return kTribePanel[id];
@@ -2791,7 +2792,7 @@ int32_t transposeFromPanel(int32_t pos) {
 int32_t readDrumPanel(Sound* sound, ParamManagerForTimeline* params, uint8_t kind, int32_t* v) {
 	PatchedParamSet* patched = params->getPatchedParamSet();
 	UnpatchedParamSet* unpatched = params->getUnpatchedParamSet();
-	const auto& patch = sound->sources[0].drumPatch;
+	const auto& patch = sound->sources[0].drumPatch();
 	DxPatch* dx = sound->sources[0].dxPatch;
 	const int32_t count = drumPanelCount(kind);
 	for (int32_t id = 0; id < count; id++) {
@@ -2885,13 +2886,13 @@ int32_t readDrumPanel(Sound* sound, ParamManagerForTimeline* params, uint8_t kin
 /// note row index and name (a synth sends none), then a name (DX7: the voice's; others empty).
 int32_t putDrumPanelExtras(uint8_t* out, Sound* sound, uint8_t kind) {
 	using Engine = deluge::dsp::drum_synth::Engine;
-	const Engine engine = sound->sources[0].drumPatch.engine();
+	const Engine engine = sound->sources[0].drumPatch().engine();
 	int32_t i = 0;
 	out[i++] = kind == 4    ? static_cast<int32_t>(engine) - static_cast<int32_t>(Engine::TR_KICK)
 	           : kind == 5  ? static_cast<int32_t>(engine) - static_cast<int32_t>(Engine::CYC_KIK)
 	           : kind == 6  ? static_cast<int32_t>(engine)
 	           : kind == 9  ? (engine == Engine::IIA ? 1 : 0)
-	           : kind == 10 ? std::min<int32_t>(sound->sources[0].drumPatch.get(DP::RINGS_MODEL), 4)
+	           : kind == 10 ? std::min<int32_t>(sound->sources[0].drumPatch().get(DP::RINGS_MODEL), 4)
 	                        : 0;
 	const int32_t countAt = i++;
 	const int32_t selectedAt = i++;
@@ -2982,7 +2983,7 @@ void panelSetControls(ModelStackWithThreeMainThings* modelStack, const DC& contr
 /// BRIBERING's strings per voice, as its Poly menu sets them (see setRingsVoiceLimit)
 void panelRingsVoiceLimit(Sound* sound) {
 	namespace rings = deluge::dsp::drum_synth::rings;
-	const auto& patch = sound->sources[0].drumPatch;
+	const auto& patch = sound->sources[0].drumPatch();
 	const auto m = static_cast<rings::Model>(patch.get(DP::RINGS_MODEL));
 	if (m == rings::Model::SYMPATHETIC || m == rings::Model::CHORD) {
 		sound->maxVoiceCount = (patch.get(DP::RINGS_POLY) != 0) ? 2 : 4;
@@ -2996,7 +2997,7 @@ void applyDrum(ModelStackWithThreeMainThings* modelStack, Sound* sound, ParamMan
                int32_t id, int32_t pos) {
 	namespace ds = deluge::dsp::drum_synth;
 	const DrumPanelControl c = drumPanelControl(sound, kind, id);
-	auto& patch = sound->sources[0].drumPatch;
+	auto& patch = sound->sources[0].editDrumPatch();
 	DxPatch* dx = sound->sources[0].dxPatch;
 	pos = std::clamp<int32_t>(pos, 0, kPanelMax);
 	char memory[MODEL_STACK_MAX_SIZE];
@@ -4108,7 +4109,7 @@ bool applyKnob(ModelStackWithThreeMainThings* modelStack, Sound* sound, ParamMan
 	if (k.group == 8) {
 		// Switches: pos is the choice, as PARAMS numbers them
 		if (drumEngine && isBrunoSound(sound)) {
-			auto& patch = sound->sources[0].drumPatch;
+			auto& patch = sound->sources[0].editDrumPatch();
 			const bool chorus = sound->getModFXType() == ModFXType::BRUNO_CHORUS;
 			if (k.x == 2 && k.y == 2) {
 				patch.set(Patch::BRUNO_SAW, pos != 0);
@@ -4490,10 +4491,263 @@ bool runPendingMenu() {
 	}
 	return pressMenuButton(deluge::hid::button::SELECT_ENC, true);
 }
+
+// ---- CPU stream (host 03 12 <period>, reply 0x59 CPU) ----
+// Raw running totals, so a computer can work out load over any window from two messages. Separate from the
+// subscription above: building the companion screen's state costs CPU, which would show up in what's measured.
+constexpr uint8_t kCpuHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x59};
+constexpr uint8_t kCpuVersion = 2;
+constexpr int32_t kCpuBodyMax = 96 + deluge::cpu_meter::kNumKinds * 18 + deluge::cpu_meter::kNumSections * 9;
+MIDICable* cpuCable = nullptr;
+uint32_t cpuUntil = 0;
+int32_t cpuPeriodMs = 100;
+uint8_t cpuSeq = 0;
+
+int32_t put28(uint8_t* out, uint32_t v) {
+	out[0] = (v >> 21) & 0x7F;
+	out[1] = (v >> 14) & 0x7F;
+	out[2] = (v >> 7) & 0x7F;
+	out[3] = v & 0x7F;
+	return 4;
+}
+
+int32_t put14(uint8_t* out, uint32_t v) {
+	v = std::min<uint32_t>(v, 0x3FFF);
+	out[0] = (v >> 7) & 0x7F;
+	out[1] = v & 0x7F;
+	return 2;
+}
+
+/// Free bytes in a memory region, and its biggest free block (empty spaces are kept sorted by length)
+void regionFree(int32_t region, uint32_t& total, uint32_t& largest) {
+	auto& spaces = GeneralMemoryAllocator::get().regions[region].emptySpaces;
+	total = 0;
+	largest = 0;
+	for (int32_t i = 0; i < spaces.getNumElements(); i++) {
+		auto* record = static_cast<EmptySpaceRecord*>(spaces.getElementAddress(i));
+		total += record->length;
+		largest = std::max(largest, record->length);
+	}
+}
+
+int32_t buildCpu(uint8_t* out) {
+	namespace cpu = deluge::cpu_meter;
+	int32_t i = 0;
+	out[i++] = kCpuVersion;
+	out[i++] = cpuSeq;
+	cpuSeq = (cpuSeq + 1) & 0x7F;
+	out[i++] = playbackHandler.isEitherClockActive() ? 1 : 0;
+	for (const cpu::Counter* c : {&cpu::audio, &cpu::voices, &cpu::drumSynth}) {
+		i += put28(out + i, c->ticks);
+		i += put28(out + i, c->samples);
+	}
+	i += put28(out + i, cpu::peakTicks);
+	i += put14(out + i, cpu::peakSamples);
+	i += put14(out + i, cpu::maxRenderSamples);
+	cpu::clearPeak();
+	i += put14(out + i, AudioEngine::getNumVoices());
+	i += put14(out + i, AudioEngine::getNumAudio());
+	out[i++] = std::clamp<int32_t>(AudioEngine::cpuDireness, 0, 127);
+	i += put28(out + i, cpu::culls);
+	uint32_t total, largest;
+	regionFree(MEMORY_REGION_INTERNAL, total, largest);
+	i += put28(out + i, total);
+	i += put28(out + i, largest);
+	regionFree(MEMORY_REGION_INTERNAL_SMALL, total, largest);
+	i += put28(out + i, total);
+	i += put28(out + i, largest);
+	// SDRAM: general and small-object regions (sample cache, the stealable region, isn't counted: it fills by design)
+	regionFree(MEMORY_REGION_EXTERNAL, total, largest);
+	i += put28(out + i, total);
+	i += put28(out + i, largest);
+	regionFree(MEMORY_REGION_EXTERNAL_SMALL, total, largest);
+	i += put28(out + i, total);
+	i += put28(out + i, largest);
+	const int32_t countAt = i++;
+	int32_t count = 0;
+	for (int32_t k = 0; k < cpu::kNumKinds; k++) {
+		if (cpu::kinds[k].samples == 0) {
+			continue; // Never played since power on
+		}
+		out[i++] = k;
+		i += put28(out + i, cpu::kinds[k].ticks);
+		i += put28(out + i, cpu::kinds[k].samples);
+		count++;
+	}
+	out[countAt] = count;
+	// v2: whole Sound::render per kind (voices plus the row's own processing), then the parts of the render
+	const int32_t soundCountAt = i++;
+	count = 0;
+	for (int32_t k = 0; k < cpu::kNumKinds; k++) {
+		if (cpu::soundKinds[k].samples == 0) {
+			continue;
+		}
+		out[i++] = k;
+		i += put28(out + i, cpu::soundKinds[k].ticks);
+		i += put28(out + i, cpu::soundKinds[k].samples);
+		count++;
+	}
+	out[soundCountAt] = count;
+	out[i++] = cpu::kNumSections;
+	for (const cpu::Counter& c : cpu::sections) {
+		i += put28(out + i, c.ticks);
+		i += put28(out + i, c.samples);
+	}
+	return i;
+}
+
+// ---- RAM map (host 03 13 <region>, reply 0x70 RAMMAP) ----
+// A developer message, numbered well clear of the companion screen's 0x4x / 0x5x ones.
+// Walks one memory region's spaces and sends its live allocations grouped by exact size, biggest total first, so a
+// computer can tell what a kit's rows are made of by comparing maps. Same layout the allocator keeps: a 4-byte
+// header (type | size) before each space, a 4-byte footer after it.
+constexpr uint8_t kRamMapHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x70};
+constexpr int32_t kRamMapSizes = 160; ///< Distinct sizes kept; the rest go in one "other" total
+constexpr int32_t kRamMapSend = 48;   ///< Sizes sent
+int32_t pendingRamMap = -1;
+
+int32_t buildRamMap(int32_t region, uint8_t* out) {
+	struct Bucket {
+		uint32_t size;
+		uint32_t count;
+	};
+	static Bucket buckets[kRamMapSizes];
+	int32_t numBuckets = 0;
+	uint32_t otherBytes = 0;
+	uint32_t otherCount = 0;
+	uint32_t allocatedBytes = 0;
+	uint32_t allocatedCount = 0;
+	uint32_t stealableBytes = 0;
+	uint32_t emptyBytes = 0;
+	bool corrupt = false;
+
+	MemoryRegion& r = GeneralMemoryAllocator::get().regions[region];
+	uint32_t address = r.start + 8;
+	for (int32_t guard = 0; address < r.end && guard < 200000; guard++) {
+		const uint32_t header = *reinterpret_cast<uint32_t*>(address - 4);
+		const uint32_t size = header & SPACE_SIZE_MASK;
+		const uint32_t type = header & SPACE_TYPE_MASK;
+		if (size == 0 || address + size > r.end + 8) {
+			corrupt = true;
+			break;
+		}
+		if (type == SPACE_HEADER_ALLOCATED) {
+			allocatedBytes += size;
+			allocatedCount++;
+			int32_t b = 0;
+			while (b < numBuckets && buckets[b].size != size) {
+				b++;
+			}
+			if (b < numBuckets) {
+				buckets[b].count++;
+			}
+			else if (numBuckets < kRamMapSizes) {
+				buckets[numBuckets++] = {size, 1};
+			}
+			else {
+				otherBytes += size;
+				otherCount++;
+			}
+		}
+		else if (type == SPACE_HEADER_STEALABLE) {
+			stealableBytes += size;
+		}
+		else {
+			emptyBytes += size;
+		}
+		address += size + 8;
+	}
+	// Biggest total first
+	std::sort(buckets, buckets + numBuckets,
+	          [](const Bucket& a, const Bucket& b) { return uint64_t{a.size} * a.count > uint64_t{b.size} * b.count; });
+	const int32_t sent = std::min(numBuckets, kRamMapSend);
+	for (int32_t b = sent; b < numBuckets; b++) {
+		otherBytes += buckets[b].size * buckets[b].count;
+		otherCount += buckets[b].count;
+	}
+
+	int32_t i = 0;
+	out[i++] = 1; // Version
+	out[i++] = region;
+	out[i++] = corrupt ? 1 : 0;
+	i += put28(out + i, r.end - r.start);
+	i += put28(out + i, allocatedBytes);
+	i += put28(out + i, allocatedCount);
+	i += put28(out + i, emptyBytes);
+	i += put28(out + i, stealableBytes);
+	i += put28(out + i, otherBytes);
+	i += put28(out + i, otherCount);
+	out[i++] = sent;
+	for (int32_t b = 0; b < sent; b++) {
+		i += put28(out + i, buckets[b].size);
+		i += put28(out + i, buckets[b].count);
+	}
+	return i;
+}
+
 } // namespace
+
+void HIDSysex::sendCpu() {
+	if (cpuCable == nullptr) {
+		return;
+	}
+	if (AudioEngine::audioSampleTimer > cpuUntil) {
+		cpuCable = nullptr; // No keepalive: stop
+		return;
+	}
+	// Keep the per-voice timing on while streaming, as the CPU load menu does
+	deluge::cpu_meter::rendersToTimeVoices = deluge::cpu_meter::kRendersPerRefresh;
+	if (pendingRamMap >= 0 && cpuCable->sendBufferSpace() >= 11 + 7 * 4 + kRamMapSend * 8 + 24) {
+		uint8_t map[3 + 7 * 4 + 1 + kRamMapSend * 8];
+		const int32_t len = buildRamMap(pendingRamMap, map);
+		if (sendFramed(*cpuCable, kRamMapHeader, false, map, len)) {
+			pendingRamMap = -1;
+		}
+	}
+	if (cpuCable->sendBufferSpace() >= kCpuBodyMax + 24) {
+		uint8_t body[kCpuBodyMax];
+		const int32_t len = buildCpu(body);
+		sendFramed(*cpuCable, kCpuHeader, false, body, len);
+	}
+	uiTimerManager.setTimer(TimerName::COMPANION_CPU, cpuPeriodMs);
+}
+
+namespace {} // namespace
 
 void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 	if (len < 3) {
+		return;
+	}
+	if (data[2] == 19) {
+		// 19 <region> = send one 0x70 RAMMAP of that memory region (1 internal, 2 external, 3 external small,
+		// 4 internal small), from the CPU stream's timer so it never runs inside an allocation
+		if (len >= 4 && data[3] >= 1 && data[3] <= 4) {
+			pendingRamMap = data[3];
+			if (cpuCable == nullptr) {
+				cpuCable = &cable;
+				cpuUntil = AudioEngine::audioSampleTimer + kSampleRate;
+			}
+			uiTimerManager.setTimer(TimerName::COMPANION_CPU, 1);
+		}
+		return;
+	}
+	if (data[2] == 18) {
+		// 18 <period> = stream 0x59 CPU every period x 10 ms (0 stops). Repeat about once a second to keep it going:
+		// it stops 3 s after the last one. Doesn't subscribe to the rest of the companion screen.
+		if (len < 4 || data[3] == 0) {
+			cpuCable = nullptr;
+			return;
+		}
+		const bool wasStreaming = cpuCable == &cable && AudioEngine::audioSampleTimer <= cpuUntil;
+
+		cpuCable = &cable;
+		cpuUntil = AudioEngine::audioSampleTimer + 3 * kSampleRate;
+		cpuPeriodMs = std::clamp<int32_t>(data[3] * 10, 20, 1000);
+		if (!wasStreaming) {
+			deluge::cpu_meter::rendersToTimeVoices = deluge::cpu_meter::kRendersPerRefresh;
+			deluge::cpu_meter::clearPeak();
+			uiTimerManager.setTimer(TimerName::COMPANION_CPU, cpuPeriodMs);
+		}
 		return;
 	}
 	if (data[2] >= 3 && data[2] <= 5) {

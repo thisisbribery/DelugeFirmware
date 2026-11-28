@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "scheduler_api.h"
 #include <cstdint>
 
 /// Running totals of time spent in the audio render, for the CPU load menu. Times are getSystemTicks() counts
@@ -44,6 +45,81 @@ inline Counter drumSynth;
 /// Timing every voice reads the timer twice per voice per render, so voices and drumSynth only count while the CPU
 /// load menu keeps asking for them: it tops this up, and each render takes one off.
 inline int32_t rendersToTimeVoices = 0;
+
+/// Whole voice time by kind of sound, for the companion CPU stream: drum_synth engines by their Engine number, then the
+/// kinds below. samples = voice-samples (output samples for the 303, which has no voices).
+constexpr int32_t kMaxEngines = 40;
+enum Kind : int32_t {
+	kKindSample = kMaxEngines, ///< Sample oscillators (and audio input)
+	kKindSubtractive,          ///< Deluge oscillators: saw, square, wavetable, DX7 and the rest
+	kKindFm,
+	kKindRingmod,
+	kKindTb303,
+	kNumKinds,
+};
+inline Counter kinds[kNumKinds];
+
+/// Whole Sound::render per kind (the row or synth track's own processing around its voices, plus the voices), so the
+/// time outside voices = soundKinds - kinds
+inline Counter soundKinds[kNumKinds];
+
+/// Parts of the render, for the companion CPU stream. samples = output samples.
+enum Section : int32_t {
+	kSecTrackSynth, ///< Synth tracks, whole (their Sound, voices, track FX)
+	kSecTrackKit,   ///< Kit tracks, whole (rows, kit FX)
+	kSecTrackAudio, ///< Audio tracks
+	kSecTrackOther, ///< MIDI and CV tracks
+	kSecKitRows,    ///< Inside kit tracks: rendering the rows (each row's Sound), so kit FX = kit - rows - param ticks
+	kSecKitParamTicks, ///< Inside kit tracks: ticking interpolating row params while playing
+	kSecReverb,
+	kSecSongFx,  ///< Song LPF / HPF / stutter / master chain
+	kSecPreview, ///< Sample browser preview
+	kSecMetronome,
+	kNumSections,
+};
+inline Counter sections[kNumSections];
+
+/// Times a block into a counter while voices are being timed (CPU load menu or companion stream), else costs a check
+struct Scope {
+	Counter& counter;
+	uint32_t numSamples;
+	uint32_t start;
+	bool on;
+	Scope(Counter& c, uint32_t n) : counter(c), numSamples(n), on(rendersToTimeVoices > 0) {
+		start = on ? getSystemTicks() : 0;
+	}
+	~Scope() {
+		if (on) {
+			counter.add(start, getSystemTicks(), numSamples);
+		}
+	}
+	Scope(const Scope&) = delete;
+	Scope& operator=(const Scope&) = delete;
+};
+
+/// Voices cut by the CPU cull, ever (left to wrap)
+inline uint32_t culls = 0;
+
+/// Slowest render (per sample) since the reader last cleared it, from renders of 32 samples or more, and the longest
+/// render. Only kept while voices are being timed.
+inline uint32_t peakTicks = 0;
+inline uint32_t peakSamples = 0;
+inline uint32_t maxRenderSamples = 0;
+inline void notePeak(uint32_t ticks, uint32_t numSamples) {
+	if (numSamples > maxRenderSamples) {
+		maxRenderSamples = numSamples;
+	}
+	if (numSamples >= 32 && uint64_t{ticks} * peakSamples >= uint64_t{peakTicks} * numSamples) {
+		peakTicks = ticks;
+		peakSamples = numSamples;
+	}
+}
+inline void clearPeak() {
+	peakTicks = 0;
+	peakSamples = 0;
+	maxRenderSamples = 0;
+}
+
 [[nodiscard]] inline bool timingVoices() {
 	return rendersToTimeVoices > 0;
 }

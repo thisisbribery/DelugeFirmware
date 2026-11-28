@@ -479,6 +479,7 @@ void cullVoices(size_t numSamples, int32_t numAudio, int32_t numVoice) {
 			}
 			// soft cull
 			forceReleaseOneVoice(numSamples);
+			cpu_meter::culls += num_to_cull;
 
 #if ALPHA_OR_BETA_VERSION
 			logAction("hard cull");
@@ -492,6 +493,7 @@ void cullVoices(size_t numSamples, int32_t numAudio, int32_t numVoice) {
 		else if (num_samples_over_limit >= 0) {
 			if (last_num_samples_over > 0 && num_samples_over_limit >= last_num_samples_over) {
 				forceReleaseOneVoice(numSamples);
+				cpu_meter::culls++;
 				if (numRoutines > 0) {
 					culled = true;
 					D_PRINTLN("culling in second routine");
@@ -504,6 +506,7 @@ void cullVoices(size_t numSamples, int32_t numAudio, int32_t numVoice) {
 		if (num_samples_over_limit >= 40) {
 			D_PRINTLN("under min voices but culling anyway");
 			terminateOneVoice(numSamples);
+			cpu_meter::culls++;
 			culled = true;
 		}
 	}
@@ -801,9 +804,11 @@ bool calledFromScheduler = false;
 
 	uint32_t renderStartTicks = getSystemTicks();
 	renderAudio(numSamples);
-	cpu_meter::audio.add(renderStartTicks, getSystemTicks(), numSamples);
+	const uint32_t renderEndTicks = getSystemTicks();
+	cpu_meter::audio.add(renderStartTicks, renderEndTicks, numSamples);
 	if (cpu_meter::rendersToTimeVoices > 0) {
 		cpu_meter::rendersToTimeVoices--;
+		cpu_meter::notePeak(renderEndTicks - renderStartTicks, numSamples);
 	}
 
 	scheduleMidiGateOutISR(numSamples);
@@ -858,13 +863,22 @@ void renderAudio(size_t numSamples) {
 		currentSong->renderAudio(renderingBuffer, reverbBuffer.data(), sideChainHitPending);
 	}
 
-	renderReverb(numSamples);
-
-	renderSamplePreview(numSamples);
-
-	renderSongFX(numSamples);
-
-	metronome.render(renderingBuffer);
+	{
+		cpu_meter::Scope t(cpu_meter::sections[cpu_meter::kSecReverb], numSamples);
+		renderReverb(numSamples);
+	}
+	{
+		cpu_meter::Scope t(cpu_meter::sections[cpu_meter::kSecPreview], numSamples);
+		renderSamplePreview(numSamples);
+	}
+	{
+		cpu_meter::Scope t(cpu_meter::sections[cpu_meter::kSecSongFx], numSamples);
+		renderSongFX(numSamples);
+	}
+	{
+		cpu_meter::Scope t(cpu_meter::sections[cpu_meter::kSecMetronome], numSamples);
+		metronome.render(renderingBuffer);
+	}
 
 	approxRMSLevel = envelopeFollower.calcApproxRMS(renderingBuffer);
 

@@ -29,7 +29,10 @@
 #include "processing/source.h"
 #include "storage/multi_range/multisample_range.h"
 
-using DrumVoicePool = deluge::memory::ObjectPool<deluge::dsp::drum_synth::Voice, deluge::memory::fast_allocator>;
+/// Kit rows on a drum engine play one voice each (Sound::noteOnPostArpeggiator), so this only ever needs one per engine
+/// row sounding at once: start with enough for an 8-row kit and keep the peak, rather than 48 up front (48 KB on-chip)
+using DrumVoicePool =
+    deluge::memory::ObjectPool<deluge::dsp::drum_synth::Voice, deluge::memory::fast_allocator, 8, true>;
 
 namespace {
 /// RINGS' resonators. Each holds its strings' delay lines, tens of KB, so they live in SDRAM and only voices playing
@@ -142,7 +145,7 @@ bool VoiceUnisonPartSource::noteOn(Voice* voice, Source* source, VoiceSamplePlay
 		}
 		// RINGS needs its resonators too. A voice restarted on the same note keeps them ringing, as Rings does when
 		// struck again; a new voice starts them from silence.
-		if (deluge::dsp::drum_synth::isRings(source->drumPatch.engine())) {
+		if (deluge::dsp::drum_synth::isRings(source->drumPatch().engine())) {
 			if (ringsVoice == nullptr) {
 				ringsVoice = RingsVoicePool::acquire();
 				if (ringsVoice == nullptr) {
@@ -155,7 +158,7 @@ bool VoiceUnisonPartSource::noteOn(Voice* voice, Source* source, VoiceSamplePlay
 			ringsVoice = nullptr;
 		}
 		drumVoice->setRings(ringsVoice);
-		drumVoice->trigger(source->drumPatch);
+		drumVoice->trigger(source->drumPatch());
 	}
 	else {
 		if (oscRetriggerPhase != 0xFFFFFFFF) {

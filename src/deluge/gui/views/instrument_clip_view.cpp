@@ -2043,7 +2043,7 @@ bool presetRowTint(Drum* drum, RGB* tint) {
 	constexpr RGB kPink{255, 0, 120};
 	constexpr RGB kRed{255, 0, 0};
 	if (soundDrum->sources[0].oscType == OscType::DRUM_SYNTH) {
-		const auto engine = soundDrum->sources[0].drumPatch.engine();
+		const auto engine = soundDrum->sources[0].drumPatch().engine();
 		*tint = deluge::dsp::drum_synth::isTribe(engine)                                                  ? kRed
 		        : deluge::dsp::drum_synth::isCyc(engine)                                                  ? kBlue
 		        : deluge::dsp::drum_synth::isXia(engine)                                                  ? kGreen
@@ -2098,7 +2098,7 @@ void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 	constexpr int32_t kFullGreyout = 6500000;
 	constexpr RGB kDrumGlow{255, 40, 90};
 	constexpr RGB kSynthGlow{150, 40, 255};
-	const auto engine = sound->sources[0].drumPatch.engine();
+	const auto engine = sound->sources[0].drumPatch().engine();
 	const bool sameAsBefore = state.sound == sound && state.engine == engine && state.overOverlay == overOverlay
 	                          && state.onPads == (image == PadLEDs::image);
 	if (!sameAsBefore) {
@@ -2171,7 +2171,7 @@ void InstrumentClipView::animatePadGuidesGlow() {
 	}
 	// Nothing to pulse once SHIFT is up or the sound has changed: the render that follows clears it
 	const Sound* sound = padGuidesGlowSound();
-	if (sound != state.sound || sound->sources[0].drumPatch.engine() != state.engine) {
+	if (sound != state.sound || sound->sources[0].drumPatch().engine() != state.engine) {
 		return;
 	}
 	// The layouts sit in columns 2 to 5: two column messages

@@ -25,6 +25,7 @@
 #include "dsp/saturator.h"
 #include "dsp/stereo_sample.h"
 #include "hid/button.h"
+#include "memory/lazy_block.h"
 #include "model/fx/stutterer.h"
 #include "model/mod_controllable/ModFXProcessor.h"
 #include "model/mod_controllable/filters/filter_config.h"
@@ -125,7 +126,6 @@ public:
 	deluge::dsp::CrushType crushType = deluge::dsp::CrushType::HARD;
 	bool crushTypeInFile = false;
 	void resolveLoadedCrushType(ParamManager* paramManager);
-	deluge::dsp::Crusher::State crusherState_;
 	// Saturation. Song doesn't use this, only sounds, kits and audio clips. The drive is the UNPATCHED_SATURATION
 	// param, copied in by setSaturationDriveFromParams() before each render.
 	deluge::dsp::SaturationSettings saturation;
@@ -140,16 +140,24 @@ public:
 	/// Saturator set up for the current settings, only recalculated when they change.
 	/// unit is Saturator::kVoiceUnit for a synth voice, kClipUnit for a whole kit or audio clip.
 	const deluge::dsp::Saturator& getSaturator(float unit) {
-		if (!(saturation == saturatorConfiguredFor_) || unit != saturatorConfiguredUnit_) {
-			saturator_.configure(saturation, unit);
-			saturatorConfiguredFor_ = saturation;
-			saturatorConfiguredUnit_ = unit;
+		FxState* fx = fxState_.get();
+		if (fx != nullptr && saturation == fx->saturatorConfiguredFor && unit == fx->saturatorConfiguredUnit)
+		    [[likely]] {
+			return fx->saturator;
 		}
-		return saturator_;
+		return configureSaturator(unit);
 	}
-	deluge::dsp::Saturator saturator_;
-	deluge::dsp::SaturationSettings saturatorConfiguredFor_{.drive = -1.f}; // forces the first configure
-	float saturatorConfiguredUnit_ = 0.f;
+	/// getSaturator() when the settings changed or it hasn't been made yet
+	const deluge::dsp::Saturator& configureSaturator(float unit);
+	/// The new crush types' state and the configured saturator: made the first time either is used, so a sound
+	/// without them doesn't carry them (keeping a kit row's Sound inside a 2 KB allocation)
+	struct FxState {
+		deluge::dsp::Crusher::State crusher;
+		deluge::dsp::Saturator saturator;
+		deluge::dsp::SaturationSettings saturatorConfiguredFor{.drive = -1.f}; // forces the first configure
+		float saturatorConfiguredUnit = 0.f;
+	};
+	deluge::memory::LazyBlock<FxState> fxState_;
 	FilterMode lpfMode;
 	FilterMode hpfMode;
 	FilterRoute filterRoute;

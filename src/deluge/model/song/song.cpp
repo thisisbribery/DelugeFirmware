@@ -61,6 +61,7 @@
 #include "playback/playback_handler.h"
 #include "processing/audio_output.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/engines/cpu_meter.h"
 #include "processing/engines/cv_engine.h"
 #include "processing/sound/sound_drum.h"
 #include "processing/sound/sound_instrument.h"
@@ -2602,6 +2603,12 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 		    (output->getActiveClip() && isClipActive(output->getActiveClip()->getClipBeingRecordedFrom()));
 		ENTER_CRITICAL_SECTION();
 		if (output->shouldRenderInSong()) {
+			namespace cpu = deluge::cpu_meter;
+			const auto section = output->type == OutputType::SYNTH   ? cpu::kSecTrackSynth
+			                     : output->type == OutputType::KIT   ? cpu::kSecTrackKit
+			                     : output->type == OutputType::AUDIO ? cpu::kSecTrackAudio
+			                                                         : cpu::kSecTrackOther;
+			cpu::Scope t(cpu::sections[section], outputBuffer.size());
 			output->renderOutput(modelStack, outputBuffer, reverbBuffer, volumePostFX >> 1, sideChainHitPending,
 			                     !isClipActiveNow, isClipActiveNow);
 		}

@@ -259,22 +259,22 @@ void Sound::setupAsDrumSynth(ParamManagerForTimeline* paramManager, deluge::dsp:
 
 	sources[0].oscType = OscType::DRUM_SYNTH;
 	if (gin) {
-		sources[0].drumPatch.setGinSound(ginKitSound);
+		sources[0].editDrumPatch().setGinSound(ginKitSound);
 	}
 	else if (cyc) {
-		sources[0].drumPatch.setCycPreset(cycEngine);
+		sources[0].editDrumPatch().setCycPreset(cycEngine);
 	}
 	else if (ultrakik) {
-		sources[0].drumPatch.setUltrakikPreset();
+		sources[0].editDrumPatch().setUltrakikPreset();
 	}
 	else if (tribeRow != nullptr) {
-		sources[0].drumPatch.setTribe(*tribeRow);
+		sources[0].editDrumPatch().setTribe(*tribeRow);
 	}
 	else {
-		sources[0].drumPatch.setPreset(preset);
+		sources[0].editDrumPatch().setPreset(preset);
 	}
-	sources[0].drumPatch.set(deluge::dsp::drum_synth::Patch::SNAPPY_DECAY,
-	                         deluge::dsp::drum_synth::snappyByDefault(sources[0].drumPatch.engine()) ? 1 : 0);
+	sources[0].editDrumPatch().set(deluge::dsp::drum_synth::Patch::SNAPPY_DECAY,
+	                               deluge::dsp::drum_synth::snappyByDefault(sources[0].drumPatch().engine()) ? 1 : 0);
 	sources[0].transpose = row.transpose;
 	sources[0].setCents(row.cents);
 	sources[1].oscType = OscType::SINE;
@@ -301,7 +301,7 @@ void Sound::setupAsDrumSynth(ParamManagerForTimeline* paramManager, deluge::dsp:
 	// The engine's continuous settings live on Deluge params
 	const auto controls = gin                     ? deluge::dsp::drum_synth::ginControlsFor(ginKitSound)
 	                      : (tribeRow != nullptr) ? deluge::dsp::drum_synth::tribeControlsFor(*tribeRow)
-	                                              : deluge::dsp::drum_synth::controlsFromPatch(sources[0].drumPatch);
+	                                              : deluge::dsp::drum_synth::controlsFromPatch(sources[0].drumPatch());
 	for (int32_t i = 0; i < deluge::dsp::drum_synth::DrumControls::NUM_SLOTS; i++) {
 		patchedParams->params[deluge::dsp::drum_synth::kDrumControlParams[i]].setCurrentValueBasicForSetup(
 		    controls.values[i]);
@@ -317,7 +317,7 @@ void Sound::setupAsDrumSynth(ParamManagerForTimeline* paramManager, deluge::dsp:
 	}
 
 	// Custom 1 tunes the drum; Custom 2 / Custom 3 carry the engine's key settings
-	setDrumSynthKnobs(sources[0].drumPatch.engine());
+	setDrumSynthKnobs(sources[0].drumPatch().engine());
 
 	paramManager->getPatchCableSet()->numPatchCables = 1;
 	paramManager->getPatchCableSet()->patchCables[0].setup(
@@ -378,12 +378,12 @@ void Sound::setupAsDefaultSynth(ParamManager* paramManager) {
 void Sound::resetOldDrumSynthControls(ParamManager* paramManager) {
 	using deluge::dsp::drum_synth::DrumControls;
 	using deluge::dsp::drum_synth::kDrumControlParams;
-	if (sources[0].oscType != OscType::DRUM_SYNTH || !sources[0].drumPatch.needsControlDefaults()
+	if (sources[0].oscType != OscType::DRUM_SYNTH || !sources[0].drumPatch().needsControlDefaults()
 	    || !paramManager->containsAnyMainParamCollections()) {
 		return;
 	}
 	PatchedParamSet* patchedParams = paramManager->getPatchedParamSet();
-	const deluge::dsp::drum_synth::Patch& patch = sources[0].drumPatch;
+	const deluge::dsp::drum_synth::Patch& patch = sources[0].drumPatch();
 	// Saved before the drive and decay controls existed: their params hold whatever they held, so start them neutral
 	if (patch.savedBeforeControls()) {
 		patchedParams->params[kDrumControlParams[DrumControls::COMMON_DECAY]].setCurrentValueBasicForSetup(
@@ -473,7 +473,7 @@ void Sound::sendKickToSidechain(char const* name) {
 	if (sources[0].oscType != OscType::DRUM_SYNTH) {
 		return;
 	}
-	const Engine engine = sources[0].drumPatch.engine();
+	const Engine engine = sources[0].drumPatch().engine();
 	// The LXR drum voice and GIN play toms and more too, so those go by name, as kick samples do
 	const bool named =
 	    name != nullptr && (strcasestr(name, "kick") || strcasestr(name, "kik") || strcasestr(name, "bd"));
@@ -669,7 +669,7 @@ char const* Sound::getPatchedParamDisplayNameOverride(int32_t p) {
 		return nullptr;
 	}
 
-	const auto engine = sources[0].drumPatch.engine();
+	const auto engine = sources[0].drumPatch().engine();
 	if (deluge::dsp::drum_synth::isBrophet(engine)) {
 		const auto name = deluge::dsp::drum_synth::brophetKnobName(slot);
 		return (name == EMPTY_STRING) ? nullptr : deluge::l10n::get(name);
@@ -2109,21 +2109,25 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 
 	auto* paramManager = static_cast<ParamManagerForTimeline*>(modelStack->paramManager);
 
+	// A kit row on a drum engine is one voice, like a drum machine: a new hit retriggers it, whatever the gate or
+	// polyphony setting, so ratchets and long notes never stack voices
+	const bool monoEngineRow = isDrum() && sources[0].oscType == OscType::DRUM_SYNTH;
+
 	// If not polyphonic, stop any notes which are releasing, now
-	if (!voices_.empty() && polyphonic != PolyphonyMode::POLY) [[unlikely]] {
+	if (!voices_.empty() && (polyphonic != PolyphonyMode::POLY || monoEngineRow)) [[unlikely]] {
 		for (auto it = voices_.begin(); it != voices_.end();) {
 			ActiveVoice& voice = *it;
 			// if it's not MONO, and the envelope is not in release and we're allowing note tails, this is a legato
 			// voice
-			if (polyphonic != PolyphonyMode::MONO && voice->envelopes[0].state < EnvelopeStage::RELEASE
-			    && allowNoteTails(modelStack, true)) {
+			if (polyphonic != PolyphonyMode::MONO && !monoEngineRow
+			    && voice->envelopes[0].state < EnvelopeStage::RELEASE && allowNoteTails(modelStack, true)) {
 				voiceForLegato = &voice;
 				break;
 			}
 
 			// If FM, or no active sources are samples, or still sounding after fast-release, unassign
 			bool needs_unassign = //<
-			    synthMode == SynthMode::FM
+			    synthMode == SynthMode::FM || monoEngineRow
 			    || std::ranges::any_of(std::views::iota(0, kNumSources),
 			                           [&](int32_t s) {
 				                           return isSourceActiveCurrently(s, paramManager)
@@ -2915,14 +2919,37 @@ void Sound::process_postarp_notes(ModelStackWithSoundFlags* modelStackWithSoundF
 	}
 }
 
+static_assert(util::to_underlying(deluge::dsp::drum_synth::Engine::NUM_ENGINES) <= deluge::cpu_meter::kMaxEngines);
+
+/// Which companion CPU stream bucket a sound's voices count in: its drum engine if it has one, else its synth mode
+static int32_t cpuMeterKind(const Sound& sound) {
+	namespace cpu = deluge::cpu_meter;
+	if (sound.synthMode == SynthMode::FM) {
+		return cpu::kKindFm;
+	}
+	if (sound.synthMode == SynthMode::RINGMOD) {
+		return cpu::kKindRingmod;
+	}
+	const Source& source = sound.sources[0];
+	if (source.oscType == OscType::DRUM_SYNTH) {
+		return util::to_underlying(source.drumPatch().engine());
+	}
+	if (source.oscType == OscType::SAMPLE || source.oscType == OscType::INPUT_L || source.oscType == OscType::INPUT_R
+	    || source.oscType == OscType::INPUT_STEREO) {
+		return cpu::kKindSample;
+	}
+	return cpu::kKindSubtractive;
+}
+
 void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSample> output, int32_t* reverbBuffer,
                    int32_t sideChainHitPending, int32_t reverbAmountAdjust, bool shouldLimitDelayFeedback,
                    int32_t pitchAdjust, SampleRecorder* recorder) {
+	deluge::cpu_meter::Scope soundTimer(deluge::cpu_meter::soundKinds[cpuMeterKind(*this)], output.size());
 
 	// By the time a sound plays, everything loaded with it has been through resetOldDrumSynthControls()
-	if (sources[0].drumPatch.needsControlDefaults()) {
+	if (sources[0].drumPatch().needsControlDefaults()) {
 		resetOldDrumSynthControls(modelStack->paramManager);
-		sources[0].drumPatch.clearNeedsControlDefaults();
+		sources[0].editDrumPatch().clearNeedsControlDefaults();
 	}
 
 	if (skippingRendering) {
@@ -3083,7 +3110,13 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		        || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN));
 
 		if (renderingTb303) {
+			const bool timing303 = deluge::cpu_meter::timingVoices();
+			const uint32_t start303 = timing303 ? getSystemTicks() : 0;
 			renderTb303(paramManager, sound_mono);
+			if (timing303) {
+				deluge::cpu_meter::kinds[deluge::cpu_meter::kKindTb303].add(start303, getSystemTicks(),
+				                                                            sound_mono.size());
+			}
 		}
 
 		// Setup filters
@@ -3100,6 +3133,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		    thisHasFilters
 		    && (paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ)
 		        || (hpfFreq != std::numeric_limits<q31_t>::min()) || (hpfMorph > std::numeric_limits<q31_t>::min()));
+		const int32_t cpuKind = cpuMeterKind(*this);
 		for (auto it = voices_.begin(); it != voices_.end();) {
 			ActiveVoice& voice = *it;
 
@@ -3109,7 +3143,9 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 			    voice->render(modelStackWithSoundFlags, sound_mono.data(), sound_mono.size(), voice_rendered_in_stereo,
 			                  applyingPanAtVoiceLevel, sourcesChanged, doLPF, doHPF, pitchAdjust);
 			if (timing) {
-				deluge::cpu_meter::voices.add(startTicks, getSystemTicks(), sound_mono.size());
+				const uint32_t endTicks = getSystemTicks();
+				deluge::cpu_meter::voices.add(startTicks, endTicks, sound_mono.size());
+				deluge::cpu_meter::kinds[cpuKind].add(startTicks, endTicks, sound_mono.size());
 			}
 			if (!stillGoing) {
 				this->checkVoiceExists(voice, "E201");
@@ -3177,14 +3213,16 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	{
 		namespace ds = deluge::dsp::drum_synth;
 		const ds::bruno106::Hpf hpf =
-		    (sources[0].oscType == OscType::DRUM_SYNTH && ds::isBruno106(sources[0].drumPatch.engine()))
-		        ? static_cast<ds::bruno106::Hpf>(std::min<uint8_t>(sources[0].drumPatch.get(ds::Patch::BRUNO_HPF), 3))
+		    (sources[0].oscType == OscType::DRUM_SYNTH && ds::isBruno106(sources[0].drumPatch().engine()))
+		        ? static_cast<ds::bruno106::Hpf>(std::min<uint8_t>(sources[0].drumPatch().get(ds::Patch::BRUNO_HPF), 3))
 		        : ds::bruno106::Hpf::FLAT;
 		if (hpf != ds::bruno106::Hpf::FLAT) {
-			brunoHpf_.process(sound_stereo, hpf);
+			if (EngineFxState* fx = engineFx_.getOrMake()) {
+				fx->brunoHpf.process(sound_stereo, hpf);
+			}
 		}
-		else {
-			brunoHpf_.idle();
+		else if (EngineFxState* fx = engineFx_.get()) {
+			fx->brunoHpf.idle();
 		}
 	}
 
@@ -3585,7 +3623,7 @@ void Sound::doneReadingFromFile() {
 
 	// Drum synth sounds all use the same gold knob layout, whenever they were saved
 	if (sources[0].oscType == OscType::DRUM_SYNTH) {
-		setDrumSynthKnobs(sources[0].drumPatch.engine());
+		setDrumSynthKnobs(sources[0].drumPatch().engine());
 	}
 	// So do 303s, including ones saved with v1.7's layout
 	else if (synthMode == SynthMode::TB303) {
@@ -3824,14 +3862,15 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 	tb303_->render(buffer, kOutputGain);
 
 	// The sound's saturation, at the same point and level the voices get it
-	if (saturation.drive) {
+	EngineFxState* fx = saturation.drive ? engineFx_.getOrMake() : nullptr;
+	if (fx != nullptr) {
 		if (saturation.type != deluge::dsp::SaturationType::CLASSIC) {
-			getSaturator(deluge::dsp::Saturator::kVoiceUnit).process(buffer.data(), buffer.size(), tb303Saturation_);
+			getSaturator(deluge::dsp::Saturator::kVoiceUnit).process(buffer.data(), buffer.size(), fx->tb303Saturation);
 		}
 		else {
 			int32_t shiftAmount = getShiftAmountForSaturation();
 			for (q31_t& sample : buffer) {
-				saturate(&sample, &tb303ClassicSaturation_, shiftAmount);
+				saturate(&sample, &fx->tb303ClassicSaturation, shiftAmount);
 			}
 		}
 	}
@@ -4151,18 +4190,18 @@ Error Sound::readSourceFromFile(Deserializer& reader, int32_t s, ParamManagerFor
 			reader.exitTag("dx7randomdetune");
 		}
 		else if (!strcmp(tagName, "drumSynth")) {
-			auto& bytes = source->drumPatch.bytes();
+			auto& bytes = source->editDrumPatch().bytes();
 			const int32_t length = reader.readTagOrAttributeValueHexBytes(bytes.data(), bytes.size());
-			source->drumPatch.clampAll();
-			source->drumPatch.loadedBytes(length);
+			source->editDrumPatch().clampAll();
+			source->editDrumPatch().loadedBytes(length);
 			reader.exitTag("drumSynth");
 		}
 		else if (!strcmp(tagName, "drumSynthPatch")) {
 			// Saved by the first, kick-and-tom-only test build
 			uint8_t legacy[12];
 			int32_t length = reader.readTagOrAttributeValueHexBytes(legacy, sizeof(legacy));
-			source->drumPatch.readLegacyDrumBytes(legacy, length);
-			source->drumPatch.loadedBytes(0);
+			source->editDrumPatch().readLegacyDrumBytes(legacy, length);
+			source->editDrumPatch().loadedBytes(0);
 			reader.exitTag("drumSynthPatch");
 		}
 		else if (!strcmp(tagName, "dx7enginemode")) {
@@ -4529,8 +4568,8 @@ void Sound::writeSourceToFile(Serializer& writer, int32_t s, char const* tagName
 			goto justCloseTag;
 		}
 		else if (source->oscType == OscType::DRUM_SYNTH && synthMode != SynthMode::FM) {
-			auto& bytes = source->drumPatch.bytes();
-			writer.writeAttributeHexBytes("drumSynth", bytes.data(), bytes.size());
+			auto& bytes = source->drumPatch().bytes();
+			writer.writeAttributeHexBytes("drumSynth", const_cast<uint8_t*>(bytes.data()), bytes.size());
 			goto justCloseTag;
 		}
 		else {

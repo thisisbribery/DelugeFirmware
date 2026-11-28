@@ -20,6 +20,7 @@
 #include "definitions_cxx.hpp"
 #include "dsp/drum_synth/bruno106_hpf.h"
 #include "dsp/tb303/open303.h"
+#include "memory/lazy_block.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "model/sample/sample_recorder.h"
 #include "model/voiced.h"
@@ -423,7 +424,15 @@ public:
 	virtual const char* getName() { return nullptr; }
 
 private:
-	deluge::dsp::drum_synth::bruno106::HpfState brunoHpf_; ///< BRUNO106's HPF slider, on the summed voices
+	/// State only the 303 and BRUNO106 use, made the first time one renders, so it isn't in every sound (keeping a kit
+	/// row's Sound inside a 2 KB allocation)
+	struct EngineFxState {
+		deluge::dsp::drum_synth::bruno106::HpfState brunoHpf; ///< BRUNO106's HPF slider, on the summed voices
+		// The 303's saturation state, as each voice keeps its own
+		deluge::dsp::Saturator::Channel tb303Saturation{};
+		uint32_t tb303ClassicSaturation = 2147483648u;
+	};
+	deluge::memory::LazyBlock<EngineFxState> engineFx_;
 	uint32_t getGlobalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::params::Global param);
 	void recalculateFineTuner();
 	void recalculateModulatorTransposer(uint8_t m, ModelStackWithSoundFlags* modelStack);
@@ -457,9 +466,6 @@ private:
 	deluge::fast_vector<ActiveVoice> voices_;
 
 	std::unique_ptr<deluge::dsp::tb303::Open303> tb303_;
-	// The 303's saturation state, as each voice keeps its own
-	deluge::dsp::Saturator::Channel tb303Saturation_{};
-	uint32_t tb303ClassicSaturation_ = 2147483648u;
 	void renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> buffer);
 
 	/// @brief Acquire a voice for use by a note

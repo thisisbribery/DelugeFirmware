@@ -313,6 +313,20 @@ void ModControllableAudio::resolveLoadedCrushType(ParamManager* paramManager) {
 	crushTypeInFile = true;
 }
 
+const deluge::dsp::Saturator& ModControllableAudio::configureSaturator(float unit) {
+	FxState* fx = fxState_.getOrMake();
+	if (fx == nullptr) [[unlikely]] {
+		// No memory for it: work it out each time instead
+		static deluge::dsp::Saturator scratch;
+		scratch.configure(saturation, unit);
+		return scratch;
+	}
+	fx->saturator.configure(saturation, unit);
+	fx->saturatorConfiguredFor = saturation;
+	fx->saturatorConfiguredUnit = unit;
+	return fx->saturator;
+}
+
 void ModControllableAudio::processSRRAndBitcrushing(std::span<StereoSample> buffer, int32_t* postFXVolume,
                                                     ParamManager* paramManager, float unit) {
 	bool srrEnabled = isSRREnabled(paramManager);
@@ -321,7 +335,9 @@ void ModControllableAudio::processSRRAndBitcrushing(std::span<StereoSample> buff
 		sampleRateReductionOnLastTime = false;
 		bool crushEnabled = isBitcrushingEnabled(paramManager);
 		if (!srrEnabled && !crushEnabled) {
-			crusherState_.active = false;
+			if (FxState* fx = fxState_.get()) {
+				fx->crusher.active = false;
+			}
 			return;
 		}
 		UnpatchedParamSet* unpatchedParams = paramManager->getUnpatchedParamSet();
@@ -335,10 +351,15 @@ void ModControllableAudio::processSRRAndBitcrushing(std::span<StereoSample> buff
 		                       ^ 0x80000000u)
 		    * (1.f / 4294967295.f);
 		auto config = deluge::dsp::Crusher::configure(crushType, crushEnabled, crushKnob, srrEnabled, rateKnob, unit);
-		deluge::dsp::Crusher::process(config, reinterpret_cast<int32_t*>(buffer.data()), buffer.size(), crusherState_);
+		if (FxState* fx = fxState_.getOrMake()) {
+			deluge::dsp::Crusher::process(config, reinterpret_cast<int32_t*>(buffer.data()), buffer.size(),
+			                              fx->crusher);
+		}
 		return;
 	}
-	crusherState_.active = false;
+	if (FxState* fx = fxState_.get()) {
+		fx->crusher.active = false;
+	}
 
 	uint32_t bitCrushMaskForSRR = 0xFFFFFFFF;
 

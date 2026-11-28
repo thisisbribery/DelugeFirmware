@@ -135,7 +135,7 @@ uint32_t sameJobOn(SoundDrum* from, SoundDrum* to, params::Kind kind, int32_t pa
 	if (!isEngineRow(from) || !isEngineRow(to)) {
 		return params::kNoParamID;
 	}
-	if (from->sources[0].drumPatch.engine() == to->sources[0].drumPatch.engine()) {
+	if (from->sources[0].drumPatch().engine() == to->sources[0].drumPatch().engine()) {
 		return paramId;
 	}
 	for (int32_t x = 0; x < kDisplayWidth; x++) {

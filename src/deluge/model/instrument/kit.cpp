@@ -42,11 +42,18 @@
 #include "playback/mode/playback_mode.h"
 #include "playback/mode/session.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/engines/cpu_meter.h"
 #include "processing/sound/sound_drum.h"
 #include "processing/stem_export/stem_export.h"
 #include "storage/audio/audio_file_manager.h"
 #include "storage/storage_manager.h"
 #include <cstring>
+#include <optional>
+
+// The allocator rounds each allocation (plus its 8-byte header) up to a power of two, so one byte past 2040 makes every
+// kit row and kit take 4 KB of on-chip RAM instead of 2 KB. Move state only some sounds use into a LazyBlock instead.
+static_assert(sizeof(SoundDrum) <= 2040, "SoundDrum must fit a 2 KB allocation: see memory/lazy_block.h");
+static_assert(sizeof(Kit) <= 2040, "Kit must fit a 2 KB allocation: see memory/lazy_block.h");
 
 namespace params = deluge::modulation::params;
 
@@ -568,6 +575,8 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
                                         int32_t amplitudeAtStart, int32_t amplitudeAtEnd) {
 	bool rendered = false;
 	// Render Drums. Traverse backwards, in case one stops rendering (removing itself from the list) as we render it
+	std::optional<deluge::cpu_meter::Scope> rowsTimer;
+	rowsTimer.emplace(deluge::cpu_meter::sections[deluge::cpu_meter::kSecKitRows], globalEffectableBuffer.size());
 	for (int32_t d = drumsWithRenderingActive.getNumElements() - 1; d >= 0; d--) {
 		Drum* thisDrum = (Drum*)drumsWithRenderingActive.getKeyAtIndex(d);
 
@@ -615,8 +624,12 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
 		rendered = true;
 	}
 
+	rowsTimer.reset();
+
 	// Tick ParamManagers
 	if (playbackHandler.isEitherClockActive() && !playbackHandler.ticksLeftInCountIn && isClipActive) {
+		deluge::cpu_meter::Scope ticksTimer(deluge::cpu_meter::sections[deluge::cpu_meter::kSecKitParamTicks],
+		                                    globalEffectableBuffer.size());
 
 		NoteRowVector* noteRows = &((InstrumentClip*)activeClip)->noteRows;
 

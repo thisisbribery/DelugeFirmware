@@ -24,10 +24,14 @@ namespace deluge::memory {
 /// @brief A simple object pool implementation
 /// @tparam T The type of object to pool
 /// @tparam Alloc The allocator to use for the pool
+/// @tparam kInitialSize Objects made up front
+/// @tparam kKeepPeak Grow to the most objects ever in use at once and keep them, so after the first time a count is
+/// reached it never allocates again (else objects past the capacity are freed on recycle)
 /// @note ObjectPool instances are thread-local singletons
-template <typename T, template <typename> typename Alloc = std::allocator>
+template <typename T, template <typename> typename Alloc = std::allocator, size_t kInitialSize = 48,
+          bool kKeepPeak = false>
 class ObjectPool {
-	static constexpr size_t kDefaultSize = 48;
+	static constexpr size_t kDefaultSize = kInitialSize;
 	ObjectPool() { repopulate(); };
 
 public:
@@ -99,6 +103,9 @@ public:
 		T* obj = nullptr;
 		if (objects_.empty()) {
 			obj = alloc_.allocate(1);
+			if constexpr (kKeepPeak) {
+				capacity_++; // Kept when it comes back
+			}
 		}
 		else {
 			obj = objects_.top();

@@ -19,6 +19,7 @@
 
 #include "definitions_cxx.hpp"
 #include "dsp/drum_synth/drum_synth.h"
+#include "memory/lazy_block.h"
 #include "model/sample/sample_controls.h"
 #include "storage/multi_range/multi_range_array.h"
 #include "util/phase_increment_fine_tuner.h"
@@ -47,7 +48,16 @@ public:
 
 	DxPatch* dxPatch;
 	bool dxPatchChanged = false;
-	deluge::dsp::drum_synth::Patch drumPatch;
+	/// The drum engine's settings, only made for a source that uses one: a source that never has reads the defaults.
+	/// Kept out of the Source so every kit row's Sound fits a 2 KB allocation.
+	[[nodiscard]] const deluge::dsp::drum_synth::Patch& drumPatch() const {
+		const auto* patch = drumPatch_.get();
+		return patch != nullptr ? *patch : kDefaultDrumPatch;
+	}
+	/// The settings to change, made now if needed (if there's no memory, changes go to a scratch copy and are lost)
+	deluge::dsp::drum_synth::Patch& editDrumPatch();
+	static const deluge::dsp::drum_synth::Patch kDefaultDrumPatch;
+	deluge::memory::LazyBlock<deluge::dsp::drum_synth::Patch> drumPatch_;
 	SampleRepeatMode repeatMode;
 
 	int8_t timeStretchAmount;

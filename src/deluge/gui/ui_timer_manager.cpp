@@ -269,6 +269,10 @@ void UITimerManager::routine() {
 					HIDSysex::sendPanelIfChanged();
 					break;
 
+				case TimerName::COMPANION_CPU:
+					HIDSysex::sendCpu();
+					break;
+
 				// explicit fallthrough cases
 				case TimerName::METER_INDICATOR_BLINK: // really nothing for this?
 				case TimerName::NUM_TIMERS:;
