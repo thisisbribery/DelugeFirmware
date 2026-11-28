@@ -59,6 +59,11 @@ const float* get(Wave wave, int32_t table);
 /// The filter models. DIRT is ours rather than Open303's: the TB-303 ladder with a saturating input stage.
 enum class FilterMode : uint8_t { CLASSIC, LP18, DIRT };
 
+/// Devil Fish: the accent sweep circuit's speed. NORMAL is the 303's (and Open303's).
+enum class SweepSpeed : uint8_t { FAST, NORMAL, SLOW };
+/// Devil Fish: the muffler, a clipper after the VCA that leaves the bass alone
+enum class Muffler : uint8_t { OFF, SOFT, HARD };
+
 /// The front panel, plus Devil Fish style extras. Times are in ms and amounts in percent, as on Open303.
 struct Controls {
 	float cutoff = 500.f;    // Hz, 314 to 2394 on the panel
@@ -72,6 +77,17 @@ struct Controls {
 	float ampSustain = 0.f;  // 0 to 1
 	float drive = 0.f;       // 0 to 1, an overdrive after the filter
 	FilterMode filterMode = FilterMode::DIRT;
+
+	// Robin Whittle's Devil Fish mods. Each default is the stock 303.
+	float accentDecay = 200.f; // ms, the filter envelope's decay on accented notes
+	float softAttack = 0.f;    // ms, the VCA's attack on plain notes (0 = instant)
+	float tracking = 0.f;      // Filter key tracking, 1 = the cutoff follows the note an octave per octave
+	float filterFm = 0.f;      // Octaves of cutoff per unit of VCA output, either sign
+	SweepSpeed sweepSpeed = SweepSpeed::NORMAL;
+	bool accentSweep = true;  // The accent sweep circuit in (filter and VCA lift on accents)
+	bool hiResonance = false; // Feedback doubled, so the filter self-oscillates
+	bool fishRange = false;   // Env mod from zero to 3x and fuller bass (the cutoff range is the caller's)
+	Muffler muffler = Muffler::OFF;
 };
 
 class OnePole {
@@ -153,6 +169,18 @@ public:
 	void setSampleRate(float sampleRate);
 	void setResonance(float percent);
 	void setMode(FilterMode mode) { mode_ = mode; }
+	/// Shikaka Piranha's high resonance (the Devil Fish's): extra feedback, up to twice as much at the top of the
+	/// resonance knob, through its own limiter, so the filter whistles and self-oscillates from the middle frequencies
+	/// up at a set level without swamping the note
+	void setHot(bool hot) {
+		hot_ = hot;
+		hotAmount_ = hot ? resonancePos_ * resonancePos_ : 0.f;
+	}
+	/// A safety limiter in the CLASSIC and LP18 loops, which are linear: on with high resonance or filter FM, where
+	/// the feedback could otherwise run away
+	void setLimited(bool limited) { limited_ = limited; }
+	/// The lowest cutoff the coefficients go to: Open303's 200 Hz, lower on the Devil Fish range
+	void setLowestCutoff(float hz) { lowestCutoff_ = hz; }
 	FilterMode mode() const { return mode_; }
 	Coefficients coefficientsFor(float cutoff) const;
 
@@ -182,7 +210,14 @@ public:
 	template <FilterMode mode>
 	[[gnu::always_inline]] inline float process(float in) {
 		if constexpr (mode == FilterMode::CLASSIC) {
-			float y0 = in - feedbackHighpass.process(now.k * y4);
+			float feedback = feedbackHighpass.process(now.k * y4);
+			if (hot_) {
+				feedback += hotClip(hotAmount_ * feedback, 0.1f);
+			}
+			float y0 = in - feedback;
+			if (limited_) {
+				y0 = hotClip(y0, 2.f);
+			}
 			y1 += 2.f * now.b0 * (y0 - y1 + y2);
 			y2 += now.b0 * (y1 - 2.f * y2 + y3);
 			y3 += now.b0 * (y2 - 2.f * y3 + y4);
@@ -193,7 +228,12 @@ public:
 			// The classic ladder, with the input and the resonance meeting in a saturating stage, as at a diode
 			// ladder's input pair. A plain note sits in the soft part of the curve, and loud resonance squashes and
 			// growls instead of ringing clean.
-			float y0 = dirt(0.5f * in - feedbackHighpass.process(now.k * y4));
+			float feedback = feedbackHighpass.process(now.k * y4);
+			float y0 = dirt(0.5f * in - feedback);
+			// The extra feedback goes round the saturating stage, so the whistle can't squash the note there
+			if (hot_) {
+				y0 -= hotClip(hotAmount_ * feedback, 0.05f);
+			}
 			y1 += 2.f * now.b0 * (y0 - y1 + y2);
 			y2 += now.b0 * (y1 - 2.f * y2 + y3);
 			y3 += now.b0 * (y2 - 2.f * y3 + y4);
@@ -201,7 +241,14 @@ public:
 			return 4.f * now.g * y4;
 		}
 		else {
-			float y0 = 0.125f * in - feedbackHighpass.process(now.k * y4);
+			float feedback = feedbackHighpass.process(now.k * y4);
+			if (hot_) {
+				feedback += hotClip(hotAmount_ * feedback, 0.008f);
+			}
+			float y0 = 0.125f * in - feedback;
+			if (limited_) {
+				y0 = hotClip(y0, 0.25f);
+			}
 			y1 = y0 + now.a1 * (y0 - y1);
 			y2 = y1 + now.a1 * (y1 - y2);
 			y3 = y2 + now.a1 * (y2 - y3);
@@ -221,12 +268,24 @@ private:
 		return x - (4.f / 27.f) * x * x * x - kBiasOut;
 	}
 
+	/// Tanh-like, flat at +-limit from 3 times that. On the extra feedback, its limit sets how loud the
+	/// self-oscillation gets: it settles where the limited extra makes up what the normal feedback lacks.
+	[[gnu::always_inline]] static inline float hotClip(float x, float limit) {
+		x = std::clamp(x * (1.f / limit), -3.f, 3.f);
+		return limit * x * (27.f + x * x) / (27.f + 9.f * x * x);
+	}
+
 	Coefficients now{0.f, 0.f, 0.f, 1.f};
 	Coefficients step_{};
 	float y1 = 0.f, y2 = 0.f, y3 = 0.f, y4 = 0.f;
 	float resonanceSkewed = 0.f;
 	float twoPiOverSampleRate = 0.f;
 	FilterMode mode_ = FilterMode::DIRT;
+	bool hot_ = false;
+	bool limited_ = false;
+	float hotAmount_ = 0.f;    // The extra feedback, as a share of the normal
+	float resonancePos_ = 0.f; // The resonance knob, 0 to 1
+	float lowestCutoff_ = 200.f;
 	OnePole feedbackHighpass;
 };
 
@@ -281,6 +340,21 @@ private:
 		x = std::clamp(x + kBias, -3.f, 3.f);
 		return x * (27.f + x * x) / (27.f + 9.f * x * x) - kBiasOut;
 	}
+	/// The muffler's clipper, on what's left above its bass split. A plain note's top end peaks near 0.9 and an
+	/// accent's near 2.8: SOFT rounds off from about 0.6, so it barely touches plain notes and squashes accents, and
+	/// HARD squares off at 0.7 for the buzz.
+	template <Muffler kind>
+	[[gnu::always_inline]] static inline float muffle(float x) {
+		if constexpr (kind == Muffler::HARD) {
+			return std::clamp(x, -0.7f, 0.7f);
+		}
+		else {
+			constexpr float t = 1.2f;
+			x = std::clamp(x * (1.f / t), -3.f, 3.f);
+			return t * x * (27.f + x * x) / (27.f + 9.f * x * x);
+		}
+	}
+	void setBass(bool fish);
 	float noteToFrequency(int32_t note) const;
 
 	Controls controls;
@@ -332,6 +406,16 @@ private:
 	float pitchSlewCoeff = 0.f;
 	float rc2 = 0.f;
 	float rc2Coeff = 0.f;
+
+	// Devil Fish
+	float attackRamp = 1.f;   // The soft attack's ramp, 0 to 1
+	float attackStep = 0.f;   // Per sample
+	float sweepFatigue = 0.f; // FAST sweep: how worked up it is by recent accents, which makes the next one smaller
+	float sweepAmount = 0.f;  // FAST / SLOW sweep: the accent knob at the last accent, so the sweep outlasts it
+	float sweepKickNow = 2.f; // FAST / SLOW sweep: how high this accent charges it
+	float fmLast = 0.f;       // The VCA's last output, for the filter FM
+	float mufflerLow = 0.f;   // The muffler's bass, which goes round the clipper
+	bool fishBass = false;    // The input highpasses are set for the FISH range
 
 	TeeBeeFilter filter;
 	Biquad ampDeClicker;

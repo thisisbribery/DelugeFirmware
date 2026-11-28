@@ -61,6 +61,79 @@ public:
 	}
 };
 
+/// Shikaka Piranha's switches (after the Devil Fish mod's), each a setting of the sound
+enum class FishSwitch : uint8_t { CLIPPER, SWEEP, ACCENT_SWEEP, HI_RESO, RANGE };
+
+/// Every switch's options, in its setting's order
+inline deluge::vector<std::string_view> fishSwitchOptions(FishSwitch which) {
+	using enum l10n::String;
+	switch (which) {
+	case FishSwitch::CLIPPER:
+		return {l10n::getView(STRING_FOR_OFF), l10n::getView(STRING_FOR_TB303_CLIPPER_SOFT),
+		        l10n::getView(STRING_FOR_TB303_CLIPPER_HARD)};
+	case FishSwitch::SWEEP:
+		return {l10n::getView(STRING_FOR_FAST), l10n::getView(STRING_FOR_TB303_SWEEP_NORMAL),
+		        l10n::getView(STRING_FOR_SLOW)};
+	case FishSwitch::RANGE:
+		return {l10n::getView(STRING_FOR_TB303), l10n::getView(STRING_FOR_TB303_RANGE_SHIK)};
+	default:
+		return {l10n::getView(STRING_FOR_OFF), l10n::getView(STRING_FOR_ON)};
+	}
+}
+
+inline int32_t fishSwitchValue(Sound* sound, FishSwitch which) {
+	switch (which) {
+	case FishSwitch::CLIPPER:
+		return static_cast<int32_t>(sound->tb303Muffler);
+	case FishSwitch::SWEEP:
+		return static_cast<int32_t>(sound->tb303Sweep);
+	case FishSwitch::ACCENT_SWEEP:
+		return sound->tb303AccentSweep ? 1 : 0;
+	case FishSwitch::HI_RESO:
+		return sound->tb303HiReso ? 1 : 0;
+	case FishSwitch::RANGE:
+		return sound->tb303FishRange ? 1 : 0;
+	}
+	return 0;
+}
+
+inline void setFishSwitch(Sound* sound, FishSwitch which, int32_t value) {
+	switch (which) {
+	case FishSwitch::CLIPPER:
+		sound->tb303Muffler = static_cast<deluge::dsp::tb303::Muffler>(std::clamp<int32_t>(value, 0, 2));
+		break;
+	case FishSwitch::SWEEP:
+		sound->tb303Sweep = static_cast<deluge::dsp::tb303::SweepSpeed>(std::clamp<int32_t>(value, 0, 2));
+		break;
+	case FishSwitch::ACCENT_SWEEP:
+		sound->tb303AccentSweep = value != 0;
+		break;
+	case FishSwitch::HI_RESO:
+		sound->tb303HiReso = value != 0;
+		break;
+	case FishSwitch::RANGE:
+		sound->tb303FishRange = value != 0;
+		break;
+	}
+}
+
+class Switch final : public Selection {
+public:
+	Switch(l10n::String name, FishSwitch which) : Selection(name), which_(which) {}
+	void readCurrentValue() override { this->setValue(fishSwitchValue(soundEditor.currentSound, which_)); }
+	void writeCurrentValue() override { setFishSwitch(soundEditor.currentSound, which_, this->getValue()); }
+	deluge::vector<std::string_view> getOptions(OptType optType) override {
+		(void)optType;
+		return fishSwitchOptions(which_);
+	}
+	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
+		return isTb303(modControllable);
+	}
+
+private:
+	FishSwitch which_;
+};
+
 class Menu final : public Submenu {
 public:
 	using Submenu::Submenu;

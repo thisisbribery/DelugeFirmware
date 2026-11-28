@@ -626,14 +626,15 @@ void Sound::setTb303Knobs(bool tb303) {
 		modKnobs[5][1].paramDescriptor.setToHaveParamOnly(kTb303DecayParam);
 		modKnobs[5][0].paramDescriptor.setToHaveParamOnly(kTb303EnvModParam);
 		modKnobs[6][0].paramDescriptor.setToHaveParamOnly(kTb303SlideParam);
-		modKnobs[7][1].paramDescriptor.setToHaveParamOnly(kTb303AccentParam);
+		// Custom 2 is Shikaka Piranha's filter FM (Accent was here until v1.51; it has its pad and the menu)
+		modKnobs[7][1].paramDescriptor.setToHaveParamOnly(kTb303FilterFmParam);
 		modKnobs[7][0].paramDescriptor.setToHaveParamOnly(kTb303WaveformParam);
 		return;
 	}
 	// Each knob's Deluge default, put back where a 303 knob is (this layout's, or v1.7's)
 	auto holds303 = [](const ParamDescriptor& descriptor) {
 		for (int32_t p : {kTb303DriveParam, kTb303AmpDecayParam, kTb303DecayParam, kTb303EnvModParam, kTb303SlideParam,
-		                  kTb303AccentParam, kTb303WaveformParam}) {
+		                  kTb303AccentParam, kTb303WaveformParam, kTb303FilterFmParam}) {
 			if (descriptor.isSetToParamWithNoSource(p)) {
 				return true;
 			}
@@ -1734,6 +1735,28 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 		tb303FilterMode = (deluge::dsp::tb303::FilterMode)std::clamp<int32_t>(
 		    reader.readTagOrAttributeValueInt(), 0, (int32_t)deluge::dsp::tb303::FilterMode::DIRT);
 		reader.exitTag("tb303Filter");
+	}
+	else if (!strcmp(tagName, "tb303Clipper")) {
+		tb303Muffler = (deluge::dsp::tb303::Muffler)std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0,
+		                                                                (int32_t)deluge::dsp::tb303::Muffler::HARD);
+		reader.exitTag("tb303Clipper");
+	}
+	else if (!strcmp(tagName, "tb303Sweep")) {
+		tb303Sweep = (deluge::dsp::tb303::SweepSpeed)std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0,
+		                                                                 (int32_t)deluge::dsp::tb303::SweepSpeed::SLOW);
+		reader.exitTag("tb303Sweep");
+	}
+	else if (!strcmp(tagName, "tb303AccentSweep")) {
+		tb303AccentSweep = reader.readTagOrAttributeValueInt() != 0;
+		reader.exitTag("tb303AccentSweep");
+	}
+	else if (!strcmp(tagName, "tb303HiReso")) {
+		tb303HiReso = reader.readTagOrAttributeValueInt() != 0;
+		reader.exitTag("tb303HiReso");
+	}
+	else if (!strcmp(tagName, "tb303Shik")) {
+		tb303FishRange = reader.readTagOrAttributeValueInt() != 0;
+		reader.exitTag("tb303Shik");
 	}
 
 	else if (!strcmp(tagName, "polyphonic")) {
@@ -3836,6 +3859,21 @@ void Sound::setupTb303Defaults(ParamManager* paramManager) {
 	set(kTb303DriveParam, 0.f);
 	set(kTb303AmpDecayParam, 0.5f);
 	tb303FilterMode = deluge::dsp::tb303::FilterMode::DIRT;
+	// The Devil Fish's, all on the stock 303
+	clearTb303FishParams(paramManager);
+	tb303Muffler = deluge::dsp::tb303::Muffler::OFF;
+	tb303Sweep = deluge::dsp::tb303::SweepSpeed::NORMAL;
+	tb303AccentSweep = true;
+	tb303HiReso = false;
+	tb303FishRange = false;
+}
+
+void Sound::clearTb303FishParams(ParamManager* paramManager) {
+	PatchedParamSet* patchedParams = paramManager->getPatchedParamSet();
+	patchedParams->params[kTb303AccentDecayParam].setCurrentValueBasicForSetup(0);
+	patchedParams->params[kTb303SoftAttackParam].setCurrentValueBasicForSetup(-2147483648);
+	patchedParams->params[kTb303TrackingParam].setCurrentValueBasicForSetup(0);
+	patchedParams->params[kTb303FilterFmParam].setCurrentValueBasicForSetup(0);
 }
 
 void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> buffer) {
@@ -3844,7 +3882,9 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 
 	PatchedParamSet* patchedParams = paramManager->getPatchedParamSet();
 	deluge::dsp::tb303::Controls controls;
-	controls.cutoff = tb303ExpKnob(tb303Knob(patchedParams, params::LOCAL_LPF_FREQ), kTb303CutoffMin, kTb303CutoffMax);
+	const float cutoffKnob = tb303Knob(patchedParams, params::LOCAL_LPF_FREQ);
+	controls.cutoff = tb303FishRange ? tb303ExpKnob(cutoffKnob, kTb303FishCutoffMin, kTb303FishCutoffMax)
+	                                 : tb303ExpKnob(cutoffKnob, kTb303CutoffMin, kTb303CutoffMax);
 	controls.resonance = 100.f * tb303Knob(patchedParams, params::LOCAL_LPF_RESONANCE);
 	controls.envMod = 100.f * tb303Knob(patchedParams, kTb303EnvModParam);
 	controls.decay = tb303Decay(tb303Knob(patchedParams, kTb303DecayParam));
@@ -3857,6 +3897,25 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 	controls.ampDecay = kTb303AmpDecayMin * std::pow(kTb303AmpDecayMid / kTb303AmpDecayMin, 2.f * ampDecay);
 	controls.ampSustain = (ampDecay >= 0.98f) ? 1.f : 0.f;
 	controls.filterMode = tb303FilterMode;
+
+	// The Devil Fish. Accent decay: the 303's half of Decay at the knob's centre, an eighth of that to 8 times it.
+	controls.accentDecay =
+	    std::clamp(0.5f * controls.decay * std::exp2(6.f * (tb303Knob(patchedParams, kTb303AccentDecayParam) - 0.5f)),
+	               10.f, 3000.f);
+	// Soft attack: none at the bottom, then 0.3 to 30 ms
+	const float softAttack = tb303Knob(patchedParams, kTb303SoftAttackParam);
+	controls.softAttack = (softAttack > 0.f) ? 0.3f * std::exp2(6.6438562f * softAttack) : 0.f;
+	// Tracking and filter FM are off at the centre. Tracking: right up to 150% (over-tracking), left down to -100%.
+	// Filter FM: up to 8 octaves of cutoff per unit of VCA output, each side its own polarity, finer near the centre.
+	const float tracking = 2.f * tb303Knob(patchedParams, kTb303TrackingParam) - 1.f;
+	controls.tracking = (tracking > 0.f) ? 1.5f * tracking : tracking;
+	const float fm = 2.f * tb303Knob(patchedParams, kTb303FilterFmParam) - 1.f;
+	controls.filterFm = 8.f * fm * std::abs(fm);
+	controls.muffler = tb303Muffler;
+	controls.sweepSpeed = tb303Sweep;
+	controls.accentSweep = tb303AccentSweep;
+	controls.hiResonance = tb303HiReso;
+	controls.fishRange = tb303FishRange;
 	tb303_->setControls(controls);
 	tb303_->setPitchOffset((float)transpose + (float)cents * 0.01f);
 	tb303_->render(buffer, kOutputGain);
@@ -5022,6 +5081,11 @@ void Sound::writeToFile(Serializer& writer, bool savingSong, ParamManager* param
 	// Always written, so a file says which filter it was made on
 	if (synthMode == SynthMode::TB303) {
 		writer.writeAttribute("tb303Filter", (int32_t)tb303FilterMode);
+		writer.writeAttribute("tb303Clipper", (int32_t)tb303Muffler);
+		writer.writeAttribute("tb303Sweep", (int32_t)tb303Sweep);
+		writer.writeAttribute("tb303AccentSweep", tb303AccentSweep ? 1 : 0);
+		writer.writeAttribute("tb303HiReso", tb303HiReso ? 1 : 0);
+		writer.writeAttribute("tb303Shik", tb303FishRange ? 1 : 0);
 	}
 
 	if (transpose != 0) {

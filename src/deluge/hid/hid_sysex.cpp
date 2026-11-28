@@ -11,6 +11,7 @@
 #include "gui/menu_item/sample/start_offset.h"
 #include "gui/menu_item/selection.h"
 #include "gui/menu_item/submenu.h"
+#include "gui/menu_item/tb303/settings.h"
 #include "gui/menu_item/value_scaling.h"
 #include "gui/ui/browser/browser.h"
 #include "gui/ui/browser/sample_browser.h"
@@ -1136,6 +1137,28 @@ constexpr Tb303Knob kTb303Knobs[] = {
     {4, 5, kTb303SlideParam, deluge::l10n::String::STRING_FOR_TB303_SLIDE},
     {2, 5, kTb303DriveParam, deluge::l10n::String::STRING_FOR_TB303_DRIVE},
     {2, 6, kTb303AmpDecayParam, deluge::l10n::String::STRING_FOR_TB303_AMP_DECAY},
+    // Shikaka Piranha's
+    {3, 6, kTb303AccentDecayParam, deluge::l10n::String::STRING_FOR_TB303_ACCENT_DECAY},
+    {2, 7, kTb303SoftAttackParam, deluge::l10n::String::STRING_FOR_TB303_SOFT_ATTACK},
+    {3, 4, kTb303TrackingParam, deluge::l10n::String::STRING_FOR_TB303_TRACKING},
+    {3, 3, kTb303FilterFmParam, deluge::l10n::String::STRING_FOR_TB303_FILTER_FM},
+};
+
+/// The 303's Shikaka Piranha switches (group 8), on their pads, as its menu has them
+struct Tb303Switch {
+	uint8_t x;
+	uint8_t y;
+	deluge::gui::menu_item::tb303::FishSwitch which;
+	deluge::l10n::String name;
+	uint8_t max;
+};
+constexpr Tb303Switch kTb303Switches[] = {
+    {3, 7, deluge::gui::menu_item::tb303::FishSwitch::CLIPPER, deluge::l10n::String::STRING_FOR_TB303_CLIPPER, 2},
+    {3, 1, deluge::gui::menu_item::tb303::FishSwitch::SWEEP, deluge::l10n::String::STRING_FOR_TB303_SWEEP, 2},
+    {3, 0, deluge::gui::menu_item::tb303::FishSwitch::ACCENT_SWEEP, deluge::l10n::String::STRING_FOR_TB303_ACCENT_SWEEP,
+     1},
+    {3, 2, deluge::gui::menu_item::tb303::FishSwitch::HI_RESO, deluge::l10n::String::STRING_FOR_TB303_HI_RESO, 1},
+    {2, 2, deluge::gui::menu_item::tb303::FishSwitch::RANGE, deluge::l10n::String::STRING_FOR_TB303_RANGE, 1},
 };
 
 /// One PARAMS entry. text: what a switch is set to (empty for a knob).
@@ -1369,6 +1392,33 @@ int32_t buildParams(uint8_t* out) {
 		i += putKnob(out + i, 5, 5, 8, 16 | (isOpen(5, 5) ? 2 : 0), filter, 2 * 16,
 		             englishOf(S::STRING_FOR_TB303_FILTER), englishOf(kFilterNames[filter]));
 		count++;
+		for (const Tb303Switch& w : kTb303Switches) {
+			namespace tb = deluge::gui::menu_item::tb303;
+			const int32_t value = tb::fishSwitchValue(sound, w.which);
+			// The option's name in English, as the other switches send theirs
+			std::string_view text;
+			switch (w.which) {
+			case tb::FishSwitch::CLIPPER:
+				text = englishOf(value == 0   ? S::STRING_FOR_OFF
+				                 : value == 1 ? S::STRING_FOR_TB303_CLIPPER_SOFT
+				                              : S::STRING_FOR_TB303_CLIPPER_HARD);
+				break;
+			case tb::FishSwitch::SWEEP:
+				text = englishOf(value == 0   ? S::STRING_FOR_FAST
+				                 : value == 1 ? S::STRING_FOR_TB303_SWEEP_NORMAL
+				                              : S::STRING_FOR_SLOW);
+				break;
+			case tb::FishSwitch::RANGE:
+				text = englishOf(value ? S::STRING_FOR_TB303_RANGE_SHIK : S::STRING_FOR_TB303);
+				break;
+			default:
+				text = englishOf(value ? S::STRING_FOR_ON : S::STRING_FOR_OFF);
+				break;
+			}
+			i += putKnob(out + i, w.x, w.y, 8, 16 | (isOpen(w.x, w.y) ? 2 : 0), value, w.max * 16, englishOf(w.name),
+			             text);
+			count++;
+		}
 	}
 	out[countAt] = count;
 	return i;
@@ -2326,6 +2376,7 @@ enum class DKind : uint8_t {
 	UNISON_DETUNE, ///< 0 to 50
 	MOD2_DEST,     ///< FM: modulator 2 into the carriers (0) or modulator 1 (1)
 	TB_FILTER,     ///< 303: its filter (tb303::FilterMode)
+	TB_SWITCH,     ///< 303: a Devil Fish switch (param: menu_item::tb303::FishSwitch), 0 to max
 	DX_STEP,       ///< A DX7 voice byte (param: its index), 0 to max, sent as the value itself
 	DX_RANGE,      ///< A DX7 voice byte, 0 to max across the control's range
 	DX_OP,         ///< A DX7 operator on or off (param: its place in the voice, OP6 first)
@@ -2364,7 +2415,7 @@ constexpr int32_t kNumGinPanel = 22;
 constexpr int32_t kNumUltrakikPanel = 26;
 constexpr int32_t kNumXiaPanel = 17;
 constexpr int32_t kNumRingsPanel = 16;
-constexpr int32_t kNumTb303Panel = 14;
+constexpr int32_t kNumTb303Panel = 25;
 constexpr int32_t kNumDx7Panel = 33;
 constexpr int32_t kNumSubtractivePanel = 40;
 constexpr int32_t kNumFmPanel = 32;
@@ -2567,6 +2618,19 @@ constexpr DrumPanelControl kTb303Panel[kNumTb303Panel] = {
     {DKind::STANDARD, P::GLOBAL_VOLUME_POST_FX},
     {DKind::STANDARD, P::GLOBAL_DELAY_FEEDBACK},
     {DKind::STANDARD, P::GLOBAL_REVERB_AMOUNT},
+    // 14 on: Shikaka Piranha (the Devil Fish mod's knobs, then its switches)
+    {DKind::STANDARD, kTb303AccentDecayParam},
+    {DKind::STANDARD, kTb303SoftAttackParam},
+    {DKind::STANDARD, kTb303TrackingParam},
+    {DKind::STANDARD, kTb303FilterFmParam},
+    {DKind::TB_SWITCH, static_cast<int32_t>(deluge::gui::menu_item::tb303::FishSwitch::CLIPPER), 2},
+    {DKind::TB_SWITCH, static_cast<int32_t>(deluge::gui::menu_item::tb303::FishSwitch::SWEEP), 2},
+    {DKind::TB_SWITCH, static_cast<int32_t>(deluge::gui::menu_item::tb303::FishSwitch::ACCENT_SWEEP), 1},
+    {DKind::TB_SWITCH, static_cast<int32_t>(deluge::gui::menu_item::tb303::FishSwitch::HI_RESO), 1},
+    {DKind::TB_SWITCH, static_cast<int32_t>(deluge::gui::menu_item::tb303::FishSwitch::RANGE), 1},
+    // 23, 24: the delay's time and its feedback (12 is its amount)
+    {DKind::STANDARD, P::GLOBAL_DELAY_RATE},
+    {DKind::UNPATCHED, P::UNPATCHED_DELAY_FEEDBACK},
 };
 // DX7: algorithm and feedback, then six operators (on, level, ratio, fine: built in drumPanelControl), then the LFO,
 // transpose and the Deluge's level and sends. The voice keeps OP6 first: operator n is block 6 - n.
@@ -2927,6 +2991,11 @@ int32_t readControl(Sound* sound, ParamManagerForTimeline* params, const DrumPan
 		case DKind::TB_FILTER:
 			pos = std::min<int32_t>(util::to_underlying(sound->tb303FilterMode), c.max);
 			break;
+		case DKind::TB_SWITCH:
+			pos = std::min<int32_t>(deluge::gui::menu_item::tb303::fishSwitchValue(
+			                            sound, static_cast<deluge::gui::menu_item::tb303::FishSwitch>(c.param)),
+			                        c.max);
+			break;
 		case DKind::DX_STEP:
 			pos = dx != nullptr ? std::min<int32_t>(dx->params[c.param], c.max) : 0;
 			break;
@@ -3235,6 +3304,10 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 		break;
 	case DKind::TB_FILTER:
 		sound->tb303FilterMode = static_cast<deluge::dsp::tb303::FilterMode>(std::min<int32_t>(pos, c.max));
+		break;
+	case DKind::TB_SWITCH:
+		deluge::gui::menu_item::tb303::setFishSwitch(
+		    sound, static_cast<deluge::gui::menu_item::tb303::FishSwitch>(c.param), std::min<int32_t>(pos, c.max));
 		break;
 	case DKind::DX_STEP:
 	case DKind::DX_RANGE: {
@@ -4671,6 +4744,14 @@ bool applyKnob(ModelStackWithThreeMainThings* modelStack, Sound* sound, ParamMan
 			// As the 303 filter menu: just the setting
 			sound->tb303FilterMode = static_cast<deluge::dsp::tb303::FilterMode>(std::clamp<int32_t>(pos, 0, 2));
 			return true;
+		}
+		if (tb303) {
+			for (const Tb303Switch& w : kTb303Switches) {
+				if (w.x == k.x && w.y == k.y) {
+					deluge::gui::menu_item::tb303::setFishSwitch(sound, w.which, std::min<int32_t>(pos, w.max));
+					return true;
+				}
+			}
 		}
 	}
 	return false;

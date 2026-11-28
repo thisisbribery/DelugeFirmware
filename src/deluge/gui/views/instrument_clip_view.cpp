@@ -2063,26 +2063,36 @@ bool presetRowTint(Drum* drum, RGB* tint) {
 struct PadGuidesGlowState {
 	const Sound* sound; ///< Compared, never read: nullptr while nothing glows
 	deluge::dsp::drum_synth::Engine engine;
+	bool tb303;       ///< A 303's pads (tb303ShortcutAt), not a drum synth layout
 	bool overOverlay; ///< Drawn over the SHIFT shortcut overlay, not over the clip
 	bool onPads;      ///< Drawn in the image the pads show, not in a transition's store
 	uint8_t level;    ///< The pulse level the pads were last drawn at
 	RGB glow;
+	RGB altGlow;                             ///< On a 303, Shikaka Piranha's pads
 	uint16_t pads[kDisplayHeight];           ///< Bit x of pads[y]: that pad glows
+	uint16_t alt[kDisplayHeight];            ///< Bit x of alt[y]: that pad glows altGlow
 	RGB base[kDisplayHeight][kDisplayWidth]; ///< What is under each glowing pad
 };
 PLACE_SDRAM_BSS PadGuidesGlowState padGuidesGlow;
 
 /// A glowing pad at one point of the pulse. Over the shortcut overlay the pad is all glow, dim to full. Over the clip
 /// the glow fades in and out of what is on the pad, so notes still show.
-RGB padGuidesPulseColour(const PadGuidesGlowState& state, RGB base) {
+RGB padGuidesPulseColour(const PadGuidesGlowState& state, RGB base, bool alt = false) {
+	const RGB glow = alt ? state.altGlow : state.glow;
 	if (state.overOverlay) {
-		return state.glow.adjust(state.level, 1);
+		return glow.adjust(state.level, 1);
 	}
-	return RGB::blend(state.glow, base, state.level * 180); // 14% to 70% glow
+	return RGB::blend(glow, base, state.level * 180); // 14% to 70% glow
+}
+
+/// Whether a pad holds one of a Pad Guides sound's controls: a drum synth's layout pads, or a 303's
+bool padGuidesPad(bool tb303, deluge::dsp::drum_synth::Engine engine, int32_t x, int32_t y) {
+	return tb303 ? tb303ShortcutAt(x, y) != nullptr : drumLayoutItemAt(engine, x, y) != nullptr;
 }
 
 /// Pad Guides: while SHIFT is held on a drum synth (the synth, or the kit's selected row), the pads of its layout glow
-/// and pulse: soft pink on a drum engine, purple on a synth engine (RINGS, BROPHET, BRUNO106). The pulse is the one a
+/// and pulse: soft pink on a drum engine, purple on a synth engine (RINGS, BROPHET, BRUNO106) and on a 303, whose
+/// Shikaka Piranha pads glow Bribery pink. The pulse is the one a
 /// synth track's section pad has in song view (see beatPulseBrightness), and tells these pads from the stock shortcut
 /// colours when the SHIFT shortcut overlay is on: there the glow is drawn over the overlay (overOverlay) and left out
 /// of its greyout (see isPadGuidesGlowPad). With no overlay it is blended over the clip.
@@ -2098,11 +2108,14 @@ void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 	constexpr int32_t kFullGreyout = 6500000;
 	constexpr RGB kDrumGlow{255, 40, 90};
 	constexpr RGB kSynthGlow{150, 40, 255};
+	constexpr RGB kShikakaGlow{255, 31, 214};
 	const auto engine = sound->sources[0].drumPatch().engine();
-	const bool sameAsBefore = state.sound == sound && state.engine == engine && state.overOverlay == overOverlay
-	                          && state.onPads == (image == PadLEDs::image);
+	const bool tb303 = sound->isTb303();
+	const bool sameAsBefore = state.sound == sound && state.engine == engine && state.tb303 == tb303
+	                          && state.overOverlay == overOverlay && state.onPads == (image == PadLEDs::image);
 	if (!sameAsBefore) {
 		memset(state.pads, 0, sizeof(state.pads));
+		memset(state.alt, 0, sizeof(state.alt));
 	}
 	// Rows drawn on their own join the pulse where the other rows are
 	if (!sameAsBefore || (whichRows & kAllRows) == kAllRows) {
@@ -2110,27 +2123,37 @@ void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 	}
 	state.sound = sound;
 	state.engine = engine;
+	state.tb303 = tb303;
 	state.overOverlay = overOverlay;
 	state.onPads = image == PadLEDs::image;
-	state.glow = isSynthLayout(engine) ? kSynthGlow : kDrumGlow;
+	state.glow = (tb303 || isSynthLayout(engine)) ? kSynthGlow : kDrumGlow;
+	state.altGlow = kShikakaGlow;
 	// In the sound editor the layout's columns are left out of its greyout (see SoundEditor::getGreyoutColsAndRows),
 	// so grey their empty pads without a setting here, as the rest of the grid is. The overlay greys every pad itself.
 	const bool greyEmptyPads = !overOverlay && getCurrentUI() == &soundEditor;
 	for (int32_t x = 0; x < kDisplayWidth; x++) {
-		if (!drumLayoutColumn(engine, x)) {
+		if (!InstrumentClipView::padGuidesColumn(sound, x)) {
 			continue;
 		}
 		for (int32_t y = 0; y < kDisplayHeight; y++) {
 			if (!(whichRows & (1 << y))) {
 				continue;
 			}
-			if (drumLayoutItemAt(engine, x, y) != nullptr) {
+			if (padGuidesPad(tb303, engine, x, y)) {
+				const bool alt = tb303 && tb303ShikakaPad(x, y);
 				state.base[y][x] = overOverlay ? deluge::gui::colours::black : image[y][x];
 				state.pads[y] |= (1 << x);
-				image[y][x] = padGuidesPulseColour(state, state.base[y][x]);
+				if (alt) {
+					state.alt[y] |= (1 << x);
+				}
+				else {
+					state.alt[y] &= ~(1 << x);
+				}
+				image[y][x] = padGuidesPulseColour(state, state.base[y][x], alt);
 			}
 			else {
 				state.pads[y] &= ~(1 << x);
+				state.alt[y] &= ~(1 << x);
 				if (greyEmptyPads) {
 					image[y][x] = image[y][x].greyOut(kFullGreyout);
 				}
@@ -2139,6 +2162,13 @@ void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 	}
 }
 } // namespace
+
+bool InstrumentClipView::padGuidesColumn(const Sound* sound, int32_t x) {
+	if (sound->isTb303()) {
+		return tb303ShortcutColumn(x);
+	}
+	return drumLayoutColumn(sound->sources[0].drumPatch().engine(), x);
+}
 
 void InstrumentClipView::renderPadGuidesGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth]) {
 	renderDrumSynthShiftGlow(whichRows, image, true);
@@ -2174,8 +2204,8 @@ void InstrumentClipView::animatePadGuidesGlow() {
 	if (sound != state.sound || sound->sources[0].drumPatch().engine() != state.engine) {
 		return;
 	}
-	// The layouts sit in columns 2 to 5: two column messages
-	if (uartGetTxBufferSpace(UART_ITEM_PIC_PADS) <= kNumBytesInColUpdateMessage * 3) {
+	// The layouts sit in columns 2 to 5: two column messages. A 303's pads reach four column pairs.
+	if (uartGetTxBufferSpace(UART_ITEM_PIC_PADS) <= kNumBytesInColUpdateMessage * (state.tb303 ? 5 : 3)) {
 		return;
 	}
 	lastTime = AudioEngine::audioSampleTimer;
@@ -2191,7 +2221,8 @@ void InstrumentClipView::animatePadGuidesGlow() {
 		for (int32_t y = 0; y < kDisplayHeight; y++) {
 			for (int32_t x = pair; x < pair + 2; x++) {
 				if ((state.pads[y] & (1 << x)) != 0) {
-					PadLEDs::image[y][x] = padGuidesPulseColour(state, state.base[y][x]);
+					PadLEDs::image[y][x] =
+					    padGuidesPulseColour(state, state.base[y][x], (state.alt[y] & (1 << x)) != 0);
 					any = true;
 				}
 			}
@@ -2230,7 +2261,7 @@ const Sound* InstrumentClipView::padGuidesGlowSound() {
 		return nullptr;
 	}
 	const Sound* sound = soundEditor.shortcutSound();
-	return isDrumSynth(sound) ? sound : nullptr;
+	return (isDrumSynth(sound) || (sound != nullptr && sound->isTb303())) ? sound : nullptr;
 }
 
 bool InstrumentClipView::createNewDrumSynthKit(deluge::dsp::drum_synth::PresetKit type) {

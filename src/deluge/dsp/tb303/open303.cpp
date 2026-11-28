@@ -226,11 +226,13 @@ void TeeBeeFilter::setSampleRate(float sampleRate) {
 
 void TeeBeeFilter::setResonance(float percent) {
 	float r = 0.01f * percent;
+	resonancePos_ = std::clamp(r, 0.f, 1.f);
+	setHot(hot_);
 	resonanceSkewed = (1.f - std::exp(-3.f * r)) / (1.f - std::exp(-3.f));
 }
 
 TeeBeeFilter::Coefficients TeeBeeFilter::coefficientsFor(float cutoff) const {
-	float wc = twoPiOverSampleRate * std::clamp(cutoff, 200.f, 20000.f);
+	float wc = twoPiOverSampleRate * std::clamp(cutoff, lowestCutoff_, 20000.f);
 	float r = resonanceSkewed;
 
 	if (mode_ != FilterMode::LP18) {
@@ -271,8 +273,7 @@ void TeeBeeFilter::reset() {
 Open303::Open303() {
 	constexpr float oversampledRate = kSampleRate * kOversampling;
 	filter.setSampleRate(oversampledRate);
-	highpass1.setup(OnePole::HIGHPASS, 44.486f, oversampledRate);
-	highpass2.setup(OnePole::HIGHPASS, 24.167f, kSampleRate);
+	setBass(false);
 	allpass.setup(OnePole::ALLPASS, 14.008f, kSampleRate);
 	notch.setupNotch(7.5164f, 4.7f, kSampleRate);
 	ampDeClicker.setupLowpass(200.f, 0.70710678f, kSampleRate);
@@ -282,8 +283,18 @@ Open303::Open303() {
 	reset();
 }
 
+void Open303::setBass(bool fish) {
+	// The Devil Fish's bass: 32 Hz down 1 dB rather than 5. Open303's input and output highpasses, lowered.
+	fishBass = fish;
+	highpass1.setup(OnePole::HIGHPASS, fish ? 12.f : 44.486f, kSampleRate * kOversampling);
+	highpass2.setup(OnePole::HIGHPASS, fish ? 12.f : 24.167f, kSampleRate);
+}
+
 void Open303::setControls(Controls const& newControls) {
 	bool resonanceChanged = newControls.resonance != controls.resonance;
+	if (newControls.hiResonance != controls.hiResonance || newControls.fishRange != controls.fishRange) {
+		filterJump = true;
+	}
 	// Open303 applies these at once, so the filter jumps to them rather than gliding. The cutoff knob counts too, as it
 	// moves the envelope's scaling and offset.
 	if (resonanceChanged || newControls.cutoff != controls.cutoff || newControls.envMod != controls.envMod
@@ -295,8 +306,14 @@ void Open303::setControls(Controls const& newControls) {
 		filter.setResonance(controls.resonance);
 	}
 	filter.setMode(controls.filterMode);
+	filter.setHot(controls.hiResonance);
+	filter.setLimited(controls.hiResonance || controls.filterFm != 0.f);
+	filter.setLowestCutoff(controls.fishRange ? 40.f : 200.f);
+	if (controls.fishRange != fishBass) {
+		setBass(controls.fishRange);
+	}
 	setDrive(controls.drive);
-	mainEnvCoeff = std::exp(-1.f / (0.001f * (accented ? 0.5f : 1.f) * controls.decay * kSampleRate));
+	mainEnvCoeff = std::exp(-1.f / (0.001f * (accented ? controls.accentDecay : controls.decay) * kSampleRate));
 	pitchSlewCoeff = leakyCoeff(controls.slideTime, kSampleRate);
 	ampDecayCoeff = envelopeCoeff(controls.ampDecay, kSampleRate);
 	calculateEnvModScalerAndOffset();
@@ -315,6 +332,14 @@ void Open303::calculateEnvModScalerAndOffset() {
 
 	float e = 0.01f * controls.envMod;
 	float c = std::log(controls.cutoff / c0) / std::log(c1 / c0);
+	if (controls.fishRange) {
+		// The Devil Fish's env mod: from none at all, the 303's least near the middle, its most near three quarters,
+		// and on up to about 2.5 times that
+		c = std::clamp(c, 0.f, 1.f);
+		envScaler = 2.5f * e * e * e * ((1.f - c) * (sLoF + sLoC) + c * (sHiF + sHiC));
+		envOffset = oF * c + oC;
+		return;
+	}
 	float sLo = sLoF * e + sLoC;
 	float sHi = sHiF * e + sHiC;
 	envScaler = (1.f - c) * sLo + c * sHi;
@@ -338,8 +363,16 @@ void Open303::setDrive(float drive) {
 void Open303::setAccentState(bool accent) {
 	accented = accent;
 	accentGain = accent ? 0.01f * controls.accent : 0.f;
-	// Accented notes' filter decay is half the knob's, 200 ms at the default, as on a 303
-	mainEnvCoeff = std::exp(-1.f / (0.001f * (accent ? 0.5f : 1.f) * controls.decay * kSampleRate));
+	// Accented notes' filter decay is the ACC DECAY knob's: by default half the Decay knob's, 200 ms at its default,
+	// as on a 303
+	mainEnvCoeff = std::exp(-1.f / (0.001f * (accent ? controls.accentDecay : controls.decay) * kSampleRate));
+	if (accent) {
+		// The FAST and SLOW sweeps hold the accent level past the note, as the sweep circuit's capacitor does. FAST
+		// kicks hard from rest, less with each accent close behind.
+		sweepAmount = 0.01f * controls.accent;
+		sweepKickNow = (controls.sweepSpeed == SweepSpeed::FAST) ? 2.5f / (1.f + sweepFatigue) : 2.f;
+		sweepFatigue = std::min(sweepFatigue + 1.f, 4.f);
+	}
 	ampReleaseCoeff = envelopeCoeff(accent ? 50.f : 1.f, kSampleRate);
 	// The accent's jump in envelope, or a new note's, lands at once, as on Open303
 	filterJump = true;
@@ -356,8 +389,18 @@ void Open303::triggerNote(int32_t note, bool accent) {
 		antiAlias.reset();
 		ampDeClicker.reset();
 		driveLowIn = driveLowOut = driveTone = 0.f;
+		mufflerLow = 0.f;
+		fmLast = 0.f;
 	}
 	setAccentState(accent);
+	// Devil Fish soft attack: plain notes fade in, accents stay instant
+	if (!accent && controls.softAttack > 0.f) {
+		attackRamp = 0.f;
+		attackStep = 1.f / (0.001f * controls.softAttack * kSampleRate);
+	}
+	else {
+		attackRamp = 1.f;
+	}
 	oscFreq = noteToFrequency(note);
 	pitchSlew = oscFreq;
 	mainEnv = 1.f / mainEnvCoeff;
@@ -441,6 +484,11 @@ void Open303::reset() {
 	antiAlias.reset();
 	ampDeClicker.reset();
 	driveLowIn = driveLowOut = driveTone = 0.f;
+	mufflerLow = 0.f;
+	fmLast = 0.f;
+	attackRamp = 1.f;
+	sweepFatigue = 0.f;
+	sweepAmount = 0.f;
 }
 
 template <FilterMode mode>
@@ -469,6 +517,29 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	const float sawLevel = 1.f - blend;
 	const float squareLevel = 0.5f * blend;
 
+	// Devil Fish. The accent sweep: off, Open303's (NORMAL), or a charge that outlasts the note (FAST, SLOW).
+	enum : uint8_t { kSweepOff, kSweepNormal, kSweepHeld } sweepMode =
+	    !controls.accentSweep                         ? kSweepOff
+	    : controls.sweepSpeed == SweepSpeed::NORMAL ? kSweepNormal
+	                                                  : kSweepHeld;
+	const bool fast = controls.sweepSpeed == SweepSpeed::FAST;
+	const float sweepKick = sweepKickNow;
+	const float sweepUp = leakyCoeff(fast ? 3.f : 60.f, kSampleRate);
+	const float sweepDown = leakyCoeff(fast ? 15.f : 400.f, kSampleRate);
+	// The FAST sweep cools off over about a quarter second: -1 / (250 ms) in log2 per sample
+	constexpr float kFatigueLog2 = -1.4426950f / (0.25f * kSampleRate);
+	// The VCA: the main envelope lifts it, and more on an accent while the sweep circuit is in
+	const float vcaEnvelope = 0.45f + ((sweepMode != kSweepOff) ? 4.f * accentGain : 0.f);
+	// Filter tracking, from the note through the slide, centred on C2 as on the Devil Fish's bottom octave
+	const bool tracking = controls.tracking != 0.f;
+	// Filter FM from the VCA's output, at audio rate, so the coefficients are worked out every sample
+	const bool fmOn = controls.filterFm != 0.f;
+	const float fmDepth = controls.filterFm;
+	const Muffler muffler = controls.muffler;
+	const bool muffled = muffler != Muffler::OFF;
+	constexpr float kMufflerCoeff = 2.f * kPiF * 200.f / (kSampleRate * kOversampling);
+	float mLow = mufflerLow;
+
 	// The state the oversampled loop works on, in locals so it can stay in registers. It goes back at the end.
 	uint32_t phaseNow = phase;
 	uint32_t increment = phaseIncrement;
@@ -486,27 +557,51 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 		// the filter coefficients are worked out for the block's last sample only, and glide there from the last
 		// block's.
 		std::array<float, kControlInterval> envelope;
+		std::array<float, kControlInterval> cutoffs; // Each sample's, for the filter FM
 		float firstCutoff = 0.f;
+		float exponent = 0.f;
+		const float trackExp = tracking ? controls.tracking * std::log2(pitchSlew * (1.f / 65.406f)) : 0.f;
 		for (int32_t i = 0; i < n; i++) {
 			cutoffNow += cutoffStep;
 			mainEnv *= mainEnvCoeff;
-			rc2 = ((accentGain > 0.f) ? mainEnv : 0.f) * (1.f - rc2Coeff) + rc2Coeff * rc2;
+			float sweep = 0.f;
+			if (sweepMode == kSweepNormal) {
+				rc2 = ((accentGain > 0.f) ? mainEnv : 0.f) * (1.f - rc2Coeff) + rc2Coeff * rc2;
+				sweep = accentGain * rc2;
+			}
+			else if (sweepMode == kSweepHeld) {
+				float target = (accentGain > 0.f) ? sweepKick * mainEnv : 0.f;
+				rc2 = target + ((target > rc2) ? sweepUp : sweepDown) * (rc2 - target);
+				sweep = sweepAmount * rc2;
+			}
 			envelope[i] = mainEnv;
+			exponent = envScaler * (mainEnv - envOffset) + sweep + trackExp;
+			if (fmOn) {
+				cutoffs[i] = cutoffNow * fastExp2(exponent);
+			}
 			if (i == 0 && filterJump) {
-				firstCutoff = cutoffNow * fastExp2(envScaler * (mainEnv - envOffset) + accentGain * rc2);
+				firstCutoff = cutoffNow * fastExp2(exponent);
 			}
 		}
+		if (sweepFatigue > 0.f) {
+			sweepFatigue *= fastExp2((float)n * kFatigueLog2);
+		}
 		done += n;
-		const float lastCutoff = cutoffNow * fastExp2(envScaler * (mainEnv - envOffset) + accentGain * rc2);
 
-		// Asked of filter rather than ladder, which has the same settings, so ladder never has its address taken
-		TeeBeeFilter::Coefficients target = filter.coefficientsFor(lastCutoff);
-		if (filterJump) {
-			ladder.jumpTo(filter.coefficientsFor(firstCutoff), target, n);
+		if (fmOn) {
 			filterJump = false;
 		}
 		else {
-			ladder.glideTo(target, n);
+			const float lastCutoff = cutoffNow * fastExp2(exponent);
+			// Asked of filter rather than ladder, which has the same settings, so ladder never has its address taken
+			TeeBeeFilter::Coefficients target = filter.coefficientsFor(lastCutoff);
+			if (filterJump) {
+				ladder.jumpTo(filter.coefficientsFor(firstCutoff), target, n);
+				filterJump = false;
+			}
+			else {
+				ladder.glideTo(target, n);
+			}
 		}
 
 		for (int32_t i = 0; i < n; i++) {
@@ -529,7 +624,11 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			}
 			amp = ampEnv;
 			if (ampNoteOn) {
-				amp += (0.45f + 4.f * accentGain) * envelope[i];
+				amp += vcaEnvelope * envelope[i];
+			}
+			if (attackRamp < 1.f) {
+				attackRamp = std::min(attackRamp + attackStep, 1.f);
+				amp *= attackRamp;
 			}
 			amp = ampDeClicker.process(amp);
 
@@ -539,6 +638,11 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			const float* saw = wavetables::tables[wavetables::SAW][table];
 			const float* square = wavetables::tables[wavetables::SQUARE][table];
 
+			if (fmOn) {
+				float swing = std::clamp(fmDepth * fmLast, -8.f, 8.f);
+				TeeBeeFilter::Coefficients c = filter.coefficientsFor(cutoffs[i] * fastExp2(swing));
+				ladder.jumpTo(c, c, 1);
+			}
 			ladder.step();
 			float out = 0.f;
 			for (int32_t j = 0; j < kOversampling; j++) {
@@ -565,14 +669,25 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 					tone += toneCoeff * (x - tone);
 					out = tone * drivePost;
 				}
+				else if (muffled) {
+					out *= amp;
+				}
+				if (muffled) {
+					// The bass goes round the clipper
+					mLow += kMufflerCoeff * (out - mLow);
+					float high = out - mLow;
+					high = (muffler == Muffler::HARD) ? muffle<Muffler::HARD>(high) : muffle<Muffler::SOFT>(high);
+					out = mLow + high;
+				}
 				out = decimator.process(out);
 			}
 			out = allpass.process(out);
 			out = highpass2.process(out);
 			out = notch.process(out);
-			if (!driven) {
+			if (!driven && !muffled) {
 				out *= amp;
 			}
+			fmLast = out;
 			out *= gain;
 			*sample++ += (int32_t)std::clamp(out, -2147483520.f, 2147483520.f);
 		}
@@ -587,6 +702,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	driveLowIn = lowIn;
 	driveLowOut = lowOut;
 	driveTone = tone;
+	mufflerLow = mLow;
 	cutoffNow = controls.cutoff;
 }
 

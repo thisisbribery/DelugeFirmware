@@ -239,6 +239,9 @@ public:
 	static bool presetKitHasAddedRows(Kit* kit);
 	/// Pad Guides: the drum synth whose standard layout pads glow right now, or nullptr
 	static const Sound* padGuidesGlowSound();
+	/// Whether a column holds any of a Pad Guides sound's pads (a drum synth layout's, or a 303's), kept lit in the
+	/// menu
+	static bool padGuidesColumn(const Sound* sound, int32_t x);
 	/// Pad Guides: draw the glowing pads over an image the sound editor drew (its SHIFT shortcut overlay)
 	static void renderPadGuidesGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth]);
 	/// Pad Guides: whether a pad glows right now. Such a pad is left out of any greyout, so it shows at full

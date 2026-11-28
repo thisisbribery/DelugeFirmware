@@ -109,6 +109,16 @@ constexpr float kTb303SlideMin = 10.f;
 constexpr float kTb303SlideMax = 300.f;
 constexpr float kTb303AmpDecayMin = 60.f;
 constexpr float kTb303AmpDecayMid = 1230.f;
+// Added in v1.51, the Devil Fish's extra knobs, on oscillator params a 303 doesn't otherwise use. Each one's param
+// default is the stock 303, so sounds saved before them sound the same: ACC DECAY, TRACKING and FILTER FM sit at their
+// centre, SOFT ATTACK at its bottom.
+constexpr int32_t kTb303AccentDecayParam = deluge::modulation::params::LOCAL_OSC_B_WAVE_INDEX;
+constexpr int32_t kTb303SoftAttackParam = deluge::modulation::params::LOCAL_NOISE_VOLUME;
+constexpr int32_t kTb303TrackingParam = deluge::modulation::params::LOCAL_OSC_A_PHASE_WIDTH;
+constexpr int32_t kTb303FilterFmParam = deluge::modulation::params::LOCAL_OSC_B_PHASE_WIDTH;
+// The Devil Fish range's cutoff knob, in Hz: lower than the 303's, and up to 5 kHz
+constexpr float kTb303FishCutoffMin = 100.f;
+constexpr float kTb303FishCutoffMax = 5000.f;
 
 class Sound : public ModControllableAudio, public virtual Voiced {
 public:
@@ -394,6 +404,15 @@ public:
 	// The TB-303 ladder model, Open303's plain 18 dB lowpass, or the ladder with dirt. Every 303 starts on DIRT,
 	// including ones saved before it.
 	deluge::dsp::tb303::FilterMode tb303FilterMode = deluge::dsp::tb303::FilterMode::DIRT;
+	// The Devil Fish's switches. Each default is the stock 303, which a file without them gets.
+	deluge::dsp::tb303::Muffler tb303Muffler = deluge::dsp::tb303::Muffler::OFF;
+	deluge::dsp::tb303::SweepSpeed tb303Sweep = deluge::dsp::tb303::SweepSpeed::NORMAL;
+	bool tb303AccentSweep = true;
+	bool tb303HiReso = false;
+	bool tb303FishRange = false;
+	/// The Devil Fish's 303 params, put back to their defaults (leaving 303 mode, so a soft attack doesn't become
+	/// noise)
+	static void clearTb303FishParams(ParamManager* paramManager);
 
 	/// @brief Get the number of active voices
 	[[nodiscard]] size_t numActiveVoices() const { return voices_.size(); }

@@ -123,6 +123,10 @@ extern MenuItem* paramShortcutsForSounds[kDisplayWidth][kDisplayHeight];
 MenuItem* companionSettingItem(int32_t which, int32_t& source);
 /// In 303 mode, the menu item that takes over a shortcut pad, or nullptr
 MenuItem* tb303ShortcutAt(int32_t x, int32_t y);
+/// Whether a 303 shortcut pad is one of Shikaka Piranha's (the Devil Fish style controls)
+bool tb303ShikakaPad(int32_t x, int32_t y);
+/// Whether any of a column's pads is a 303 shortcut (kept lit for Pad Guides)
+bool tb303ShortcutColumn(int32_t x);
 /// Whether a shortcut pad item is the vibrato pad (LFO 1 to pitch)
 bool isVibratoShortcut(MenuItem const* item);
 /// The shortcut pad of a 303 mode menu item, if it has one

@@ -2365,10 +2365,29 @@ PLACE_SDRAM_BSS tb303::Param tb303DriveMenu{STRING_FOR_TB303_DRIVE, STRING_FOR_T
 PLACE_SDRAM_BSS tb303::Param tb303AmpDecayMenu{STRING_FOR_TB303_AMP_DECAY, STRING_FOR_TB303_AMP_DECAY,
                                                kTb303AmpDecayParam};
 PLACE_SDRAM_BSS tb303::Filter tb303FilterMenu{STRING_FOR_TB303_FILTER};
+// Shikaka Piranha: the Devil Fish mod's knobs and switches
+PLACE_SDRAM_BSS tb303::Param tb303AccentDecayMenu{STRING_FOR_TB303_ACCENT_DECAY, STRING_FOR_TB303_ACCENT_DECAY,
+                                                  kTb303AccentDecayParam};
+PLACE_SDRAM_BSS tb303::Param tb303SoftAttackMenu{STRING_FOR_TB303_SOFT_ATTACK, STRING_FOR_TB303_SOFT_ATTACK,
+                                                 kTb303SoftAttackParam};
+PLACE_SDRAM_BSS tb303::Param tb303TrackingMenu{STRING_FOR_TB303_TRACKING, STRING_FOR_TB303_TRACKING,
+                                               kTb303TrackingParam};
+PLACE_SDRAM_BSS tb303::Param tb303FilterFmMenu{STRING_FOR_TB303_FILTER_FM, STRING_FOR_TB303_FILTER_FM,
+                                               kTb303FilterFmParam};
+PLACE_SDRAM_BSS tb303::Switch tb303ClipperMenu{STRING_FOR_TB303_CLIPPER, tb303::FishSwitch::CLIPPER};
+PLACE_SDRAM_BSS tb303::Switch tb303SweepMenu{STRING_FOR_TB303_SWEEP, tb303::FishSwitch::SWEEP};
+PLACE_SDRAM_BSS tb303::Switch tb303AccentSweepMenu{STRING_FOR_TB303_ACCENT_SWEEP, tb303::FishSwitch::ACCENT_SWEEP};
+PLACE_SDRAM_BSS tb303::Switch tb303HiResoMenu{STRING_FOR_TB303_HI_RESO, tb303::FishSwitch::HI_RESO};
+PLACE_SDRAM_BSS tb303::Switch tb303RangeMenu{STRING_FOR_TB303_RANGE, tb303::FishSwitch::RANGE};
+PLACE_SDRAM_BSS tb303::Menu tb303ShikakaMenu{
+    STRING_FOR_TB303_SHIKAKA_PIRANHA,
+    {&tb303AccentDecayMenu, &tb303SoftAttackMenu, &tb303TrackingMenu, &tb303FilterFmMenu, &tb303ClipperMenu,
+     &tb303SweepMenu, &tb303AccentSweepMenu, &tb303HiResoMenu, &tb303RangeMenu},
+};
 PLACE_SDRAM_BSS tb303::Menu tb303Menu{
     STRING_FOR_TB303_SETTINGS,
     {&tb303CutoffMenu, &tb303ResonanceMenu, &tb303EnvModMenu, &tb303DecayMenu, &tb303AccentMenu, &tb303WaveformMenu,
-     &tb303SlideMenu, &tb303DriveMenu, &tb303AmpDecayMenu, &tb303FilterMenu},
+     &tb303SlideMenu, &tb303DriveMenu, &tb303AmpDecayMenu, &tb303FilterMenu, &tb303ShikakaMenu},
 };
 
 // In 303 mode these pads take over from the FM operators' and the LPF's. The params sit where the automation view's
@@ -2383,10 +2402,33 @@ struct Tb303Shortcut {
 	MenuItem* item;
 };
 PLACE_SDRAM_DATA Tb303Shortcut tb303Shortcuts[] = {
-    {8, 7, &tb303CutoffMenu},   {8, 6, &tb303ResonanceMenu}, {4, 0, &tb303EnvModMenu},   {5, 0, &tb303DecayMenu},
-    {2, 4, &tb303AccentMenu},   {2, 3, &tb303WaveformMenu},  {2, 5, &tb303DriveMenu},    {2, 6, &tb303AmpDecayMenu},
-    {3, 5, &tb303WaveformMenu}, {4, 5, &tb303SlideMenu},     {5, 5, &tb303FilterMenu},   {12, 7, &tb303DecayMenu},
-    {12, 6, &tb303EnvModMenu},  {8, 4, &tb303DriveMenu},     {8, 2, &tb303AmpDecayMenu}, {9, 2, &tb303DecayMenu},
+    {8, 7, &tb303CutoffMenu},
+    {8, 6, &tb303ResonanceMenu},
+    {4, 0, &tb303EnvModMenu},
+    {5, 0, &tb303DecayMenu},
+    {2, 4, &tb303AccentMenu},
+    {2, 3, &tb303WaveformMenu},
+    {2, 5, &tb303DriveMenu},
+    {2, 6, &tb303AmpDecayMenu},
+    {3, 5, &tb303WaveformMenu},
+    {4, 5, &tb303SlideMenu},
+    {5, 5, &tb303FilterMenu},
+    {12, 7, &tb303DecayMenu},
+    {12, 6, &tb303EnvModMenu},
+    {8, 4, &tb303DriveMenu},
+    {8, 2, &tb303AmpDecayMenu},
+    {9, 2, &tb303DecayMenu},
+    // Shikaka Piranha's, on the oscillator pads the 303 has no use for: each knob on the pad of the param it sits on
+    // where it can be
+    {3, 6, &tb303AccentDecayMenu},
+    {2, 7, &tb303SoftAttackMenu},
+    {3, 4, &tb303TrackingMenu},
+    {3, 3, &tb303FilterFmMenu},
+    {3, 7, &tb303ClipperMenu},
+    {3, 1, &tb303SweepMenu},
+    {3, 0, &tb303AccentSweepMenu},
+    {3, 2, &tb303HiResoMenu},
+    {2, 2, &tb303RangeMenu},
 };
 
 MenuItem* tb303ShortcutAt(int32_t x, int32_t y) {
@@ -2396,6 +2438,30 @@ MenuItem* tb303ShortcutAt(int32_t x, int32_t y) {
 		}
 	}
 	return nullptr;
+}
+
+bool tb303ShikakaPad(int32_t x, int32_t y) {
+	const MenuItem* item = tb303ShortcutAt(x, y);
+	for (const MenuItem* shikaka :
+	     {static_cast<MenuItem*>(&tb303AccentDecayMenu), static_cast<MenuItem*>(&tb303SoftAttackMenu),
+	      static_cast<MenuItem*>(&tb303TrackingMenu), static_cast<MenuItem*>(&tb303FilterFmMenu),
+	      static_cast<MenuItem*>(&tb303ClipperMenu), static_cast<MenuItem*>(&tb303SweepMenu),
+	      static_cast<MenuItem*>(&tb303AccentSweepMenu), static_cast<MenuItem*>(&tb303HiResoMenu),
+	      static_cast<MenuItem*>(&tb303RangeMenu)}) {
+		if (item == shikaka) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool tb303ShortcutColumn(int32_t x) {
+	for (Tb303Shortcut& shortcut : tb303Shortcuts) {
+		if (shortcut.x == x) {
+			return true;
+		}
+	}
+	return false;
 }
 
 bool tb303ShortcutFor(MenuItem* item, int32_t* x, int32_t* y) {

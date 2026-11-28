@@ -393,6 +393,14 @@ char const* getParamDisplayName(Kind kind, int32_t p, ModControllableAudio* modC
 			return l10n::get(STRING_FOR_TB303_DRIVE);
 		case LOCAL_OSC_A_WAVE_INDEX:
 			return l10n::get(STRING_FOR_TB303_AMP_DECAY);
+		case LOCAL_OSC_B_WAVE_INDEX:
+			return l10n::get(STRING_FOR_TB303_ACCENT_DECAY);
+		case LOCAL_NOISE_VOLUME:
+			return l10n::get(STRING_FOR_TB303_SOFT_ATTACK);
+		case LOCAL_OSC_A_PHASE_WIDTH:
+			return l10n::get(STRING_FOR_TB303_TRACKING);
+		case LOCAL_OSC_B_PHASE_WIDTH:
+			return l10n::get(STRING_FOR_TB303_FILTER_FM);
 		default:
 			break;
 		}

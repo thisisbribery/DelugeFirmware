@@ -205,7 +205,13 @@ private:
 		else if (soundEditor.currentSound->synthMode != current_value) {
 			Sound* sound = soundEditor.currentSound;
 			bool becoming303 = current_value == ::SynthMode::TB303;
+			bool leaving303 = sound->isTb303() && !becoming303;
 			sound->setSynthMode(current_value, currentSong);
+			// The Devil Fish knobs sit on oscillator params (noise level, pulse widths, osc 2 wave position): put them
+			// back, so a 303 with a soft attack doesn't turn into a noisy patch
+			if (leaving303 && !sound->isTb303()) {
+				Sound::clearTb303FishParams(soundEditor.currentParamManager);
+			}
 			// A fresh 303 starts on an acid sound. Its clips play from the mono sequencer while it's a 303.
 			if (becoming303 && sound->isTb303()) {
 				sound->setupTb303Defaults(soundEditor.currentParamManager);

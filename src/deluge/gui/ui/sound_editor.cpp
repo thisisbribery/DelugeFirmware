@@ -560,9 +560,8 @@ bool SoundEditor::getGreyoutColsAndRows(uint32_t* cols, uint32_t* rows) {
 			*cols = 0xFFFFFFFE;
 			// Pad Guides: the drum synth layout's columns stay lit, the glow greys their empty pads itself
 			if (const Sound* glowSound = InstrumentClipView::padGuidesGlowSound(); glowSound != nullptr) {
-				const auto engine = glowSound->sources[0].drumPatch().engine();
 				for (int32_t x = 0; x < kDisplayWidth; x++) {
-					if (drumLayoutColumn(engine, x)) {
+					if (InstrumentClipView::padGuidesColumn(glowSound, x)) {
 						*cols &= ~(1u << (kDisplayWidth + kSideBarWidth - 1 - x));
 					}
 				}
