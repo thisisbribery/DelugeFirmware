@@ -36,6 +36,7 @@ public:
 	size_t size() override { return this->getOptions().size(); }
 
 	virtual bool isToggle() { return false; }
+	Selection* asSelection() override { return this; }
 
 	void displayToggleValue();
 

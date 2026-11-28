@@ -44,6 +44,7 @@ class MultiRange;
 class MIDICable;
 
 namespace deluge::gui::menu_item {
+class Selection;
 class Submenu;
 class HorizontalMenu;
 } // namespace deluge::gui::menu_item
@@ -287,6 +288,8 @@ public:
 	// render the submenu item type (icon or value)
 	virtual void renderSubmenuItemTypeForOled(int32_t yPixel);
 	virtual bool isSubmenu() { return false; }
+	/// This item as a Selection (a list of named options), else nullptr: for the companion screen
+	virtual deluge::gui::menu_item::Selection* asSelection() { return nullptr; }
 	virtual void setupNumberEditor() {}
 	virtual void updatePadLights();
 
