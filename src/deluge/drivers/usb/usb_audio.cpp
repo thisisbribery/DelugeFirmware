@@ -1106,8 +1106,7 @@ constexpr int32_t kTrackTrim = [] {
 
 } // namespace
 
-void sendTracksToHost(size_t renderOffset, size_t numFrames, int32_t const* txPosition, StereoSample const* tapPlayed,
-                      StereoSample const* tapWritten) {
+void sendTracksToHost(size_t renderOffset, size_t numFrames, int32_t const* txPosition) {
 	if (!multitrackSending()) {
 		return;
 	}
@@ -1120,14 +1119,6 @@ void sendTracksToHost(size_t renderOffset, size_t numFrames, int32_t const* txPo
 		for (uint32_t channel = 0; channel < kMtChannelsToHost; channel++) {
 			bool const has = (channelsWritten & (1u << channel)) && at < captureWindowFrames;
 			frame[channel] = has ? toWire(mt->channels[channel][at]) : 0;
-		}
-		// DIAGNOSTIC (test5): 5-6 = what the codec played from this slot, 7-8 = what's written to it now, both as they
-		// sit in the TX buffer (full scale), so the host sees exactly what the codec gets
-		if (tapPlayed != nullptr && tapWritten != nullptr && i < SSI_TX_BUFFER_NUM_SAMPLES) {
-			frame[4] = (int16_t)(tapPlayed[i].l >> 16);
-			frame[5] = (int16_t)(tapPlayed[i].r >> 16);
-			frame[6] = (int16_t)(tapWritten[i].l >> 16);
-			frame[7] = (int16_t)(tapWritten[i].r >> 16);
 		}
 	}
 	commitToHost(written + numFrames, txPosition);

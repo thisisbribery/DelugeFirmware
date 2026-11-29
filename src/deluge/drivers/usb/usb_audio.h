@@ -117,8 +117,7 @@ void holdBackFromCompensation(StereoSample* mix, size_t numSamples);
 
 /// Queue the captured tracks for frames [renderOffset, renderOffset + numFrames) of the render window to the host. As
 /// sendToHost(), which this takes the place of in multitrack mode
-void sendTracksToHost(size_t renderOffset, size_t numFrames, int32_t const* txPosition,
-                      StereoSample const* tapPlayed = nullptr, StereoSample const* tapWritten = nullptr);
+void sendTracksToHost(size_t renderOffset, size_t numFrames, int32_t const* txPosition);
 
 /// Delay compensation, multitrack mode only: holds the song's own audio and its reverb send back by this much, so a
 /// track sent out through an external processor and returned lands in time with the rest

@@ -1389,10 +1389,6 @@ bool doSomeOutputting() {
 	// In multitrack mode the host gets the tracks routed to it instead (usb_audio::sendTracksToHost())
 	bool const doSendToUSB = usb_audio::sendingToHost() && !usb_audio::multitrackActive();
 	std::array<StereoSample, SSI_TX_BUFFER_NUM_SAMPLES> toUSB;
-	// DIAGNOSTIC (USB test5): what each TX buffer slot held just before it's overwritten - the frame the codec played
-	// from it one buffer ago - sent to the host on channels 5-6, beside what's written now on 7-8
-	bool const tapOutputs = usb_audio::multitrackSending();
-	std::array<StereoSample, SSI_TX_BUFFER_NUM_SAMPLES> played;
 
 	// Or the host might want the line input instead of our output. The internal mic only has a left channel
 	bool const sendLineInToUSB = (usb_audio::outputSource == usb_audio::OutputSource::LINE_IN);
@@ -1479,10 +1475,6 @@ bool doSomeOutputting() {
 
 		outputBufferForResampling[numSamplesOutputted].l = lshiftAndSaturate<AUDIO_OUTPUT_GAIN_DOUBLINGS>(lAdjusted);
 		outputBufferForResampling[numSamplesOutputted].r = lshiftAndSaturate<AUDIO_OUTPUT_GAIN_DOUBLINGS>(rAdjusted);
-		if (tapOutputs && numSamplesOutputted < SSI_TX_BUFFER_NUM_SAMPLES) {
-			played[numSamplesOutputted].l = i2sTXBufferPosNow[0];
-			played[numSamplesOutputted].r = i2sTXBufferPosNow[1];
-		}
 		if (!stemExport.processStarted || (stemExport.processStarted && !stemExport.renderOffline)) {
 			i2sTXBufferPosNow[0] = outputBufferForResampling[numSamplesOutputted].l;
 			i2sTXBufferPosNow[1] = outputBufferForResampling[numSamplesOutputted].r;
@@ -1511,8 +1503,7 @@ bool doSomeOutputting() {
 			usb_audio::sendToHost(std::span{toUSB}.first(numSamplesOutputted), i2sTXBufferPosNow);
 		}
 		else if (usb_audio::multitrackSending()) {
-			usb_audio::sendTracksToHost(renderOffsetAtStart, numSamplesOutputted, i2sTXBufferPosNow, played.data(),
-			                            outputBufferForResampling.data());
+			usb_audio::sendTracksToHost(renderOffsetAtStart, numSamplesOutputted, i2sTXBufferPosNow);
 		}
 
 		i2sRXBufferPos += (numSamplesOutputted << (NUM_MONO_INPUT_CHANNELS_MAGNITUDE + 2));
