@@ -228,6 +228,7 @@ enum Entries {
 201: USB input not mixed to outputs (usb_audio::directMonitoring) - stored inverted, so it defaults to on
 202: USB audio output source (usb_audio::OutputSource)
 203: USB audio delay compensation in ms (usb_audio::compensationMs), multitrack mode only
+     (community firmware keeps these USB audio bytes at 198-201; Bribes moves them up 2, past its own 198-199)
 */
 
 uint8_t defaultScale;
