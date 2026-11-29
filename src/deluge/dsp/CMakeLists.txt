@@ -22,6 +22,8 @@ set_source_files_properties(
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/bruno106_hpf.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/bruno106_chorus.cpp
   ${CMAKE_CURRENT_LIST_DIR}/filter/bruno106.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/drum_synth/broog.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/filter/broog.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 

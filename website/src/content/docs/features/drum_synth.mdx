@@ -138,6 +138,7 @@ Every engine is in one list: press the **SYNTH MODE** shortcut (or **OSC1 TYPE**
 | GIN | GIN (starts on the 808 kit's kick; **GIN sound** in the Drum synth menu loads any of the 128 kit sounds) |
 | ULTRAKIK | ULTRAKIK, the kick engine (new in v1.21, see [ULTRAKIK](#ultrakik)) |
 | TRIBE | TRIBE KICK, SNARE, HAT, RIM, TOM, CLAP, CYMBAL, COWBELL: the 808 / 909 machine (see [TRIBE](#tribe)) |
+| BROOG | BROOG, the three oscillator monosynth (synths, new in v1.52, see [BROOG](#broog)) |
 
 Choose **Sample** to put a kit row back on its sample.
 
@@ -496,6 +497,26 @@ Any voice can also go on any row from SYNTH MODE (TRIBE KICK and so on), startin
 
 **Kicks send to the sidechain (from v1.22.2).** Cyc Kik, ULTRAKIK, the LXR kick and the GIN kick sounds send full to the sidechain. That happens when a preset kit loads, when one is picked on a row or a synth (SYNTH MODE, an ULTRAKIK preset, a GIN kick sound, the LXR kick preset), and when a kit or synth preset loads from the card (LXR drum and GIN sounds there only if named kick, kik or bd, as kick samples are). Picking something else lets go of the full send. Songs keep what they were saved with.
 
+## BROOG
+
+**BROOG** (new in v1.52) is a three oscillator monosynth after the 1970s Model D, built from the laws of **CA-72** by Idle Foundry: their open source model of the instrument, derived from its circuit (every board simulated in SPICE) and calibrated against a real one. BROOG takes CA-72's measured behaviour and runs it at the Deluge's own rate: the oscillators' waveforms, levels, ranges and FREQUENCY dials, the mixer's loaded volume pots, white and pink noise, the modulation's depths, and the transistor ladder filter's emphasis, corner, passband, ring and input stage.
+
+Pick it with **SYNTH MODE > BROOG**, or **SHIFT + SYNTH > BROOG** for its presets (BASS, LEAD, PAD, MISC). It starts **mono** (polyphony is a menu or Companion switch away), with the **Broog** filter, envelope 2 as the filter contour, envelope 1 as the loudness contour, and the mod wheel cabled to its MODULATION wheel.
+
+| | |
+|---|---|
+| Oscillators | Three, each with a range (LO, 32', 16', 8', 4', 2') and a waveform: triangle, shark tooth (oscillator 3: reverse sawtooth), sawtooth, square, wide and narrow rectangle. Oscillators 2 and 3 have the FREQUENCY dial, about 8.5 semitones each way. **Osc 3 keys** off makes oscillator 3 a free running LFO (LO range) or drone |
+| Mixer | A volume for each oscillator and the noise (white or pink), with the hardware's on / off switches on the Companion. **FEEDBACK** (the Deluge's voice feedback) does the old output-into-external-input trick |
+| Modulation | **Mod mix** blends oscillator 3 and noise, **Mod amount** is the wheel, **Osc mod** sends it to the oscillators' pitch and **Filter mod** to the cutoff, at audio rate |
+| Filter | The **Broog** ladder in the LPF list (on any synth): cutoff, emphasis (rings from about 37 of 50), drive on the morph knob, keyboard tracking as note to cutoff |
+| Bribe mods | **Sync 2>1**, **FM 3>1** (linear), **Slop** (each oscillator a little off and wandering, as real ones are), drive, feedback |
+
+**Pads.** OSC1 and OSC2 hold oscillators 1 and 2 (volume on level, the Deluge's tuning and oscillator 2's frequency on transpose, waveform on type, range on pulse width, noise and sync on their pads). FM MOD 1 is oscillator 3 (with osc 3 keys on its phase pad and FM 3>1 on feedback), FM MOD 2 the modulation (mod amount, slop, mod mix, noise colour, filter mod, osc mod). Gold knobs: Custom 2 is oscillator 2's frequency, Custom 3 the mod amount; mod rate and depth are the Deluge's vibrato.
+
+**Companion.** The BROOG panel lays it out as the instrument, with rocker switches, in two looks: D (walnut case) and V (black, blue backlit scales). D | V in its header picks.
+
+**CPU.** Three oscillators and the ladder cost about a fifth more per voice than BRUNO106 (measured on a computer, not yet on the Deluge). As a monosynth it usually plays one voice.
+
 ## CPU load
 
 **SHIFT + SELECT > CPU load** shows the audio engine's load while you play:
@@ -528,6 +549,8 @@ DXIA and DIIA are the TIA and IIA engines of the XIA engine set for the Model:Cy
 The Cyc engines (cyc.cpp) are original code, GPL-3.0-or-later.
 
 ULTRAKIK (ultrakik.cpp) is original code, GPL-3.0-or-later. Not affiliated with or endorsed by Noise Engineering, Ohm Force, Roland or Mutable Instruments.
+
+BROOG (broog.cpp, filter/broog.cpp) is derived from the laws of CA-72 by Idle Foundry Ltd. (GPL-3.0-or-later), its light voice's fitted model of the Minimoog Model D. Not affiliated with or endorsed by Idle Foundry or Moog Music; Minimoog is a trademark of Moog Music.
 
 TRIBE (tribe.cpp, tribe_kits.cpp) is original code, GPL-3.0-or-later, written from published descriptions of the TR-808 and TR-909 circuits. No samples are used. TR-808 and TR-909 are trademarks of Roland; TRIBE is not affiliated with or endorsed by Roland.
 

@@ -1706,6 +1706,7 @@ skipUnisonPart: {}
 		}
 		// Filters
 		filterSet.renderLongStereo(oscBuffer, oscBufferEnd, voiceFeedback);
+		deluge::dsp::drum_synth::broog::filterFm.numSamples = 0; // BROOG's FILTER MOD is this voice's alone
 
 		// No clipping
 		if (!sound.saturation.drive) {
@@ -1821,6 +1822,7 @@ skipUnisonPart: {}
 		}
 
 		filterSet.renderLong(oscBuffer, oscBufferEnd, numSamples, 1, voiceFeedback);
+		deluge::dsp::drum_synth::broog::filterFm.numSamples = 0; // BROOG's FILTER MOD is this voice's alone
 
 		// No clipping
 		if (!sound.saturation.drive) {

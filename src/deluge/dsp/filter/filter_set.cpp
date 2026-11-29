@@ -84,6 +84,14 @@ q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate ster
 				lpfilter.bruno106.filterMono(startSample, endSample, sampleIncrement);
 			}
 		}
+		else if (lpfMode_ == FilterMode::BROOG) {
+			if (feedback) {
+				lpfilter.broog.filterMonoFeedback(startSample, endSample, sampleIncrement, feedbackL_, feedback);
+			}
+			else {
+				lpfilter.broog.filterMono(startSample, endSample, sampleIncrement);
+			}
+		}
 		else if ((lpfMode_ == FilterMode::SVF_BAND) || (lpfMode_ == FilterMode::SVF_NOTCH)) {
 			if (feedback) {
 				lpfilter.svf.filterMonoFeedback(startSample, endSample, sampleIncrement, feedbackL_, feedback);
@@ -119,6 +127,14 @@ q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate ster
 			}
 			else {
 				lpfilter.bruno106.filterStereo(startSample, endSample);
+			}
+		}
+		else if (lpfMode_ == FilterMode::BROOG) {
+			if (feedback) {
+				lpfilter.broog.filterStereoFeedback(startSample, endSample, feedbackL_, feedbackR_, feedback);
+			}
+			else {
+				lpfilter.broog.filterStereo(startSample, endSample);
 			}
 		}
 		else if ((lpfMode_ == FilterMode::SVF_BAND) || (lpfMode_ == FilterMode::SVF_NOTCH)) {
@@ -268,6 +284,12 @@ int32_t FilterSet::setConfig(q31_t lpfFrequency, q31_t lpfResonance, FilterMode 
 			}
 			filterGain = lpfilter.bruno106.configure(lpfFrequency, lpfResonance, lpfMode_, lpfMorph, filterGain);
 		}
+		else if (lpfMode_ == FilterMode::BROOG) {
+			if (lastLPFMode_ != FilterMode::BROOG) {
+				lpfilter.broog.reset(lastLPFMode_ == FilterMode::OFF);
+			}
+			filterGain = lpfilter.broog.configure(lpfFrequency, lpfResonance, lpfMode_, lpfMorph, filterGain);
+		}
 		else if ((lpfMode_ == FilterMode::SVF_BAND) || (lpfMode_ == FilterMode::SVF_NOTCH)) {
 			if (SpecificFilter(lastLPFMode_).getFamily() != FilterFamily::SVF) {
 				lpfilter.svf.reset(lastLPFMode_ == FilterMode::OFF);
@@ -276,7 +298,8 @@ int32_t FilterSet::setConfig(q31_t lpfFrequency, q31_t lpfResonance, FilterMode 
 		}
 		else {
 			if (SpecificFilter(lastLPFMode_).getFamily() != FilterFamily::LP_LADDER
-			    || lastLPFMode_ == FilterMode::BROPHET || lastLPFMode_ == FilterMode::BRUNO106) {
+			    || lastLPFMode_ == FilterMode::BROPHET || lastLPFMode_ == FilterMode::BRUNO106
+			    || lastLPFMode_ == FilterMode::BROOG) {
 				lpfilter.ladder.reset(lastLPFMode_ == FilterMode::OFF);
 			}
 			filterGain = lpfilter.ladder.configure(lpfFrequency, lpfResonance, lpfMode_, lpfMorph, filterGain);

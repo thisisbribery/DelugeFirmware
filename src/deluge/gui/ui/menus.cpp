@@ -1688,6 +1688,27 @@ PLACE_SDRAM_BSS drum_synth::Bruno106Control bruno106SubMenu{STRING_FOR_BRUNO_SUB
 PLACE_SDRAM_BSS drum_synth::Bruno106Control bruno106NoiseMenu{STRING_FOR_BRUNO_NOISE, XiaSlot::BRUNO_NOISE};
 PLACE_SDRAM_BSS drum_synth::Bruno106Control bruno106SlopMenu{STRING_FOR_BRUNO_SLOP, XiaSlot::BRUNO_SLOP};
 PLACE_SDRAM_BSS drum_synth::Bruno106Hpf bruno106HpfMenu{STRING_FOR_BRUNO_HPF};
+PLACE_SDRAM_BSS drum_synth::BroogWave broogWave1Menu{STRING_FOR_BROOG_WAVE1, DrumParam::BROOG_WAVE1, false};
+PLACE_SDRAM_BSS drum_synth::BroogWave broogWave2Menu{STRING_FOR_BROOG_WAVE2, DrumParam::BROOG_WAVE2, false};
+PLACE_SDRAM_BSS drum_synth::BroogWave broogWave3Menu{STRING_FOR_BROOG_WAVE3, DrumParam::BROOG_WAVE3, true};
+PLACE_SDRAM_BSS drum_synth::BroogRange broogRange1Menu{STRING_FOR_BROOG_RANGE1, DrumParam::BROOG_RANGE1};
+PLACE_SDRAM_BSS drum_synth::BroogRange broogRange2Menu{STRING_FOR_BROOG_RANGE2, DrumParam::BROOG_RANGE2};
+PLACE_SDRAM_BSS drum_synth::BroogRange broogRange3Menu{STRING_FOR_BROOG_RANGE3, DrumParam::BROOG_RANGE3};
+PLACE_SDRAM_BSS drum_synth::BroogControl broogFreq2Menu{STRING_FOR_BROOG_FREQ2, XiaSlot::BROOG_OSC2_FREQ};
+PLACE_SDRAM_BSS drum_synth::BroogControl broogFreq3Menu{STRING_FOR_BROOG_FREQ3, XiaSlot::BROOG_OSC3_FREQ};
+PLACE_SDRAM_BSS drum_synth::BroogControl broogMix1Menu{STRING_FOR_BROOG_MIX1, XiaSlot::BROOG_MIX1};
+PLACE_SDRAM_BSS drum_synth::BroogControl broogMix2Menu{STRING_FOR_BROOG_MIX2, XiaSlot::BROOG_MIX2};
+PLACE_SDRAM_BSS drum_synth::BroogControl broogMix3Menu{STRING_FOR_BROOG_MIX3, XiaSlot::BROOG_MIX3};
+PLACE_SDRAM_BSS drum_synth::BroogControl broogNoiseMenu{STRING_FOR_BROOG_NOISE, XiaSlot::BROOG_NOISE};
+PLACE_SDRAM_BSS drum_synth::BroogNoiseColour broogPinkMenu{STRING_FOR_BROOG_NOISE_COLOUR};
+PLACE_SDRAM_BSS drum_synth::OffOn broogOsc3KeysMenu{STRING_FOR_BROOG_OSC3_KEYS, DrumParam::BROOG_OSC3_KEYS};
+PLACE_SDRAM_BSS drum_synth::BroogControl broogModMixMenu{STRING_FOR_BROOG_MOD_MIX, XiaSlot::BROOG_MOD_MIX};
+PLACE_SDRAM_BSS drum_synth::BroogControl broogModAmountMenu{STRING_FOR_BROOG_MOD_AMOUNT, XiaSlot::BROOG_MOD_AMOUNT};
+PLACE_SDRAM_BSS drum_synth::OffOn broogOscModMenu{STRING_FOR_BROOG_OSC_MOD, DrumParam::BROOG_OSC_MOD};
+PLACE_SDRAM_BSS drum_synth::OffOn broogFilterModMenu{STRING_FOR_BROOG_FILTER_MOD, DrumParam::BROOG_FILTER_MOD};
+PLACE_SDRAM_BSS drum_synth::BroogControl broogSlopMenu{STRING_FOR_BROOG_SLOP, XiaSlot::BROOG_SLOP};
+PLACE_SDRAM_BSS drum_synth::BroogControl broogFmMenu{STRING_FOR_BROOG_FM, XiaSlot::BROOG_FM};
+PLACE_SDRAM_BSS drum_synth::OffOn broogSyncMenu{STRING_FOR_BROOG_SYNC, DrumParam::BROOG_SYNC};
 PLACE_SDRAM_BSS KitGateOut kitGateOutMenu{STRING_FOR_KIT_GATE_OUT};
 PLACE_SDRAM_BSS KitRowGate kitRowGateMenu{STRING_FOR_ROW_GATE};
 // Items the current engine doesn't use hide themselves
@@ -1818,6 +1839,27 @@ PLACE_SDRAM_BSS menu_item::Submenu drumSynthMenu{
         &bruno106NoiseMenu,
         &bruno106SlopMenu,
         &bruno106HpfMenu,
+        &broogRange1Menu,
+        &broogWave1Menu,
+        &broogRange2Menu,
+        &broogFreq2Menu,
+        &broogWave2Menu,
+        &broogRange3Menu,
+        &broogFreq3Menu,
+        &broogWave3Menu,
+        &broogOsc3KeysMenu,
+        &broogMix1Menu,
+        &broogMix2Menu,
+        &broogMix3Menu,
+        &broogNoiseMenu,
+        &broogPinkMenu,
+        &broogModMixMenu,
+        &broogModAmountMenu,
+        &broogOscModMenu,
+        &broogFilterModMenu,
+        &broogSyncMenu,
+        &broogFmMenu,
+        &broogSlopMenu,
         &drumSnappyDecayMenu,
     },
 };
@@ -2028,6 +2070,26 @@ PLACE_SDRAM_DATA std::array<DrumColumn, 9> drumEditorBruno106Layout{{
     {&lpfFreqMenu, DrumKind::NUMBER, DrumGroup::SOUND},
     {&lpfResMenu, DrumKind::NUMBER, DrumGroup::SOUND},
 }};
+// BROOG: the panel left to right: each oscillator's range, waveform, (frequency) and mixer volume, the noise, the
+// modulation wheel and mix, then the Deluge's filter (the BROOG ladder when picked)
+PLACE_SDRAM_DATA std::array<DrumColumn, 16> drumEditorBroogLayout{{
+    {&broogRange1Menu, DrumKind::CHOICE, DrumGroup::OSC},
+    {&broogWave1Menu, DrumKind::CHOICE, DrumGroup::OSC},
+    {&broogMix1Menu, DrumKind::NUMBER, DrumGroup::OSC},
+    {&broogRange2Menu, DrumKind::CHOICE, DrumGroup::PITCH},
+    {&broogFreq2Menu, DrumKind::NUMBER, DrumGroup::PITCH},
+    {&broogWave2Menu, DrumKind::CHOICE, DrumGroup::PITCH},
+    {&broogMix2Menu, DrumKind::NUMBER, DrumGroup::PITCH},
+    {&broogRange3Menu, DrumKind::CHOICE, DrumGroup::MOD},
+    {&broogFreq3Menu, DrumKind::NUMBER, DrumGroup::MOD},
+    {&broogWave3Menu, DrumKind::CHOICE, DrumGroup::MOD},
+    {&broogMix3Menu, DrumKind::NUMBER, DrumGroup::MOD},
+    {&broogNoiseMenu, DrumKind::NUMBER, DrumGroup::NOISE},
+    {&broogModAmountMenu, DrumKind::NUMBER, DrumGroup::MOD2},
+    {&broogModMixMenu, DrumKind::NUMBER, DrumGroup::MOD2},
+    {&lpfFreqMenu, DrumKind::NUMBER, DrumGroup::SOUND},
+    {&lpfResMenu, DrumKind::NUMBER, DrumGroup::SOUND},
+}};
 
 // Drum synth shortcut pads. On a drum synth sound, the MOD1 and MOD2 columns hold the standard layout, the same on
 // every engine: from the bottom of MOD1 up, decay, drive, pitch, pitch envelope amount and speed, character A and B and
@@ -2180,6 +2242,26 @@ PLACE_SDRAM_DATA SynthLayout synthLayouts[] = {
          {&bruno106HpfMenu, &brunoChorusOnMenu, &brunoChorusModeMenu, nullptr, nullptr, nullptr, nullptr, nullptr},
          // FM MOD 2: -, transpose
          {nullptr, &bruno106SlopMenu, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr},
+     }}},
+    // BROOG: oscillators 1 and 2 on OSC1 and OSC2 (mixer volume on level, the Deluge's tuning and oscillator 2's
+    // FREQUENCY on transpose, waveform on type, range on pulse width), the noise and sync on their pads. FM MOD 1 is
+    // oscillator 3, the modulator: as the others, OSC 3 CONTROL on its phase, 3 > 1 FM on its feedback. FM MOD 2 is the
+    // modulation: the wheel on its level, slop on its transpose, MODULATION MIX, the noise's colour, FILTER MOD on its
+    // feedback and OSC MOD on mod dest.
+    {DrumEngine::BROOG,
+     {{
+         // OSC1: level, transpose, type, pulse width, -, -, -, noise
+         {&broogMix1Menu, &source0TransposeMenu, &broogWave1Menu, &broogRange1Menu, nullptr, nullptr, nullptr,
+          &broogNoiseMenu},
+         // OSC2: level, transpose, type, pulse width, -, -, -, sync
+         {&broogMix2Menu, &broogFreq2Menu, &broogWave2Menu, &broogRange2Menu, nullptr, nullptr, nullptr,
+          &broogSyncMenu},
+         // FM MOD 1: level, transpose, -, -, phase, feedback
+         {&broogMix3Menu, &broogFreq3Menu, &broogWave3Menu, &broogRange3Menu, &broogOsc3KeysMenu, &broogFmMenu, nullptr,
+          nullptr},
+         // FM MOD 2: level, transpose, -, -, -, feedback, mod dest
+         {&broogModAmountMenu, &broogSlopMenu, &broogModMixMenu, &broogPinkMenu, nullptr, &broogFilterModMenu,
+          &broogOscModMenu, nullptr},
      }}},
 };
 
@@ -2335,7 +2417,7 @@ PLACE_SDRAM_BSS Editor drumSynthEditor{STRING_FOR_DRUM_SYNTH, drumEditorDrumLayo
                                        drumEditorMetalLayout, drumEditorTiaLayout,     drumEditorIiaLayout,
                                        drumEditorCycLayout,   drumEditorGinLayout,     drumEditorUltrakikLayout,
                                        drumEditorRingsLayout, drumEditorBrophetLayout, drumEditorBruno106Layout,
-                                       drumEditorTribeLayout, &drumSynthMenu};
+                                       drumEditorTribeLayout, drumEditorBroogLayout,   &drumSynthMenu};
 } // namespace deluge::gui::menu_item::drum_synth
 
 // Not FM

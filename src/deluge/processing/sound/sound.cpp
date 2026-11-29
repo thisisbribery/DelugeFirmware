@@ -564,6 +564,11 @@ void Sound::setDrumSynthKnobs(deluge::dsp::drum_synth::Engine engine) {
 		// A synth: vibrato on mod rate / depth, as BROPHET. Sub and pulse width on Custom 2 / 3.
 		layout = {-1, -1, DrumControls::BRUNO_SUB, DrumControls::BRUNO_PW};
 		break;
+	case Engine::BROOG:
+		// A synth: vibrato on mod rate / depth, as BROPHET. Oscillator 2's FREQUENCY and the MODULATION wheel on
+		// Custom 2 / 3.
+		layout = {-1, -1, DrumControls::BROOG_OSC2_FREQ, DrumControls::BROOG_MOD_AMOUNT};
+		break;
 	default:
 		// The Cyc engines: Sweep / Contour, Color / Shape
 		layout = {DrumControls::CYC_MACRO3, DrumControls::CYC_MACRO4, DrumControls::CYC_MACRO1,
@@ -590,7 +595,7 @@ void Sound::setDrumSynthKnobs(deluge::dsp::drum_synth::Engine engine) {
 		layout.custom3 = sharedControlSlot(engine, StandardSlot::CHARACTER_B);
 	}
 
-	if (deluge::dsp::drum_synth::isBrophet(engine) || deluge::dsp::drum_synth::isBruno106(engine)) {
+	if (deluge::dsp::drum_synth::isSynthEngine(engine)) {
 		// A synth: the Deluge's own attack and release
 		modKnobs[2][1].paramDescriptor.setToHaveParamOnly(params::LOCAL_ENV_0_ATTACK);
 		modKnobs[2][0].paramDescriptor.setToHaveParamOnly(params::LOCAL_ENV_0_RELEASE);
@@ -677,6 +682,10 @@ char const* Sound::getPatchedParamDisplayNameOverride(int32_t p) {
 	}
 	if (deluge::dsp::drum_synth::isBruno106(engine)) {
 		const auto name = deluge::dsp::drum_synth::bruno106KnobName(slot);
+		return (name == EMPTY_STRING) ? nullptr : deluge::l10n::get(name);
+	}
+	if (deluge::dsp::drum_synth::isBroog(engine)) {
+		const auto name = deluge::dsp::drum_synth::broogKnobName(slot);
 		return (name == EMPTY_STRING) ? nullptr : deluge::l10n::get(name);
 	}
 	if (deluge::dsp::drum_synth::isRings(engine)) {

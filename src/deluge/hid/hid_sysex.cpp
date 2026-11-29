@@ -2368,7 +2368,7 @@ enum class DKind : uint8_t {
 	MOD_TRANSPOSE, ///< An FM modulator's transpose (param: which), -48 to +48
 	OSC_TYPE,      ///< An oscillator's type (param: which): sine to analog saw can be picked; wavetable, sample shown
 	SYNC,          ///< Oscillator sync, 0 / 1
-	LPF_MODE,      ///< As the LPF mode menu: 12 dB, 24 dB, drive, BROPHET, BRUNO106, SVF band, SVF notch, off
+	LPF_MODE,      ///< As the LPF mode menu: 12 dB, 24 dB, drive, BROPHET, BRUNO106, BROOG, SVF band, SVF notch, off
 	HPF_MODE,      ///< As the HPF mode menu: SVF band, SVF notch, ladder, off
 	LFO_TYPE,      ///< An LFO's wave (param: LFO1_ID or LFO2_ID)
 	MODFX_TYPE,    ///< ModFXType
@@ -2402,11 +2402,18 @@ enum class DKind : uint8_t {
 	REVERB,           ///< The song's reverb (param: 0 room size, 1 damping, 2 width), 0 to 50
 	UNISON_SPREAD,    ///< Unison stereo spread, 0 to 50
 	PAN_SPREAD,       ///< Voice pan spread, 0 to 50
+	// BROOG
+	CABLE,     ///< A patch cable's amount (to param, from source), 0 to amount, its sign kept
+	KBD,       ///< KEYBOARD CONTROL: the note to the cutoff, off / 1 / 2 / both, as the instrument's two switches
+	DECAY_SW,  ///< The DECAY switch (patch byte BROOG_DECAY_SW): on, both envelopes release at their decay's time
+	ENV_DECAY, ///< An envelope's decay (param: 0 or 1), and with the DECAY switch on its release too
 };
 struct DrumPanelControl {
 	DKind kind;
-	int32_t param = 0; ///< Slot, Patch param, patched param, oscillator or voice byte
-	uint8_t max = 0;   ///< The last option, or the top of a DX7 range
+	int32_t param = 0;                      ///< Slot, Patch param, patched param, oscillator or voice byte
+	uint8_t max = 0;                        ///< The last option, or the top of a DX7 range
+	PatchSource source = PatchSource::NONE; ///< CABLE: from
+	int32_t amount = 0;                     ///< CABLE: the amount at the top
 };
 constexpr int32_t kNumTribePanel = 21;
 constexpr int32_t kNumCycPanel = 14;
@@ -2420,6 +2427,7 @@ constexpr int32_t kNumDx7Panel = 33;
 constexpr int32_t kNumSubtractivePanel = 40;
 constexpr int32_t kNumFmPanel = 32;
 constexpr int32_t kNumRingmodPanel = 33;
+constexpr int32_t kNumBroogPanel = 40;
 constexpr int32_t kMaxDrumPanel = 40;
 constexpr int32_t kDrumTranspose = 48;
 using PC = DrumPanelControl;
@@ -2664,7 +2672,7 @@ constexpr DrumPanelControl kSubtractivePanel[kNumSubtractivePanel] = {
     {DKind::STANDARD, P::LOCAL_LPF_FREQ},
     {DKind::STANDARD, P::LOCAL_LPF_RESONANCE},
     {DKind::STANDARD, P::LOCAL_LPF_MORPH},
-    {DKind::LPF_MODE, 0, 7},
+    {DKind::LPF_MODE, 0, 8},
     {DKind::STANDARD, P::LOCAL_HPF_FREQ},
     {DKind::STANDARD, P::LOCAL_HPF_RESONANCE},
     {DKind::HPF_MODE, 0, 3},
@@ -2726,7 +2734,7 @@ constexpr DrumPanelControl kRingmodPanel[kNumRingmodPanel] = {
     {DKind::STANDARD, P::LOCAL_LPF_FREQ},
     {DKind::STANDARD, P::LOCAL_LPF_RESONANCE},
     {DKind::STANDARD, P::LOCAL_LPF_MORPH},
-    {DKind::LPF_MODE, 0, 7},
+    {DKind::LPF_MODE, 0, 8},
     {DKind::STANDARD, P::LOCAL_HPF_FREQ},
     {DKind::STANDARD, P::LOCAL_HPF_RESONANCE},
     DELUGE_ENVELOPES(0),
@@ -2743,6 +2751,54 @@ constexpr DrumPanelControl kRingmodPanel[kNumRingmodPanel] = {
     {DKind::STANDARD, P::GLOBAL_VOLUME_POST_FX},
     {DKind::UNPATCHED, P::UNPATCHED_PORTAMENTO},
 };
+// BROOG, the panel left to right: the controllers, the oscillator bank, the mixer (FEEDBACK where EXTERNAL INPUT
+// was), the modifiers, then the Bribe mods and the output
+constexpr int32_t kBroogEnvMax = 1 << 30;                                     ///< 8 octaves
+constexpr int32_t kBroogKybd = static_cast<int32_t>((int64_t{1} << 33) / 12); ///< 1 octave an octave
+constexpr DrumPanelControl kBroogPanel[kNumBroogPanel] = {
+    {DKind::UNPATCHED, P::UNPATCHED_PORTAMENTO},                                 // 0 glide
+    {DKind::SLOT, DC::BROOG_MOD_MIX},                                            // 1 modulation mix
+    {DKind::SLOT, DC::BROOG_MOD_AMOUNT},                                         // 2 modulation wheel
+    {DKind::CHOICE, DP::BROOG_RANGE1, 5},                                        // 3 osc 1 range
+    {DKind::CHOICE, DP::BROOG_WAVE1, 5},                                         // 4 osc 1 waveform
+    {DKind::CHOICE, DP::BROOG_RANGE2, 5},                                        // 5 osc 2 range
+    {DKind::SLOT, DC::BROOG_OSC2_FREQ},                                          // 6 osc 2 frequency
+    {DKind::CHOICE, DP::BROOG_WAVE2, 5},                                         // 7 osc 2 waveform
+    {DKind::CHOICE, DP::BROOG_RANGE3, 5},                                        // 8 osc 3 range
+    {DKind::SLOT, DC::BROOG_OSC3_FREQ},                                          // 9 osc 3 frequency
+    {DKind::CHOICE, DP::BROOG_WAVE3, 5},                                         // 10 osc 3 waveform
+    {DKind::CHOICE, DP::BROOG_OSC_MOD, 1},                                       // 11 oscillator modulation
+    {DKind::CHOICE, DP::BROOG_OSC3_KEYS, 1},                                     // 12 osc 3 control
+    {DKind::SLOT, DC::BROOG_MIX1},                                               // 13 mixer osc 1
+    {DKind::SLOT, DC::BROOG_MIX2},                                               // 14 mixer osc 2
+    {DKind::SLOT, DC::BROOG_MIX3},                                               // 15 mixer osc 3
+    {DKind::SLOT, DC::BROOG_NOISE},                                              // 16 mixer noise
+    {DKind::CHOICE, DP::BROOG_PINK, 1},                                          // 17 white / pink
+    {DKind::STANDARD, P::LOCAL_VOICE_FEEDBACK},                                  // 18 feedback (the ext input)
+    {DKind::STANDARD, P::LOCAL_LPF_FREQ},                                        // 19 cutoff
+    {DKind::STANDARD, P::LOCAL_LPF_RESONANCE},                                   // 20 emphasis
+    {DKind::CABLE, P::LOCAL_LPF_FREQ, 0, PatchSource::ENVELOPE_1, kBroogEnvMax}, // 21 amount of contour
+    {DKind::CHOICE, DP::BROOG_FILTER_MOD, 1},                                    // 22 filter modulation
+    {DKind::KBD, 0, 3},                                                          // 23 keyboard control
+    {DKind::STANDARD, P::LOCAL_ENV_1_ATTACK},                                    // 24 filter contour
+    {DKind::ENV_DECAY, 1},                                                       // 25
+    {DKind::STANDARD, P::LOCAL_ENV_1_SUSTAIN},                                   // 26
+    {DKind::STANDARD, P::LOCAL_ENV_0_ATTACK},                                    // 27 loudness contour
+    {DKind::ENV_DECAY, 0},                                                       // 28
+    {DKind::STANDARD, P::LOCAL_ENV_0_SUSTAIN},                                   // 29
+    {DKind::DECAY_SW, 0, 1},                                                     // 30 decay switch
+    {DKind::STANDARD, P::LOCAL_LPF_MORPH},                                       // 31 Bribe mods: drive
+    {DKind::SLOT, DC::BROOG_SLOP},                                               // 32 slop
+    {DKind::CHOICE, DP::BROOG_SYNC, 1},                                          // 33 sync 2 > 1
+    {DKind::SLOT, DC::BROOG_FM},                                                 // 34 FM 3 > 1
+    {DKind::POLY, 0, 3},                                                         // 35 voice: auto, poly, mono, legato
+    {DKind::STANDARD, P::GLOBAL_VOLUME_POST_FX},                                 // 36 output level
+    {DKind::STANDARD, P::GLOBAL_DELAY_FEEDBACK},                                 // 37 delay
+    {DKind::STANDARD, P::GLOBAL_REVERB_AMOUNT},                                  // 38 reverb
+    {DKind::CHOICE, DP::BROOG_MIX_OFF, 15},                                      // 39 mixer rockers (bits: off)
+};
+/// KEYBOARD CONTROL's switches as tracking (CA-72's KEYBOARD_CONTROL: 1, 2, both), and back
+constexpr float kBroogKbdShares[4] = {0.f, 0.3276f, 0.6486f, 0.9555f};
 #undef DELUGE_ENVELOPES
 #undef DRUM_PANEL_ROW
 static_assert(kMaxDrumPanel <= kMaxPanelControls && kMaxDrumPanel <= 64);
@@ -2786,6 +2842,7 @@ uint8_t drumPanelKind(Sound* sound) {
 		       : ds::isUltrakik(engine) ? 8
 		       : ds::isXia(engine)      ? 9
 		       : ds::isRings(engine)    ? 10
+		       : ds::isBroog(engine)    ? 16
 		                                : 0;
 	}
 	const SynthMode mode = sound->getSynthMode();
@@ -2834,6 +2891,8 @@ int32_t drumPanelCount(uint8_t kind) {
 		return kNumFmPanel;
 	case 15:
 		return kNumRingmodPanel;
+	case 16:
+		return kNumBroogPanel;
 	default:
 		return 0;
 	}
@@ -2895,6 +2954,8 @@ DrumPanelControl drumPanelControl(Sound* sound, uint8_t kind, int32_t id) {
 		return kSubtractivePanel[id];
 	case 14:
 		return kFmPanel[id];
+	case 16:
+		return kBroogPanel[id];
 	default:
 		return kRingmodPanel[id];
 	}
@@ -2969,6 +3030,28 @@ int32_t readControl(Sound* sound, ParamManagerForTimeline* params, const DrumPan
 			break;
 		case DKind::LPF_MODE:
 			pos = std::min<int32_t>(util::to_underlying(sound->lpfMode), kNumLPFModes);
+			break;
+		case DKind::CABLE:
+			pos = panelFromAmount(std::abs(cableAmount(cablesOf(params), c.source, c.param)), c.amount);
+			break;
+		case DKind::KBD: {
+			// The nearest of the switches' settings
+			const float share = static_cast<float>(cableAmount(cablesOf(params), PatchSource::NOTE, P::LOCAL_LPF_FREQ))
+			                    / static_cast<float>(kBroogKybd);
+			int32_t best = 0;
+			for (int32_t k = 1; k < 4; k++) {
+				if (std::abs(share - kBroogKbdShares[k]) < std::abs(share - kBroogKbdShares[best])) {
+					best = k;
+				}
+			}
+			pos = best;
+			break;
+		}
+		case DKind::DECAY_SW:
+			pos = patch.get(DP::BROOG_DECAY_SW) != 0;
+			break;
+		case DKind::ENV_DECAY:
+			pos = panelFromStandard(patched->getValue(P::LOCAL_ENV_0_DECAY + c.param));
 			break;
 		case DKind::HPF_MODE:
 			pos = std::clamp<int32_t>(util::to_underlying(sound->hpfMode) - kFirstHPFMode, 0, 3);
@@ -3271,6 +3354,36 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 	case DKind::LPF_MODE:
 		sound->lpfMode = (pos >= kNumLPFModes) ? FilterMode::OFF : static_cast<FilterMode>(pos);
 		break;
+	case DKind::CABLE: {
+		const int32_t now = cableAmount(cablesOf(params), c.source, c.param);
+		const int32_t amount = amountFromPanel(pos, c.amount);
+		setCable(modelStack, c.source, c.param, now < 0 ? -amount : amount);
+		break;
+	}
+	case DKind::KBD:
+		setCable(modelStack, PatchSource::NOTE, P::LOCAL_LPF_FREQ,
+		         static_cast<int32_t>(kBroogKbdShares[std::min<int32_t>(pos, 3)] * static_cast<float>(kBroogKybd)));
+		break;
+	case DKind::DECAY_SW: {
+		// On: each envelope releases at its decay's time, as the instrument's contours fall at DECAY's rate. Off: a
+		// quick fall, as its switch's resistor makes it
+		const bool on = pos != 0;
+		patch().set(DP::BROOG_DECAY_SW, on);
+		PatchedParamSet* patched = params->getPatchedParamSet();
+		for (int32_t e = 0; e < 2; e++) {
+			setPatched(modelStack, P::LOCAL_ENV_0_RELEASE + e,
+			           on ? patched->getValue(P::LOCAL_ENV_0_DECAY + e) : standardFromPanel(kPanelMax / 50));
+		}
+		break;
+	}
+	case DKind::ENV_DECAY: {
+		const int32_t value = standardFromPanel(pos);
+		setPatched(modelStack, P::LOCAL_ENV_0_DECAY + c.param, value);
+		if (sound->sources[0].drumPatch().get(DP::BROOG_DECAY_SW) != 0) {
+			setPatched(modelStack, P::LOCAL_ENV_0_RELEASE + c.param, value);
+		}
+		break;
+	}
 	case DKind::HPF_MODE:
 		sound->hpfMode = static_cast<FilterMode>(std::min<int32_t>(pos, 3) + kFirstHPFMode);
 		break;
@@ -3916,7 +4029,7 @@ constexpr SoundControl kSoundTable[] = {
     {{DKind::STANDARD, P::LOCAL_MODULATOR_1_FEEDBACK}, S_FMMOD},
     {{DKind::MOD2_DEST, 0, 1}, S_FMMOD},
     // 21 LPF, 25 HPF, 29 route
-    {{DKind::LPF_MODE, 0, 7}, S_LPF},
+    {{DKind::LPF_MODE, 0, 8}, S_LPF},
     {{DKind::STANDARD, P::LOCAL_LPF_FREQ}, S_LPF},
     {{DKind::STANDARD, P::LOCAL_LPF_RESONANCE}, S_LPF},
     {{DKind::STANDARD, P::LOCAL_LPF_MORPH}, S_LPF},
@@ -5439,9 +5552,9 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 		return;
 	}
 	if (data[2] == 20) {
-		// 20 <panel> <control> <hi> <lo> = move a table built panel's control there (panels 4 to 15). Moves for
+		// 20 <panel> <control> <hi> <lo> = move a table built panel's control there (panels 4 to 16). Moves for
 		// another panel than the waiting ones replace them.
-		if (len >= 7 && data[3] >= 4 && data[3] <= 15 && data[4] < kMaxDrumPanel) {
+		if (len >= 7 && data[3] >= 4 && data[3] <= 16 && data[4] < kMaxDrumPanel) {
 			if (data[3] != pendingDrumKind) {
 				pendingDrumMask = 0;
 				pendingDrumKind = data[3];
@@ -5471,7 +5584,7 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 	if (data[2] == 23 || data[2] == 24) {
 		// 23 <panel> <control> = a panel control was touched: light the mod button whose gold knobs turn it.
 		// 24 <panel> <control> = the same, and open its setting (SHIFT + its shortcut pad).
-		if (len >= 5 && data[3] >= 1 && data[3] <= 15) {
+		if (len >= 5 && data[3] >= 1 && data[3] <= 16) {
 			pendingTouchKind = data[3];
 			pendingTouchId = data[4];
 			pendingTouchShortcut = data[2] == 24;

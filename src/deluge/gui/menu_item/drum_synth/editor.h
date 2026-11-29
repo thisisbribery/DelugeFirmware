@@ -55,9 +55,10 @@ public:
 
 	Editor(l10n::String name, Layout drumLayout, Layout snareLayout, Layout metalLayout, Layout tiaLayout,
 	       Layout iiaLayout, Layout cycLayout, Layout ginLayout, Layout ultrakikLayout, Layout ringsLayout,
-	       Layout brophetLayout, Layout bruno106Layout, Layout tribeLayout, MenuItem* fullMenu)
-	    : MenuItem(name), layouts_{drumLayout, snareLayout,    metalLayout, tiaLayout,     iiaLayout,      cycLayout,
-	                               ginLayout,  ultrakikLayout, ringsLayout, brophetLayout, bruno106Layout, tribeLayout},
+	       Layout brophetLayout, Layout bruno106Layout, Layout tribeLayout, Layout broogLayout, MenuItem* fullMenu)
+	    : MenuItem(name),
+	      layouts_{drumLayout,     snareLayout, metalLayout,   tiaLayout,      iiaLayout,   cycLayout,  ginLayout,
+	               ultrakikLayout, ringsLayout, brophetLayout, bruno106Layout, tribeLayout, broogLayout},
 	      fullMenu_(fullMenu) {}
 
 	void beginSession(MenuItem* navigatedBackwardFrom) override;
@@ -93,8 +94,8 @@ private:
 	void changed();
 
 	/// LXR drum, snare and metal, TIA, IIA, one shared by all the Cyc engines, then GIN, ULTRAKIK, RINGS, BROPHET,
-	/// BRUNO106, and one shared by TRIBE's voices
-	std::array<Layout, 12> layouts_;
+	/// BRUNO106, one shared by TRIBE's voices, then BROOG
+	std::array<Layout, 13> layouts_;
 	MenuItem* fullMenu_;
 	int32_t selectedColumn_ = 0;
 };

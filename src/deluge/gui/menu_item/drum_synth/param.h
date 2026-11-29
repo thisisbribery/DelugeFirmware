@@ -133,6 +133,30 @@ inline void setupBruno106Sound() {
 	setCable(params::LOCAL_LPF_FREQ, PatchSource::ENVELOPE_1, 18);
 }
 
+/// BROOG is a monosynth: the BROOG filter (CA-72's ladder) half closed, envelope 2 opening it as the filter contour,
+/// envelope 1 as the loudness contour, mono (poly is a switch away), and the mod wheel on its MODULATION wheel
+inline void setupBroogSound() {
+	namespace params = deluge::modulation::params;
+	Sound& sound = *soundEditor.currentSound;
+	auto user = [](int32_t p, int32_t value) { setSoundParam(p, getParamFromUserValue(p, value)); };
+	sound.lpfMode = FilterMode::BROOG;
+	if (!soundEditor.editingKitRow()) {
+		sound.polyphonic = PolyphonyMode::MONO;
+	}
+	user(params::LOCAL_LPF_FREQ, 24);
+	user(params::LOCAL_LPF_RESONANCE, 10);
+	user(params::LOCAL_ENV_0_ATTACK, 0);
+	user(params::LOCAL_ENV_0_DECAY, 20);
+	user(params::LOCAL_ENV_0_SUSTAIN, 50);
+	user(params::LOCAL_ENV_0_RELEASE, 6);
+	user(params::LOCAL_ENV_1_ATTACK, 0);
+	user(params::LOCAL_ENV_1_DECAY, 22);
+	user(params::LOCAL_ENV_1_SUSTAIN, 14);
+	user(params::LOCAL_ENV_1_RELEASE, 6);
+	setCable(params::LOCAL_LPF_FREQ, PatchSource::ENVELOPE_1, 20);
+	setCable(deluge::dsp::drum_synth::kDrumControlParams[DrumControls::BROOG_MOD_AMOUNT], PatchSource::Y, 50);
+}
+
 /// Set the sound being edited up as a drum synth row sits in its kit: transpose, both envelopes as percussive
 /// one-shots, envelope 2 on pitch where the engine wants a drop, polyphony, filters open (the high pass on for hats and
 /// cymbals), osc 2 and noise off, tune centred. Whatever the row was before (a sample, an LXR kick tuned down 29
@@ -278,6 +302,9 @@ inline void setDrumEngine(Engine engine, uint8_t variant = 0, bool fresh = false
 	else if (deluge::dsp::drum_synth::isBruno106(engine)) {
 		patch.setBruno106();
 	}
+	else if (deluge::dsp::drum_synth::isBroog(engine)) {
+		patch.setBroog();
+	}
 	else {
 		patch.setPreset(deluge::dsp::drum_synth::presetForLxrEngine(engine));
 	}
@@ -289,6 +316,9 @@ inline void setDrumEngine(Engine engine, uint8_t variant = 0, bool fresh = false
 	}
 	if (deluge::dsp::drum_synth::isBruno106(engine)) {
 		setupBruno106Sound();
+	}
+	if (deluge::dsp::drum_synth::isBroog(engine)) {
+		setupBroogSound();
 	}
 	// TRIBE's accent: velocity strikes harder
 	if (deluge::dsp::drum_synth::isTribe(engine)) {
@@ -451,6 +481,18 @@ public:
 		const auto* sound = static_cast<Sound*>(modControllable);
 		return sound->sources[0].oscType == OscType::DRUM_SYNTH
 		       && deluge::dsp::drum_synth::isBruno106(sound->sources[0].drumPatch().engine());
+	}
+};
+
+/// A continuous setting of BROOG
+class BroogControl final : public Control {
+public:
+	using Control::Control;
+
+	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
+		const auto* sound = static_cast<Sound*>(modControllable);
+		return sound->sources[0].oscType == OscType::DRUM_SYNTH
+		       && deluge::dsp::drum_synth::isBroog(sound->sources[0].drumPatch().engine());
 	}
 };
 
@@ -675,6 +717,53 @@ public:
 		(void)optType;
 		using enum l10n::String;
 		return {l10n::getView(STRING_FOR_RINGS_POLY_4), l10n::getView(STRING_FOR_RINGS_POLY_2)};
+	}
+};
+
+/// A BROOG oscillator's waveform switch: oscillator 3 has the reverse sawtooth in the shark tooth's place
+class BroogWave final : public Choice {
+public:
+	BroogWave(l10n::String name, Patch::Param param, bool third) : Choice(name, param), third_(third) {}
+
+	deluge::vector<std::string_view> getOptions(OptType optType) override {
+		using enum l10n::String;
+		const bool s = optType == OptType::SHORT;
+		return {l10n::getView(s ? STRING_FOR_BROOG_TRI_SHORT : STRING_FOR_TRIANGLE),
+		        l10n::getView(third_ ? (s ? STRING_FOR_BROOG_REVERSE_SHORT : STRING_FOR_BROOG_REVERSE)
+		                             : (s ? STRING_FOR_BROOG_SHARK_SHORT : STRING_FOR_BROOG_SHARK)),
+		        l10n::getView(STRING_FOR_SAW),
+		        l10n::getView(s ? STRING_FOR_BROOG_SQUARE_SHORT : STRING_FOR_SQUARE),
+		        l10n::getView(s ? STRING_FOR_BROOG_WIDE_SHORT : STRING_FOR_BROOG_WIDE),
+		        l10n::getView(s ? STRING_FOR_BROOG_NARROW_SHORT : STRING_FOR_BROOG_NARROW)};
+	}
+
+private:
+	bool third_;
+};
+
+/// A BROOG oscillator's range switch: LO (sub audio), then the footages
+class BroogRange final : public Choice {
+public:
+	using Choice::Choice;
+
+	deluge::vector<std::string_view> getOptions(OptType optType) override {
+		(void)optType;
+		using enum l10n::String;
+		return {l10n::getView(STRING_FOR_BROOG_LO), l10n::getView(STRING_FOR_BROOG_32),
+		        l10n::getView(STRING_FOR_BROOG_16), l10n::getView(STRING_FOR_BROOG_8),
+		        l10n::getView(STRING_FOR_BROOG_4),  l10n::getView(STRING_FOR_BROOG_2)};
+	}
+};
+
+/// BROOG's noise switch
+class BroogNoiseColour final : public Choice {
+public:
+	explicit BroogNoiseColour(l10n::String name) : Choice(name, Patch::BROOG_PINK) {}
+
+	deluge::vector<std::string_view> getOptions(OptType optType) override {
+		(void)optType;
+		using enum l10n::String;
+		return {l10n::getView(STRING_FOR_BROOG_WHITE), l10n::getView(STRING_FOR_BROOG_PINK)};
 	}
 };
 

@@ -279,6 +279,23 @@ void Patch::setBruno106() {
 	params_[BRUNO_HPF] = static_cast<uint8_t>(bruno106::Hpf::FLAT);
 }
 
+void Patch::setBroog() {
+	params_[ENGINE] = static_cast<uint8_t>(Engine::BROOG);
+	params_[BROOG_WAVE1] = static_cast<uint8_t>(broog::Wave::SAW);
+	params_[BROOG_WAVE2] = static_cast<uint8_t>(broog::Wave::SAW);
+	params_[BROOG_WAVE3] = static_cast<uint8_t>(broog::Wave::SAW);
+	params_[BROOG_RANGE1] = static_cast<uint8_t>(broog::Range::R8);
+	params_[BROOG_RANGE2] = static_cast<uint8_t>(broog::Range::R8);
+	params_[BROOG_RANGE3] = static_cast<uint8_t>(broog::Range::R16);
+	params_[BROOG_OSC3_KEYS] = 1;
+	params_[BROOG_OSC_MOD] = 0;
+	params_[BROOG_FILTER_MOD] = 0;
+	params_[BROOG_PINK] = 0;
+	params_[BROOG_SYNC] = 0;
+	params_[BROOG_DECAY_SW] = 0;
+	params_[BROOG_MIX_OFF] = 0;
+}
+
 void Patch::setTribe(const TribeRow& r) {
 	params_[ENGINE] = static_cast<uint8_t>(r.engine);
 	params_[TR_CRUSH] = r.crush;
@@ -410,6 +427,9 @@ DrumControls DrumControls::defaultsFor(Engine engine) {
 	if (isBruno106(engine)) {
 		return bruno106ControlsFor();
 	}
+	if (isBroog(engine)) {
+		return broogControlsFor();
+	}
 	if (isTribe(engine)) {
 		return tribeControlsFor(tribeRow(engine));
 	}
@@ -497,6 +517,23 @@ uint8_t Patch::maxValue(Param p) {
 		return 1;
 	case BRUNO_HPF:
 		return static_cast<uint8_t>(bruno106::Hpf::NUM) - 1;
+	case BROOG_WAVE1:
+	case BROOG_WAVE2:
+	case BROOG_WAVE3:
+		return static_cast<uint8_t>(broog::Wave::NUM) - 1;
+	case BROOG_RANGE1:
+	case BROOG_RANGE2:
+	case BROOG_RANGE3:
+		return static_cast<uint8_t>(broog::Range::NUM) - 1;
+	case BROOG_OSC3_KEYS:
+	case BROOG_OSC_MOD:
+	case BROOG_FILTER_MOD:
+	case BROOG_PINK:
+	case BROOG_SYNC:
+	case BROOG_DECAY_SW:
+		return 1;
+	case BROOG_MIX_OFF:
+		return 15;
 	case XIA_PUNCH:
 	case SNAPPY_DECAY:
 	case CONTROLS_VERSION:
@@ -576,6 +613,20 @@ bool Patch::isUsedBy(Param p, Engine engine) {
 	case BRUNO_PULSE:
 	case BRUNO_HPF:
 		return isBruno106(engine);
+	case BROOG_WAVE1:
+	case BROOG_WAVE2:
+	case BROOG_WAVE3:
+	case BROOG_RANGE1:
+	case BROOG_RANGE2:
+	case BROOG_RANGE3:
+	case BROOG_OSC3_KEYS:
+	case BROOG_OSC_MOD:
+	case BROOG_FILTER_MOD:
+	case BROOG_PINK:
+	case BROOG_SYNC:
+	case BROOG_DECAY_SW:
+	case BROOG_MIX_OFF:
+		return isBroog(engine);
 	default:
 		return isXia(engine);
 	}
@@ -685,6 +736,14 @@ int32_t sharedControlSlot(Engine engine, StandardSlot slot) {
 			return -1;
 		}
 		shared = {-1, -1, DrumControls::BRUNO_SUB, DrumControls::BRUNO_PW};
+		break;
+	case Engine::BROOG:
+		// As BROPHET: vibrato on mod rate / depth, oscillator 2's FREQUENCY and the MODULATION wheel as the
+		// characters. No drive or decay.
+		if (slot == StandardSlot::DECAY || slot == StandardSlot::DRIVE) {
+			return -1;
+		}
+		shared = {-1, -1, DrumControls::BROOG_OSC2_FREQ, DrumControls::BROOG_MOD_AMOUNT};
 		break;
 	case Engine::TR_KICK:
 	case Engine::TR_SNARE:
@@ -885,8 +944,8 @@ RowSetup rowSetupForEngine(Engine engine, uint8_t variant) {
 		    static_cast<rings::Model>(std::min<uint8_t>(variant, static_cast<uint8_t>(rings::Model::NUM_MODELS) - 1)));
 		return rowSetupForRings(c.value(DrumControls::RINGS_DAMPING));
 	}
-	if (isBrophet(engine) || isBruno106(engine)) {
-		// A synth's envelope, not a hit's: picking BROPHET or BRUNO106 sets the rest up as a synth too (see
+	if (isSynthEngine(engine)) {
+		// A synth's envelope, not a hit's: picking BROPHET, BRUNO106 or BROOG sets the rest up as a synth too (see
 		// setDrumEngine)
 		return {0, 25, -1, false, 20, 0, 40, 15};
 	}
@@ -912,6 +971,9 @@ DrumControls controlsFromPatch(const Patch& patch) {
 	}
 	if (isBruno106(engine)) {
 		return bruno106ControlsFor();
+	}
+	if (isBroog(engine)) {
+		return broogControlsFor();
 	}
 	if (!isLxr(engine)) {
 		return DrumControls::defaultsFor(engine);
@@ -1255,8 +1317,12 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 		renderBruno106(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
 		return;
 	}
+	if (isBroog(settings_.engine)) {
+		renderBroog(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
+		return;
+	}
 	if (isRings(settings_.engine)) {
-		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = false;
+		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ = false;
 		xiaEngine_ = Engine::DRUM;
 		renderRings(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
 		return;
@@ -1265,7 +1331,7 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 		if (!tribeReady_) {
 			xia_.tribe.reset();
 			tribeReady_ = true;
-			ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = false;
+			ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ = false;
 			xiaEngine_ = Engine::DRUM;
 		}
 		if (pendingTrigger_) {
@@ -1283,7 +1349,7 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 			ginReady_ = false;
 			cycReady_ = false;
 			brophetReady_ = false;
-			bruno106Ready_ = false;
+			bruno106Ready_ = broogReady_ = false;
 			xiaEngine_ = Engine::DRUM;
 		}
 		if (pendingTrigger_) {
@@ -1301,7 +1367,7 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 			ultrakikReady_ = false;
 			cycReady_ = false;
 			brophetReady_ = false;
-			bruno106Ready_ = false;
+			bruno106Ready_ = broogReady_ = false;
 			xiaEngine_ = Engine::DRUM;
 		}
 		if (pendingTrigger_) {
@@ -1319,7 +1385,7 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 			ginReady_ = false;
 			ultrakikReady_ = false;
 			brophetReady_ = false;
-			bruno106Ready_ = false;
+			bruno106Ready_ = broogReady_ = false;
 			xiaEngine_ = Engine::DRUM;
 		}
 		if (pendingTrigger_) {
@@ -1446,7 +1512,7 @@ bool Voice::quiet() const {
 	if (isRings(settings_.engine)) {
 		return rings_ != nullptr && ringsReady_ && ringsAge_ >= kRingsMinSamples && rings::level(*rings_) < kQuietLevel;
 	}
-	if (isBrophet(settings_.engine) || isBruno106(settings_.engine)) {
+	if (isSynthEngine(settings_.engine)) {
 		return false; // Its oscillators never fade: the Deluge's envelope ends the note
 	}
 	if (isUltrakik(settings_.engine)) {
@@ -1512,7 +1578,7 @@ void Voice::startXia(Engine engine) {
 	ginReady_ = false;
 	ultrakikReady_ = false;
 	brophetReady_ = false;
-	bruno106Ready_ = false;
+	bruno106Ready_ = broogReady_ = false;
 	tribeReady_ = false;
 	if (engine == Engine::TIA) {
 		xia::reset(xia_.tia);
@@ -1926,7 +1992,7 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
                           int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                           int32_t amplitudeIncrement) {
 	if (!brophetReady_) {
-		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = bruno106Ready_ = false;
+		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = bruno106Ready_ = broogReady_ = false;
 		xiaEngine_ = Engine::DRUM;
 		xia_.brophet = brophet::Voice{};
 		brophetReady_ = true;
@@ -1996,7 +2062,7 @@ void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
 	if (!bruno106Ready_) {
-		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = false;
+		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = broogReady_ = false;
 		xiaEngine_ = Engine::DRUM;
 		xia_.bruno106 = bruno106::Voice{};
 		bruno106Ready_ = true;
@@ -2113,6 +2179,123 @@ void Voice::renderTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 		remaining -= n;
 	}
 	xiaFinished_ = xia_.tribe.finished();
+}
+
+} // namespace deluge::dsp::drum_synth
+
+// BROOG ---------------------------------------------------------------------------------------------------------------
+
+namespace deluge::dsp::drum_synth {
+
+broog::Settings broogSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
+	using S = DrumControls;
+	broog::Settings s{};
+	auto wave = [&](Patch::Param w) {
+		return static_cast<broog::Wave>(std::min<uint8_t>(p[w], static_cast<uint8_t>(broog::Wave::NUM) - 1));
+	};
+	auto range = [&](Patch::Param r) {
+		return static_cast<broog::Range>(std::min<uint8_t>(p[r], static_cast<uint8_t>(broog::Range::NUM) - 1));
+	};
+	s.wave = {wave(Patch::BROOG_WAVE1), wave(Patch::BROOG_WAVE2), wave(Patch::BROOG_WAVE3)};
+	s.osc3Keys = p[Patch::BROOG_OSC3_KEYS] != 0;
+	const float osc3Freq = ringsKnob(controls, S::BROOG_OSC3_FREQ);
+	s.semitones = {broog::rangeSemis(range(Patch::BROOG_RANGE1)),
+	               broog::rangeSemis(range(Patch::BROOG_RANGE2))
+	                   + broog::osc2Semis(ringsKnob(controls, S::BROOG_OSC2_FREQ)),
+	               broog::rangeSemis(range(Patch::BROOG_RANGE3)) + broog::osc3Semis(osc3Freq)};
+	s.osc3FreeSemis = broog::rangeSemis(range(Patch::BROOG_RANGE3)) + broog::osc3FreeSemis(osc3Freq);
+	s.gain = {broog::channel(ringsKnob(controls, S::BROOG_MIX1), s.wave[0]),
+	          broog::channel(ringsKnob(controls, S::BROOG_MIX2), s.wave[1]),
+	          broog::channel(ringsKnob(controls, S::BROOG_MIX3), s.wave[2])};
+	s.pink = p[Patch::BROOG_PINK] != 0;
+	s.noise = broog::noiseChannel(ringsKnob(controls, S::BROOG_NOISE), s.pink);
+	// The mixer's rockers: a source switched off is silent whatever its volume (the oscillator still runs, so osc 3
+	// keeps modulating)
+	const uint8_t off = p[Patch::BROOG_MIX_OFF];
+	for (int32_t i = 0; i < 3; i++) {
+		if ((off >> i) & 1) {
+			s.gain[i] = 0.f;
+		}
+	}
+	if ((off & 8) != 0) {
+		s.noise = 0.f;
+	}
+	s.oscMod = p[Patch::BROOG_OSC_MOD] != 0;
+	s.filterMod = p[Patch::BROOG_FILTER_MOD] != 0;
+	s.modMix = ringsKnob(controls, S::BROOG_MOD_MIX);
+	s.modDepth = broog::wheelDepth(ringsKnob(controls, S::BROOG_MOD_AMOUNT));
+	s.sync = p[Patch::BROOG_SYNC] != 0;
+	s.fm = ringsKnob(controls, S::BROOG_FM);
+	return s;
+}
+
+DrumControls broogControlsFor() {
+	using S = DrumControls;
+	DrumControls c;
+	for (int32_t i = 0; i < S::NUM_SLOTS; i++) {
+		c.values[i] = S::fromValue(64);
+	}
+	c.values[S::BROOG_OSC2_FREQ] = S::fromValue(65);
+	c.values[S::BROOG_OSC3_FREQ] = S::fromValue(64);
+	c.values[S::BROOG_MIX1] = S::fromValue(127);
+	c.values[S::BROOG_MIX2] = S::fromValue(127);
+	c.values[S::BROOG_MIX3] = S::fromValue(0);
+	c.values[S::BROOG_NOISE] = S::fromValue(0);
+	c.values[S::BROOG_MOD_MIX] = S::fromValue(0);
+	c.values[S::BROOG_MOD_AMOUNT] = S::fromValue(0);
+	c.values[S::BROOG_SLOP] = S::fromValue(40);
+	c.values[S::BROOG_FM] = S::fromValue(0);
+	c.values[S::CYC_DRIVE] = S::fromValue(0);
+	c.values[S::LXR_DRIVE] = S::fromValue(0);
+	return c;
+}
+
+void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
+                        int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
+                        int32_t amplitudeIncrement) {
+	if (!broogReady_) {
+		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = false;
+		xiaEngine_ = Engine::DRUM;
+		xia_.broog = broog::Voice{};
+		broogReady_ = true;
+		pendingTrigger_ = true;
+	}
+	if (pendingTrigger_) {
+		pendingTrigger_ = false;
+		// Each note its own slop and starting phases
+		static uint32_t seed = 0x3C6EF372;
+		seed += 0x9E3779B9;
+		broog::trigger(xia_.broog, ringsKnob(controls, DrumControls::BROOG_SLOP), seed);
+	}
+	const broog::Settings s = broogSettings(p, controls);
+	// FILTER MOD for the ladder: this voice's first unison part to render fills it, the ladder takes it (see
+	// broog::FilterFm)
+	auto& fm = broog::filterFm;
+	float* fmOut = nullptr;
+	if (s.filterMod && s.modDepth > 0.f && fm.numSamples == 0 && numSamples <= broog::FilterFm::kMaxSamples) {
+		fmOut = fm.octaves.data();
+	}
+
+	constexpr int32_t kChunk = 64;
+	std::array<float, kChunk> chunk;
+	int32_t* out = buffer;
+	int32_t remaining = numSamples;
+	while (remaining > 0) {
+		const int32_t n = std::min(remaining, kChunk);
+		broog::render(xia_.broog, s, basePhaseIncrement, chunk.data(), n,
+		              (fmOut != nullptr) ? fmOut + (out - buffer) : nullptr);
+		for (int32_t i = 0; i < n; i++) {
+			amplitude += amplitudeIncrement;
+			// A full sawtooth lands as BRUNO106's does. q31_from_float saturates in the one instruction.
+			out[i] =
+			    add_saturate(out[i], q31_from_float(chunk[i] * static_cast<float>(amplitude) * (1.f / 2147483648.f)));
+		}
+		out += n;
+		remaining -= n;
+	}
+	if (fmOut != nullptr) {
+		fm.numSamples = numSamples;
+	}
 }
 
 } // namespace deluge::dsp::drum_synth

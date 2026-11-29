@@ -265,6 +265,35 @@ inline deluge::l10n::String brophetKnobName(int32_t slot) {
 	}
 }
 
+/// What BROOG calls the setting on a control slot, or EMPTY_STRING for a slot it doesn't use
+inline deluge::l10n::String broogKnobName(int32_t slot) {
+	using enum deluge::l10n::String;
+	switch (slot) {
+	case DrumControls::BROOG_OSC2_FREQ:
+		return STRING_FOR_BROOG_FREQ2;
+	case DrumControls::BROOG_OSC3_FREQ:
+		return STRING_FOR_BROOG_FREQ3;
+	case DrumControls::BROOG_MIX1:
+		return STRING_FOR_BROOG_MIX1;
+	case DrumControls::BROOG_MIX2:
+		return STRING_FOR_BROOG_MIX2;
+	case DrumControls::BROOG_MIX3:
+		return STRING_FOR_BROOG_MIX3;
+	case DrumControls::BROOG_NOISE:
+		return STRING_FOR_BROOG_NOISE;
+	case DrumControls::BROOG_MOD_MIX:
+		return STRING_FOR_BROOG_MOD_MIX;
+	case DrumControls::BROOG_MOD_AMOUNT:
+		return STRING_FOR_BROOG_MOD_AMOUNT;
+	case DrumControls::BROOG_SLOP:
+		return STRING_FOR_BROOG_SLOP;
+	case DrumControls::BROOG_FM:
+		return STRING_FOR_BROOG_FM;
+	default:
+		return EMPTY_STRING;
+	}
+}
+
 /// What BRUNO106 calls the setting on a control slot, or EMPTY_STRING for a slot it doesn't use
 inline deluge::l10n::String bruno106KnobName(int32_t slot) {
 	using enum deluge::l10n::String;

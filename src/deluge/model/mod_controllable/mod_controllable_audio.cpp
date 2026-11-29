@@ -1573,6 +1573,8 @@ char const* ModControllableAudio::getLPFModeDisplayName() {
 		return l10n::get(STRING_FOR_BROPHET_FILTER);
 	case FilterMode::BRUNO106:
 		return l10n::get(STRING_FOR_BRUNO106_FILTER);
+	case FilterMode::BROOG:
+		return l10n::get(STRING_FOR_BROOG_FILTER);
 	case FilterMode::SVF_BAND:
 		return l10n::get(STRING_FOR_SVF_BAND);
 	case FilterMode::SVF_NOTCH:

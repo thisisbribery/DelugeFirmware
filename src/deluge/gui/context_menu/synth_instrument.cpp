@@ -104,6 +104,8 @@ size_t typeOf(SoundInstrument* synth) {
 	                     && dsp::drum_synth::isBrophet(synth->sources[0].drumPatch().engine());
 	const bool bruno106 = synth->sources[0].oscType == OscType::DRUM_SYNTH
 	                      && dsp::drum_synth::isBruno106(synth->sources[0].drumPatch().engine());
+	const bool broog = synth->sources[0].oscType == OscType::DRUM_SYNTH
+	                   && dsp::drum_synth::isBroog(synth->sources[0].drumPatch().engine());
 	const bool wavetable =
 	    synth->getSynthMode() == SynthMode::SUBTRACTIVE
 	    && (synth->sources[0].oscType == OscType::WAVETABLE || synth->sources[1].oscType == OscType::WAVETABLE);
@@ -115,9 +117,10 @@ size_t typeOf(SoundInstrument* synth) {
 		if (rings      ? type.rings
 		    : brophet  ? type.brophet
 		    : bruno106 ? type.bruno106
+		    : broog    ? type.broog
 		    : dx       ? type.dx
-		         : (!type.dx && !type.rings && !type.brophet && !type.bruno106 && type.mode == synth->getSynthMode()
-		            && type.wavetable == wavetable)) {
+		               : (!type.dx && !type.rings && !type.brophet && !type.bruno106 && !type.broog
+                    && type.mode == synth->getSynthMode() && type.wavetable == wavetable)) {
 			return i;
 		}
 	}
@@ -208,9 +211,12 @@ bool previewSynthInit(size_t type) {
 	else if (synthType.mode != synth->getSynthMode()) {
 		synth->setSynthMode(synthType.mode, currentSong);
 	}
-	if (synthType.rings || synthType.brophet || synthType.bruno106) {
+	if (synthType.rings || synthType.brophet || synthType.bruno106 || synthType.broog) {
 		using dsp::drum_synth::Engine;
-		const Engine engine = synthType.rings ? Engine::RINGS : synthType.brophet ? Engine::BROPHET : Engine::BRUNO106;
+		const Engine engine = synthType.rings     ? Engine::RINGS
+		                      : synthType.brophet ? Engine::BROPHET
+		                      : synthType.broog   ? Engine::BROOG
+		                                          : Engine::BRUNO106;
 		// The engine is set up as SYNTH MODE sets it, which goes through the sound editor's sound
 		if (soundEditor.setup(clip, &synthModeMenu, 0)) {
 			gui::menu_item::drum_synth::setDrumEngine(engine, 0, true);

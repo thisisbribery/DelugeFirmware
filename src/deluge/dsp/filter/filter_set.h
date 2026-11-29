@@ -18,6 +18,7 @@
 #pragma once
 
 #include "definitions_cxx.hpp"
+#include "dsp/filter/broog.h"
 #include "dsp/filter/brophet.h"
 #include "dsp/filter/bruno106.h"
 #include "dsp/filter/hpladder.h"
@@ -36,6 +37,7 @@ union LowPass {
 	SVFilter svf;
 	BrophetFilter brophet;
 	Bruno106Filter bruno106;
+	BroogFilter broog;
 	LowPass() {}
 };
 
