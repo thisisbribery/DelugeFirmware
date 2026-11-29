@@ -142,6 +142,9 @@ public:
 	bool monoShiftsNoteCode() const;
 	/// The yScroll that puts the scale's root on the bottom row
 	int32_t getMonoYScroll(Song* song);
+	/// A mono clip with no notes yet: moves the grid an octave (direction's sign), so the rows and audition pads play
+	/// there and the first notes land there. False, changing nothing, past the ends of the note range.
+	bool shiftEmptyMonoGridOctave(int32_t direction, Song* song);
 	/// A mono clip's 8 rows are steps of the scale, so a mono clip out of scale mode goes into it, the way pressing
 	/// SCALE does. Returns whether it changed. Clips sending chromatic MIDI transpose can't be in scale mode.
 	bool ensureMonoScaleMode(Song* song);

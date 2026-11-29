@@ -3846,6 +3846,25 @@ int32_t InstrumentClip::getMonoYScroll(Song* song) {
 	return getYVisualFromYNote(yNote, song);
 }
 
+bool InstrumentClip::shiftEmptyMonoGridOctave(int32_t direction, Song* song) {
+	if (!direction || !isMono() || containsAnyNotes()) {
+		return false;
+	}
+	// The grid's bottom row, as getMonoYScroll() works it out, and its top an octave up
+	int32_t yNote = ((uint16_t)(song->key.rootNote + 120) % 12) + 60;
+	if (yNote > 66) {
+		yNote -= 12;
+	}
+	const int32_t octave = monoGridOctave + ((direction > 0) ? 1 : -1);
+	const int32_t bottom = yNote + 12 * octave;
+	if (bottom < 0 || bottom + 12 > kMaxMIDIValue) {
+		return false;
+	}
+	monoGridOctave = octave;
+	yScroll = getMonoYScroll(song);
+	return true;
+}
+
 bool InstrumentClip::ensureMonoScaleMode(Song* song) {
 	if (inScaleMode || !isMono()) {
 		return false;

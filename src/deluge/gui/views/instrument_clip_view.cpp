@@ -7241,6 +7241,15 @@ ActionResult InstrumentClipView::commandTransposeKey(int32_t offset, bool inCard
 	InstrumentClip* clip = getCurrentInstrumentClip();
 	auto nudgeType = Buttons::isShiftButtonPressed() ? VerticalNudgeType::ROW : VerticalNudgeType::OCTAVE;
 	if (!clip->nudgeNotesVertically(offset, nudgeType, modelStack)) {
+		// A mono clip with no notes yet still moves its grid an octave, so the first notes can go in any octave (the
+		// transpose above has no notes to move, so it changes nothing)
+		if (nudgeType == VerticalNudgeType::OCTAVE && clip->shiftEmptyMonoGridOctave(offset, currentSong)) {
+			if (getRootUI() == this) {
+				cancelAllAuditioning();
+			}
+			recalculateColours();
+			uiNeedsRendering(getRootUI(), 0xFFFFFFFF, 0xFFFFFFFF);
+		}
 		// Out of range, so nothing changed - leave the undo history alone.
 		return ActionResult::DEALT_WITH;
 	}
