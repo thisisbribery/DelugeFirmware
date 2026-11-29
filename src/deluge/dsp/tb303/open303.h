@@ -37,12 +37,81 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <span>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 // A mono TB-303 voice: Open303's oscillator, filter, envelopes, accent and slide, in single precision. Notes that
 // overlap slide, as on Open303 and the 303 itself; a note with velocity 100 or more is accented.
 namespace deluge::dsp::tb303 {
+
+// The render loop's arithmetic, without the Cortex-A9's slow paths. A float std::clamp is a compare whose flags go to
+// the integer core (vcmp, vmrs), stalling until the compare finishes; a float divide takes 15 cycles. These give the
+// same answers (the reciprocal to within a float's rounding) the quick way.
+
+/// x held between lo and hi: NEON's min and max on one lane, as BROPHET does
+[[gnu::always_inline]] inline float clampTo(float x, float lo, float hi) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+	return vget_lane_f32(vmin_f32(vmax_f32(vdup_n_f32(x), vdup_n_f32(lo)), vdup_n_f32(hi)), 0);
+#else
+	return std::clamp(x, lo, hi);
+#endif
+}
+
+/// 1 / d: NEON's 8 bit estimate and two Newton steps, which bring it to a float's precision
+[[gnu::always_inline]] inline float reciprocal(float d) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+	const float32x2_t v = vdup_n_f32(d);
+	float32x2_t r = vrecpe_f32(v);
+	r = vmul_f32(r, vrecps_f32(v, r));
+	r = vmul_f32(r, vrecps_f32(v, r));
+	return vget_lane_f32(r, 0);
+#else
+	return 1.f / d;
+#endif
+}
+
+/// The soft clip the 303's clippers share: tanh-like, x (27 + x^2) / (27 + 9 x^2), flat at +-1 from +-3. x must be in
+/// [-3, 3].
+[[gnu::always_inline]] inline float rationalClip(float x) {
+	const float x2 = x * x;
+	return x * (27.f + x2) * reciprocal(27.f + 9.f * x2);
+}
+
+/// Float tests done on the bits, in the integer core. A flag from a float compare is a vcmp and vmrs that GCC does
+/// again wherever the flag is used, inside the loops too; these it keeps in a register. Exact, NaN aside.
+[[gnu::always_inline]] inline int32_t floatBits(float x) {
+	return std::bit_cast<int32_t>(x);
+}
+/// x > 0
+[[gnu::always_inline]] inline bool isPositive(float x) {
+	return floatBits(x) > 0;
+}
+/// x == 0 (either sign)
+[[gnu::always_inline]] inline bool isZero(float x) {
+	return (std::bit_cast<uint32_t>(x) << 1) == 0;
+}
+/// x < limit, for limit > 0
+[[gnu::always_inline]] inline bool isBelow(float x, float limit) {
+	return floatBits(x) < floatBits(limit);
+}
+
+/// To int32, saturating, as the hardware's float to integer conversion does
+[[gnu::always_inline]] inline int32_t toInt32Saturated(float x) {
+#if defined(__arm__)
+	asm("vcvt.s32.f32 %0, %0" : "+t"(x));
+	return std::bit_cast<int32_t>(x);
+#elif defined(__aarch64__)
+	int32_t out;
+	asm("fcvtzs %w0, %s1" : "=r"(out) : "w"(x));
+	return out;
+#else
+	return (int32_t)std::clamp(x, -2147483520.f, 2147483520.f);
+#endif
+}
 
 /// Band-limited 303 saw and square, one table per octave, shared by every 303 sound
 namespace wavetables {
@@ -268,15 +337,14 @@ private:
 	[[gnu::always_inline]] static inline float dirt(float x) {
 		constexpr float kBias = 0.2f;
 		constexpr float kBiasOut = kBias - (4.f / 27.f) * kBias * kBias * kBias;
-		x = std::clamp(x + kBias, -1.5f, 1.5f);
+		x = clampTo(x + kBias, -1.5f, 1.5f);
 		return x - (4.f / 27.f) * x * x * x - kBiasOut;
 	}
 
 	/// Tanh-like, flat at +-limit from 3 times that. On the extra feedback, its limit sets how loud the
 	/// self-oscillation gets: it settles where the limited extra makes up what the normal feedback lacks.
 	[[gnu::always_inline]] static inline float hotClip(float x, float limit) {
-		x = std::clamp(x * (1.f / limit), -3.f, 3.f);
-		return limit * x * (27.f + x * x) / (27.f + 9.f * x * x);
+		return limit * rationalClip(clampTo(x * (1.f / limit), -3.f, 3.f));
 	}
 
 	Coefficients now{0.f, 0.f, 0.f, 1.f};
@@ -346,8 +414,7 @@ private:
 	[[gnu::always_inline]] static inline float overdrive(float x) {
 		constexpr float kBias = 0.2f;
 		constexpr float kBiasOut = kBias * (27.f + kBias * kBias) / (27.f + 9.f * kBias * kBias);
-		x = std::clamp(x + kBias, -3.f, 3.f);
-		return x * (27.f + x * x) / (27.f + 9.f * x * x) - kBiasOut;
+		return rationalClip(clampTo(x + kBias, -3.f, 3.f)) - kBiasOut;
 	}
 	/// The muffler's clipper, on what's left above its bass split. A plain note's top end peaks near 0.9 and an
 	/// accent's near 2.8: SOFT rounds off from about 0.6, so it barely touches plain notes and squashes accents, and
@@ -355,12 +422,11 @@ private:
 	template <Muffler kind>
 	[[gnu::always_inline]] static inline float muffle(float x) {
 		if constexpr (kind == Muffler::HARD) {
-			return std::clamp(x, -0.7f, 0.7f);
+			return clampTo(x, -0.7f, 0.7f);
 		}
 		else {
 			constexpr float t = 1.2f;
-			x = std::clamp(x * (1.f / t), -3.f, 3.f);
-			return t * x * (27.f + x * x) / (27.f + 9.f * x * x);
+			return t * rationalClip(clampTo(x * (1.f / t), -3.f, 3.f));
 		}
 	}
 	void setBass(bool fish);

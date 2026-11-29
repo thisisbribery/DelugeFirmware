@@ -48,9 +48,10 @@ float envelopeCoeff(float timeMs, float sampleRate) {
 
 /// 2 to the x, to within 2e-7: the whole part straight into the exponent, and a polynomial for the fraction
 [[gnu::always_inline]] inline float fastExp2(float x) {
-	x = std::clamp(x, -126.f, 126.f);
-	int32_t whole = (int32_t)x;
-	whole -= (x < (float)whole) ? 1 : 0; // Round down rather than towards zero
+	x = clampTo(x, -126.f, 126.f);
+	// Round down: truncating x + 128, never negative, does it without a compare (a near-zero negative x can land on 0
+	// rather than -1, leaving a fraction just below 0, where the polynomial is still right)
+	int32_t whole = (int32_t)(x + 128.f) - 128;
 	float f = x - (float)whole;
 	float p = 1.8775767e-3f;
 	p = p * f + 8.9893406e-3f;
@@ -242,13 +243,13 @@ void TeeBeeFilter::setResonance(float percent) {
 }
 
 TeeBeeFilter::Coefficients TeeBeeFilter::coefficientsFor(float cutoff) const {
-	float wc = twoPiOverSampleRate * std::clamp(cutoff, lowestCutoff_, highestCutoff_);
+	float wc = twoPiOverSampleRate * clampTo(cutoff, lowestCutoff_, highestCutoff_);
 	float r = resonanceSkewed;
 
 	if (mode_ != FilterMode::LP18) {
 		// Ala mystran and kunn, from the KVR thread
 		float fx = wc * (0.70710678f / (2.f * kPiF));
-		float b0 = (0.00045522346f + 6.1922189f * fx) / (1.f + 12.358354f * fx + 4.4156345f * (fx * fx));
+		float b0 = (0.00045522346f + 6.1922189f * fx) * reciprocal(1.f + 12.358354f * fx + 4.4156345f * (fx * fx));
 		float k = fx * (fx * (fx * (fx * (fx * (fx + 7198.6997f) - 5837.7917f) - 476.47308f) + 614.95611f) + 213.87126f)
 		          + 16.998792f;
 		float g = k * (1.f / 17.f);
@@ -524,7 +525,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	// bite first. A plain note peaks near 1 and an accent near 3.
 	constexpr float kDriveLowCut = 0.5f;
 	constexpr float kDriveLowCoeff = 2.f * kPiF * 250.f / (kSampleRate * oversampling);
-	const bool driven = controls.drive > 0.f;
+	const bool driven = isPositive(controls.drive);
 	const float drivePre = driveIn;
 	const float drivePost = driveOut;
 	const float toneCoeff = driveToneCoeff;
@@ -534,8 +535,8 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 
 	// Fully saw or fully square only needs the one wavetable
 	const float blend = controls.waveform;
-	const bool sawOnly = blend == 0.f;
-	const bool squareOnly = blend == 1.f;
+	const bool sawOnly = isZero(blend);
+	const bool squareOnly = floatBits(blend) == floatBits(1.f);
 	const float sawLevel = 1.f - blend;
 	const float squareLevel = 0.5f * blend;
 
@@ -546,6 +547,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	                                                  : kSweepHeld;
 	const bool fast = controls.sweepSpeed == SweepSpeed::FAST;
 	const float sweepKick = sweepKickNow;
+	const bool accentOn = isPositive(accentGain); // Set by the note, so tested here rather than every sample
 	const float sweepUp = leakyCoeff(fast ? 3.f : 60.f, kSampleRate);
 	const float sweepDown = leakyCoeff(fast ? 15.f : 400.f, kSampleRate);
 	// The FAST sweep cools off over about a quarter second: -1 / (250 ms) in log2 per sample
@@ -553,9 +555,9 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	// The VCA: the main envelope lifts it, and more on an accent while the sweep circuit is in
 	const float vcaEnvelope = 0.45f + ((sweepMode != kSweepOff) ? 4.f * accentGain : 0.f);
 	// Filter tracking, from the note through the slide, centred on C2 as on the Devil Fish's bottom octave
-	const bool tracking = controls.tracking != 0.f;
+	const bool tracking = !isZero(controls.tracking);
 	// Filter FM from the VCA's output, at audio rate, so the coefficients are worked out every sample
-	const bool fmOn = controls.filterFm != 0.f;
+	const bool fmOn = !isZero(controls.filterFm);
 	const float fmDepth = controls.filterFm;
 	const Muffler muffler = controls.muffler;
 	const bool muffled = muffler != Muffler::OFF;
@@ -588,12 +590,13 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			mainEnv *= mainEnvCoeff;
 			float sweep = 0.f;
 			if (sweepMode == kSweepNormal) {
-				rc2 = ((accentGain > 0.f) ? mainEnv : 0.f) * (1.f - rc2Coeff) + rc2Coeff * rc2;
+				rc2 = (accentOn ? mainEnv : 0.f) * (1.f - rc2Coeff) + rc2Coeff * rc2;
 				sweep = accentGain * rc2;
 			}
 			else if (sweepMode == kSweepHeld) {
-				float target = (accentGain > 0.f) ? sweepKick * mainEnv : 0.f;
-				rc2 = target + ((target > rc2) ? sweepUp : sweepDown) * (rc2 - target);
+				float target = accentOn ? sweepKick * mainEnv : 0.f;
+				const float fromTarget = rc2 - target; // Below the target (sign set): charging
+				rc2 = target + ((floatBits(fromTarget) < 0) ? sweepUp : sweepDown) * fromTarget;
 				sweep = sweepAmount * rc2;
 			}
 			envelope[i] = mainEnv;
@@ -605,7 +608,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 				firstCutoff = cutoffNow * fastExp2(exponent);
 			}
 		}
-		if (sweepFatigue > 0.f) {
+		if (isPositive(sweepFatigue)) {
 			sweepFatigue *= fastExp2((float)n * kFatigueLog2);
 		}
 		done += n;
@@ -629,7 +632,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 		for (int32_t i = 0; i < n; i++) {
 			// Oscillator pitch, through the slide
 			pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
-			if (pitchSlew > 0.f && pitchSlew < 20000.f) {
+			if (isPositive(pitchSlew) && isBelow(pitchSlew, 20000.f)) {
 				increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * oversampling)));
 			}
 
@@ -648,8 +651,8 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			if (ampNoteOn) {
 				amp += vcaEnvelope * envelope[i];
 			}
-			if (attackRamp < 1.f) {
-				attackRamp = std::min(attackRamp + attackStep, 1.f);
+			if (isBelow(attackRamp, 1.f)) {
+				attackRamp = clampTo(attackRamp + attackStep, 0.f, 1.f);
 				amp *= attackRamp;
 			}
 			amp = ampDeClicker.process(amp);
@@ -663,7 +666,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			const float* square = wavetables::tables[wavetables::SQUARE][table];
 
 			if (fmOn) {
-				float swing = std::clamp(fmDepth * fmLast, -8.f, 8.f);
+				float swing = clampTo(fmDepth * fmLast, -8.f, 8.f);
 				TeeBeeFilter::Coefficients c = filter.coefficientsFor(cutoffs[i] * fastExp2(swing));
 				ladder.jumpTo(c, c, 1);
 			}
@@ -715,7 +718,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			}
 			fmLast = out;
 			out *= gain;
-			*sample++ += (int32_t)std::clamp(out, -2147483520.f, 2147483520.f);
+			*sample++ += toInt32Saturated(out);
 		}
 	}
 
