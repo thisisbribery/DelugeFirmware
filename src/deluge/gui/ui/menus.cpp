@@ -2633,37 +2633,14 @@ PLACE_SDRAM_BSS Submenu soundEditorRootActionsMenu{
     {&editNameMenu, &sample0RecorderMenu, &sample1RecorderMenu},
 };
 
-// USB multitrack routing, per track: the host's eight channels, its four pairs, and whether the track stays in the
-// Deluge's own outputs
-PLACE_SDRAM_BSS usb::RouteToggle usbChannel1Menu{STRING_FOR_USB_CHANNEL_1, STRING_FOR_USB_CHANNEL_1, UsbRoute::CH1};
-PLACE_SDRAM_BSS usb::RouteToggle usbChannel2Menu{STRING_FOR_USB_CHANNEL_2, STRING_FOR_USB_CHANNEL_2, UsbRoute::CH2};
-PLACE_SDRAM_BSS usb::RouteToggle usbChannel3Menu{STRING_FOR_USB_CHANNEL_3, STRING_FOR_USB_CHANNEL_3, UsbRoute::CH3};
-PLACE_SDRAM_BSS usb::RouteToggle usbChannel4Menu{STRING_FOR_USB_CHANNEL_4, STRING_FOR_USB_CHANNEL_4, UsbRoute::CH4};
-PLACE_SDRAM_BSS usb::RouteToggle usbChannel5Menu{STRING_FOR_USB_CHANNEL_5, STRING_FOR_USB_CHANNEL_5, UsbRoute::CH5};
-PLACE_SDRAM_BSS usb::RouteToggle usbChannel6Menu{STRING_FOR_USB_CHANNEL_6, STRING_FOR_USB_CHANNEL_6, UsbRoute::CH6};
-PLACE_SDRAM_BSS usb::RouteToggle usbChannel7Menu{STRING_FOR_USB_CHANNEL_7, STRING_FOR_USB_CHANNEL_7, UsbRoute::CH7};
-PLACE_SDRAM_BSS usb::RouteToggle usbChannel8Menu{STRING_FOR_USB_CHANNEL_8, STRING_FOR_USB_CHANNEL_8, UsbRoute::CH8};
-PLACE_SDRAM_BSS usb::RouteToggle usbPair12Menu{STRING_FOR_USB_PAIR_12, STRING_FOR_USB_PAIR_12, UsbRoute::PAIR12};
-PLACE_SDRAM_BSS usb::RouteToggle usbPair34Menu{STRING_FOR_USB_PAIR_34, STRING_FOR_USB_PAIR_34, UsbRoute::PAIR34};
-PLACE_SDRAM_BSS usb::RouteToggle usbPair56Menu{STRING_FOR_USB_PAIR_56, STRING_FOR_USB_PAIR_56, UsbRoute::PAIR56};
-PLACE_SDRAM_BSS usb::RouteToggle usbPair78Menu{STRING_FOR_USB_PAIR_78, STRING_FOR_USB_PAIR_78, UsbRoute::PAIR78};
-PLACE_SDRAM_BSS usb::MainToggle usbMainMenu{STRING_FOR_USB_MAIN, STRING_FOR_USB_MAIN};
+// USB multitrack routing, per track: where it goes over USB, and whether it stays in the Deluge's own outputs
+PLACE_SDRAM_BSS usb::Send usbSendMenu{STRING_FOR_USB_SEND, STRING_FOR_USB_SEND};
+PLACE_SDRAM_BSS usb::Main usbMainMenu{STRING_FOR_USB_MAIN, STRING_FOR_USB_MAIN};
 PLACE_SDRAM_BSS usb::RoutingSubmenu usbRoutingMenu{
     STRING_FOR_USB_AUDIO,
     STRING_FOR_USB_AUDIO,
     {
-        &usbChannel1Menu,
-        &usbChannel2Menu,
-        &usbChannel3Menu,
-        &usbChannel4Menu,
-        &usbChannel5Menu,
-        &usbChannel6Menu,
-        &usbChannel7Menu,
-        &usbChannel8Menu,
-        &usbPair12Menu,
-        &usbPair34Menu,
-        &usbPair56Menu,
-        &usbPair78Menu,
+        &usbSendMenu,
         &usbMainMenu,
     },
 };

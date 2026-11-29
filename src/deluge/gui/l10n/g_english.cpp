@@ -187,6 +187,7 @@ PLACE_SDRAM_DATA Language english{
         {STRING_FOR_USB_PAIR_56, "Channels 5-6"},
         {STRING_FOR_USB_PAIR_78, "Channels 7-8"},
         {STRING_FOR_USB_MAIN, "Main outputs"},
+        {STRING_FOR_USB_SEND, "Send to USB"},
         {STRING_FOR_USB_COMPENSATION, "Delay compensation"},
         {STRING_FOR_USB_INPUT_34, "USB input 3-4"},
         {STRING_FOR_MIX_PRE_FX, "Deluge mix (no fx)"},

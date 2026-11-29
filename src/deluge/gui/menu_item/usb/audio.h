@@ -61,12 +61,17 @@ public:
 	void writeCurrentValue() override { usb_audio::compensationMs = static_cast<uint8_t>(this->getValue()); }
 };
 
-/// Whether audio from the host is mixed straight into the Deluge's outputs
-class DirectMonitoring final : public Toggle {
+/// Whether audio from the host is mixed straight into the Deluge's outputs. OFF / ON as words, not a dot
+class DirectMonitoring final : public Selection {
 public:
-	using Toggle::Toggle;
-	void readCurrentValue() override { this->setValue(usb_audio::directMonitoring); }
-	void writeCurrentValue() override { usb_audio::directMonitoring = this->getValue(); }
+	using Selection::Selection;
+	void readCurrentValue() override { this->setValue(usb_audio::directMonitoring ? 1 : 0); }
+	void writeCurrentValue() override { usb_audio::directMonitoring = (this->getValue() != 0); }
+	deluge::vector<std::string_view> getOptions(OptType optType) override {
+		(void)optType;
+		using enum l10n::String;
+		return {l10n::getView(STRING_FOR_OFF), l10n::getView(STRING_FOR_ON)};
+	}
 };
 
 /// What the host receives from the Deluge: its main mix, or its line input. Not in multitrack mode, where it receives

@@ -137,16 +137,17 @@ the eight channels carry the tracks you route to them.
 1. Open the track's sound menu: in a synth clip, press :key[Select]; in an audio clip, :key[Select] or :key[Shift + Select]. In a kit, turn on `AFFECT ENTIRE` first,
    then press :key[Select] - a kit is routed as a whole, and the menu of a single drum has no USB routing.
 2. Go to `USB AUDIO` (`USBA` on 7SEG) - the same name as the settings menu.
-3. Turn on the channels you want. Any number can be on at once.
+3. Set `SEND` to where the track goes, and `MAIN` to whether it stays in the Deluge's own outputs. Both show their
+   value as words: on 7SEG, scrolling to either flashes its name, then scrolls it with its value (`SEND 1-2`, `MAIN ON`).
 
-| Item                     | What it does                                                                     |
-| ------------------------ | -------------------------------------------------------------------------------- |
-| `CHANNEL 1` - `8`        | Sends the track to that channel, mixed down to mono                              |
-| `CHANNELS 1-2` ... `7-8` | Sends the track to that pair in stereo: left on the first, right on the second   |
-| `MAIN OUTPUTS` (`MAIN`)  | On by default. Off takes the track out of the Deluge's own outputs and headphones, whether or not a computer is attached |
+| Item   | 7SEG   | Options                                                                                  |
+| ------ | ------ | ---------------------------------------------------------------------------------------- |
+| `SEND` | `SEND` | `OFF` (default), `CHANNEL 1`-`8` (`CH1`-`CH8`, mixed down to mono), `CHANNELS 1-2` ... `7-8` (stereo) |
+| `MAIN` | `MAIN` | `ON` (default), `OFF` - takes the track out of the Deluge's own outputs and headphones, whether or not a computer is attached |
 
 - Routing belongs to the track, so launching another clip on it keeps it. It's saved with the song.
-- Several tracks sent to the same channel are mixed together there.
+- Several tracks sent to the same channel are mixed together there. A track goes to one place; a song saved with
+  several keeps them until `SEND` is changed.
 - A new song sends nothing until you route a track.
 - MIDI and CV tracks have no USB routing.
 - Tracks are sent before the song's master effects and volume, and without their reverb, which stays in the Deluge's

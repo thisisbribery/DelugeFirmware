@@ -18,49 +18,68 @@
 #pragma once
 
 #include "drivers/usb/usb_audio.h"
+#include "gui/menu_item/selection.h"
 #include "gui/menu_item/submenu.h"
-#include "gui/menu_item/toggle.h"
+#include "hid/display/display.h"
 #include "model/output.h"
 #include "model/song/song.h"
 #include "model/usb_route.h"
+#include <iterator>
+#include <string>
 
 namespace deluge::gui::menu_item::usb {
 
 /// One of the host's channels, or pairs of them, for the current track - multitrack mode's USB routing
-class RouteToggle final : public Toggle {
+/// Shared by SEND and MAIN: on 7SEG, a submenu entry flashes its name, then scrolls the name with its current value
+/// ("SEND 1-2", "MAIN ON"), so the routing reads at a glance without entering each setting
+class RouteSelection : public Selection {
 public:
-	RouteToggle(l10n::String newName, l10n::String title, uint16_t newBit) : Toggle(newName, title), bit(newBit) {}
-
-	void readCurrentValue() override {
-		Output* output = getCurrentOutput();
-		this->setValue(output != nullptr && (output->usbRouting & bit) != 0);
-	}
-
-	void writeCurrentValue() override {
-		Output* output = getCurrentOutput();
-		if (output == nullptr) {
+	using Selection::Selection;
+	void drawName() override {
+		if (display->haveOLED()) {
+			Selection::drawName(); // OLED submenus already show the value beside the name
 			return;
 		}
-		if (this->getValue()) {
-			output->usbRouting |= bit;
-		}
-		else {
-			output->usbRouting &= static_cast<uint16_t>(~bit);
-		}
+		readCurrentValue();
+		const std::string shortName{getName()};
+		const auto options = getOptions(OptType::SHORT);
+		const std::string withValue = shortName + " " + std::string{options[this->getValue()]};
+		display->setFlashScrollText(shortName, withValue);
 	}
-
-private:
-	uint16_t const bit;
 };
 
-/// Whether the current track stays in the Deluge's own outputs. Off leaves USB as its only way out
-class MainToggle final : public Toggle {
+/// Where the track goes over USB: off, one of the host's eight channels (the mono sum), or one of its four pairs
+/// (stereo). One destination per track. A song saved with several (USB Audio 1.0 or 2.0's toggles) shows the first and
+/// keeps them all until this is changed
+class Send final : public RouteSelection {
 public:
-	using Toggle::Toggle;
+	using RouteSelection::RouteSelection;
+
+	static constexpr uint16_t kBits[] = {0,
+	                                     UsbRoute::CH1,
+	                                     UsbRoute::CH2,
+	                                     UsbRoute::CH3,
+	                                     UsbRoute::CH4,
+	                                     UsbRoute::CH5,
+	                                     UsbRoute::CH6,
+	                                     UsbRoute::CH7,
+	                                     UsbRoute::CH8,
+	                                     UsbRoute::PAIR12,
+	                                     UsbRoute::PAIR34,
+	                                     UsbRoute::PAIR56,
+	                                     UsbRoute::PAIR78};
 
 	void readCurrentValue() override {
 		Output* output = getCurrentOutput();
-		this->setValue(output == nullptr || output->isInMainMix());
+		uint16_t const route = (output != nullptr) ? output->usbRouting : UsbRoute::DEFAULT;
+		int32_t value = 0;
+		for (int32_t i = 1; i < (int32_t)std::size(kBits); i++) {
+			if (route & kBits[i]) {
+				value = i;
+				break;
+			}
+		}
+		this->setValue(value);
 	}
 
 	void writeCurrentValue() override {
@@ -68,12 +87,49 @@ public:
 		if (output == nullptr) {
 			return;
 		}
-		if (this->getValue()) {
+		output->usbRouting = static_cast<uint16_t>((output->usbRouting & UsbRoute::MAIN) | kBits[this->getValue()]);
+	}
+
+	deluge::vector<std::string_view> getOptions(OptType optType) override {
+		(void)optType;
+		using enum l10n::String;
+		return {l10n::getView(STRING_FOR_OFF),           l10n::getView(STRING_FOR_USB_CHANNEL_1),
+		        l10n::getView(STRING_FOR_USB_CHANNEL_2), l10n::getView(STRING_FOR_USB_CHANNEL_3),
+		        l10n::getView(STRING_FOR_USB_CHANNEL_4), l10n::getView(STRING_FOR_USB_CHANNEL_5),
+		        l10n::getView(STRING_FOR_USB_CHANNEL_6), l10n::getView(STRING_FOR_USB_CHANNEL_7),
+		        l10n::getView(STRING_FOR_USB_CHANNEL_8), l10n::getView(STRING_FOR_USB_PAIR_12),
+		        l10n::getView(STRING_FOR_USB_PAIR_34),   l10n::getView(STRING_FOR_USB_PAIR_56),
+		        l10n::getView(STRING_FOR_USB_PAIR_78)};
+	}
+};
+
+/// Whether the track is still heard on the Deluge's own outputs and headphones. OFF makes USB its only way out
+class Main final : public RouteSelection {
+public:
+	using RouteSelection::RouteSelection;
+
+	void readCurrentValue() override {
+		Output* output = getCurrentOutput();
+		this->setValue((output == nullptr || output->isInMainMix()) ? 1 : 0);
+	}
+
+	void writeCurrentValue() override {
+		Output* output = getCurrentOutput();
+		if (output == nullptr) {
+			return;
+		}
+		if (this->getValue() != 0) {
 			output->usbRouting |= UsbRoute::MAIN;
 		}
 		else {
 			output->usbRouting &= static_cast<uint16_t>(~UsbRoute::MAIN);
 		}
+	}
+
+	deluge::vector<std::string_view> getOptions(OptType optType) override {
+		(void)optType;
+		using enum l10n::String;
+		return {l10n::getView(STRING_FOR_OFF), l10n::getView(STRING_FOR_ON)};
 	}
 };
 
