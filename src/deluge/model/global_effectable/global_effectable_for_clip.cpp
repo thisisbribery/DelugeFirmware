@@ -146,7 +146,7 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 
 	processFXForGlobalEffectable(global_effectable_audio, &volumePostFX, paramManagerForClip, delayWorkingState,
 	                             renderedLastTime, reverbSendAmount);
-	processStutter(global_effectable_audio, paramManagerForClip);
+	processStutter(global_effectable_audio, paramManagerForClip, deluge::dsp::Crusher::kClipUnit);
 	// record before pan/compression/volume to keep volumes consistent
 	if (recorder != nullptr && recorder->status < RecorderStatus::FINISHED_CAPTURING_BUT_STILL_WRITING) {
 		// Self-overdubs compensate for sample playback's 1/8 scaling. Standalone sampling retains its existing gain.

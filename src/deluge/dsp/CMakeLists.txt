@@ -27,6 +27,13 @@ set_source_files_properties(
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 
+# The massive reverb's block loops are written for NEON: let the vectoriser version them (cheap model, not very-cheap)
+set_source_files_properties(
+  ${CMAKE_CURRENT_LIST_DIR}/reverb/massive_core.cpp
+  PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+  COMPILE_OPTIONS "-fvect-cost-model=cheap;-ftree-vectorize"
+)
+
 target_include_directories(deluge_dsp PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}/..
   ${SHARED_INCLUDE}

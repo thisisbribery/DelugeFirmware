@@ -421,6 +421,7 @@ public:
 	float reverbRoomSize;
 	float reverbHPF;
 	float reverbLPF;
+	dsp::reverb::Massive::Extra reverbMassive; // TIME, WARP, DENSITY, MOD RATE, MOD DEPTH of the massive models
 	float reverbDamp;
 	float reverbWidth;
 	int32_t reverbPan;

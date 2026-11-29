@@ -2399,7 +2399,7 @@ enum class DKind : uint8_t {
 	CLIP_DRIVE,       ///< The song's master clip drive, 0 to 24 dB
 	CLIP_CEIL,        ///< The song's master clip ceiling, -12 to 0 dB, sent plus 12
 	SIDECHAIN_SEND,   ///< Send to sidechain, 0 to 50
-	REVERB,           ///< The song's reverb (param: 0 room size, 1 damping, 2 width), 0 to 50
+	REVERB,           ///< The song's reverb (param: 0 room size, 1 damping, 2 width, 3 HPF, 4 LPF), 0 to 50
 	UNISON_SPREAD,    ///< Unison stereo spread, 0 to 50
 	PAN_SPREAD,       ///< Voice pan spread, 0 to 50
 	// BROOG
@@ -2407,6 +2407,15 @@ enum class DKind : uint8_t {
 	KBD,       ///< KEYBOARD CONTROL: the note to the cutoff, off / 1 / 2 / both, as the instrument's two switches
 	DECAY_SW,  ///< The DECAY switch (patch byte BROOG_DECAY_SW): on, both envelopes release at their decay's time
 	ENV_DECAY, ///< An envelope's decay (param: 0 or 1), and with the DECAY switch on its release too
+	// Massive reverbs and stutter modes
+	REVERB_MODEL,      ///< The song's reverb model (dsp::Reverb::Model)
+	REVERB_EXTRA,      ///< A VOID control (param: 0 feedback, 1 warp, 2 density, 3 mod rate, 4 mod depth), 0 to 50
+	STUTTER_MODE,      ///< The stutter this sound plays (its own, or the song's when it follows the song): StutterMode
+	STUTTER_VARIATION, ///< That stutter's variation, A to D
+	STUTTER_MIX,       ///< That stutter's micro-loop mix, 0 to 50
+	STUTTER_QUANTIZE,  ///< That stutter's quantize, 0 / 1
+	STUTTER_DIRECTION, ///< The sound's stutter direction, as STUTTER > DIRECTION: 0 use song, 1 forward, 2 reversed,
+	                   ///< 3 ping pong, 4 reversed ping pong
 };
 struct DrumPanelControl {
 	DKind kind;
@@ -2990,6 +2999,27 @@ int32_t stepsFromPanel(int32_t pos, int32_t max) {
 }
 
 /// One control's position, as the sound has it
+/// The stutter settings a sound plays with: its own, or the song's while it follows the song (as its rate knob does)
+StutterConfig& stutterConfigOf(Sound* sound) {
+	return sound->stutterConfig.useSongStutter ? currentSong->globalEffectable.stutterConfig : sound->stutterConfig;
+}
+
+float deluge::dsp::reverb::Massive::Extra::* massiveField(int32_t param) {
+	using E = deluge::dsp::reverb::Massive::Extra;
+	switch (param) {
+	case 0:
+		return &E::feedback;
+	case 1:
+		return &E::warp;
+	case 2:
+		return &E::density;
+	case 3:
+		return &E::modRate;
+	default:
+		return &E::modDepth;
+	}
+}
+
 int32_t readControl(Sound* sound, ParamManagerForTimeline* params, const DrumPanelControl& c) {
 	PatchedParamSet* patched = params->getPatchedParamSet();
 	UnpatchedParamSet* unpatched = params->getUnpatchedParamSet();
@@ -3147,8 +3177,35 @@ int32_t readControl(Sound* sound, ParamManagerForTimeline* params, const DrumPan
 		case DKind::REVERB: {
 			const float f = c.param == 0   ? AudioEngine::reverb.getRoomSize()
 			                : c.param == 1 ? AudioEngine::reverb.getDamping()
-			                               : AudioEngine::reverb.getWidth();
+			                : c.param == 2 ? AudioEngine::reverb.getWidth()
+			                : c.param == 3 ? AudioEngine::reverb.getHPF()
+			                               : AudioEngine::reverb.getLPF();
 			pos = panelFromSteps(static_cast<int32_t>(std::round(f * 50)), 50);
+			break;
+		}
+		case DKind::REVERB_MODEL:
+			pos = std::min<int32_t>(util::to_underlying(AudioEngine::reverb.getModel()), c.max);
+			break;
+		case DKind::REVERB_EXTRA:
+			pos = panelFromSteps(
+			    static_cast<int32_t>(std::round(AudioEngine::reverb.getMassiveExtra().*massiveField(c.param) * 50)),
+			    50);
+			break;
+		case DKind::STUTTER_MODE:
+			pos = std::min<int32_t>(util::to_underlying(stutterConfigOf(sound).mode), c.max);
+			break;
+		case DKind::STUTTER_VARIATION:
+			pos = std::min<int32_t>(stutterConfigOf(sound).variation, c.max);
+			break;
+		case DKind::STUTTER_MIX:
+			pos = panelFromSteps(std::min<int32_t>(stutterConfigOf(sound).mix, 50), 50);
+			break;
+		case DKind::STUTTER_QUANTIZE:
+			pos = stutterConfigOf(sound).quantized ? 1 : 0;
+			break;
+		case DKind::STUTTER_DIRECTION: {
+			const StutterConfig& st = sound->stutterConfig;
+			pos = st.useSongStutter ? 0 : st.reversed ? (st.pingPong ? 4 : 2) : (st.pingPong ? 3 : 1);
 			break;
 		}
 		case DKind::UNISON_SPREAD:
@@ -3561,8 +3618,58 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 		else if (c.param == 1) {
 			AudioEngine::reverb.setDamping(f);
 		}
-		else {
+		else if (c.param == 2) {
 			AudioEngine::reverb.setWidth(f);
+		}
+		else if (c.param == 3) {
+			AudioEngine::reverb.setHPF(f);
+		}
+		else {
+			AudioEngine::reverb.setLPF(f);
+		}
+		break;
+	}
+	case DKind::REVERB_MODEL: {
+		// As REVERB > MODEL: a massive model takes its memory here, the old one gives its back
+		const auto model = static_cast<deluge::dsp::Reverb::Model>(std::min<int32_t>(pos, c.max));
+		if (model != AudioEngine::reverb.getModel()) {
+			AudioEngine::reverb.setModel(model);
+		}
+		break;
+	}
+	case DKind::REVERB_EXTRA: {
+		auto e = AudioEngine::reverb.getMassiveExtra();
+		e.*massiveField(c.param) = static_cast<float>(stepsFromPanel(pos, 50)) / 50;
+		AudioEngine::reverb.setMassiveExtra(e);
+		break;
+	}
+	case DKind::STUTTER_MODE:
+		stutterConfigOf(sound).mode = static_cast<StutterMode>(std::min<int32_t>(pos, c.max));
+		break;
+	case DKind::STUTTER_VARIATION:
+		stutterConfigOf(sound).variation = static_cast<uint8_t>(std::min<int32_t>(pos, c.max));
+		break;
+	case DKind::STUTTER_MIX:
+		stutterConfigOf(sound).mix = static_cast<uint8_t>(stepsFromPanel(pos, 50));
+		break;
+	case DKind::STUTTER_QUANTIZE:
+		stutterConfigOf(sound).quantized = pos != 0;
+		break;
+	case DKind::STUTTER_DIRECTION: {
+		// As STUTTER > DIRECTION: following the song again takes the song's settings
+		StutterConfig& st = sound->stutterConfig;
+		const int32_t d = std::min<int32_t>(pos, c.max);
+		st.useSongStutter = d == 0;
+		st.reversed = d == 2 || d == 4;
+		st.pingPong = d == 3 || d == 4;
+		if (st.useSongStutter) {
+			const StutterConfig& song = currentSong->globalEffectable.stutterConfig;
+			st.quantized = song.quantized;
+			st.reversed = song.reversed;
+			st.pingPong = song.pingPong;
+			st.mode = song.mode;
+			st.variation = song.variation;
+			st.mix = song.mix;
 		}
 		break;
 	}
@@ -3991,6 +4098,9 @@ enum SoundSec : uint8_t {
 	S_PANSPREAD,
 	S_FX,
 	S_MASTER,
+	S_REVCUT,    ///< The reverb's HPF and LPF: the models that have them
+	S_MASSIVE,   ///< A massive reverb's own controls
+	S_STUTMICRO, ///< The micro-loop stutter modes' variation and mix
 };
 struct SoundControl {
 	DrumPanelControl c;
@@ -4113,6 +4223,22 @@ constexpr SoundControl kSoundTable[] = {
     {{DKind::CLIP_TYPE, 0, deluge::dsp::kNumMasterClipTypes - 1}, S_MASTER},
     {{DKind::CLIP_DRIVE, 0, deluge::dsp::MasterClip::kMaxDriveDb}, S_MASTER},
     {{DKind::CLIP_CEIL, 0, -deluge::dsp::MasterClip::kMinCeilingDb}, S_MASTER},
+    // 105 the song's reverb model, its HPF and LPF, then VOID's feedback, warp, density, mod rate, mod depth (its ROOM
+    // SIZE is its time)
+    {{DKind::REVERB_MODEL, 0, util::to_underlying(deluge::dsp::Reverb::Model::NUM_MODELS) - 1}, S_FX},
+    {{DKind::REVERB, 3}, S_REVCUT},
+    {{DKind::REVERB, 4}, S_REVCUT},
+    {{DKind::REVERB_EXTRA, 0}, S_MASSIVE},
+    {{DKind::REVERB_EXTRA, 1}, S_MASSIVE},
+    {{DKind::REVERB_EXTRA, 2}, S_MASSIVE},
+    {{DKind::REVERB_EXTRA, 3}, S_MASSIVE},
+    {{DKind::REVERB_EXTRA, 4}, S_MASSIVE},
+    // 113 stutter mode, variation, mix, direction, quantize
+    {{DKind::STUTTER_MODE, 0, util::to_underlying(StutterMode::NUM_MODES) - 1}, S_FX},
+    {{DKind::STUTTER_VARIATION, 0, 3}, S_STUTMICRO},
+    {{DKind::STUTTER_MIX}, S_STUTMICRO},
+    {{DKind::STUTTER_DIRECTION, 0, 4}, S_FX},
+    {{DKind::STUTTER_QUANTIZE, 0, 1}, S_FX},
 };
 #undef SOUND_ENV
 constexpr int32_t kNumSound = sizeof(kSoundTable) / sizeof(kSoundTable[0]);
@@ -4162,6 +4288,15 @@ bool soundShows(Sound* sound, const SoundControl& s) {
 		return ownOscs && fm;
 	case S_PANSPREAD:
 		return sound->polyphonic == PolyphonyMode::POLY && mode != SynthMode::TB303;
+	case S_REVCUT: {
+		const auto model = AudioEngine::reverb.getModel();
+		return model == deluge::dsp::Reverb::Model::MUTABLE || model == deluge::dsp::Reverb::Model::DIGITAL
+		       || deluge::dsp::Reverb::isMassive(model);
+	}
+	case S_MASSIVE:
+		return deluge::dsp::Reverb::isMassive(AudioEngine::reverb.getModel());
+	case S_STUTMICRO:
+		return stutterConfigOf(sound).mode >= StutterMode::OCTAVES;
 	default:
 		return true;
 	}

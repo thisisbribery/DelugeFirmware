@@ -3,6 +3,7 @@
 #include "deluge/dsp/reverb/reverb.hpp"
 #include "digital.hpp"
 #include "freeverb/freeverb.hpp"
+#include "massive.hpp"
 #include "mutable.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -16,7 +17,15 @@ public:
 		FREEVERB = 0, // Freeverb is the original
 		MUTABLE,
 		DIGITAL,
+		VOID, // The massive delay-reverb (dsp/reverb/massive.hpp)
+		NUM_MODELS,
 	};
+	static constexpr bool isMassive(Model m) { return m == Model::VOID; }
+	/// Song files hold the model as a number: anything this firmware doesn't know loads as Freeverb
+	static constexpr Model modelFromFile(int32_t value) {
+		return (value >= 0 && value < static_cast<int32_t>(Model::NUM_MODELS)) ? static_cast<Model>(value)
+		                                                                       : Model::FREEVERB;
+	}
 
 	Reverb() : base_(&std::get<reverb::Freeverb>(reverb_)) {
 		room_size_ = base_->getRoomSize();
@@ -40,6 +49,17 @@ public:
 		case Model::MUTABLE:
 			base_ = &reverb_.emplace<reverb::Mutable>();
 			break;
+		default: {
+			if (!isMassive(m)) {
+				base_ = &reverb_.emplace<reverb::Freeverb>();
+				m = Model::FREEVERB;
+				break;
+			}
+			auto& massive = reverb_.emplace<reverb::Massive>();
+			massive.setExtra(massive_extra_);
+			base_ = &massive;
+			break;
+		}
 		}
 		base_->setRoomSize(room_size_);
 		base_->setDamping(damping_);
@@ -63,8 +83,21 @@ public:
 		case Model::DIGITAL:
 			reverb_as<Digital>().process(input, output);
 			break;
+		default:
+			reverb_as<Massive>().process(input, output);
+			break;
 		}
 	}
+
+	/// VOID's own controls (FEEDBACK, WARP, DENSITY, MOD RATE, MOD DEPTH). Kept here so they survive
+	/// switching models, like the room size and the rest.
+	void setMassiveExtra(const reverb::Massive::Extra& e) {
+		massive_extra_ = e;
+		if (isMassive(model_)) {
+			reverb_as<reverb::Massive>().setExtra(e);
+		}
+	}
+	[[nodiscard]] const reverb::Massive::Extra& getMassiveExtra() const { return massive_extra_; }
 
 	void setPanLevels(const int32_t amplitude_left, const int32_t amplitude_right) {
 		base_->setPanLevels(amplitude_left, amplitude_right);
@@ -112,9 +145,12 @@ private:
 	std::variant<         //<
 	    reverb::Freeverb, //<
 	    reverb::Mutable,  //<
-	    reverb::Digital   //<
+	    reverb::Digital,  //<
+	    reverb::Massive   //<
 	    >
 	    reverb_{};
+
+	reverb::Massive::Extra massive_extra_{};
 
 	Model model_ = Model::FREEVERB;
 

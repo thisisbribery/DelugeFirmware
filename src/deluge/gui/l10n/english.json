@@ -1427,6 +1427,21 @@
     "STRING_FOR_TR_BEND": "Bend",
     "STRING_FOR_TR_CLAVE": "Clave",
     "STRING_FOR_TR_RING": "Ring mod",
-    "STRING_FOR_TR_CRUSH": "Crush"
+    "STRING_FOR_TR_CRUSH": "Crush",
+    "STRING_FOR_REVERB_VOID": "Void",
+    "STRING_FOR_WARP": "Warp",
+    "STRING_FOR_DENSITY": "Density",
+    "STRING_FOR_MOD_RATE": "Mod rate",
+    "STRING_FOR_MOD_DEPTH": "Mod depth",
+    "STRING_FOR_REVERB_FEEDBACK": "Reverb feedback",
+    "STRING_FOR_STUTTER_MODE": "Stutter mode",
+    "STRING_FOR_STUTTER_CLASSIC": "Classic",
+    "STRING_FOR_STUTTER_OCTAVES": "Octaves",
+    "STRING_FOR_STUTTER_SHUFFLE": "Shuffle",
+    "STRING_FOR_STUTTER_DRONE": "Drone",
+    "STRING_FOR_VARIATION": "Variation",
+    "STRING_FOR_STUTTER_VARIATION": "Stutter variation",
+    "STRING_FOR_MIX": "Mix",
+    "STRING_FOR_STUTTER_MIX": "Stutter mix"
   }
 }

@@ -113,6 +113,9 @@ private:
 			stutter.quantized = currentSong->globalEffectable.stutterConfig.quantized;
 			stutter.reversed = currentSong->globalEffectable.stutterConfig.reversed;
 			stutter.pingPong = currentSong->globalEffectable.stutterConfig.pingPong;
+			stutter.mode = currentSong->globalEffectable.stutterConfig.mode;
+			stutter.variation = currentSong->globalEffectable.stutterConfig.variation;
+			stutter.mix = currentSong->globalEffectable.stutterConfig.mix;
 		}
 	}
 

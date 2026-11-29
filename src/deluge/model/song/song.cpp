@@ -1303,6 +1303,16 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("lpf", lpf);
 	writer.writeAttribute("pan", AudioEngine::reverbPan);
 	writer.writeAttribute("model", util::to_underlying(model));
+	// VOID's own controls, only for VOID (other songs stay as they were)
+	if (deluge::dsp::Reverb::isMassive(model)) {
+		const auto& e = AudioEngine::reverb.getMassiveExtra();
+		auto q = [](float v) { return (int32_t)(std::clamp(v, 0.f, 1.f) * 2147483647.f); };
+		writer.writeAttribute("massiveFeedback", q(e.feedback));
+		writer.writeAttribute("massiveWarp", q(e.warp));
+		writer.writeAttribute("massiveDensity", q(e.density));
+		writer.writeAttribute("massiveModRate", q(e.modRate));
+		writer.writeAttribute("massiveModDepth", q(e.modDepth));
+	}
 	writer.writeOpeningTagEnd();
 
 	writer.writeOpeningTagBeginning("compressor");
@@ -1502,8 +1512,27 @@ Error Song::readFromFile(Deserializer& reader) {
 				reader.match('{');
 				while (*(tagName = reader.readNextTagOrAttributeName())) {
 					if (!strcmp(tagName, "model")) {
-						model = static_cast<deluge::dsp::Reverb::Model>(reader.readTagOrAttributeValueInt());
+						model = deluge::dsp::Reverb::modelFromFile(reader.readTagOrAttributeValueInt());
 						reader.exitTag("model");
+					}
+					else if (!strncmp(tagName, "massive", 7)) {
+						const float v = (float)reader.readTagOrAttributeValueInt() / 2147483647.f;
+						if (!strcmp(tagName, "massiveFeedback")) {
+							reverbMassive.feedback = v;
+						}
+						else if (!strcmp(tagName, "massiveWarp")) {
+							reverbMassive.warp = v;
+						}
+						else if (!strcmp(tagName, "massiveDensity")) {
+							reverbMassive.density = v;
+						}
+						else if (!strcmp(tagName, "massiveModRate")) {
+							reverbMassive.modRate = v;
+						}
+						else if (!strcmp(tagName, "massiveModDepth")) {
+							reverbMassive.modDepth = v;
+						}
+						reader.exitTag();
 					}
 					else if (!strcmp(tagName, "roomSize")) {
 						reverbRoomSize = (float)reader.readTagOrAttributeValueInt() / 2147483648u;

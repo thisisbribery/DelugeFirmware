@@ -186,6 +186,7 @@
 #include "gui/menu_item/reverb/damping.h"
 #include "gui/menu_item/reverb/hpf.h"
 #include "gui/menu_item/reverb/lpf.h"
+#include "gui/menu_item/reverb/massive.h"
 #include "gui/menu_item/reverb/model.h"
 #include "gui/menu_item/reverb/pan.h"
 #include "gui/menu_item/reverb/room_size.h"
@@ -219,6 +220,7 @@
 #include "gui/menu_item/source/patched_param/modulator_level.h"
 #include "gui/menu_item/stem_export/start.h"
 #include "gui/menu_item/stutter/direction.h"
+#include "gui/menu_item/stutter/mode.h"
 #include "gui/menu_item/stutter/quantized.h"
 #include "gui/menu_item/stutter/rate.h"
 #include "gui/menu_item/submenu.h"
@@ -561,9 +563,13 @@ PLACE_SDRAM_BSS HorizontalMenu delayMenu{
 PLACE_SDRAM_BSS stutter::StutterDirection stutterDirectionMenu{STRING_FOR_DIRECTION, STRING_FOR_DIRECTION};
 PLACE_SDRAM_BSS stutter::QuantizedStutter stutterQuantizedMenu{STRING_FOR_QUANTIZE, STRING_FOR_QUANTIZE};
 PLACE_SDRAM_BSS stutter::Rate stutterRateMenu{STRING_FOR_RATE, STRING_FOR_STUTTER_RATE};
+PLACE_SDRAM_BSS stutter::Mode stutterModeMenu{STRING_FOR_MODE, STRING_FOR_STUTTER_MODE};
+PLACE_SDRAM_BSS stutter::Variation stutterVariationMenu{STRING_FOR_VARIATION, STRING_FOR_STUTTER_VARIATION};
+PLACE_SDRAM_BSS stutter::Mix stutterMixMenu{STRING_FOR_MIX, STRING_FOR_STUTTER_MIX};
 
 PLACE_SDRAM_BSS HorizontalMenu stutterMenu{STRING_FOR_STUTTER,
-                                           {&stutterRateMenu, &stutterDirectionMenu, &stutterQuantizedMenu},
+                                           {&stutterRateMenu, &stutterDirectionMenu, &stutterQuantizedMenu,
+                                            &stutterModeMenu, &stutterMixMenu, &stutterVariationMenu},
                                            HorizontalMenu::Layout::FIXED};
 
 // Bend Ranges -------------------------------------------------------------------------------
@@ -632,6 +638,17 @@ PLACE_SDRAM_BSS reverb::Pan reverbPanMenu{STRING_FOR_PAN, STRING_FOR_REVERB_PAN}
 PLACE_SDRAM_BSS reverb::Model reverbModelMenu{STRING_FOR_MODEL};
 PLACE_SDRAM_BSS reverb::HPF reverbHPFMenu{STRING_FOR_HPF};
 PLACE_SDRAM_BSS reverb::LPF reverbLPFMenu{STRING_FOR_LPF};
+// VOID's own controls (shown only while it's picked; its ROOM SIZE is TIME)
+using MassiveExtra = dsp::reverb::Massive::Extra;
+PLACE_SDRAM_BSS reverb::MassiveParam reverbMassiveFeedbackMenu{STRING_FOR_FEEDBACK, STRING_FOR_REVERB_FEEDBACK,
+                                                               &MassiveExtra::feedback};
+PLACE_SDRAM_BSS reverb::MassiveParam reverbMassiveWarpMenu{STRING_FOR_WARP, STRING_FOR_WARP, &MassiveExtra::warp};
+PLACE_SDRAM_BSS reverb::MassiveParam reverbMassiveDensityMenu{STRING_FOR_DENSITY, STRING_FOR_DENSITY,
+                                                              &MassiveExtra::density};
+PLACE_SDRAM_BSS reverb::MassiveParam reverbMassiveModRateMenu{STRING_FOR_MOD_RATE, STRING_FOR_MOD_RATE,
+                                                              &MassiveExtra::modRate};
+PLACE_SDRAM_BSS reverb::MassiveParam reverbMassiveModDepthMenu{STRING_FOR_MOD_DEPTH, STRING_FOR_MOD_DEPTH,
+                                                               &MassiveExtra::modDepth};
 
 PLACE_SDRAM_BSS HorizontalMenu reverbMenu{
     STRING_FOR_REVERB,
@@ -644,13 +661,19 @@ PLACE_SDRAM_BSS HorizontalMenu reverbMenu{
         &reverbPanMenu,
         &reverbHPFMenu,
         &reverbLPFMenu,
+        &reverbMassiveFeedbackMenu,
+        &reverbMassiveWarpMenu,
+        &reverbMassiveDensityMenu,
+        &reverbMassiveModRateMenu,
+        &reverbMassiveModDepthMenu,
         &reverbSidechainMenu,
     },
 };
 PLACE_SDRAM_BSS HorizontalMenu reverbMenuWithoutSidechain{
     STRING_FOR_REVERB,
     {&reverbAmountMenu, &reverbRoomSizeMenu, &reverbDampingMenu, &reverbWidthMenu, &reverbModelMenu, &reverbPanMenu,
-     &reverbHPFMenu, &reverbLPFMenu},
+     &reverbHPFMenu, &reverbLPFMenu, &reverbMassiveFeedbackMenu, &reverbMassiveWarpMenu, &reverbMassiveDensityMenu,
+     &reverbMassiveModRateMenu, &reverbMassiveModDepthMenu},
 };
 PLACE_SDRAM_BSS HorizontalMenuGroup reverbMenuGroup{{&reverbMenuWithoutSidechain, &reverbSidechainMenu}};
 
@@ -845,6 +868,11 @@ PLACE_SDRAM_BSS HorizontalMenu globalReverbMenu{
         &reverbPanMenu,
         &reverbHPFMenu,
         &reverbLPFMenu,
+        &reverbMassiveFeedbackMenu,
+        &reverbMassiveWarpMenu,
+        &reverbMassiveDensityMenu,
+        &reverbMassiveModRateMenu,
+        &reverbMassiveModDepthMenu,
         &reverbSidechainMenu,
     },
 };

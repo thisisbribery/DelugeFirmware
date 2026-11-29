@@ -576,6 +576,11 @@ void ModControllableAudio::writeTagsToFile(Serializer& writer) {
 	writer.writeAttribute("quantized", stutterConfig.quantized);
 	writer.writeAttribute("reverse", stutterConfig.reversed);
 	writer.writeAttribute("pingPong", stutterConfig.pingPong);
+	if (stutterConfig.mode != StutterMode::CLASSIC) {
+		writer.writeAttribute("mode", static_cast<int32_t>(stutterConfig.mode));
+		writer.writeAttribute("variation", stutterConfig.variation);
+		writer.writeAttribute("mix", stutterConfig.mix);
+	}
 	writer.closeTag();
 }
 
@@ -892,6 +897,9 @@ Error ModControllableAudio::readTagFromFile(Deserializer& reader, char const* ta
 		stutterConfig.quantized = true;
 		stutterConfig.reversed = false;
 		stutterConfig.pingPong = false;
+		stutterConfig.mode = StutterMode::CLASSIC;
+		stutterConfig.variation = 0;
+		stutterConfig.mix = 25;
 		reader.match('{');
 		while (*(tagName = reader.readNextTagOrAttributeName())) {
 			if (!strcmp(tagName, "quantized")) {
@@ -908,6 +916,24 @@ Error ModControllableAudio::readTagFromFile(Deserializer& reader, char const* ta
 				int32_t contents = reader.readTagOrAttributeValueInt();
 				stutterConfig.pingPong = static_cast<bool>(std::clamp(contents, 0_i32, 1_i32));
 				reader.exitTag("pingPong");
+			}
+			else if (!strcmp(tagName, "mode")) {
+				int32_t contents = reader.readTagOrAttributeValueInt();
+				// Modes this firmware doesn't know play as classic
+				stutterConfig.mode = (contents >= 0 && contents < static_cast<int32_t>(StutterMode::NUM_MODES))
+				                         ? static_cast<StutterMode>(contents)
+				                         : StutterMode::CLASSIC;
+				reader.exitTag("mode");
+			}
+			else if (!strcmp(tagName, "variation")) {
+				stutterConfig.variation =
+				    static_cast<uint8_t>(std::clamp(reader.readTagOrAttributeValueInt(), 0_i32, 3_i32));
+				reader.exitTag("variation");
+			}
+			else if (!strcmp(tagName, "mix")) {
+				stutterConfig.mix =
+				    static_cast<uint8_t>(std::clamp(reader.readTagOrAttributeValueInt(), 0_i32, 50_i32));
+				reader.exitTag("mix");
 			}
 		}
 		reader.exitTag("stutter", true);
@@ -1441,10 +1467,10 @@ void ModControllableAudio::beginStutter(ParamManagerForTimeline* paramManager) {
 	}
 }
 
-void ModControllableAudio::processStutter(std::span<StereoSample> buffer, ParamManager* paramManager) {
+void ModControllableAudio::processStutter(std::span<StereoSample> buffer, ParamManager* paramManager, float unit) {
 	if (stutterer.isStuttering(this)) {
 		stutterer.processStutter(buffer, paramManager, currentSong->getInputTickMagnitude(),
-		                         playbackHandler.getTimePerInternalTickInverse());
+		                         playbackHandler.getTimePerInternalTickInverse(), unit);
 	}
 }
 

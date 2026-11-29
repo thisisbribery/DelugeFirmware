@@ -53,7 +53,9 @@ public:
 	virtual ~ModControllableAudio();
 	virtual void cloneFrom(ModControllableAudio* other);
 
-	void processStutter(std::span<StereoSample> buffer, ParamManager* paramManager);
+	/// unit: Crusher::kSoundUnit for a sound, kClipUnit for a kit, audio clip or the song
+	void processStutter(std::span<StereoSample> buffer, ParamManager* paramManager,
+	                    float unit = deluge::dsp::Crusher::kSoundUnit);
 	void processReverbSendAndVolume(std::span<StereoSample> buffer, int32_t* reverbBuffer, int32_t postFXVolume,
 	                                int32_t postReverbVolume, int32_t reverbSendAmount, int32_t pan = 0,
 	                                bool doAmplitudeIncrement = false);

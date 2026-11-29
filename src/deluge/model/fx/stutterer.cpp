@@ -16,11 +16,23 @@
  */
 
 #include "model/fx/stutterer.h"
+#include "dsp/microloops/microloops.h"
 #include "dsp/stereo_sample.h"
+#include "memory/memory_allocator_interface.h"
 #include "modulation/params/param_manager.h"
 #include "modulation/params/param_set.h"
+#include <algorithm>
+#include <cmath>
 
 namespace params = deluge::modulation::params;
+namespace microloops = deluge::dsp::microloops;
+
+namespace {
+// The micro-loop engine's memory: 6 s of 16-bit stereo (1 MB of SDRAM), taken at the press
+constexpr int32_t kMicroRingFrames = 6 * 44100;
+// The press's beat division, as the micro modes measure it, stops at 2 s
+constexpr int32_t kMaxDivision = 88200;
+} // namespace
 
 Stutterer stutterer{};
 
@@ -96,6 +108,24 @@ Error Stutterer::beginStutter(void* source, ParamManagerForTimeline* paramManage
 		unpatchedParams->params[params::UNPATCHED_STUTTER_RATE].setCurrentValueBasicForSetup(0);
 	}
 
+	if (stutterConfig.mode != StutterMode::CLASSIC) {
+		UnpatchedParamSet* unpatchedParams = paramManager->getUnpatchedParamSet();
+		pressKnobPos = stutterConfig.quantized
+		                   ? 0
+		                   : unpatchedParams->paramValueToKnobPos(
+		                         unpatchedParams->getValue(params::UNPATCHED_STUTTER_RATE), nullptr);
+		// The length classic stutter would repeat: the beat division picked at the press
+		const uint32_t rate = std::max<int32_t>(getStutterRate(paramManager, magnitude, timePerTickInverse), 1);
+		const int64_t length = (int64_t)DelayBuffer::kNeutralSize * kMaxSampleValue / rate;
+		const int32_t n = (int32_t)std::clamp<int64_t>(length, 32, kMaxDivision);
+		Error error = beginMicro(n);
+		if (error == Error::NONE) {
+			status = Status::PLAYING;
+			stutterSource = source;
+		}
+		return error;
+	}
+
 	// You'd think I should apply "false" here, to make it not add extra space to the buffer, but somehow this seems to
 	// sound as good if not better (in terms of ticking / crackling)...
 	Error error = buffer.init(getStutterRate(paramManager, magnitude, timePerTickInverse), 0, true);
@@ -107,7 +137,15 @@ Error Stutterer::beginStutter(void* source, ParamManagerForTimeline* paramManage
 	return error;
 }
 void Stutterer::processStutter(std::span<StereoSample> audio, ParamManager* paramManager, int32_t magnitude,
-                               uint32_t timePerTickInverse) {
+                               uint32_t timePerTickInverse, float unit) {
+	switch (stutterConfig.mode) {
+	case StutterMode::CLASSIC:
+		break;
+	default:
+		processMicro(audio, paramManager, unit);
+		return;
+	}
+
 	int32_t rate = getStutterRate(paramManager, magnitude, timePerTickInverse);
 
 	buffer.setupForRender(rate);
@@ -195,6 +233,7 @@ void Stutterer::processStutter(std::span<StereoSample> audio, ParamManager* para
 // paramManager is optional - if you don't send it, it won't change the stutter rate
 void Stutterer::endStutter(ParamManagerForTimeline* paramManager) {
 	buffer.discard();
+	freeModeMemory();
 	status = Status::OFF;
 
 	bool automationOccurred = false;
@@ -219,4 +258,101 @@ void Stutterer::endStutter(ParamManagerForTimeline* paramManager) {
 	lastQuantizedKnobDiff = 0;
 	valueBeforeStuttering = 0;
 	stutterSource = nullptr;
+}
+
+// ---- The other modes ---------------------------------------------------------------------------------------------
+
+void Stutterer::freeModeMemory() {
+	if (modeMemory != nullptr) {
+		delugeDealloc(modeMemory);
+		modeMemory = nullptr;
+	}
+}
+
+int32_t Stutterer::knobTurn(ParamManager* paramManager) {
+	UnpatchedParamSet* unpatchedParams = paramManager->getUnpatchedParamSet();
+	const int32_t knobPos =
+	    unpatchedParams->paramValueToKnobPos(unpatchedParams->getValue(params::UNPATCHED_STUTTER_RATE), nullptr);
+	return knobPos - pressKnobPos;
+}
+
+// OCTAVES / SHUFFLE / DRONE: the micro-loop engine from Seal Eggs. It records from the press, so the loops build up
+// out of what plays while the knob is held, layered over the dry sound (MIX sets how much of each). The loop length
+// starts at the press's beat division; turning the knob right shortens it a division per 8 steps, left lengthens it (up
+// to 2 beats).
+
+Error Stutterer::beginMicro(int32_t length) {
+	freeModeMemory();
+	modeMemory = allocLowSpeed(kMicroRingFrames * sizeof(microloops::ShortFrame));
+	if (modeMemory == nullptr) {
+		return Error::INSUFFICIENT_RAM;
+	}
+	// Quantized: the press picked 4ths .. 64ths (lastQuantizedKnobDiff -16 .. 16), so the beat is that times 1 .. 16
+	const int32_t step = stutterConfig.quantized ? std::clamp<int32_t>((lastQuantizedKnobDiff + 16) / 8, 0, 4) : 2;
+	microPulse = static_cast<float>(length) * static_cast<float>(1 << step);
+	// The engine's divisions: 1/16, 1/8, 3/16, 1/4, 3/8, 1/2, 3/4, 1, 3/2, 2 beats
+	static constexpr int8_t kIndexForStep[5] = {7, 5, 3, 1, 0}; // 4ths, 8ths, 16ths, 32nds, 64ths
+	microTimeIndex = kIndexForStep[step];
+	microloops::Init(static_cast<microloops::ShortFrame*>(modeMemory), kMicroRingFrames, 44100.f);
+	return Error::NONE;
+}
+
+void Stutterer::processMicro(std::span<StereoSample> audio, ParamManager* paramManager, float unit) {
+	if (modeMemory == nullptr) {
+		return;
+	}
+	microloops::Controls c{};
+	switch (stutterConfig.mode) {
+	case StutterMode::SHUFFLE:
+		c.algorithm = microloops::ALGORITHM_SHUFFLE;
+		break;
+	case StutterMode::DRONE:
+		c.algorithm = microloops::ALGORITHM_DRONE;
+		break;
+	default:
+		c.algorithm = microloops::ALGORITHM_OCTAVES;
+		break;
+	}
+	c.variation = std::min<int32_t>(stutterConfig.variation, 3);
+	const int32_t index = std::clamp<int32_t>(microTimeIndex - knobTurn(paramManager) / 8, 0, 9);
+	c.time = (static_cast<float>(index) + 0.5f) / 10.f;
+	c.repeats = 0.5f;
+	c.activity = 0.5f;
+	c.color = 0.5f;
+	c.overlap = 0.3f;
+	c.scatter = 0.f;
+	c.feedback = 0.f;
+	c.hp_hz = 0.f;
+	c.lp_hz = 1e6f;
+	c.spread = 1.f;
+	c.cross_feedback = false;
+	c.reverse = stutterConfig.reversed;
+	c.hold = false;
+	c.synced = true;
+	c.triplet = false;
+	c.pulse = microPulse;
+	c.edge = false;
+	c.voice_cap = 4;
+
+	constexpr size_t kChunk = 32;
+	// MIX: both at full in the middle (the engine's own levels on Seal Eggs), the dry fading out to the right
+	const float mix = static_cast<float>(std::min<int32_t>(stutterConfig.mix, 50)) / 50.f;
+	const float kWet = 1.15f * std::min(1.f, 2.f * mix);
+	const float kDry = 0.8f * std::min(1.f, 2.f * (1.f - mix));
+	microloops::FloatFrame in[kChunk];
+	microloops::FloatFrame out[kChunk];
+	const float toFloat = 1.f / unit;
+	for (size_t done = 0; done < audio.size(); done += kChunk) {
+		const size_t n = std::min(kChunk, audio.size() - done);
+		for (size_t i = 0; i < n; i++) {
+			in[i].l = static_cast<float>(audio[done + i].l) * toFloat;
+			in[i].r = static_cast<float>(audio[done + i].r) * toFloat;
+		}
+		microloops::Process(c, in, out, n);
+		for (size_t i = 0; i < n; i++) {
+			StereoSample& s = audio[done + i];
+			s.l = static_cast<int32_t>((in[i].l * kDry + out[i].l * kWet) * unit);
+			s.r = static_cast<int32_t>((in[i].r * kDry + out[i].r * kWet) * unit);
+		}
+	}
 }

@@ -1117,7 +1117,8 @@ void renderSongFX(size_t numSamples) { // LPF and stutter for song (must happen 
 
 		masterVolumeAdjustmentR = masterVolumeAdjustmentL; // This might have changed in the above function calls
 
-		currentSong->globalEffectable.processStutter(renderingBuffer, &currentSong->paramManager);
+		currentSong->globalEffectable.processStutter(renderingBuffer, &currentSong->paramManager,
+		                                             deluge::dsp::Crusher::kClipUnit);
 
 		// And we do panning for song here too - must be post reverb, and we had to do a volume adjustment below
 		// anyway
@@ -1636,6 +1637,7 @@ void stopAnyPreviewing() {
 }
 
 void getReverbParamsFromSong(Song* song) {
+	reverb.setMassiveExtra(song->reverbMassive);
 	reverb.setModel(song->model);
 	reverb.setRoomSize(song->reverbRoomSize);
 	reverb.setHPF(song->reverbHPF);
