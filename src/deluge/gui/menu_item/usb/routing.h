@@ -55,31 +55,9 @@ class Send final : public RouteSelection {
 public:
 	using RouteSelection::RouteSelection;
 
-	static constexpr uint16_t kBits[] = {0,
-	                                     UsbRoute::CH1,
-	                                     UsbRoute::CH2,
-	                                     UsbRoute::CH3,
-	                                     UsbRoute::CH4,
-	                                     UsbRoute::CH5,
-	                                     UsbRoute::CH6,
-	                                     UsbRoute::CH7,
-	                                     UsbRoute::CH8,
-	                                     UsbRoute::PAIR12,
-	                                     UsbRoute::PAIR34,
-	                                     UsbRoute::PAIR56,
-	                                     UsbRoute::PAIR78};
-
 	void readCurrentValue() override {
 		Output* output = getCurrentOutput();
-		uint16_t const route = (output != nullptr) ? output->usbRouting : UsbRoute::DEFAULT;
-		int32_t value = 0;
-		for (int32_t i = 1; i < (int32_t)std::size(kBits); i++) {
-			if (route & kBits[i]) {
-				value = i;
-				break;
-			}
-		}
-		this->setValue(value);
+		this->setValue(UsbRoute::sendIndex(output != nullptr ? output->usbRouting : UsbRoute::DEFAULT));
 	}
 
 	void writeCurrentValue() override {
@@ -87,7 +65,7 @@ public:
 		if (output == nullptr) {
 			return;
 		}
-		output->usbRouting = static_cast<uint16_t>((output->usbRouting & UsbRoute::MAIN) | kBits[this->getValue()]);
+		output->usbRouting = UsbRoute::withSend(output->usbRouting, this->getValue());
 	}
 
 	deluge::vector<std::string_view> getOptions(OptType optType) override {

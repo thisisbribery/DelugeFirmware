@@ -1,4 +1,5 @@
 #include "hid/hid_sysex.h"
+#include "drivers/usb/usb_audio.h"
 #include "dsp/drum_synth/drum_synth.h"
 #include "extern.h"
 #include "gui/colour/rgb.h"
@@ -48,6 +49,7 @@
 #include "model/sample/sample_holder_for_voice.h"
 #include "model/song/song.h"
 #include "model/sync.h"
+#include "model/usb_route.h"
 #include "model/voice/voice.h"
 #include "model/voice/voice_sample.h"
 #include "modulation/patch/patch_cable_set.h"
@@ -62,6 +64,7 @@
 #include "storage/audio/audio_file.h"
 #include "storage/audio/audio_file_holder.h"
 #include "storage/file_item.h"
+#include "storage/flash_storage.h"
 #include "storage/multi_range/multisample_range.h"
 #include "storage/wave_table/wave_table.h"
 #include "util/comparison.h"
@@ -4419,6 +4422,9 @@ constexpr int32_t kMaxInstances = 64;
 uint8_t songBody[4 + kMaxClips * (12 + kSongNameMax)];
 int32_t songBodyLen = 0;
 uint8_t lastOutputs[4 + kMaxOutputs * (6 + kSongNameMax)];
+constexpr uint8_t kUsbHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x5C};
+uint8_t lastUsb[8 + kMaxOutputs * 2];
+int32_t lastUsbLen = 0;
 int32_t lastOutputsLen = 0;
 uint8_t lastClips[sizeof(songBody)];
 int32_t lastClipsLen = 0;
@@ -4500,6 +4506,28 @@ int32_t buildOutputs(uint8_t* out) {
 		strncpy(name, o->name.get(), kSongNameMax);
 		name[kSongNameMax] = 0;
 		i += putName(out + i, name);
+	}
+	out[countAt] = n;
+	return i;
+}
+
+/// USB body: version, mode in effect now (0 stereo, 1 off, 2 multitrack), the USB AUDIO setting (same codes: takes
+/// effect when the cable is next plugged in), flags (1 the host is sending audio, 2 the host is collecting it, 4 INPUT
+/// on), compensation ms, count, then per output (OUTPUTS order) its SEND index (0 off, 1-8 CH1-CH8, 9-12 pairs 1-2 to
+/// 7-8) and MAIN (1 in the Deluge's own outputs)
+int32_t buildUsb(uint8_t* out) {
+	int32_t i = 0;
+	out[i++] = kStateVersion;
+	out[i++] = usbAudioMultitrackActive() ? 2 : usbAudioActive() ? 0 : 1;
+	out[i++] = std::min<uint8_t>(FlashStorage::usbAudioMode, 2);
+	out[i++] = (deluge::usb_audio::receivingFromHost() ? 1 : 0) | (deluge::usb_audio::sendingToHost() ? 2 : 0)
+	           | (deluge::usb_audio::directMonitoring ? 4 : 0);
+	out[i++] = std::min<uint8_t>(deluge::usb_audio::compensationMs, 127);
+	const int32_t countAt = i++;
+	int32_t n = 0;
+	for (Output* o = currentSong->firstOutput; o != nullptr && n < kMaxOutputs; o = o->next, n++) {
+		out[i++] = UsbRoute::sendIndex(o->usbRouting);
+		out[i++] = (o->usbRouting & UsbRoute::MAIN) ? 1 : 0;
 	}
 	out[countAt] = n;
 	return i;
@@ -4680,7 +4708,10 @@ int32_t lastKitSamplesLen = 0;
 uint8_t lastKitActive[8];
 int32_t lastKitActiveLen = 0;
 int32_t lastBeat = -1000;
-int32_t pendingKitRow = -1; ///< Kit row whose sample to open (index in the clip's note rows)
+int32_t pendingKitRow = -1;    ///< Kit row whose sample to open (index in the clip's note rows)
+int32_t pendingUsbOutput = -1; ///< Output (OUTPUTS index) whose USB routing to set
+uint8_t pendingUsbSend = 0;
+uint8_t pendingUsbMain = 127; ///< 0 off, 1 on, 127 leave it
 
 /// The kit clip being played, or nullptr
 InstrumentClip* currentKitClip() {
@@ -4777,6 +4808,7 @@ bool sendSongAndKnobs(bool force) {
 	}
 	if (force) {
 		lastParamsLen = lastTransportLen = lastOutputsLen = lastClipsLen = lastArrangerLen = lastClipPosLen = 0;
+		lastUsbLen = 0;
 		lastArrangerPos = -2;
 	}
 	uint8_t transport[sizeof(lastTransport)];
@@ -4826,6 +4858,9 @@ bool sendSongAndKnobs(bool force) {
 	uint8_t outputs[sizeof(lastOutputs)];
 	const int32_t outputsLen = buildOutputs(outputs);
 	sendIfChanged(kOutputsHeader, outputs, outputsLen, lastOutputs, lastOutputsLen, force, 320);
+	uint8_t usb[sizeof(lastUsb)];
+	const int32_t usbLen = buildUsb(usb);
+	sendIfChanged(kUsbHeader, usb, usbLen, lastUsb, lastUsbLen, force, 0);
 
 	const uint8_t view = viewCode();
 	const bool songView = view == 1 || view == 2 || view == 3;
@@ -5753,6 +5788,17 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 		}
 		return;
 	}
+	if (data[2] == 30) {
+		// 30 <output> <send> <main> = set that output's USB routing: send as in USB (0 off, 1-8 CH1-CH8, 9-12 pairs),
+		// main 0 off, 1 on, 127 leave it
+		if (len >= 6 && data[4] < UsbRoute::kNumSends) {
+			pendingUsbOutput = data[3];
+			pendingUsbSend = data[4];
+			pendingUsbMain = data[5];
+			uiTimerManager.setTimer(TimerName::COMPANION_PICK, 1);
+		}
+		return;
+	}
 	if (data[2] == 11) {
 		// 11 <row> = select that kit row and open its sample's waveform (SHIFT + the sample start pad)
 		if (len >= 4) {
@@ -6569,10 +6615,11 @@ namespace {
 bool runPendingActions() {
 	if (sdRoutineLock) {
 		return pendingMarkerType >= 0 || pendingKnobX >= 0 || pendingCommand >= 0 || pendingClip >= 0
-		       || pendingSection >= 0 || pendingKitRow >= 0 || pendingModButton >= 0 || pendingPanelMask != 0
-		       || pendingBrophetMask != 0 || pendingWaveMask != 0 || numPendingKnobs != 0 || pendingGoldMask != 0
-		       || pendingDrumMask != 0 || pendingDrumRow >= 0 || numPendingAuditions != 0 || pendingTouchKind >= 0
-		       || pendingSoundMask[0] != 0 || pendingSoundMask[1] != 0 || pendingOpenSetting >= 0;
+		       || pendingSection >= 0 || pendingKitRow >= 0 || pendingUsbOutput >= 0 || pendingModButton >= 0
+		       || pendingPanelMask != 0 || pendingBrophetMask != 0 || pendingWaveMask != 0 || numPendingKnobs != 0
+		       || pendingGoldMask != 0 || pendingDrumMask != 0 || pendingDrumRow >= 0 || numPendingAuditions != 0
+		       || pendingTouchKind >= 0 || pendingSoundMask[0] != 0 || pendingSoundMask[1] != 0
+		       || pendingOpenSetting >= 0;
 	}
 	bool again = false;
 	if (pendingDrumRow >= 0) {
@@ -6637,6 +6684,31 @@ bool runPendingActions() {
 			                        deluge::gui::menu_item::sample::StartOffset::kResolution));
 			item->companionSet(value);
 		}
+	}
+	if (pendingUsbOutput >= 0) {
+		int32_t n = 0;
+		for (Output* o = currentSong != nullptr ? currentSong->firstOutput : nullptr; o != nullptr; o = o->next, n++) {
+			if (n == pendingUsbOutput) {
+				uint16_t route = UsbRoute::withSend(o->usbRouting, pendingUsbSend);
+				if (pendingUsbMain == 0) {
+					route &= static_cast<uint16_t>(~UsbRoute::MAIN);
+				}
+				else if (pendingUsbMain == 1) {
+					route |= UsbRoute::MAIN;
+				}
+				o->usbRouting = route;
+				if (getCurrentUI() == &soundEditor) {
+					// SEND or MAIN open on the Deluge shows the new value
+					MenuItem* item = soundEditor.getCurrentMenuItem();
+					if (item == &usbSendMenu || item == &usbMainMenu) {
+						item->readValueAgain();
+					}
+				}
+				break;
+			}
+		}
+		pendingUsbOutput = -1;
+		HIDSysex::sendStateIfChanged(false);
 	}
 	if (pendingKitRow >= 0) {
 		InstrumentClip* clip = currentKitClip();

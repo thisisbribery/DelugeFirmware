@@ -45,4 +45,23 @@ enum : uint16_t {
 	ALL = MAIN | ANY_USB,
 	DEFAULT = MAIN,
 };
+
+/// The SEND setting's choices, by index: off, CH1-CH8, then the four pairs. The menu and the Companion share it
+constexpr uint16_t kSendBits[] = {0, CH1, CH2, CH3, CH4, CH5, CH6, CH7, CH8, PAIR12, PAIR34, PAIR56, PAIR78};
+constexpr int32_t kNumSends = sizeof(kSendBits) / sizeof(kSendBits[0]);
+
+/// A route's SEND index: its first destination, or 0 (off) if it has none
+constexpr int32_t sendIndex(uint16_t route) {
+	for (int32_t i = 1; i < kNumSends; i++) {
+		if (route & kSendBits[i]) {
+			return i;
+		}
+	}
+	return 0;
+}
+
+/// The route with that SEND index as its one destination, MAIN as it was
+constexpr uint16_t withSend(uint16_t route, int32_t index) {
+	return static_cast<uint16_t>((route & MAIN) | kSendBits[index]);
+}
 } // namespace UsbRoute
