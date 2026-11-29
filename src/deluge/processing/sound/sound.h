@@ -410,6 +410,8 @@ public:
 	bool tb303AccentSweep = true;
 	bool tb303HiReso = false;
 	bool tb303FishRange = false;
+	// How many times over the 303 runs per output sample: 4 (Open303's, and every 303 saved before), 2 or 1
+	uint8_t tb303Oversampling = 2;
 	/// The Devil Fish's 303 params, put back to their defaults (leaving 303 mode, so a soft attack doesn't become
 	/// noise)
 	static void clearTb303FishParams(ParamManager* paramManager);

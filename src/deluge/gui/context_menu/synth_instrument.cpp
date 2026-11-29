@@ -420,7 +420,9 @@ bool SynthInstrumentMenu::acceptCurrentOption() {
 	}
 	// Nothing saved there yet: keep the init synth, which saves into the folder
 	else {
-		loadInstrumentPresetUI.pickerKeepInit(type.folder);
+		// Named after the type, as the display has been showing it: the folder's own name (303, BROOG, DX7...)
+		char const* leaf = strrchr(type.folder, '/');
+		loadInstrumentPresetUI.pickerKeepInit(type.folder, (leaf != nullptr) ? leaf + 1 : type.folder);
 		if (type.dx && getCurrentOutputType() == OutputType::SYNTH
 		    && soundEditor.setup(getCurrentInstrumentClip(), &dxMenu, 0)) {
 			openUI(&soundEditor);

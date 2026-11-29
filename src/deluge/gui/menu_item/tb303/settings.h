@@ -61,6 +61,25 @@ public:
 	}
 };
 
+/// How many times over the 303 runs per output sample: 1x or 2x (the default)
+class Oversampling final : public Selection {
+public:
+	using Selection::Selection;
+	void readCurrentValue() override {
+		const uint8_t oversampling = soundEditor.currentSound->tb303Oversampling;
+		this->setValue((oversampling >= 2) ? 1 : 0);
+	}
+	void writeCurrentValue() override { soundEditor.currentSound->tb303Oversampling = (this->getValue() > 0) ? 2 : 1; }
+	deluge::vector<std::string_view> getOptions(OptType optType) override {
+		(void)optType;
+		using enum l10n::String;
+		return {l10n::getView(STRING_FOR_TB303_OVERSAMPLING_1X), l10n::getView(STRING_FOR_TB303_OVERSAMPLING_2X)};
+	}
+	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
+		return isTb303(modControllable);
+	}
+};
+
 /// Shikaka Piranha's switches (after the Devil Fish mod's), each a setting of the sound
 enum class FishSwitch : uint8_t { CLIPPER, SWEEP, ACCENT_SWEEP, HI_RESO, RANGE };
 

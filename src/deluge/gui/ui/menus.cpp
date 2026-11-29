@@ -2447,6 +2447,7 @@ PLACE_SDRAM_BSS tb303::Param tb303DriveMenu{STRING_FOR_TB303_DRIVE, STRING_FOR_T
 PLACE_SDRAM_BSS tb303::Param tb303AmpDecayMenu{STRING_FOR_TB303_AMP_DECAY, STRING_FOR_TB303_AMP_DECAY,
                                                kTb303AmpDecayParam};
 PLACE_SDRAM_BSS tb303::Filter tb303FilterMenu{STRING_FOR_TB303_FILTER};
+PLACE_SDRAM_BSS tb303::Oversampling tb303OversamplingMenu{STRING_FOR_TB303_OVERSAMPLING};
 // Shikaka Piranha: the Devil Fish mod's knobs and switches
 PLACE_SDRAM_BSS tb303::Param tb303AccentDecayMenu{STRING_FOR_TB303_ACCENT_DECAY, STRING_FOR_TB303_ACCENT_DECAY,
                                                   kTb303AccentDecayParam};
@@ -2469,7 +2470,7 @@ PLACE_SDRAM_BSS tb303::Menu tb303ShikakaMenu{
 PLACE_SDRAM_BSS tb303::Menu tb303Menu{
     STRING_FOR_TB303_SETTINGS,
     {&tb303CutoffMenu, &tb303ResonanceMenu, &tb303EnvModMenu, &tb303DecayMenu, &tb303AccentMenu, &tb303WaveformMenu,
-     &tb303SlideMenu, &tb303DriveMenu, &tb303AmpDecayMenu, &tb303FilterMenu, &tb303ShikakaMenu},
+     &tb303SlideMenu, &tb303DriveMenu, &tb303AmpDecayMenu, &tb303FilterMenu, &tb303ShikakaMenu, &tb303OversamplingMenu},
 };
 
 // In 303 mode these pads take over from the FM operators' and the LPF's. The params sit where the automation view's

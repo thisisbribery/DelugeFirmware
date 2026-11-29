@@ -23,6 +23,13 @@
 #include <cmath>
 #include <complex>
 
+// Nine render loops (three filters at three rates): don't let the compiler copy each one again for every on/off switch
+// inside it. The switches are steady through a buffer, so their branches cost next to nothing, while the copies would
+// push the rest of the audio code out of the instruction cache.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("no-unswitch-loops")
+#endif
+
 namespace deluge::dsp::tb303 {
 
 namespace {
@@ -221,6 +228,9 @@ void Biquad::setupNotch(float frequency, float bandwidthOctaves, float sampleRat
 
 void TeeBeeFilter::setSampleRate(float sampleRate) {
 	twoPiOverSampleRate = 2.f * kPiF / sampleRate;
+	// The ladder's coefficients are a fit that holds, and stays stable at full resonance, up to about 0.17 of the rate:
+	// 20 kHz at 4x is well inside it, while 2x tops out at 15 kHz and 1x at 7.5 kHz
+	highestCutoff_ = std::min(20000.f, 0.17f * sampleRate);
 	feedbackHighpass.setup(OnePole::HIGHPASS, 150.f, sampleRate);
 }
 
@@ -232,7 +242,7 @@ void TeeBeeFilter::setResonance(float percent) {
 }
 
 TeeBeeFilter::Coefficients TeeBeeFilter::coefficientsFor(float cutoff) const {
-	float wc = twoPiOverSampleRate * std::clamp(cutoff, lowestCutoff_, 20000.f);
+	float wc = twoPiOverSampleRate * std::clamp(cutoff, lowestCutoff_, highestCutoff_);
 	float r = resonanceSkewed;
 
 	if (mode_ != FilterMode::LP18) {
@@ -271,8 +281,7 @@ void TeeBeeFilter::reset() {
 // The voice
 
 Open303::Open303() {
-	constexpr float oversampledRate = kSampleRate * kOversampling;
-	filter.setSampleRate(oversampledRate);
+	filter.setSampleRate(oversampledRate());
 	setBass(false);
 	allpass.setup(OnePole::ALLPASS, 14.008f, kSampleRate);
 	notch.setupNotch(7.5164f, 4.7f, kSampleRate);
@@ -286,11 +295,24 @@ Open303::Open303() {
 void Open303::setBass(bool fish) {
 	// The Devil Fish's bass: 32 Hz down 1 dB rather than 5. Open303's input and output highpasses, lowered.
 	fishBass = fish;
-	highpass1.setup(OnePole::HIGHPASS, fish ? 12.f : 44.486f, kSampleRate * kOversampling);
+	highpass1.setup(OnePole::HIGHPASS, fish ? 12.f : 44.486f, oversampledRate());
 	highpass2.setup(OnePole::HIGHPASS, fish ? 12.f : 24.167f, kSampleRate);
 }
 
+void Open303::setOversampling(int32_t oversampling) {
+	oversampling_ = oversampling;
+	filter.setSampleRate(oversampledRate());
+	highpass1.setup(OnePole::HIGHPASS, fishBass ? 12.f : 44.486f, oversampledRate());
+	// The decimator's state belongs to the old rate. The filter's coefficients jump to the new one.
+	antiAlias.reset();
+	filterJump = true;
+}
+
 void Open303::setControls(Controls const& newControls) {
+	const int32_t oversampling = (newControls.oversampling >= 2) ? 2 : 1;
+	if (oversampling != oversampling_) {
+		setOversampling(oversampling);
+	}
 	bool resonanceChanged = newControls.resonance != controls.resonance;
 	if (newControls.hiResonance != controls.hiResonance || newControls.fishRange != controls.fishRange) {
 		filterJump = true;
@@ -357,7 +379,7 @@ void Open303::setDrive(float drive) {
 	// goes up, to keep the fizz down.
 	driveIn = 0.4f * std::pow(10.f, 1.5f * drive);
 	driveOut = std::sqrt(1.f / (driveIn * driveIn) + 0.35f * 0.35f) * std::pow(10.f, 0.15f * drive);
-	driveToneCoeff = 1.f - std::exp(-2.f * kPiF * 12000.f * std::pow(1.f / 3.f, drive) / (kSampleRate * kOversampling));
+	driveToneCoeff = 1.f - std::exp(-2.f * kPiF * 12000.f * std::pow(1.f / 3.f, drive) / oversampledRate());
 }
 
 void Open303::setAccentState(bool accent) {
@@ -491,7 +513,7 @@ void Open303::reset() {
 	sweepAmount = 0.f;
 }
 
-template <FilterMode mode>
+template <FilterMode mode, int32_t oversampling>
 void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	// Glide the cutoff across the buffer so turning the knob doesn't zipper
 	const int32_t size = (int32_t)buffer.size();
@@ -501,7 +523,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	// into the clipper and put back after it, so the bass stays full but doesn't turn to mush, and accents, louder,
 	// bite first. A plain note peaks near 1 and an accent near 3.
 	constexpr float kDriveLowCut = 0.5f;
-	constexpr float kDriveLowCoeff = 2.f * kPiF * 250.f / (kSampleRate * kOversampling);
+	constexpr float kDriveLowCoeff = 2.f * kPiF * 250.f / (kSampleRate * oversampling);
 	const bool driven = controls.drive > 0.f;
 	const float drivePre = driveIn;
 	const float drivePost = driveOut;
@@ -537,7 +559,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	const float fmDepth = controls.filterFm;
 	const Muffler muffler = controls.muffler;
 	const bool muffled = muffler != Muffler::OFF;
-	constexpr float kMufflerCoeff = 2.f * kPiF * 200.f / (kSampleRate * kOversampling);
+	constexpr float kMufflerCoeff = 2.f * kPiF * 200.f / (kSampleRate * oversampling);
 	float mLow = mufflerLow;
 
 	// The state the oversampled loop works on, in locals so it can stay in registers. It goes back at the end.
@@ -608,7 +630,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			// Oscillator pitch, through the slide
 			pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
 			if (pitchSlew > 0.f && pitchSlew < 20000.f) {
-				increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * kOversampling)));
+				increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * oversampling)));
 			}
 
 			// Amplitude
@@ -632,9 +654,11 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			}
 			amp = ampDeClicker.process(amp);
 
-			// Like Open303: choose the table from the increment, two octaves of headroom
+			// Like Open303: choose the table from the increment, with an octave of headroom. At 2x that keeps the
+			// harmonics between 22 and 44 kHz, for the decimator to take off. 1x has no decimator, so the octave holds
+			// them under 22 kHz: from 11 kHz at the bottom of each octave.
 			int32_t octave = (31 - __builtin_clz(increment | 1)) - (32 - wavetables::kLengthMagnitude);
-			int32_t table = std::clamp<int32_t>(octave + 2, 0, wavetables::kNumTables - 1);
+			int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
 			const float* saw = wavetables::tables[wavetables::SAW][table];
 			const float* square = wavetables::tables[wavetables::SQUARE][table];
 
@@ -645,7 +669,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			}
 			ladder.step();
 			float out = 0.f;
-			for (int32_t j = 0; j < kOversampling; j++) {
+			for (int32_t j = 0; j < oversampling; j++) {
 				int32_t index = phaseNow >> fracBits;
 				float frac = (float)(phaseNow & ((1u << fracBits) - 1)) * (1.f / (1u << fracBits));
 				phaseNow += increment;
@@ -679,7 +703,9 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 					high = (muffler == Muffler::HARD) ? muffle<Muffler::HARD>(high) : muffle<Muffler::SOFT>(high);
 					out = mLow + high;
 				}
-				out = decimator.process(out);
+				if constexpr (oversampling > 1) {
+					out = decimator.process(out);
+				}
 			}
 			out = allpass.process(out);
 			out = highpass2.process(out);
@@ -706,21 +732,31 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	cutoffNow = controls.cutoff;
 }
 
+template <int32_t oversampling>
+void Open303::renderAt(std::span<int32_t> buffer, float gain) {
+	switch (filter.mode()) {
+	case FilterMode::CLASSIC:
+		renderVoice<FilterMode::CLASSIC, oversampling>(buffer, gain);
+		break;
+	case FilterMode::LP18:
+		renderVoice<FilterMode::LP18, oversampling>(buffer, gain);
+		break;
+	case FilterMode::DIRT:
+		renderVoice<FilterMode::DIRT, oversampling>(buffer, gain);
+		break;
+	}
+}
+
 void Open303::render(std::span<int32_t> buffer, float gain) {
 	if (!sounding || !wavetables::built()) {
 		return;
 	}
 
-	switch (filter.mode()) {
-	case FilterMode::CLASSIC:
-		renderVoice<FilterMode::CLASSIC>(buffer, gain);
-		break;
-	case FilterMode::LP18:
-		renderVoice<FilterMode::LP18>(buffer, gain);
-		break;
-	case FilterMode::DIRT:
-		renderVoice<FilterMode::DIRT>(buffer, gain);
-		break;
+	if (oversampling_ == 2) {
+		renderAt<2>(buffer, gain);
+	}
+	else {
+		renderAt<1>(buffer, gain);
 	}
 
 	// Gone quiet, so stop rendering until the next note

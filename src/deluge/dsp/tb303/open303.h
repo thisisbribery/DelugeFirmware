@@ -88,6 +88,9 @@ struct Controls {
 	bool hiResonance = false; // Feedback doubled, so the filter self-oscillates
 	bool fishRange = false;   // Env mod from zero to 3x and fuller bass (the cutoff range is the caller's)
 	Muffler muffler = Muffler::OFF;
+
+	/// How many times over the oscillator, filter and drive run per output sample: 2 or 1 (Open303 ran 4)
+	int32_t oversampling = 2;
 };
 
 class OnePole {
@@ -125,13 +128,14 @@ private:
 	float x1 = 0.f, x2 = 0.f, y1 = 0.f, y2 = 0.f;
 };
 
-/// Open303's 12th order elliptic quarter-band lowpass, split into biquads so it holds up in single precision
+/// The 2x decimator's lowpass: a 10th order elliptic to the spec of Open303's 4x one (0.1 dB ripple to 19.9 kHz,
+/// 96 dB down from 24 kHz), which is all the half band needs. Split into biquads so it holds up in single precision.
 class AntiAliasFilter {
 public:
 	[[gnu::always_inline]] inline float process(float in) {
 		float x = in;
-#pragma GCC unroll 6
-		for (int32_t s = 0; s < 6; s++) {
+#pragma GCC unroll 5
+		for (int32_t s = 0; s < kNumSections; s++) {
 			// Transposed direct form II
 			const float* c = kSections[s];
 			std::array<float, 2>& z = state[s];
@@ -145,17 +149,17 @@ public:
 	void reset() { state = {}; }
 
 private:
-	// b0, b1, b2, -a1, -a2 for each section. The product of these is Open303's filter to within 3e-7.
-	static constexpr float kSections[6][5] = {
-	    {0.016780659926151895f, 0.022947305659324117f, 0.016780659926151933f, 1.5863116558748012f,
-	     -0.6428202813864291f},
-	    {0.09459763035184697f, -0.035133895460929543f, 0.09459763035184561f, 1.5620957226926269f, -0.7161570879353899f},
-	    {0.29069484193705036f, -0.29936460675402321f, 0.290694841937152f, 1.5310700890181974f, -0.81309516613837662f},
-	    {0.52578571778729133f, -0.66650721431468896f, 0.52578571778628858f, 1.5080939966772393f, -0.89315821793613026f},
-	    {0.70505069759938288f, -0.96089912665161337f, 0.70505069760221728f, 1.4983265489464017f, -0.9475288174963884f},
-	    {0.79922266095877925f, -1.117333033909587f, 0.79922266095683048f, 1.5032624520096824f, -0.98437474001570513f},
+	static constexpr int32_t kNumSections = 5;
+	// b0, b1, b2, -a1, -a2 for each section, from scipy.signal.ellip(10, 0.1, 96, 19869.255, fs=88200, output="sos")
+	static constexpr float kSections[kNumSections][5] = {
+	    {0.0027827938807907684f, 0.0052355831267349761f, 0.0027827938807907689f, 1.0823603008568117f,
+	     -0.33987110827288941f},
+	    {1.f, 1.235988887664109f, 1.f, 0.83705509050142057f, -0.5034760784124237f},
+	    {1.f, 0.66247475173152548f, 1.f, 0.55470586887303197f, -0.69808653803085274f},
+	    {1.f, 0.34482356832549166f, 1.f, 0.36257905143423175f, -0.84718697139064403f},
+	    {1.f, 0.21300777179850966f, 1.f, 0.27650982059747592f, -0.95341969281014882f},
 	};
-	std::array<std::array<float, 2>, 6> state{};
+	std::array<std::array<float, 2>, kNumSections> state{};
 };
 
 /// Open303's TeeBeeFilter: a ladder with a highpass in its feedback path. Open303 leaves it linear (its saturation is
@@ -286,13 +290,13 @@ private:
 	float hotAmount_ = 0.f;    // The extra feedback, as a share of the normal
 	float resonancePos_ = 0.f; // The resonance knob, 0 to 1
 	float lowestCutoff_ = 200.f;
+	float highestCutoff_ = 20000.f;
 	OnePole feedbackHighpass;
 };
 
 class Open303 {
 public:
 	static constexpr float kSampleRate = 44100.f;
-	static constexpr int32_t kOversampling = 4;
 	/// Output samples between filter coefficient updates. They glide in between, so the envelope doesn't zipper.
 	static constexpr int32_t kControlInterval = 4;
 
@@ -324,8 +328,13 @@ public:
 	void render(std::span<int32_t> buffer, float gain);
 
 private:
-	template <FilterMode mode>
+	template <FilterMode mode, int32_t oversampling>
 	void renderVoice(std::span<int32_t> buffer, float gain);
+	template <int32_t oversampling>
+	void renderAt(std::span<int32_t> buffer, float gain);
+	/// The rate the oscillator, filter and drive run at, from the oversampling setting
+	void setOversampling(int32_t oversampling);
+	float oversampledRate() const { return kSampleRate * (float)oversampling_; }
 	void triggerNote(int32_t note, bool accent);
 	void slideToNote(int32_t note, bool accent);
 	void releaseNote();
@@ -408,14 +417,15 @@ private:
 	float rc2Coeff = 0.f;
 
 	// Devil Fish
-	float attackRamp = 1.f;   // The soft attack's ramp, 0 to 1
-	float attackStep = 0.f;   // Per sample
-	float sweepFatigue = 0.f; // FAST sweep: how worked up it is by recent accents, which makes the next one smaller
-	float sweepAmount = 0.f;  // FAST / SLOW sweep: the accent knob at the last accent, so the sweep outlasts it
-	float sweepKickNow = 2.f; // FAST / SLOW sweep: how high this accent charges it
-	float fmLast = 0.f;       // The VCA's last output, for the filter FM
-	float mufflerLow = 0.f;   // The muffler's bass, which goes round the clipper
-	bool fishBass = false;    // The input highpasses are set for the FISH range
+	float attackRamp = 1.f;    // The soft attack's ramp, 0 to 1
+	float attackStep = 0.f;    // Per sample
+	float sweepFatigue = 0.f;  // FAST sweep: how worked up it is by recent accents, which makes the next one smaller
+	float sweepAmount = 0.f;   // FAST / SLOW sweep: the accent knob at the last accent, so the sweep outlasts it
+	float sweepKickNow = 2.f;  // FAST / SLOW sweep: how high this accent charges it
+	float fmLast = 0.f;        // The VCA's last output, for the filter FM
+	float mufflerLow = 0.f;    // The muffler's bass, which goes round the clipper
+	bool fishBass = false;     // The input highpasses are set for the FISH range
+	int32_t oversampling_ = 2; // 1 or 2
 
 	TeeBeeFilter filter;
 	Biquad ampDeClicker;

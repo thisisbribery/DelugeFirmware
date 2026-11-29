@@ -244,6 +244,8 @@ The Cymbal / hat, DXIA and DIIA have no pitch envelope, so their mod rate / dept
 
 With **Pad Guides** on, holding SHIFT on a 303 pulses its pads purple and the Shikaka Piranha pads Bribery pink.
 
+**Oversampling (new in v1.53).** **303 SETTINGS > OVERSAMPLING** (7SEG **OVER**), the last item: how many times over the oscillator, filter and drive run for each output sample. **2x** is the default; **1x** costs about a third less CPU again, with more fizz on DIRT and drive, a duller top octave on the oscillator and the cutoff topping out at 7.5 kHz (15 kHz at 2x). Open303 itself runs 4x: from v1.53 every 303 plays at 2x, songs saved before included, at about two thirds of the CPU.
+
 Custom 2 / Custom 3 never fall back to the Deluge's decimation and bitcrush on a drum synth row. The other gold knobs keep their usual Deluge jobs. Hold a step and turn a knob to parameter lock it.
 
 **Snappy decay.** On any drum synth row, **Snappy decay** (in the sound menu, under **Drum synth**) makes the amp envelope's decay and release follow the square of the Deluge's usual curve: at every point it has dropped twice as many dB, so the same decay setting sounds about half as long, with a tighter body. It starts off on new drum synth rows (each engine's own decay does the shaping), is saved with the row, and only changes envelope 1.

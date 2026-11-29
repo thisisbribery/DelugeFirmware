@@ -47,6 +47,7 @@
 #include "storage/storage_manager.h"
 #include "util/functions.h"
 #include "util/try.h"
+#include <cstdio>
 #include <cstring>
 #include <strings.h>
 
@@ -1425,16 +1426,52 @@ bool LoadInstrumentPresetUI::pickerRestoreOriginal() {
 	return true;
 }
 
-void LoadInstrumentPresetUI::pickerKeepInit(char const* folder) {
+namespace {
+/// Whether name is free in folder: no preset file there by that name, and no instrument in the song (or hibernating)
+/// that would save over one
+bool synthNameFree(char const* folder, char const* name, Instrument const* except) {
+	String path;
+	path.set(folder);
+	path.concatenate("/");
+	path.concatenate(name);
+	path.concatenate(".XML");
+	if (StorageManager::fileExists(path.get())) {
+		return false;
+	}
+	Instrument* there = currentSong->getInstrumentFromPresetSlot(OutputType::SYNTH, 0, 0, name, folder);
+	return there == nullptr || there == except;
+}
+} // namespace
+
+void LoadInstrumentPresetUI::pickerKeepInit(char const* folder, char const* stem) {
 	Instrument* synth = pickerInit();
 	endPickerSession();
 	if (synth == nullptr) {
 		return;
 	}
-	// Named as SHIFT + SYNTH names a new synth, saving into folder
+	// The display has been showing the type's name, so the synth takes it: otherwise the next redraw (an audition, the
+	// clip view, the Companion) puts up a SYNT### the picker never showed. Not on the card until it's saved.
 	String newName;
-	if (currentDir.set(getInstrumentFolder(OutputType::SYNTH)) == Error::NONE
-	    && getUnusedSlot(OutputType::SYNTH, &newName, "SYNT") == Error::NONE && !newName.isEmpty()) {
+	if (stem != nullptr && *stem != 0) {
+		char name[32];
+		for (int32_t n = 1; n < 1000; n++) {
+			if (n == 1) {
+				snprintf(name, sizeof(name), "%s", stem);
+			}
+			else {
+				snprintf(name, sizeof(name), "%s %d", stem, (int)n);
+			}
+			if (synthNameFree(folder, name, synth)) {
+				newName.set(name);
+				break;
+			}
+		}
+	}
+	// INIT (and anything with no free type name): named as SHIFT + SYNTH names a new synth
+	if (newName.isEmpty() && currentDir.set(getInstrumentFolder(OutputType::SYNTH)) == Error::NONE) {
+		getUnusedSlot(OutputType::SYNTH, &newName, "SYNT");
+	}
+	if (!newName.isEmpty()) {
 		synth->name.set(&newName);
 	}
 	synth->dirPath.set(folder);

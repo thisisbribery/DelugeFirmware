@@ -85,8 +85,9 @@ public:
 	/// Put the old instrument back on the clip and carry the session on (its own type in the picker). False if it
 	/// couldn't be put back.
 	bool pickerRestoreOriginal();
-	/// Keep the init synth on the clip (INIT, or a type with no presets yet): named as a new synth, saving into folder
-	void pickerKeepInit(char const* folder);
+	/// Keep the init synth on the clip (INIT, or a type with no presets yet), saving into folder. With a stem it's
+	/// named after its type ("303", then "303 2" and on if that's taken), else as a new synth (SYNT###).
+	void pickerKeepInit(char const* folder, char const* stem = nullptr);
 	/// Open this browser on folder for type, the clip playing what it plays now until a preset is highlighted. BACK in
 	/// that folder returns to type's categories (or the types, if it has none), playing its init.
 	bool pickerOpenFolder(char const* folder, size_t type);

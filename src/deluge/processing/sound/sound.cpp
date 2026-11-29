@@ -1767,6 +1767,11 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 		tb303FishRange = reader.readTagOrAttributeValueInt() != 0;
 		reader.exitTag("tb303Shik");
 	}
+	else if (!strcmp(tagName, "tb303Oversample")) {
+		const int32_t oversampling = reader.readTagOrAttributeValueInt();
+		tb303Oversampling = (oversampling >= 2) ? 2 : 1; // test1's 4x plays at 2x
+		reader.exitTag("tb303Oversample");
+	}
 
 	else if (!strcmp(tagName, "polyphonic")) {
 		polyphonic = stringToPolyphonyMode(reader.readTagOrAttributeValue());
@@ -3875,6 +3880,7 @@ void Sound::setupTb303Defaults(ParamManager* paramManager) {
 	tb303AccentSweep = true;
 	tb303HiReso = false;
 	tb303FishRange = false;
+	tb303Oversampling = 2;
 }
 
 void Sound::clearTb303FishParams(ParamManager* paramManager) {
@@ -3925,6 +3931,7 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 	controls.accentSweep = tb303AccentSweep;
 	controls.hiResonance = tb303HiReso;
 	controls.fishRange = tb303FishRange;
+	controls.oversampling = tb303Oversampling;
 	tb303_->setControls(controls);
 	tb303_->setPitchOffset((float)transpose + (float)cents * 0.01f);
 	tb303_->render(buffer, kOutputGain);
@@ -5095,6 +5102,7 @@ void Sound::writeToFile(Serializer& writer, bool savingSong, ParamManager* param
 		writer.writeAttribute("tb303AccentSweep", tb303AccentSweep ? 1 : 0);
 		writer.writeAttribute("tb303HiReso", tb303HiReso ? 1 : 0);
 		writer.writeAttribute("tb303Shik", tb303FishRange ? 1 : 0);
+		writer.writeAttribute("tb303Oversample", tb303Oversampling);
 	}
 
 	if (transpose != 0) {
