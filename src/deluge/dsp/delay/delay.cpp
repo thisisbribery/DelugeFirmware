@@ -23,6 +23,7 @@
 #include "memory/general_memory_allocator.h"
 #include "model/sync.h"
 #include "processing/engines/audio_engine.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <ranges>
@@ -202,6 +203,7 @@ void Delay::discardBuffers() {
 	secondaryBuffer.discard();
 	prevFeedback = 0;
 	repeatsUntilAbandon = 0;
+	limitEnv = 0.f;
 }
 
 void Delay::initializeSecondaryBuffer(int32_t newNativeRate, bool makeNativeRatePreciseRelativeToOtherBuffer) {
@@ -222,6 +224,27 @@ void Delay::initializeSecondaryBuffer(int32_t newNativeRate, bool makeNativeRate
 		secondaryBuffer.makeNativeRatePrecise();
 	}
 	sizeLeftUntilBufferSwap = secondaryBuffer.size() + 5;
+}
+
+void Delay::limitFeedback(std::span<StereoSample> samples) {
+	// 12 dB under where the repeats used to clip (the level stage saturates at 2^30), so self-oscillation settles at
+	// a usable level instead of a full-scale square
+	constexpr float kCeiling = 268435456.f;
+	// Lets go over about a quarter of a second, so a held oscillation sits at a steady gain without pumping
+	constexpr float kRelease = 0.99990930f;
+	float env = limitEnv;
+	for (StereoSample& sample : samples) {
+		const float l = static_cast<float>(sample.l);
+		const float r = static_cast<float>(sample.r);
+		const float peak = std::max(std::abs(l), std::abs(r));
+		env = (peak > env) ? peak : env * kRelease;
+		if (env > kCeiling) {
+			const float gain = kCeiling / env;
+			sample.l = static_cast<int32_t>(l * gain);
+			sample.r = static_cast<int32_t>(r * gain);
+		}
+	}
+	limitEnv = env;
 }
 
 // DJ-style one-pole filter. From the centre out, the lowpass sweeps down from 20 kHz to 150 Hz and the highpass up
@@ -424,6 +447,10 @@ void Delay::process(std::span<StereoSample> buffer, const State& delayWorkingSta
 
 	applyLevel(working_buffer, delayWorkingState.delayFeedbackAmount);
 	applyHPF(working_buffer, postLPFL, postLPFR);
+	// Repeats past unity feedback grow until they clip. The limiter holds them at a ceiling instead, so the delay can
+	// self-oscillate without running away in level; repeats under it pass untouched. What's heard (when the wet level
+	// isn't split off) and what's fed back both come from here.
+	limitFeedback(working_buffer);
 
 	if (!separateWet) {
 		// Keep the wet HPF in step so splitting the two later doesn't click

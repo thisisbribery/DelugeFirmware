@@ -30,6 +30,7 @@
 #include "hid/hid_sysex.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
+#include "hid/led/pad_smiley.h"
 #include "io/midi/midi_engine.h"
 #include "io/midi/midi_follow.h"
 #include "playback/playback_handler.h"
@@ -248,9 +249,12 @@ void UITimerManager::routine() {
 					break;
 
 				case TimerName::SCREENSAVER:
-					if (display->haveOLED()) {
-						deluge::hid::display::Screensaver::timerEvent();
-					}
+					// It checks the display itself: SMILEY runs on 7SEG too
+					deluge::hid::display::Screensaver::timerEvent();
+					break;
+
+				case TimerName::PAD_SMILEY:
+					deluge::hid::pad_smiley::timerEvent();
 					break;
 
 				case TimerName::SYSEX_DISPLAY:

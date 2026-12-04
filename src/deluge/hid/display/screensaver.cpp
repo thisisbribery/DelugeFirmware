@@ -20,6 +20,8 @@
 #include "gui/ui_timer_manager.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
+#include "hid/led/pad_smiley.h"
+#include "playback/playback_handler.h"
 #include "processing/stem_export/stem_export.h"
 #include "storage/flash_storage.h"
 
@@ -60,6 +62,23 @@ constexpr bool isAnimated(ScreensaverMode mode) {
 	return mode == ScreensaverMode::STARSCAPE || mode == ScreensaverMode::DELUGE;
 }
 
+/// @brief The mode in force: a 7SEG unit has only the pad smiley, so any mode but OFF is SMILEY there.
+ScreensaverMode effectiveMode() {
+	const ScreensaverMode mode = FlashStorage::screensaverMode;
+	if (mode == ScreensaverMode::OFF || ::display->haveOLED()) {
+		return mode;
+	}
+	return ScreensaverMode::SMILEY;
+}
+
+/// @brief Hand the panel and pads back.
+void wake() {
+	pad_smiley::stop();
+	if (::display->haveOLED()) {
+		OLED::markChanged();
+	}
+}
+
 /// @brief Draw a filled square, clipping it to the panel.
 ///
 /// @note Rows 0-4 are off-panel, hence the clip at OLED_MAIN_TOPMOST_PIXEL rather than zero.
@@ -86,10 +105,10 @@ void Screensaver::noteActivity() {
 		// The screensaver never writes to `main`, so this doesn't need to restore
 		// anything -- it just marks the display dirty so the current `main` content
 		// gets pushed again.
-		OLED::markChanged();
+		wake();
 	}
 
-	if (FlashStorage::screensaverMode == ScreensaverMode::OFF || !::display->haveOLED()) {
+	if (effectiveMode() == ScreensaverMode::OFF) {
 		return;
 	}
 
@@ -99,7 +118,18 @@ void Screensaver::noteActivity() {
 void Screensaver::timerEvent() {
 	// Qualified as ::display: inside namespace deluge::hid::display, unqualified
 	// "display" resolves to this very namespace, not the global Display pointer.
-	if (FlashStorage::screensaverMode == ScreensaverMode::OFF || !::display->haveOLED()) {
+	const ScreensaverMode mode = effectiveMode();
+	if (mode == ScreensaverMode::OFF) {
+		return;
+	}
+
+	// The smiley only plays while stopped: it would hide the pads you're playing to
+	if (mode == ScreensaverMode::SMILEY && playbackHandler.isEitherClockActive()) {
+		if (active_) {
+			active_ = false;
+			wake();
+		}
+		arm();
 		return;
 	}
 
@@ -112,10 +142,11 @@ void Screensaver::timerEvent() {
 	// disable burn-in protection, which is worse than the alternative. The popup itself returns on
 	// the first input regardless, and the screensaver only appears after minutes of idle, so the
 	// window where it could cover one is short.
-	if (OLED::isPermanentPopupPresent() || OLED::isWorkingAnimationPresent() || stemExport.processStarted) {
+	if ((::display->haveOLED() && (OLED::isPermanentPopupPresent() || OLED::isWorkingAnimationPresent()))
+	    || stemExport.processStarted) {
 		if (active_) {
 			active_ = false;
-			OLED::markChanged();
+			wake();
 		}
 		arm();
 		return;
@@ -124,12 +155,15 @@ void Screensaver::timerEvent() {
 	bool changed = false;
 	if (!active_) {
 		active_ = true;
-		switch (FlashStorage::screensaverMode) {
+		switch (mode) {
 		case ScreensaverMode::STARSCAPE:
 			starfield_.scatter();
 			break;
 		case ScreensaverMode::DELUGE:
 			rainfall_.scatter();
+			break;
+		case ScreensaverMode::SMILEY:
+			pad_smiley::startLoop();
 			break;
 		default:
 			break;
@@ -137,7 +171,7 @@ void Screensaver::timerEvent() {
 		changed = true;
 	}
 	else {
-		switch (FlashStorage::screensaverMode) {
+		switch (mode) {
 		case ScreensaverMode::STARSCAPE:
 			starfield_.advance();
 			changed = true;
@@ -153,22 +187,21 @@ void Screensaver::timerEvent() {
 		}
 	}
 
-	if (changed) {
-		render();
+	if (changed && ::display->haveOLED()) {
+		render(); // SMILEY: the OLED goes blank while the pads play
 		OLED::markChanged();
 	}
 
-	uiTimerManager.setTimer(TimerName::SCREENSAVER,
-	                        isAnimated(FlashStorage::screensaverMode) ? kFrameIntervalMS : kInhibitRecheckMS);
+	uiTimerManager.setTimer(TimerName::SCREENSAVER, isAnimated(mode) ? kFrameIntervalMS : kInhibitRecheckMS);
 }
 
 void Screensaver::settingsChanged() {
 	if (active_) {
 		active_ = false;
-		OLED::markChanged();
+		wake();
 	}
 
-	if (FlashStorage::screensaverMode == ScreensaverMode::OFF || !::display->haveOLED()) {
+	if (effectiveMode() == ScreensaverMode::OFF) {
 		uiTimerManager.unsetTimer(TimerName::SCREENSAVER);
 		return;
 	}

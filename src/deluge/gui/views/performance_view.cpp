@@ -459,10 +459,21 @@ bool PerformanceView::renderSidebar(uint32_t whichRows, RGB image[][kDisplayWidt
 	return true;
 }
 
+namespace {
+/// 7SEG: the param whose name was last flashed, so a press flashes the name once and knob turns after it only show
+/// the value
+bool sevenSegNameShown = false;
+params::Kind sevenSegNameKind = params::Kind::NONE;
+int32_t sevenSegNameID = kNoParamID;
+} // namespace
+
 /// render performance view display on opening
 ///
 /// XXX: This should take a canvas and render to it rather than pulling the main image all the time.
 void PerformanceView::renderViewDisplay() {
+	// Back to the view: the next press flashes its name again
+	sevenSegNameShown = false;
+
 	// don't update display if we're in the menu
 	if (getCurrentUI() != this) {
 		return;
@@ -627,6 +638,11 @@ void PerformanceView::renderFXDisplay(params::Kind paramKind, int32_t paramID, i
 		}
 		// 7Seg Display
 		else {
+			// Flash the column's name first, so you know what you're holding; the value shows under it
+			const bool announce = !sevenSegNameShown || sevenSegNameKind != paramKind || sevenSegNameID != paramID;
+			sevenSegNameShown = true;
+			sevenSegNameKind = paramKind;
+			sevenSegNameID = paramID;
 			if (params::isParamQuantizedStutter(
 			        paramKind, paramID, (ModControllableAudio*)view.activeModControllableModelStack.modControllable)) {
 				char const* buffer;
@@ -651,6 +667,12 @@ void PerformanceView::renderFXDisplay(params::Kind paramKind, int32_t paramID, i
 				char buffer[5];
 				intToString(knobPos, buffer);
 				display->setText(buffer, true);
+			}
+			if (announce) {
+				display->displayPopup(
+				    getParamDisplayName(paramKind, paramID,
+				                        (ModControllableAudio*)view.activeModControllableModelStack.modControllable),
+				    2);
 			}
 		}
 	}

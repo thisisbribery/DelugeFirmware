@@ -57,6 +57,8 @@ enum class TimerName {
 	MOD_BUTTON_BLINK,
 	/// Idle countdown before the screensaver appears, then its frame clock while it shows
 	SCREENSAVER,
+	/// The pad smiley's frame clock (boot animation and the SMILEY screensaver)
+	PAD_SMILEY,
 	/// Total number of timers
 	NUM_TIMERS
 };

@@ -32,6 +32,7 @@
 #include "gui/waveform/waveform_renderer.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
+#include "hid/led/pad_smiley.h"
 #include "model/clip/audio_clip.h"
 #include "model/clip/instrument_clip.h"
 #include "model/sample/sample.h"
@@ -270,6 +271,16 @@ void sortLedsForCol(int32_t x) {
 
 	std::array<RGB, kDisplayHeight * 2> doubleColumn{};
 	size_t total = 0;
+	// The smiley (boot, SMILEY screensaver) shows its own frame over whatever the UI has drawn
+	if (deluge::hid::pad_smiley::active()) {
+		for (int32_t col = x; col <= x + 1; col++) {
+			for (size_t y = 0; y < kDisplayHeight; y++) {
+				doubleColumn[total++] = deluge::hid::pad_smiley::pixel(col, static_cast<int32_t>(y));
+			}
+		}
+		PIC::setColourForTwoColumns((x >> 1), doubleColumn);
+		return;
+	}
 	for (size_t y = 0; y < kDisplayHeight; y++) {
 		doubleColumn[total++] = prepareColour(x, y, image[y][x]);
 	}

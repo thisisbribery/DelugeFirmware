@@ -28,28 +28,46 @@
 
 namespace deluge::gui::menu_item::defaults {
 
-/// @brief Picks what the screensaver shows: off, blank, the starscape, or the rain.
+/// @brief Picks what the screensaver shows: off, blank, the starscape, the rain, or the pad smiley.
+///
+/// On 7SEG only OFF and SMILEY mean anything, so it offers just those two; any other saved mode shows as SMILEY there
+/// (Screensaver treats it as SMILEY on 7SEG too).
 ///
 /// @note Suffixed ...Menu to avoid colliding with the global ScreensaverMode enum.
 class ScreensaverModeMenu final : public Selection {
 public:
 	using Selection::Selection;
-	void readCurrentValue() override { this->setValue(FlashStorage::screensaverMode); }
+	void readCurrentValue() override {
+		if (display->haveOLED()) {
+			this->setValue(FlashStorage::screensaverMode);
+		}
+		else {
+			this->setValue(FlashStorage::screensaverMode == ::ScreensaverMode::OFF ? 0 : 1);
+		}
+	}
 	void writeCurrentValue() override {
-		FlashStorage::screensaverMode = this->getValue<::ScreensaverMode>();
+		if (display->haveOLED()) {
+			FlashStorage::screensaverMode = this->getValue<::ScreensaverMode>();
+		}
+		else {
+			FlashStorage::screensaverMode =
+			    (this->getValue() == 0) ? ::ScreensaverMode::OFF : ::ScreensaverMode::SMILEY;
+		}
 		hid::display::Screensaver::settingsChanged();
 	}
-	/// @warning The returned strings must stay in ScreensaverMode enum order (OFF, BLANK, STARSCAPE, DELUGE):
-	///          Selection maps the chosen option's index directly onto the enum value.
+	/// @warning On OLED the returned strings must stay in ScreensaverMode enum order (OFF, BLANK, STARSCAPE, DELUGE,
+	///          SMILEY): Selection maps the chosen option's index directly onto the enum value.
 	deluge::vector<std::string_view> getOptions(OptType optType) override {
 		(void)optType;
+		if (!display->haveOLED()) {
+			return {l10n::getView(l10n::String::STRING_FOR_OFF),
+			        l10n::getView(l10n::String::STRING_FOR_SCREENSAVER_MODE_SMILEY)};
+		}
 		return {l10n::getView(l10n::String::STRING_FOR_OFF),
 		        l10n::getView(l10n::String::STRING_FOR_SCREENSAVER_MODE_BLANK),
 		        l10n::getView(l10n::String::STRING_FOR_SCREENSAVER_MODE_STARSCAPE),
-		        l10n::getView(l10n::String::STRING_FOR_SCREENSAVER_MODE_DELUGE)};
-	}
-	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
-		return display->haveOLED();
+		        l10n::getView(l10n::String::STRING_FOR_SCREENSAVER_MODE_DELUGE),
+		        l10n::getView(l10n::String::STRING_FOR_SCREENSAVER_MODE_SMILEY)};
 	}
 };
 
@@ -65,19 +83,12 @@ public:
 		hid::display::Screensaver::settingsChanged();
 	}
 	const char* getUnit() override { return " MIN"; }
-	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
-		return display->haveOLED();
-	}
 };
 
-/// @brief Holds the screensaver settings, and hides the whole submenu on 7SEG units rather than
-///        showing an empty one.
+/// @brief Holds the screensaver settings. Shown on 7SEG too, for the pad smiley.
 class ScreensaverSubmenu final : public Submenu {
 public:
 	using Submenu::Submenu;
-	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
-		return display->haveOLED();
-	}
 };
 
 } // namespace deluge::gui::menu_item::defaults

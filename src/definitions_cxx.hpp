@@ -1136,11 +1136,13 @@ enum class LaunchStyle { DEFAULT, FILL, ONCE };
 enum class StartupSongMode { BLANK, TEMPLATE, LASTOPENED, LASTSAVED };
 constexpr auto kNumStartupSongMode = util::to_underlying(StartupSongMode::LASTSAVED) + 1;
 
-/// @brief What the screensaver shows once the idle timeout expires. OLED only.
+/// @brief What the screensaver shows once the idle timeout expires. BLANK, STARSCAPE and DELUGE are OLED only; SMILEY
+///        (Bribeluge's pink smiley on the pads, while stopped) works on both, and is what a 7SEG unit shows for any
+///        mode but OFF.
 ///
 /// @note Persisted to flash by value, so the order is fixed.
-enum class ScreensaverMode : uint8_t { OFF, BLANK, STARSCAPE, DELUGE };
-constexpr auto kNumScreensaverModes = util::to_underlying(ScreensaverMode::DELUGE) + 1;
+enum class ScreensaverMode : uint8_t { OFF, BLANK, STARSCAPE, DELUGE, SMILEY };
+constexpr auto kNumScreensaverModes = util::to_underlying(ScreensaverMode::SMILEY) + 1;
 
 /// @brief The shipped screensaver settings.
 ///

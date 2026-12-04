@@ -1327,6 +1327,12 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 		renderRings(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
 		return;
 	}
+	// Every drum engine below writes q30 at unity amplitude, 12 dB under a sample row at the same volume (VoiceSample
+	// shifts a sample's amplitude up 3 bits; q30 here plus the << 2 at the end comes to 2 bits less than that). Up 2
+	// bits, so a drum synth kit hits as hard as a factory sample kit. The amplitude comes in under 2^27, so it stays
+	// under 2^29 and every engine's multiply keeps its headroom. The synth engines above are left as they were.
+	amplitude <<= 2;
+	amplitudeIncrement <<= 2;
 	if (isTribe(settings_.engine)) {
 		if (!tribeReady_) {
 			xia_.tribe.reset();

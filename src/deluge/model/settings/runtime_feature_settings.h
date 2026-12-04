@@ -82,6 +82,7 @@ enum RuntimeFeatureSettingType : uint32_t {
 	PadGuides,
 	ElektronLocks,
 	SevenSegText,
+	BootAnimation,
 	MaxElement // Keep as boundary
 };
 

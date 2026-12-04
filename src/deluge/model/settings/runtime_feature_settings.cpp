@@ -237,6 +237,10 @@ void RuntimeFeatureSettings::init() {
 	    },
 	};
 
+	// BootAnimation: Bribeluge's smiley forms and explodes on the pads at boot
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::BootAnimation], STRING_FOR_COMMUNITY_FEATURE_BOOT_ANIMATION,
+	                  "bootAnimation", RuntimeFeatureStateToggle::On);
+
 	// AlternativeTapTempoBehaviour
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::AlternativeTapTempoBehaviour],
 	                  STRING_FOR_COMMUNITY_FEATURE_ALTERNATIVE_TAP_TEMPO_BEHAVIOUR, "alternativeTapTempoBehaviour",

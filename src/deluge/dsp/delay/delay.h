@@ -87,6 +87,8 @@ public:
 	// One-pole state for the tone filter
 	int32_t toneL = 0;
 	int32_t toneR = 0;
+	// Peak envelope of the fed back repeats, for the feedback limiter
+	float limitEnv = 0.f;
 
 	int32_t prevFeedback = 0;
 
@@ -97,5 +99,6 @@ public:
 private:
 	void prepareToBeginWriting();
 	void applyTone(std::span<StereoSample> samples, int32_t tone);
+	void limitFeedback(std::span<StereoSample> samples);
 	[[nodiscard]] constexpr int32_t getAmountToWriteBeforeReadingBegins() const { return secondaryBuffer.size(); }
 };

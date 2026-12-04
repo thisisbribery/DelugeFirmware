@@ -42,7 +42,8 @@ Macro definitions
 // With USB audio turned off we describe ourselves exactly as before USB audio existed
 #define USB_RELEASE_MIDI_ONLY (0x0200u)
 // Multitrack has its own, so a host doesn't reuse what it cached about the stereo streams for streams of another shape
-#define USB_RELEASE_MULTITRACK (0x0312u)
+// Bumped again when multitrack's channels got spatial locations (7.1 and quad), so Windows rereads them
+#define USB_RELEASE_MULTITRACK (0x0313u)
 #define USB_CONFIGNUM (1u) /* Configuration number */
 #define USB_DCPMAXP (64u)  /* DCP max packet size */
 
@@ -101,6 +102,12 @@ Macro definitions
 #define AUDIO_EP_GENERAL 0x01
 #define AUDIO_TERMINAL_STREAMING 0x0101 // USB streaming
 #define AUDIO_TERMINAL_LINE 0x0603      // Line connector
+// Multitrack's channels as spatial locations (audio10.pdf 3.7.2.3), as community firmware describes them (#5307).
+// Windows only shows the channels of a device whose channels all have a location: with wChannelConfig 0 its class
+// driver never binds the streams. 8 to the host = 7.1 (L, R, C, LFE, Ls, Rs, side L, side R), 4 from it = quad (L, R,
+// Ls, Rs). Every host still lists them as channels 1-8 and 1-4, in this order
+#define AUDIO_CHANNEL_CONFIG_QUAD 0x0033
+#define AUDIO_CHANNEL_CONFIG_7_1 0x063F
 // Isochronous, asynchronous: our sample clock sets the rate. Both directions use it - we send the host 44 or 45 frames
 // each USB frame to match how fast we produce them, and the host sends us as many as we send it
 #define AUDIO_ISO_ASYNC 0x05
@@ -630,11 +637,12 @@ static void widenForMultitrack(uint8_t* config) {
 		}
 		else if (d[1] == CS_INTERFACE && interfaceNumber == USB_PAUDIO_INTERFACE_CONTROL
 		         && d[2] == AUDIO_AC_INPUT_TERMINAL) {
-			// bNrChannels. wChannelConfig 0: channels without spatial positions, which hosts list by number
-			d[7] =
-			    (d[3] == AUDIO_TERMINAL_FROM_HOST) ? USB_PAUDIO_MT_CHANNELS_FROM_HOST : USB_PAUDIO_MT_CHANNELS_TO_HOST;
-			d[8] = 0;
-			d[9] = 0;
+			// bNrChannels and wChannelConfig: one location bit per channel
+			bool const fromHost = (d[3] == AUDIO_TERMINAL_FROM_HOST);
+			uint16_t const channelConfig = fromHost ? AUDIO_CHANNEL_CONFIG_QUAD : AUDIO_CHANNEL_CONFIG_7_1;
+			d[7] = fromHost ? USB_PAUDIO_MT_CHANNELS_FROM_HOST : USB_PAUDIO_MT_CHANNELS_TO_HOST;
+			d[8] = LO(channelConfig);
+			d[9] = HI(channelConfig);
 		}
 		else if (d[1] == CS_INTERFACE && d[2] == AUDIO_AS_FORMAT_TYPE
 		         && (interfaceNumber == USB_PAUDIO_INTERFACE_STREAM_OUT

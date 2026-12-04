@@ -46,6 +46,7 @@
 #include "hid/encoders.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
+#include "hid/led/pad_smiley.h"
 #include "hid/matrix/matrix_driver.h"
 #include "io/debug/log.h"
 #include "io/midi/midi_device_manager.h"
@@ -276,14 +277,20 @@ bool readButtonsAndPads() {
 
 		if (value < PIC::kPadAndButtonMessagesEnd) {
 
-			// Any pad or button edge counts as activity, press or release alike.
-			deluge::hid::display::Screensaver::noteActivity();
-
 			int32_t thisPadPressIsOn = nextPadPressIsOn;
 			nextPadPressIsOn = USE_DEFAULT_VELOCITY;
 
-			ActionResult result;
-			if (Pad::isPad(util::to_underlying(value))) {
+			// The pad smiley takes the press that stops it, and that press's release
+			const bool takenBySmiley = deluge::hid::pad_smiley::takeInput(thisPadPressIsOn != 0);
+
+			// Any pad or button edge counts as activity, press or release alike.
+			deluge::hid::display::Screensaver::noteActivity();
+
+			ActionResult result = ActionResult::DEALT_WITH;
+			if (takenBySmiley) {
+				// It only stopped the smiley
+			}
+			else if (Pad::isPad(util::to_underlying(value))) {
 				auto p = Pad(util::to_underlying(value));
 				/* while this function takes an int32_t for velocity, 255 indicates to the downstream audition pad
 				 * function that it should use the default velocity for the instrument
@@ -323,6 +330,7 @@ bool readButtonsAndPads() {
 			}
 			matrixDriver.noPressesHappening(sdRoutineLock);
 			Buttons::noPressesHappening(sdRoutineLock);
+			deluge::hid::pad_smiley::noPressesHappening();
 		}
 		else if (util::to_underlying(value) == oledWaitingForMessage && deluge::hid::display::have_oled_screen) {
 			oledAcknowledgementReceived(util::to_underlying(value));
@@ -845,6 +853,10 @@ extern "C" int32_t deluge_main(void) {
 	midiFollow.readDefaultsFromFile();
 	PadLEDs::setBrightnessLevel(FlashStorage::defaultPadBrightness);
 	setupBlankSong(); // we always need to do this
+	// Bribeluge's smiley forms and explodes on the pads while the startup song loads. Any button skips it.
+	if (runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::BootAnimation)) {
+		deluge::hid::pad_smiley::startBoot();
+	}
 	addConditionalTask(setupStartupSong, 100, isCardReady, "load startup song", RESOURCE_SD | RESOURCE_SD_ROUTINE);
 
 #ifdef TEST_VECTOR
@@ -917,10 +929,8 @@ extern "C" int32_t deluge_main(void) {
 	L2CacheUnlockData();
 	sdRoutineLock = false; // Allow SD routine to start happening
 
-	// Settings have been read and the UI is up: start the idle countdown.
-	if (hid::display::have_oled_screen) {
-		deluge::hid::display::Screensaver::settingsChanged();
-	}
+	// Settings have been read and the UI is up: start the idle countdown. 7SEG units too, for the pad smiley.
+	deluge::hid::display::Screensaver::settingsChanged();
 
 #ifdef USE_TASK_MANAGER
 	registerTasks();
