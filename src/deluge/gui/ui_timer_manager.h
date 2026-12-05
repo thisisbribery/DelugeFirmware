@@ -59,6 +59,8 @@ enum class TimerName {
 	SCREENSAVER,
 	/// The pad smiley's frame clock (boot animation and the SMILEY screensaver)
 	PAD_SMILEY,
+	/// LINK: AFFECT ENTIRE's LED pulse while what the gold knobs move is linked
+	LINK_PULSE,
 	/// Total number of timers
 	NUM_TIMERS
 };

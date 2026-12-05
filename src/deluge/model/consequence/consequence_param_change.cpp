@@ -17,6 +17,7 @@
 
 #include "model/consequence/consequence_param_change.h"
 #include "definitions_cxx.hpp"
+#include "gui/views/link_clips.h"
 #include "model/consequence/consequence.h"
 #include "modulation/params/param_collection.h"
 #include "modulation/params/param_node_vector.h"
@@ -46,6 +47,7 @@ Error ConsequenceParamChange::revert(TimeType time, ModelStack* modelStackWithSo
 	// we swap our stored state with that of the param in question - like, actually swap the pointer to the
 	// ParamNodeVector, so it's real efficient!
 
+	deluge::link_clips::Suspend notALinkEdit; // Each linked clip has its own state in the undo record
 	modelStack.paramCollection->remotelySwapParamState(&state, &modelStack);
 
 	return Error::NONE;

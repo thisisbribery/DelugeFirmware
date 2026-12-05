@@ -67,6 +67,11 @@ bool Drum::readDrumTagFromFile(Deserializer& reader, char const* tagName) {
 		midiInput.readNoteFromFile(reader);
 		reader.exitTag();
 	}
+	else if (!strcmp(tagName, "linkClips")) {
+		const int32_t mode = reader.readTagOrAttributeValueInt();
+		rowLink = (mode == 1) ? RowLink::LINK : (mode == 2) ? RowLink::EXCLUDE : RowLink::FOLLOW;
+		reader.exitTag("linkClips");
+	}
 	else {
 		return false;
 	}

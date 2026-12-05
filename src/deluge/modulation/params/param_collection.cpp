@@ -17,6 +17,7 @@
 
 #include "modulation/params/param_collection.h"
 #include "definitions_cxx.hpp"
+#include "gui/views/link_clips.h"
 #include "model/model_stack.h"
 #include "modulation/automation/auto_param.h"
 #include "modulation/params/param_manager.h"
@@ -36,6 +37,11 @@ ParamCollection::~ParamCollection() {
 
 void ParamCollection::notifyParamModifiedInSomeWay(ModelStackWithAutoParam const* modelStack, int32_t oldValue,
                                                    bool automationChanged, bool automatedBefore, bool automatedNow) {
+
+	// LINK: the same automation in the track's other clips
+	if (automationChanged) {
+		deluge::link_clips::automationChanged(modelStack);
+	}
 
 	bool currentValueChanged = (oldValue != modelStack->autoParam->getCurrentValue());
 	if (currentValueChanged || automationChanged) {

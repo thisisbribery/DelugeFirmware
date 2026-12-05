@@ -17,6 +17,7 @@
 
 #include "modulation/params/param_manager.h"
 #include "definitions_cxx.hpp"
+#include "gui/views/link_clips.h"
 #include "gui/views/view.h"
 #include "memory/general_memory_allocator.h"
 #include "model/clip/instrument_clip.h"
@@ -501,6 +502,7 @@ void ParamManager::notifyParamModifiedInSomeWay(ModelStackWithAutoParam const* m
 
 void ParamManagerForTimeline::shiftHorizontally(ModelStackWithThreeMainThings* modelStack, int32_t amount,
                                                 int32_t effectiveLength) {
+	deluge::link_clips::Suspend clipWide; // LINK: a whole-clip change (clear, length, nudge) stays in this clip
 	ensureSomeParamCollections(); // If you're going to delete this and allow none, make sure you replace the "do" below
 	                              // with its "while".
 
@@ -512,6 +514,7 @@ void ParamManagerForTimeline::shiftHorizontally(ModelStackWithThreeMainThings* m
 }
 
 void ParamManagerForTimeline::deleteAllAutomation(Action* action, ModelStackWithThreeMainThings* modelStack) {
+	deluge::link_clips::Suspend clipWide; // LINK: a whole-clip change (clear, length, nudge) stays in this clip
 	ensureSomeParamCollections(); // If you're going to delete this and allow none, make sure you replace the "do" below
 	                              // with its "while".
 
@@ -524,6 +527,7 @@ void ParamManagerForTimeline::deleteAllAutomation(Action* action, ModelStackWith
 
 void ParamManagerForTimeline::trimToLength(uint32_t newLength, ModelStackWithThreeMainThings* modelStack,
                                            Action* action, bool maySetupPatching) {
+	deluge::link_clips::Suspend clipWide; // LINK: a whole-clip change (clear, length, nudge) stays in this clip
 
 	FOR_EACH_AUTOMATED_PARAM_COLLECTION_IF_ANY_START
 
@@ -534,6 +538,7 @@ void ParamManagerForTimeline::trimToLength(uint32_t newLength, ModelStackWithThr
 
 void ParamManagerForTimeline::generateRepeats(ModelStackWithThreeMainThings* modelStack, uint32_t oldLength,
                                               uint32_t newLength, bool shouldPingpong) {
+	deluge::link_clips::Suspend clipWide; // LINK: a whole-clip change (clear, length, nudge) stays in this clip
 
 	FOR_EACH_AUTOMATED_PARAM_COLLECTION_IF_ANY_START
 
@@ -545,6 +550,7 @@ void ParamManagerForTimeline::generateRepeats(ModelStackWithThreeMainThings* mod
 void ParamManagerForTimeline::appendParamManager(ModelStackWithThreeMainThings* modelStack,
                                                  ModelStackWithThreeMainThings* otherModelStack, int32_t oldLength,
                                                  int32_t reverseThisRepeatWithLength, bool pingpongingGenerally) {
+	deluge::link_clips::Suspend clipWide; // LINK: a whole-clip change (clear, length, nudge) stays in this clip
 	ensureSomeParamCollections(); // If you're going to delete this and allow none, make sure you replace the "do" below
 	                              // with its "while".
 	otherModelStack->paramManager->toForTimeline()

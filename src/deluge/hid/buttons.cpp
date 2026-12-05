@@ -22,6 +22,7 @@
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
 #include "gui/views/arranger_view.h"
+#include "gui/views/link_clips.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "model/mod_controllable/mod_controllable.h"
@@ -107,10 +108,17 @@ ActionResult buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) {
 		}
 	}
 
+	// LINK: hold AFFECT ENTIRE and press CLIP in a clip view
+	if (b == CLIP_VIEW && on && isButtonPressed(AFFECT_ENTIRE) && deluge::link_clips::clipPressedWithAffectEntire()) {
+		goto dealtWith;
+	}
+
 	if (b == AFFECT_ENTIRE) {
 		if (on) {
 			display->cancelPopup();
 		}
+		// Before the clip view sees it: a kit toggles its AFFECT ENTIRE on the press
+		deluge::link_clips::affectEntireButton(on);
 		if (on && isShiftButtonPressed() && isButtonPressed(LEARN)) {
 			if (runtimeFeatureSettings.get(RuntimeFeatureSettingType::EmulatedDisplay)
 			    != RuntimeFeatureStateEmulatedDisplay::Hardware) {

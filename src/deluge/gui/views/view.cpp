@@ -40,6 +40,7 @@
 #include "gui/views/instrument_clip_view.h"
 #include "gui/views/kit_affect_all.h"
 #include "gui/views/kit_pattern_mode.h"
+#include "gui/views/link_clips.h"
 #include "gui/views/performance_view.h"
 #include "gui/views/session_view.h"
 #include "hid/buttons.h"
@@ -1789,6 +1790,7 @@ void View::setModLedStates() {
 		affectEntire = (uiContextType == UIType::INSTRUMENT_CLIP) ? ((InstrumentClip*)clip)->affectEntire : true;
 	}
 	indicator_leds::setLedState(IndicatorLED::AFFECT_ENTIRE, affectEntire);
+	deluge::link_clips::refreshLed(); // Starts or stops the LINK pulse on the CLIP LED
 	if (!itsTheSong) {
 		deluge::kit_affect_all::kitAffectAll.refreshLed();
 	}

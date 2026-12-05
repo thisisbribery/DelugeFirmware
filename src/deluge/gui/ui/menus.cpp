@@ -98,6 +98,7 @@
 #include "gui/menu_item/kit_gate_out.h"
 #include "gui/menu_item/lfo/sync.h"
 #include "gui/menu_item/lfo/type.h"
+#include "gui/menu_item/link_clips.h"
 #include "gui/menu_item/master_transpose.h"
 #include "gui/menu_item/menu_item.h"
 #include "gui/menu_item/midi/after_touch_to_mono.h"
@@ -1753,6 +1754,8 @@ PLACE_SDRAM_BSS drum_synth::BroogControl broogSlopMenu{STRING_FOR_BROOG_SLOP, Xi
 PLACE_SDRAM_BSS drum_synth::BroogControl broogFmMenu{STRING_FOR_BROOG_FM, XiaSlot::BROOG_FM};
 PLACE_SDRAM_BSS drum_synth::OffOn broogSyncMenu{STRING_FOR_BROOG_SYNC, DrumParam::BROOG_SYNC};
 PLACE_SDRAM_BSS KitGateOut kitGateOutMenu{STRING_FOR_KIT_GATE_OUT};
+PLACE_SDRAM_BSS LinkClips linkClipsMenu{STRING_FOR_LINK_CLIPS};
+PLACE_SDRAM_BSS LinkClipsRow linkClipsRowMenu{STRING_FOR_LINK_CLIPS};
 PLACE_SDRAM_BSS KitRowGate kitRowGateMenu{STRING_FOR_ROW_GATE};
 // Items the current engine doesn't use hide themselves
 PLACE_SDRAM_BSS menu_item::Submenu drumSynthMenu{
@@ -2686,6 +2689,7 @@ PLACE_SDRAM_BSS Submenu soundEditorRootMenu{
         &monoGateMenu,
         &outputMidiSubmenu,
         &usbRoutingMenu,
+        &linkClipsMenu,
     },
 };
 
@@ -2722,6 +2726,7 @@ PLACE_SDRAM_BSS Submenu soundEditorRootMenuDrum{
         &drumBendRangeMenu,
         &patchCablesMenu,
         &sequenceDirectionMenu,
+        &linkClipsRowMenu,
     },
 };
 
@@ -2859,6 +2864,7 @@ PLACE_SDRAM_BSS menu_item::Submenu soundEditorRootMenuMIDIOrCV{
         &mpeyToModWheelMenu,
         &midiMPEMenu,
         &sequenceDirectionMenu,
+        &linkClipsMenu,
     },
 };
 
@@ -2898,6 +2904,7 @@ PLACE_SDRAM_BSS menu_item::Submenu soundEditorRootMenuAudioClip{
         &audioClipAttackMenu,
         &priorityMenu,
         &usbRoutingMenu,
+        &linkClipsMenu,
     },
 };
 
@@ -3049,6 +3056,7 @@ PLACE_SDRAM_BSS menu_item::Submenu soundEditorRootMenuKitGlobalFX{
         &kitFXMenu,
         &globalSidechainMenu,
         &usbRoutingMenu,
+        &linkClipsMenu,
     },
 };
 

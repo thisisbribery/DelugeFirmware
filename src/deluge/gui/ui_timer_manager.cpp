@@ -21,6 +21,7 @@
 #include "gui/ui/sound_editor.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
+#include "gui/views/link_clips.h"
 #include "gui/views/performance_view.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
@@ -255,6 +256,10 @@ void UITimerManager::routine() {
 
 				case TimerName::PAD_SMILEY:
 					deluge::hid::pad_smiley::timerEvent();
+					break;
+
+				case TimerName::LINK_PULSE:
+					deluge::link_clips::pulseTimerFired();
 					break;
 
 				case TimerName::SYSEX_DISPLAY:

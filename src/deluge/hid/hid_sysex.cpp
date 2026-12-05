@@ -5122,6 +5122,7 @@ struct MenuLevel {
 	int32_t count;                    ///< Entries in the body
 	int32_t len;                      ///< Body length, 0 = not built
 	uint32_t sentHash;                ///< Of the body as last sent, 0 = not sent
+	uint32_t titleHash;               ///< Of the title the body was built with
 	uint8_t body[kMenuBodyMax];
 };
 PLACE_SDRAM_BSS MenuLevel menuLevels[kMenuMaxLevels];
@@ -5160,6 +5161,24 @@ uint32_t menuHash(uint8_t const* body, int32_t len) {
 	return h | 1;
 }
 
+/// A level's title: its name, but a horizontal menu group (ENV, LFO, FILTERS, ARP...) has no name of its own
+/// (STRING_FOR_NONE), so it goes by the title of the page it's on, as the OLED shows
+std::string_view menuTitle(MenuItem* item) {
+	if (item->name == deluge::l10n::String::STRING_FOR_NONE && item->isSubmenu()) {
+		const std::string_view title = item->getTitle();
+		return englishFor(title, resolveString(title, true));
+	}
+	return menuEnglish(item);
+}
+
+uint32_t textHash(std::string_view text) {
+	uint32_t h = 2166136261u;
+	for (const char ch : text) {
+		h = (h ^ static_cast<uint8_t>(ch)) * 16777619u;
+	}
+	return h;
+}
+
 /// Build level k's body (item: what that level shows) if what it shows changed, else just its selection
 void buildMenuLevel(int32_t k, int32_t levels, MenuItem* item) {
 	MenuLevel& c = menuLevels[k];
@@ -5186,11 +5205,15 @@ void buildMenuLevel(int32_t k, int32_t levels, MenuItem* item) {
 				selected = e;
 			}
 		}
+		const std::string_view title = menuTitle(item);
+		const uint32_t titleHash = textHash(title);
 		const bool same = c.len > 0 && c.key == item && c.count == count
-		                  && memcmp(c.entries, found, count * sizeof(MenuItem*)) == 0 && c.body[4] == 0;
+		                  && memcmp(c.entries, found, count * sizeof(MenuItem*)) == 0 && c.body[4] == 0
+		                  && c.titleHash == titleHash;
 		if (!same) {
 			memcpy(c.entries, found, count * sizeof(MenuItem*));
 			c.key = item;
+			c.titleHash = titleHash;
 			c.count = count;
 			int32_t i = 0;
 			c.body[i++] = kStateVersion;
@@ -5200,7 +5223,7 @@ void buildMenuLevel(int32_t k, int32_t levels, MenuItem* item) {
 			c.body[i++] = 0;
 			c.body[i++] = selected;
 			c.body[i++] = count;
-			i += putMenuName(c.body + i, menuEnglish(item));
+			i += putMenuName(c.body + i, title);
 			for (int32_t e = 0; e < count; e++) {
 				c.body[i++] = found[e]->isSubmenu() ? 1 : 0;
 				i += putMenuName(c.body + i, menuEnglish(found[e]));

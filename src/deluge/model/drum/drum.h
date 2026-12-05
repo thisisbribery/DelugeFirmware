@@ -48,6 +48,11 @@ public:
 
 	std::string drumName;
 	Kit* kit;
+	/// LINK for this kit row (Bribeluge): whether its settings move together in all the kit's clips. FOLLOW = linked
+	/// when the kit is (AFFECT ENTIRE + CLIP with AFFECT ENTIRE on), LINK = always, EXCLUDE = never. Saved with the
+	/// song only
+	enum class RowLink : uint8_t { FOLLOW, LINK, EXCLUDE };
+	RowLink rowLink = RowLink::FOLLOW;
 
 	const DrumType type;
 	bool noteRowAssignedTemp;

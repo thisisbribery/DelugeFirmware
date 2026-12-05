@@ -173,6 +173,9 @@ void SoundDrum::writeToFile(Serializer& writer, bool savingSong, ParamManager* p
 	if (gateOutChoice != GATE_BY_ROW) {
 		writer.writeAttribute("rowGate", gateOutChoice);
 	}
+	if (savingSong && rowLink != RowLink::FOLLOW) {
+		writer.writeAttribute("linkClips", static_cast<int32_t>(rowLink)); // 1 = LINK, 2 = EXCLUDE
+	}
 
 	Sound::writeToFile(writer, savingSong, paramManager, &arpSettings, path.get());
 

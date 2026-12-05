@@ -19,6 +19,7 @@
 #include "definitions_cxx.hpp"
 #include "gui/l10n/l10n.h"
 #include "gui/views/automation_view.h"
+#include "gui/views/link_clips.h"
 #include "gui/views/view.h"
 #include "hid/buttons.h"
 #include "hid/display/display.h"
@@ -299,6 +300,9 @@ skipThat: {}
 getOut:
 	currentValue = value;
 	bool automatedNow = isAutomated();
+	// LINK: the same move in the track's other clips. Not while recording automation, and not on a setting this clip
+	// automates (a knob there only overrides it until the next node).
+	deluge::link_clips::paramChanged(modelStack, oldValue, value, automationChanged || automatedBefore);
 	modelStack->paramCollection->notifyParamModifiedInSomeWay(modelStack, oldValue, automationChanged, automatedBefore,
 	                                                          automatedNow);
 }

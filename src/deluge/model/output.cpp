@@ -275,6 +275,9 @@ bool Output::writeDataToFile(Serializer& writer, Clip* clipForSavingOutputOnly, 
 		if (usbRouting != UsbRoute::DEFAULT) {
 			writer.writeAttribute("usbRouting", usbRouting);
 		}
+		if (linkClips) {
+			writer.writeAttribute("linkClips", 1);
+		}
 
 		if (clipInstances.getNumElements()) {
 			writer.insertCommaIfNeeded();
@@ -354,6 +357,10 @@ bool Output::readTagFromFile(Deserializer& reader, char const* tagName) {
 	else if (!strcmp(tagName, "usbRouting")) {
 		// Masked, so a bit this firmware doesn't know routes nowhere
 		usbRouting = static_cast<uint16_t>(reader.readTagOrAttributeValueInt() & UsbRoute::ALL);
+	}
+
+	else if (!strcmp(tagName, "linkClips")) {
+		linkClips = reader.readTagOrAttributeValueInt() != 0;
 	}
 
 	else if (!strcmp(tagName, "colour")) {

@@ -92,6 +92,8 @@ public:
 	/// UsbRoute bits: which of the host's channels this track is copied to in USB multitrack mode, and whether it stays
 	/// in the Deluge's own outputs. Saved with the song. Ignored outside multitrack mode
 	uint16_t usbRouting = UsbRoute::DEFAULT;
+	/// LINK: a knob or menu change in one of this track's clips moves the same setting in all its clips (Bribeluge)
+	bool linkClips = false;
 	/// Whether the track is heard on the Deluge's own outputs - always, outside multitrack mode
 	[[nodiscard]] bool isInMainMix() const;
 
