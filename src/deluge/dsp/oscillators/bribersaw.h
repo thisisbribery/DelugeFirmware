@@ -74,22 +74,19 @@ public:
 	/// The slaves' pitch ratio to their masters for a FEEDBACK final value: 1 (off) to 8
 	static float shiftRatio(int32_t shift);
 
-	/// CPU test only (test5): which render to use, set from the companion (host 03 1F <variant>). 0 = test4's, 1 =
-	/// per-note setup kept between renders, 2 = one saw a pass (test1's loop)
-	static inline int32_t variant = 0;
-	/// CPU test only: with a clock (the system ticks), render adds its setup's ticks to setupTicks
-	static inline uint32_t (*clock)() = nullptr;
-	static inline uint32_t setupTicks = 0;
-
 private:
 	uint32_t phase_[kMaxSaws];
 	uint32_t subPhase_;
 
-	// Variant 1: what the setup last worked out, kept while DETUNE, DENSITY and SHIFT stay the same
+	// What render's setup last worked out, kept while DETUNE, DENSITY, SHIFT and WIDTH stay the same
 	int32_t cacheWaveIndex_ = 0;
 	int32_t cacheSaws_ = 0; ///< 0 = nothing kept
 	int32_t cacheShift_ = 0;
 	float cacheRatio_ = 1.f;
+	float weight_ = 1.f; ///< 1 / sqrt(saws)
+	int32_t cacheWidth_ = 0;
+	float gainNear_ = 1.f;
+	float gainFar_ = 1.f;
 	float pitch_[kMaxSaws];    ///< Each saw's increment over the centre's
 	float scaleNum_[kMaxSaws]; ///< weight * 2 / (2^31 * pitch): a saw's DPW scale times the centre's increment
 };

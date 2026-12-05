@@ -147,16 +147,6 @@ void addSaws(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* 
 /// fits in the NEON registers: three shaped saws spill to the stack)
 void addSawList(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* increment, const float* scale,
                 int32_t count, float shape) {
-	if (Bribersaw::variant == 2) {
-		// One saw a pass over the sum, as test1
-		for (int32_t b = 0; b < blocks; b++) {
-			vst1q_f32(sum + 4 * b, vdupq_n_f32(0.f));
-		}
-		for (int32_t j = 0; j < count; j++) {
-			addSaw(sum, blocks, start[j], increment[j], scale[j], shape);
-		}
-		return;
-	}
 	bool overwrite = true;
 	const bool shaped = shape > 0.f;
 	for (int32_t j = 0; j < count;) {
@@ -265,50 +255,59 @@ void Bribersaw::start(uint32_t retriggerPhase) {
 
 void Bribersaw::render(int32_t* out, int32_t* outR, int32_t numSamples, const Settings& settings, int32_t amplitude,
                        int32_t amplitudeIncrement, bool applyAmplitude) {
-	const uint32_t setupStart = (clock != nullptr) ? clock() : 0;
 	const int32_t numSaws = std::clamp<int32_t>(settings.density, 1, settings.cheap ? 3 : kMaxSaws);
-	const bool cached = (variant == 1);
-	if (cached && (cacheSaws_ != numSaws || cacheWaveIndex_ != settings.waveIndex)) {
-		const float semis = detuneSemitones(settings.waveIndex);
-		const float wgt = 1.f / std::sqrt(static_cast<float>(numSaws));
+
+	// The work that hangs on DETUNE, DENSITY, SHIFT and WIDTH alone is kept from the last render, and only done again
+	// when one of them moves: renders can be a handful of samples, and this was costing about as much as the saws
+	if (cacheSaws_ != numSaws || cacheWaveIndex_ != settings.waveIndex) {
+		const float semitones = detuneSemitones(settings.waveIndex);
+		const float weight = 1.f / std::sqrt(static_cast<float>(numSaws));
 		for (int32_t k = 0; k < numSaws; k++) {
-			pitch_[k] = pow2(kOffsets[k] * semis * (1.f / 12.f));
-			scaleNum_[k] = wgt * 2.f / (kTwoTo31 * pitch_[k]);
+			pitch_[k] = pow2(kOffsets[k] * semitones * (1.f / 12.f));
+			scaleNum_[k] = weight * 2.f / (kTwoTo31 * pitch_[k]);
 		}
+		weight_ = weight;
 		cacheSaws_ = numSaws;
 		cacheWaveIndex_ = settings.waveIndex;
 	}
-	if (cached && cacheShift_ != settings.shift) {
+	if (cacheShift_ != settings.shift) {
 		cacheRatio_ = shiftRatio(settings.shift);
 		cacheShift_ = settings.shift;
 	}
-	const float semitones = cached ? 0.f : detuneSemitones(settings.waveIndex);
-	const float weight = cached ? 0.f : 1.f / std::sqrt(static_cast<float>(numSaws));
-	const float inverseIncrement = cached ? 1.f / static_cast<float>(settings.phaseIncrement | 1u) : 0.f;
+	if (cacheWidth_ != settings.width) {
+		// WIDTH: each side gets the centre, one group louder and the other quieter, keeping the same power
+		const float w = static_cast<float>(std::clamp<int32_t>(settings.width, 0, kMaxWidth)) / kMaxWidth;
+		gainNear_ = std::sqrt(1.f + w);
+		gainFar_ = std::sqrt(1.f - w);
+		cacheWidth_ = settings.width;
+	}
+	const float gainNear = gainNear_;
+	const float gainFar = gainFar_;
+	// A DPW saw's scale goes as one over its increment: the one division left
+	const float inverseIncrement = 1.f / static_cast<float>(settings.phaseIncrement | 1u);
+
 	float shape =
 	    std::min(std::abs(static_cast<float>(static_cast<int32_t>(settings.pulseWidth))), kTwoTo31) * (1.f / kTwoTo31);
 	if (shape < (1.f / 1024.f)) {
 		shape = 0.f;
 	}
-	const float ratio = settings.cheap ? 1.f : (cached ? cacheRatio_ : shiftRatio(settings.shift));
+	const float ratio = settings.cheap ? 1.f : cacheRatio_;
 	const bool shifting = ratio > 1.002f;
 	const bool stereo = (outR != nullptr) && applyAmplitude && settings.width > 0;
 
-	// Each saw's increment, 0 to leave it out (no pitch, or past Nyquist), and the slaves' ratio (16.16), held under
-	// Nyquist
+	// Each saw's increment, 0 to leave it out (no pitch, or past Nyquist), its scale, and the slaves' ratio (16.16),
+	// held under Nyquist
 	uint32_t increments[kMaxSaws];
 	uint32_t ratios[kMaxSaws];
 	float scales[kMaxSaws];
 	for (int32_t k = 0; k < numSaws; k++) {
-		const float increment = static_cast<float>(settings.phaseIncrement)
-		                        * (cached ? pitch_[k] : pow2(kOffsets[k] * semitones * (1.f / 12.f)));
+		const float increment = static_cast<float>(settings.phaseIncrement) * pitch_[k];
 		if (increment < 1.f || increment >= kTwoTo31) {
 			increments[k] = 0;
 			continue;
 		}
 		increments[k] = static_cast<uint32_t>(increment);
-		scales[k] =
-		    cached ? scaleNum_[k] * inverseIncrement : weight * 2.f / (kTwoTo31 * static_cast<float>(increments[k]));
+		scales[k] = scaleNum_[k] * inverseIncrement;
 		if (shifting) {
 			const float r = std::min(ratio, 0.999f * kTwoTo31 / increment);
 			ratios[k] = static_cast<uint32_t>(r * 65536.f);
@@ -317,14 +316,7 @@ void Bribersaw::render(int32_t* out, int32_t* outR, int32_t numSamples, const Se
 	const uint32_t subIncrement = settings.phaseIncrement >> 1;
 	const float subGain = static_cast<float>(std::clamp<int32_t>(settings.subLevel, 0, kMaxSub)) / kMaxSub;
 	const bool sub = subGain > 0.f && subIncrement != 0 && subIncrement < 0x80000000u;
-	const float subScale = !sub     ? 0.f
-	                       : cached ? subGain * 4.f / kTwoTo31 * inverseIncrement
-	                                : subGain * 2.f / (kTwoTo31 * static_cast<float>(subIncrement));
-
-	// WIDTH: each side gets the centre, one group louder and the other quieter, keeping the same power
-	const float w = static_cast<float>(std::clamp<int32_t>(settings.width, 0, kMaxWidth)) / kMaxWidth;
-	const float gainNear = std::sqrt(1.f + w);
-	const float gainFar = std::sqrt(1.f - w);
+	const float subScale = sub ? subGain * 4.f / kTwoTo31 * inverseIncrement : 0.f;
 
 	// Free running, each sum's saws in a list (the stereo groups their own), with their scales
 	uint32_t listIncrement[3][kMaxSaws];
@@ -342,10 +334,6 @@ void Bribersaw::render(int32_t* out, int32_t* outR, int32_t numSamples, const Se
 			listScale[g][c] = scales[k];
 			listSaw[g][c] = k;
 		}
-	}
-
-	if (clock != nullptr) {
-		setupTicks += clock() - setupStart;
 	}
 
 	const float32x4_t ramp = {1.f, 2.f, 3.f, 4.f};
@@ -371,7 +359,7 @@ void Bribersaw::render(int32_t* out, int32_t* outR, int32_t numSamples, const Se
 				}
 				const uint32_t start = phase_[k];
 				phase_[k] = start + increment * static_cast<uint32_t>(n);
-				addSyncedSaw(sums[stereo ? kGroup[k] : 0], blocks, start, increment, ratios[k], weight, shape);
+				addSyncedSaw(sums[stereo ? kGroup[k] : 0], blocks, start, increment, ratios[k], weight_, shape);
 			}
 		}
 		else {
