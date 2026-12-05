@@ -706,6 +706,9 @@ char const* oscTypeToString(OscType oscType) {
 	case OscType::WAVETABLE:
 		return "wavetable";
 
+	case OscType::BRIBERSAW:
+		return "briberSaw";
+
 	case OscType::INPUT_L:
 		return "inLeft";
 
@@ -748,6 +751,9 @@ OscType stringToOscType(char const* string) {
 	}
 	else if (!strcmp(string, "wavetable")) {
 		return OscType::WAVETABLE;
+	}
+	else if (!strcmp(string, "briberSaw")) {
+		return OscType::BRIBERSAW;
 	}
 	else if (!strcmp(string, "inLeft")) {
 		return OscType::INPUT_L;

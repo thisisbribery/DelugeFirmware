@@ -18,6 +18,7 @@
 #include "model/voice/voice_unison_part_source.h"
 #include "dsp/dx/dx7note.h"
 #include "dsp/dx/engine.h"
+#include "dsp/oscillators/bribersaw.h"
 #include "memory/general_memory_allocator.h"
 #include "model/sample/sample_cache.h"
 #include "model/song/song.h"
@@ -33,6 +34,10 @@
 /// row sounding at once: start with enough for an 8-row kit and keep the peak, rather than 48 up front (48 KB on-chip)
 using DrumVoicePool =
     deluge::memory::ObjectPool<deluge::dsp::drum_synth::Voice, deluge::memory::fast_allocator, 8, true>;
+
+/// BRIBERSAW's saw phases (36 B each): one per BRIBERSAW source per unison part sounding. Start with enough for 16 and
+/// keep the peak
+using BribersawPool = deluge::memory::ObjectPool<deluge::dsp::Bribersaw, deluge::memory::fast_allocator, 16, true>;
 
 namespace {
 /// RINGS' resonators. Each holds its strings' delay lines, tens of KB, so they live in SDRAM and only voices playing
@@ -71,6 +76,18 @@ private:
 	static inline int32_t numFree_ = 0;
 };
 } // namespace
+
+deluge::dsp::Bribersaw* VoiceUnisonPartSource::getBribersaw() {
+	if (bribersaw == nullptr) {
+		try {
+			bribersaw = BribersawPool::get().acquire().release();
+		} catch (deluge::exception e) {
+			return nullptr;
+		}
+		bribersaw->start(0xFFFFFFFF);
+	}
+	return bribersaw;
+}
 
 VoiceUnisonPartSource::~VoiceUnisonPartSource() {
 	unassign(false);
@@ -160,6 +177,16 @@ bool VoiceUnisonPartSource::noteOn(Voice* voice, Source* source, VoiceSamplePlay
 		drumVoice->setRings(ringsVoice);
 		drumVoice->trigger(source->drumPatch());
 	}
+	else if (synthMode != SynthMode::FM && source->oscType == OscType::BRIBERSAW) {
+		if (bribersaw == nullptr) { // We might already have one, and just be restarting this voice
+			try {
+				bribersaw = BribersawPool::get().acquire().release();
+			} catch (deluge::exception e) {
+				return false;
+			}
+		}
+		bribersaw->start(oscRetriggerPhase);
+	}
 	else {
 		if (oscRetriggerPhase != 0xFFFFFFFF) {
 			oscPos = getOscInitialPhaseForZero(source->oscType) + oscRetriggerPhase;
@@ -194,6 +221,11 @@ void VoiceUnisonPartSource::unassign(bool deletingSong) {
 	if (ringsVoice != nullptr) {
 		RingsVoicePool::recycle(ringsVoice);
 		ringsVoice = nullptr;
+	}
+
+	if (bribersaw != nullptr) {
+		BribersawPool::recycle(bribersaw);
+		bribersaw = nullptr;
 	}
 
 	if (livePitchShifter != nullptr) {

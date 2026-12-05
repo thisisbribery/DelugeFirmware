@@ -48,6 +48,9 @@ public:
 
 	DxPatch* dxPatch;
 	bool dxPatchChanged = false;
+	/// BRIBERSAW: how many saws, 1 to 9 (the centre one, then the sides from the inside out). Here, in padding, as
+	/// a kit row's Sound has no room to spare
+	uint8_t bsDensity{7};
 	/// The drum engine's settings, only made for a source that uses one: a source that never has reads the defaults.
 	/// Kept out of the Source so every kit row's Sound fits a 2 KB allocation.
 	[[nodiscard]] const deluge::dsp::drum_synth::Patch& drumPatch() const {

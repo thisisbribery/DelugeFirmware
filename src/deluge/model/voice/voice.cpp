@@ -48,6 +48,7 @@
 #include "storage/wave_table/wave_table.h"
 
 #include "dsp/oscillators/basic_waves.h"
+#include "dsp/oscillators/bribersaw.h"
 #include "dsp/oscillators/oscillator.h"
 #include "util/misc.h"
 #include <algorithm>
@@ -1522,6 +1523,24 @@ cantBeDoingOscSyncForFirstOsc:
 
 					OscType oscType = sound.sources[s].oscType;
 
+					if (oscType == OscType::BRIBERSAW) {
+						deluge::dsp::Bribersaw* bribersaw = unisonParts[u].sources[s].getBribersaw();
+						if (bribersaw == nullptr) {
+							goto skipUnisonPart;
+						}
+						unisonParts[u].sources[s].oscPos += phaseIncrements[s] * static_cast<uint32_t>(numSamples);
+						const deluge::dsp::Bribersaw::Settings settings{
+						    .phaseIncrement = phaseIncrements[s],
+						    .waveIndex = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s],
+						    .pulseWidth = (uint32_t)pulseWidth,
+						    .density = sound.sources[s].bsDensity,
+						};
+						bribersaw->render(spareRenderingBuffer[s + 2], numSamples, settings, 0, 0, false);
+						// Written at about 2^29 for a full saw: up to a stock saw's ring mod level
+						amplitudeForRingMod <<= 2;
+						continue;
+					}
+
 					// Non-wavetable sources have no audioFileHolder; renderOsc only reads the
 					// WaveTable for OscType::WAVETABLE, but the unconditional dereference here
 					// was a null-pointer read (benign on target where address 0 is mapped).
@@ -2885,6 +2904,37 @@ dontUseCache: {}
 			// The XIA engines have their own amp envelope: once it's done, so is this part of the voice
 			if (drumVoice->finished()) {
 				goto instantUnassign;
+			}
+
+			// Or BRIBERSAW
+		}
+		else if (sound.sources[s].oscType == OscType::BRIBERSAW) {
+			// Stock osc sync doesn't apply to it. Its phase still moves on, for an osc synced to it
+			unisonParts[u].sources[s].oscPos += phaseIncrement * static_cast<uint32_t>(numSamples);
+			deluge::dsp::Bribersaw* bribersaw = unisonParts[u].sources[s].getBribersaw();
+			if (bribersaw == nullptr) {
+				continue;
+			}
+
+			int32_t* renderBuffer = oscBuffer;
+			if (stereoBuffer) {
+				renderBuffer = spareRenderingBuffer[2];
+				memset(renderBuffer, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+			}
+
+			const deluge::dsp::Bribersaw::Settings settings{
+			    .phaseIncrement = phaseIncrement,
+			    .waveIndex = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s],
+			    .pulseWidth = (uint32_t)lshiftAndSaturate<1>(paramFinalValues[params::LOCAL_OSC_A_PHASE_WIDTH + s]),
+			    .density = sound.sources[s].bsDensity,
+			};
+			bribersaw->render(renderBuffer, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
+
+			if (stereoBuffer) {
+				for (int32_t i = 0; i < numSamples; i++) {
+					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[i], amplitudeL) << 2;
+					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[i], amplitudeR) << 2;
+				}
 			}
 
 			// Or regular wave

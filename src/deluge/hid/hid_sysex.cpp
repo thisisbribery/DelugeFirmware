@@ -2876,7 +2876,7 @@ uint8_t drumPanelKind(Sound* sound) {
 		return 0; // The WAVE panel
 	}
 	// A sample or audio input (a kit's sample rows) has its own views
-	if (source.oscType > OscType::ANALOG_SAW_2) {
+	if (source.oscType > OscType::ANALOG_SAW_2 && source.oscType != OscType::BRIBERSAW) {
 		return 0;
 	}
 	return mode == SynthMode::RINGMOD ? 15 : 13;
@@ -4333,10 +4333,10 @@ bool soundShows(Sound* sound, const SoundControl& s) {
 		}
 		const OscType type = sound->sources[s.sec == S_OSC1 ? 0 : 1].oscType;
 		switch (s.osc) {
-		case 1:
-			return !fm && type != OscType::SINE && type <= OscType::ANALOG_SAW_2;
-		case 2:
-			return !fm && type == OscType::WAVETABLE;
+		case 1: // PULSE WIDTH, BRIBERSAW's SHAPE
+			return !fm && type != OscType::SINE && (type <= OscType::ANALOG_SAW_2 || type == OscType::BRIBERSAW);
+		case 2: // WAVE INDEX, BRIBERSAW's DETUNE
+			return !fm && (type == OscType::WAVETABLE || type == OscType::BRIBERSAW);
 		case 3:
 			return fm;
 		case 4:

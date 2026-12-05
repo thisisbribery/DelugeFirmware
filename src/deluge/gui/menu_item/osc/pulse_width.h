@@ -27,7 +27,18 @@ public:
 	PulseWidth(l10n::String name, l10n::String title_format_str, int32_t newP, uint8_t source_id)
 	    : PatchedParam(name, newP, source_id), FormattedTitle(title_format_str, source_id + 1) {}
 
-	[[nodiscard]] std::string_view getTitle() const override { return FormattedTitle::title(); }
+	/// On a BRIBERSAW osc this param is its SHAPE (saw to square)
+	[[nodiscard]] bool isBribersaw() const {
+		return soundEditor.currentSound != nullptr
+		       && soundEditor.currentSound->sources[source_id_].oscType == OscType::BRIBERSAW;
+	}
+
+	[[nodiscard]] std::string_view getTitle() const override {
+		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHAPE) : FormattedTitle::title();
+	}
+	[[nodiscard]] std::string_view getName() const override {
+		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHAPE) : PatchedParam::getName();
+	}
 
 	int32_t getFinalValue() override { return computeFinalValueForHalfPrecisionMenuItem(this->getValue()); }
 

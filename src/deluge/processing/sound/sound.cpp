@@ -4305,6 +4305,10 @@ Error Sound::readSourceFromFile(Deserializer& reader, int32_t s, ParamManagerFor
 			source->offsetWraps = reader.readTagOrAttributeValueInt();
 			reader.exitTag("offsetWraps");
 		}
+		else if (!strcmp(tagName, "bsDensity")) {
+			source->bsDensity = std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 1, 9);
+			reader.exitTag("bsDensity");
+		}
 		else if (!strcmp(tagName, "linearInterpolation")) {
 			if (reader.readTagOrAttributeValueInt()) {
 				source->sampleControls.interpolationMode = InterpolationMode::LINEAR;
@@ -4506,6 +4510,9 @@ void Sound::writeSourceToFile(Serializer& writer, int32_t s, char const* tagName
 
 	if (synthMode != SynthMode::FM) {
 		writer.writeAttribute("type", oscTypeToString(source->oscType));
+		if (source->oscType == OscType::BRIBERSAW) {
+			writer.writeAttribute("bsDensity", source->bsDensity);
+		}
 	}
 
 	// If (multi)sample...

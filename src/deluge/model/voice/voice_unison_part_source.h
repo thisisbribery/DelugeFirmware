@@ -29,6 +29,9 @@ class Voice;
 class VoiceSample;
 class LivePitchShifter;
 class DxVoice;
+namespace deluge::dsp {
+class Bribersaw;
+}
 
 class VoiceUnisonPartSource {
 public:
@@ -39,6 +42,9 @@ public:
 	void unassign(bool deletingSong);
 	bool getPitchAndSpeedParams(Source* source, VoiceSamplePlaybackGuide* voiceSource, uint32_t* phaseIncrement,
 	                            uint32_t* timeStretchRatio, uint32_t* noteLengthInSamples);
+	/// This part's BRIBERSAW, got now (saws at random phases) if the source became one while the note was going.
+	/// nullptr if there's no memory
+	deluge::dsp::Bribersaw* getBribersaw();
 	uint32_t getSpeedParamForNoSyncing(Source* source, int32_t phaseIncrement, int32_t pitchAdjustNeutralValue);
 
 	uint32_t oscPos; // FKA phase. No longer used for Sample playback / rate conversion position. Only waves, including
@@ -53,4 +59,6 @@ public:
 	gsl::owner<deluge::dsp::drum_synth::Voice*> drumVoice = nullptr;
 	// RINGS' resonators, only on a drum synth source playing RINGS: tens of KB in SDRAM, from their own pool
 	deluge::dsp::drum_synth::rings::Voice* ringsVoice = nullptr;
+	// BRIBERSAW's saw phases, only on a BRIBERSAW source, from a pool
+	gsl::owner<deluge::dsp::Bribersaw*> bribersaw = nullptr;
 };

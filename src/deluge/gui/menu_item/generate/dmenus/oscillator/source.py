@@ -66,6 +66,14 @@ for i in range(2):
             available_when="Voice is in subtractive or ring-mod mode and oscillator is not in a sample or input monitoring mode",
         ),
         Menu(
+            "osc::BribersawDensity",
+            f"osc{i}BribersawDensityMenu",
+            ["{name}", f"{i}"],
+            "oscillator/bribersaw_density.md",
+            name="STRING_FOR_DENSITY",
+            available_when="Oscillator type is BRIBERSAW",
+        ),
+        Menu(
             "osc::source::Feedback",
             f"source{i}FeedbackMenu",
             ["{name}", "{title}", "params::LOCAL_CARRIER_0_FEEDBACK", f"{i}"],
