@@ -109,6 +109,7 @@ void addSaws(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* 
 	int32x4_t incrementVector[N];
 	int32x4_t step[N];
 	float shapeScale[N];
+#pragma GCC unroll 3
 	for (int32_t j = 0; j < N; j++) {
 		const uint32_t i = increment[j];
 		const uint32_t p = start[j];
@@ -120,6 +121,7 @@ void addSaws(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* 
 	}
 	for (int32_t b = 0; b < blocks; b++) {
 		float32x4_t terms[N];
+#pragma GCC unroll 3
 		for (int32_t j = 0; j < N; j++) {
 			float32x4_t v = vmulq_n_f32(parabolaStep(x[j], incrementVector[j]), scale[j]);
 			if constexpr (kShape) {
@@ -130,6 +132,7 @@ void addSaws(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* 
 			x[j] = vaddq_s32(x[j], step[j]);
 		}
 		float32x4_t total = terms[0];
+#pragma GCC unroll 3
 		for (int32_t j = 1; j < N; j++) {
 			total = vaddq_f32(total, terms[j]);
 		}
@@ -140,14 +143,14 @@ void addSaws(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* 
 	}
 }
 
-/// count free running saws into a sum, written over it, three at a time (the most whose state fits in the NEON
-/// registers with SHAPE)
+/// count free running saws into a sum, written over it, three at a time, or two with SHAPE (the most whose state
+/// fits in the NEON registers: three shaped saws spill to the stack)
 void addSawList(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* increment, const float* scale,
                 int32_t count, float shape) {
 	bool overwrite = true;
 	const bool shaped = shape > 0.f;
 	for (int32_t j = 0; j < count;) {
-		const int32_t take = std::min<int32_t>(3, count - j);
+		const int32_t take = std::min<int32_t>(shaped ? 2 : 3, count - j);
 		switch (take * 2 + (shaped ? 1 : 0)) {
 		case 2:
 			addSaws<1, false>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
