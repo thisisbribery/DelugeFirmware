@@ -16,6 +16,7 @@
 #include "gui/menu_item/value_scaling.h"
 #include "gui/ui/browser/browser.h"
 #include "gui/ui/browser/sample_browser.h"
+#include "gui/ui/keyboard/keyboard_screen.h"
 #include "gui/ui/menus.h"
 #include "gui/ui/sample_marker_editor.h"
 #include "gui/ui/sound_editor.h"
@@ -23,7 +24,9 @@
 #include "gui/ui_timer_manager.h"
 #include "gui/views/arranger_view.h"
 #include "gui/views/audio_clip_view.h"
+#include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
+#include "gui/views/performance_view.h"
 #include "gui/views/view.h"
 #include "gui/waveform/waveform_basic_navigator.h"
 #include "gui/waveform/waveform_render_data.h"
@@ -4390,6 +4393,14 @@ void runPendingSound() {
 	}
 }
 
+/// True where SHIFT + a shortcut pad goes to the sound editor on the Deluge itself: the clip views, the keyboard,
+/// performance view, the waveform marker editor and the sound editor
+bool shortcutPadsReachSoundEditor() {
+	UI* const ui = getCurrentUI();
+	return ui == &soundEditor || ui == &instrumentClipView || ui == &automationView || ui == &audioClipView
+	       || ui == &keyboardScreen || ui == &performanceView || ui == &sampleMarkerEditor;
+}
+
 /// Open a setting on the Deluge, as its shortcut would: the sound editor on it, for the sound being played
 void runPendingOpenSetting() {
 	const int32_t which = pendingOpenSetting;
@@ -6748,6 +6759,12 @@ bool runPendingActions() {
 			}
 		}
 		pendingKitRow = -1;
+	}
+	if (pendingKnobX >= 0 && !shortcutPadsReachSoundEditor()) {
+		// A browser, the waveform editor's file view, a picker...: there SHIFT + pad isn't the sound editor's, so the
+		// tablet's shortcut does nothing (it used to open the sound editor on top, changing the sound or oscillator
+		// a sample browser underneath would then load into)
+		pendingKnobX = -1;
 	}
 	if (pendingKnobX >= 0) {
 		// As holding SHIFT and pressing the shortcut pad
