@@ -67,6 +67,9 @@ sample::Transpose source0TransposeMenu{STRING_FOR_TRANSPOSE, STRING_FOR_OSC_TRAN
 osc::source::WaveIndex source0WaveIndexMenu{STRING_FOR_WAVE_INDEX, STRING_FOR_OSC_WAVE_IND_MENU_TITLE, params::LOCAL_OSC_A_WAVE_INDEX, 0};
 osc::PulseWidth osc0PulseWidthMenu{STRING_FOR_PULSE_WIDTH, STRING_FOR_OSC_P_WIDTH_MENU_TITLE, params::LOCAL_OSC_A_PHASE_WIDTH, 0};
 osc::BribersawDensity osc0BribersawDensityMenu{STRING_FOR_DENSITY, 0};
+osc::BribersawWidth osc0BribersawWidthMenu{STRING_FOR_BRIBERSAW_WIDTH, 0};
+osc::BribersawSub osc0BribersawSubMenu{STRING_FOR_BRIBERSAW_SUB, 0};
+osc::BribersawSubShape osc0BribersawSubShapeMenu{STRING_FOR_BRIBERSAW_SUB_SHAPE, 0};
 osc::source::Feedback source0FeedbackMenu{STRING_FOR_FEEDBACK, STRING_FOR_CARRIER_FEED_MENU_TITLE, params::LOCAL_CARRIER_0_FEEDBACK, 0};
 osc::RetriggerPhase osc0PhaseMenu{STRING_FOR_RETRIGGER_PHASE, STRING_FOR_OSC_R_PHASE_MENU_TITLE, 0, false};
 sample::Reverse sample0ReverseMenu{STRING_FOR_REVERSE, STRING_FOR_SAMP_REVERSE_MENU_TITLE, 0};
@@ -78,13 +81,16 @@ sample::Start sample0StartMenu{STRING_FOR_START_POINT, 0};
 sample::End sample0EndMenu{STRING_FOR_END_POINT, 0};
 sample::StartOffset sample0StartOffsetMenu{STRING_FOR_START_OFFSET, 0};
 sample::OffsetWrap sample0OffsetWrapMenu{STRING_FOR_OFFSET_WRAP, 0};
-std::array<MenuItem*, 17> child6 = {
+std::array<MenuItem*, 20> child6 = {
     &osc0TypeMenu,
     &deluge::gui::menu_item::file0SelectorMenu,
     &source0TransposeMenu,
     &source0WaveIndexMenu,
     &osc0PulseWidthMenu,
     &osc0BribersawDensityMenu,
+    &osc0BribersawWidthMenu,
+    &osc0BribersawSubMenu,
+    &osc0BribersawSubShapeMenu,
     &source0FeedbackMenu,
     &osc0PhaseMenu,
     &sample0ReverseMenu,
@@ -104,6 +110,9 @@ sample::Transpose source1TransposeMenu{STRING_FOR_TRANSPOSE, STRING_FOR_OSC_TRAN
 osc::source::WaveIndex source1WaveIndexMenu{STRING_FOR_WAVE_INDEX, STRING_FOR_OSC_WAVE_IND_MENU_TITLE, params::LOCAL_OSC_A_WAVE_INDEX, 1};
 osc::PulseWidth osc1PulseWidthMenu{STRING_FOR_PULSE_WIDTH, STRING_FOR_OSC_P_WIDTH_MENU_TITLE, params::LOCAL_OSC_A_PHASE_WIDTH, 1};
 osc::BribersawDensity osc1BribersawDensityMenu{STRING_FOR_DENSITY, 1};
+osc::BribersawWidth osc1BribersawWidthMenu{STRING_FOR_BRIBERSAW_WIDTH, 1};
+osc::BribersawSub osc1BribersawSubMenu{STRING_FOR_BRIBERSAW_SUB, 1};
+osc::BribersawSubShape osc1BribersawSubShapeMenu{STRING_FOR_BRIBERSAW_SUB_SHAPE, 1};
 osc::source::Feedback source1FeedbackMenu{STRING_FOR_FEEDBACK, STRING_FOR_CARRIER_FEED_MENU_TITLE, params::LOCAL_CARRIER_0_FEEDBACK, 1};
 osc::RetriggerPhase osc1PhaseMenu{STRING_FOR_RETRIGGER_PHASE, STRING_FOR_OSC_R_PHASE_MENU_TITLE, 1, false};
 sample::Reverse sample1ReverseMenu{STRING_FOR_REVERSE, STRING_FOR_SAMP_REVERSE_MENU_TITLE, 1};
@@ -115,13 +124,16 @@ sample::Start sample1StartMenu{STRING_FOR_START_POINT, 1};
 sample::End sample1EndMenu{STRING_FOR_END_POINT, 1};
 sample::StartOffset sample1StartOffsetMenu{STRING_FOR_START_OFFSET, 1};
 sample::OffsetWrap sample1OffsetWrapMenu{STRING_FOR_OFFSET_WRAP, 1};
-std::array<MenuItem*, 17> child7 = {
+std::array<MenuItem*, 20> child7 = {
     &osc1TypeMenu,
     &deluge::gui::menu_item::file1SelectorMenu,
     &source1TransposeMenu,
     &source1WaveIndexMenu,
     &osc1PulseWidthMenu,
     &osc1BribersawDensityMenu,
+    &osc1BribersawWidthMenu,
+    &osc1BribersawSubMenu,
+    &osc1BribersawSubShapeMenu,
     &source1FeedbackMenu,
     &osc1PhaseMenu,
     &sample1ReverseMenu,

@@ -4337,8 +4337,8 @@ bool soundShows(Sound* sound, const SoundControl& s) {
 			return !fm && type != OscType::SINE && (type <= OscType::ANALOG_SAW_2 || type == OscType::BRIBERSAW);
 		case 2: // WAVE INDEX, BRIBERSAW's DETUNE
 			return !fm && (type == OscType::WAVETABLE || type == OscType::BRIBERSAW);
-		case 3:
-			return fm;
+		case 3: // FEEDBACK, BRIBERSAW's SHIFT
+			return fm || type == OscType::BRIBERSAW;
 		case 4:
 			return !fm;
 		default:

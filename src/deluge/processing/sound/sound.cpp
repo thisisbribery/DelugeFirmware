@@ -1914,7 +1914,8 @@ PatchCableAcceptance Sound::maySourcePatchToParam(PatchSource s, uint8_t p, Para
 		                                                                      : PatchCableAcceptance::EDITABLE;
 
 	case params::LOCAL_CARRIER_0_FEEDBACK:
-		if (synthMode != SynthMode::FM) {
+		// Outside FM, only a BRIBERSAW osc uses it (as SHIFT)
+		if (synthMode != SynthMode::FM && sources[0].oscType != OscType::BRIBERSAW) {
 			return PatchCableAcceptance::DISALLOWED;
 		}
 		return (isSourceActiveEver(0, paramManager)
@@ -1938,7 +1939,8 @@ PatchCableAcceptance Sound::maySourcePatchToParam(PatchSource s, uint8_t p, Para
 		                                                                      : PatchCableAcceptance::EDITABLE;
 
 	case params::LOCAL_CARRIER_1_FEEDBACK:
-		if (synthMode != SynthMode::FM) {
+		// Outside FM, only a BRIBERSAW osc uses it (as SHIFT)
+		if (synthMode != SynthMode::FM && sources[1].oscType != OscType::BRIBERSAW) {
 			return PatchCableAcceptance::DISALLOWED;
 		}
 		return (isSourceActiveEver(1, paramManager)
@@ -4309,6 +4311,18 @@ Error Sound::readSourceFromFile(Deserializer& reader, int32_t s, ParamManagerFor
 			source->bsDensity = std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 1, 9);
 			reader.exitTag("bsDensity");
 		}
+		else if (!strcmp(tagName, "bsWidth")) {
+			source->bsWidth = std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, 50);
+			reader.exitTag("bsWidth");
+		}
+		else if (!strcmp(tagName, "bsSub")) {
+			source->bsSub = std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, 50);
+			reader.exitTag("bsSub");
+		}
+		else if (!strcmp(tagName, "bsSubSquare")) {
+			source->bsSubSquare = reader.readTagOrAttributeValueInt() != 0;
+			reader.exitTag("bsSubSquare");
+		}
 		else if (!strcmp(tagName, "linearInterpolation")) {
 			if (reader.readTagOrAttributeValueInt()) {
 				source->sampleControls.interpolationMode = InterpolationMode::LINEAR;
@@ -4512,6 +4526,15 @@ void Sound::writeSourceToFile(Serializer& writer, int32_t s, char const* tagName
 		writer.writeAttribute("type", oscTypeToString(source->oscType));
 		if (source->oscType == OscType::BRIBERSAW) {
 			writer.writeAttribute("bsDensity", source->bsDensity);
+			if (source->bsWidth != 0) {
+				writer.writeAttribute("bsWidth", source->bsWidth);
+			}
+			if (source->bsSub != 0) {
+				writer.writeAttribute("bsSub", source->bsSub);
+			}
+			if (source->bsSubSquare) {
+				writer.writeAttribute("bsSubSquare", 1);
+			}
 		}
 	}
 
@@ -5778,6 +5801,16 @@ bool Sound::renderingVoicesInStereo(ModelStackWithSoundFlags* modelStack) {
 
 	if (unisonStereoSpread && numUnison > 1) {
 		return true;
+	}
+
+	// BRIBERSAW with WIDTH
+	if (synthMode == SynthMode::SUBTRACTIVE) {
+		for (int32_t s = 0; s < kNumSources; s++) {
+			if (sources[s].oscType == OscType::BRIBERSAW && sources[s].bsWidth != 0
+			    && modelStack->checkSourceEverActive(s)) {
+				return true;
+			}
+		}
 	}
 
 	uint32_t mustExamineSourceInEachVoice = 0;

@@ -106,6 +106,11 @@ bool Source::renderInStereo(Sound* s, SampleHolder* sampleHolder) {
 		return true;
 	}
 
+	// BRIBERSAW with WIDTH (only ever asked in SUBTRACTIVE)
+	if (oscType == OscType::BRIBERSAW && bsWidth != 0) {
+		return true;
+	}
+
 	return (oscType == OscType::SAMPLE && sampleHolder && sampleHolder->audioFile
 	        && sampleHolder->audioFile->numChannels == 2)
 	       || (oscType == OscType::INPUT_STEREO && (AudioEngine::micPluggedIn || AudioEngine::lineInPluggedIn));

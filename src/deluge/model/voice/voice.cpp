@@ -1529,13 +1529,19 @@ cantBeDoingOscSyncForFirstOsc:
 							goto skipUnisonPart;
 						}
 						unisonParts[u].sources[s].oscPos += phaseIncrements[s] * static_cast<uint32_t>(numSamples);
+						const Source& source = sound.sources[s];
 						const deluge::dsp::Bribersaw::Settings settings{
 						    .phaseIncrement = phaseIncrements[s],
 						    .waveIndex = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s],
 						    .pulseWidth = (uint32_t)pulseWidth,
-						    .density = sound.sources[s].bsDensity,
+						    .shift = paramFinalValues[params::LOCAL_CARRIER_0_FEEDBACK + s],
+						    .density = source.bsDensity,
+						    .width = 0, // Ring mod is mono
+						    .subLevel = source.bsSub,
+						    .subSquare = source.bsSubSquare,
+						    .cheap = AudioEngine::cpuDireness >= 7,
 						};
-						bribersaw->render(spareRenderingBuffer[s + 2], numSamples, settings, 0, 0, false);
+						bribersaw->render(spareRenderingBuffer[s + 2], nullptr, numSamples, settings, 0, 0, false);
 						// Written at about 2^29 for a full saw: up to a stock saw's ring mod level
 						amplitudeForRingMod <<= 2;
 						continue;
@@ -2916,24 +2922,37 @@ dontUseCache: {}
 				continue;
 			}
 
-			int32_t* renderBuffer = oscBuffer;
-			if (stereoBuffer) {
-				renderBuffer = spareRenderingBuffer[2];
-				memset(renderBuffer, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
-			}
-
+			const Source& source = sound.sources[s];
 			const deluge::dsp::Bribersaw::Settings settings{
 			    .phaseIncrement = phaseIncrement,
 			    .waveIndex = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s],
 			    .pulseWidth = (uint32_t)lshiftAndSaturate<1>(paramFinalValues[params::LOCAL_OSC_A_PHASE_WIDTH + s]),
-			    .density = sound.sources[s].bsDensity,
+			    .shift = paramFinalValues[params::LOCAL_CARRIER_0_FEEDBACK + s],
+			    .density = source.bsDensity,
+			    .width = source.bsWidth,
+			    .subLevel = source.bsSub,
+			    .subSquare = source.bsSubSquare,
+			    .cheap = AudioEngine::cpuDireness >= 7,
 			};
-			bribersaw->render(renderBuffer, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
 
-			if (stereoBuffer) {
+			if (!stereoBuffer) {
+				bribersaw->render(oscBuffer, nullptr, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
+			}
+			else {
+				// WIDTH: its own left and right, else one channel panned like the other oscs
+				int32_t* renderL = spareRenderingBuffer[2];
+				int32_t* renderR = (source.bsWidth != 0) ? spareRenderingBuffer[3] : nullptr;
+				memset(renderL, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+				if (renderR != nullptr) {
+					memset(renderR, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+				}
+				bribersaw->render(renderL, renderR, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
+				if (renderR == nullptr) {
+					renderR = renderL;
+				}
 				for (int32_t i = 0; i < numSamples; i++) {
-					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[i], amplitudeL) << 2;
-					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[i], amplitudeR) << 2;
+					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderL[i], amplitudeL) << 2;
+					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderR[i], amplitudeR) << 2;
 				}
 			}
 

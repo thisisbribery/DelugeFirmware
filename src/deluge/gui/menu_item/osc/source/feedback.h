@@ -17,6 +17,7 @@
 #pragma once
 #include "gui/menu_item/formatted_title.h"
 #include "gui/menu_item/source/patched_param.h"
+#include "gui/ui/sound_editor.h"
 #include "processing/sound/sound.h"
 
 namespace deluge::gui::menu_item::osc::source {
@@ -25,12 +26,24 @@ public:
 	Feedback(l10n::String name, l10n::String title_format_str, int32_t newP, uint8_t source_id)
 	    : PatchedParam(name, newP, source_id), FormattedTitle(title_format_str, source_id + 1) {}
 
-	[[nodiscard]] std::string_view getTitle() const override { return FormattedTitle::title(); }
+	/// On a BRIBERSAW osc this param is its SHIFT (super sync)
+	[[nodiscard]] bool isBribersaw() const {
+		return soundEditor.currentSound != nullptr && soundEditor.currentSound->getSynthMode() != SynthMode::FM
+		       && soundEditor.currentSound->sources[source_id_].oscType == OscType::BRIBERSAW;
+	}
+
+	[[nodiscard]] std::string_view getTitle() const override {
+		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHIFT) : FormattedTitle::title();
+	}
+	[[nodiscard]] std::string_view getName() const override {
+		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHIFT) : PatchedParam::getName();
+	}
 	[[nodiscard]] RenderingStyle getRenderingStyle() const override { return BAR; }
 
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		Sound* sound = static_cast<Sound*>(modControllable);
-		return (sound->getSynthMode() == SynthMode::FM || sound->sources[source_id_].oscType == OscType::DX7);
+		return (sound->getSynthMode() == SynthMode::FM || sound->sources[source_id_].oscType == OscType::DX7
+		        || sound->sources[source_id_].oscType == OscType::BRIBERSAW);
 	}
 };
 

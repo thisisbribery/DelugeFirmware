@@ -50,7 +50,10 @@ public:
 	bool dxPatchChanged = false;
 	/// BRIBERSAW: how many saws, 1 to 9 (the centre one, then the sides from the inside out). Here, in padding, as
 	/// a kit row's Sound has no room to spare
-	uint8_t bsDensity{7};
+	uint8_t bsDensity : 7 {7};
+	uint8_t bsSubSquare : 1 {0}; ///< BRIBERSAW: the sub is a square (else a saw)
+	uint8_t bsWidth{0};          ///< BRIBERSAW: 0 (mono) to 50
+	uint8_t bsSub{0};            ///< BRIBERSAW: the sub's level, 0 (off) to 50
 	/// The drum engine's settings, only made for a source that uses one: a source that never has reads the defaults.
 	/// Kept out of the Source so every kit row's Sound fits a 2 KB allocation.
 	[[nodiscard]] const deluge::dsp::drum_synth::Patch& drumPatch() const {
