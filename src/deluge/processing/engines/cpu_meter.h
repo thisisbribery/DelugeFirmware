@@ -75,6 +75,7 @@ enum Section : int32_t {
 	kSecSongFx,  ///< Song LPF / HPF / stutter / master chain
 	kSecPreview, ///< Sample browser preview
 	kSecMetronome,
+	kSecBribersawSetup, ///< CPU test: BRIBERSAW's per-render setup, inside its osc
 	kNumSections,
 };
 inline Counter sections[kNumSections];

@@ -2935,6 +2935,10 @@ dontUseCache: {}
 			    .cheap = AudioEngine::cpuDireness >= 7,
 			};
 
+			// CPU test (test5): the osc alone, on the drum osc counter
+			const bool timing = deluge::cpu_meter::timingVoices();
+			const uint32_t startTicks = timing ? getSystemTicks() : 0;
+			deluge::dsp::Bribersaw::clock = timing ? &getSystemTicks : nullptr;
 			if (!stereoBuffer) {
 				bribersaw->render(oscBuffer, nullptr, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
 			}
@@ -2954,6 +2958,12 @@ dontUseCache: {}
 					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderL[i], amplitudeL) << 2;
 					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderR[i], amplitudeR) << 2;
 				}
+			}
+			if (timing) {
+				deluge::cpu_meter::drumSynth.add(startTicks, getSystemTicks(), numSamples);
+				deluge::cpu_meter::sections[deluge::cpu_meter::kSecBribersawSetup].add(
+				    0, deluge::dsp::Bribersaw::setupTicks, numSamples);
+				deluge::dsp::Bribersaw::setupTicks = 0;
 			}
 
 			// Or regular wave
@@ -2983,6 +2993,10 @@ dontUseCache: {}
 				memset(renderBuffer, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
 			}
 
+			// CPU test (test5): the stock osc alone too, on the drum osc counter
+			const bool timing = deluge::cpu_meter::timingVoices();
+			const uint32_t startTicks = timing ? getSystemTicks() : 0;
+
 			int32_t* oscBufferEnd =
 			    renderBuffer + numSamples; // TODO: we don't really want to be calculating this so early do we?
 
@@ -3001,6 +3015,9 @@ dontUseCache: {}
 			                           amplitudeIncrement, doOscSync, oscSyncPosThisUnison,
 			                           oscSyncPhaseIncrementsThisUnison, oscRetriggerPhase, waveIndexIncrement,
 			                           sourceWaveIndexesLastTime[s], waveTable);
+			if (timing) {
+				deluge::cpu_meter::drumSynth.add(startTicks, getSystemTicks(), numSamples);
+			}
 
 			if (stereoBuffer) {
 				// TODO: if render buffer was typed we could use addPannedMono()

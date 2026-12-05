@@ -5990,6 +5990,13 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 		}
 		return;
 	}
+	if (data[2] == 31) {
+		// 31 <variant> = CPU test (test5): which BRIBERSAW render to use
+		if (len >= 4) {
+			deluge::dsp::Bribersaw::variant = data[3] & 3;
+		}
+		return;
+	}
 	if (data[2] == 30) {
 		// 30 <output> <send> <main> = set that output's USB routing: send as in USB (0 off, 1-8 CH1-CH8, 9-12 pairs),
 		// main 0 off, 1 on, 127 leave it
