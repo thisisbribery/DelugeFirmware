@@ -151,15 +151,24 @@ public:
 	}
 	/// getSaturator() when the settings changed or it hasn't been made yet
 	const deluge::dsp::Saturator& configureSaturator(float unit);
-	/// The new crush types' state and the configured saturator: made the first time either is used, so a sound
-	/// without them doesn't carry them (keeping a kit row's Sound inside a 2 KB allocation)
+	/// The new crush types' state, the configured saturator and the compressor's BR-OTT: made the first time one is
+	/// used, so a sound without them doesn't carry them (keeping a kit row's Sound inside a 2 KB allocation)
 	struct FxState {
 		deluge::dsp::Crusher::State crusher;
 		deluge::dsp::Saturator saturator;
 		deluge::dsp::SaturationSettings saturatorConfiguredFor{.drive = -1.f}; // forces the first configure
 		float saturatorConfiguredUnit = 0.f;
+		deluge::dsp::BrOtt brOtt; ///< the compressor's BR-OTT mode
 	};
 	deluge::memory::LazyBlock<FxState> fxState_;
+	/// The state the compressor needs in BR-OTT mode (made now if needed), or nullptr in CLASSIC
+	deluge::dsp::BrOtt* getBrOtt() {
+		if (compressor.getMode() != deluge::dsp::CompMode::BR_OTT) {
+			return nullptr;
+		}
+		FxState* fx = fxState_.getOrMake();
+		return (fx != nullptr) ? &fx->brOtt : nullptr;
+	}
 	FilterMode lpfMode;
 	FilterMode hpfMode;
 	FilterRoute filterRoute;

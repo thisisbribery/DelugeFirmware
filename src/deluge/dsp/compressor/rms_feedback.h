@@ -18,6 +18,7 @@
 #pragma once
 
 #include "definitions_cxx.hpp"
+#include "dsp/compressor/br_ott.h"
 #include "dsp/filter/ladder_components.h"
 #include "dsp/stereo_sample.h"
 #include <cmath>
@@ -44,7 +45,22 @@ public:
 		er = 0;
 		mean = 0;
 		onLastTime = false;
+		ottRanLastTime_ = false;
 	}
+
+	/// CLASSIC, or BR-OTT (Bribeluge): three bands, upward and downward, on the same controls. BR-OTT's state lives
+	/// with the owner's other optional effect state (ModControllableAudio::getBrOtt()) and is handed to render(), so
+	/// the compressor itself doesn't grow: every kit row carries one
+	[[nodiscard]] deluge::dsp::CompMode getMode() const { return mode_; }
+	void setMode(deluge::dsp::CompMode mode) {
+		if (mode == mode_) {
+			return;
+		}
+		mode_ = mode;
+		reset();
+	}
+	/// BR-OTT's upward lift, from RATIO: 0 to 2, 1 in the middle of the knob
+	[[nodiscard]] float getUpwardForDisplay() const { return 2.f * float(ratioKnobPos) / ONE_Q31f; }
 
 	/// Render the compressor in-place using the provided buffer.
 	///
@@ -55,12 +71,14 @@ public:
 	/// @param volAdjustL Linear gain to apply to the left channel as a 4.27 signed fixed point number.
 	/// @param volAdjustL Linear gain to apply to the right channel as a 4.27 signed fixed point number.
 	/// @param finalVolume Linear peak-to-peak volume scale, as a 3.29 fixed-point integer.
-	void render(std::span<StereoSample> buffer, q31_t volAdjustL, q31_t volAdjustR, q31_t finalVolume);
+	/// @param ott BR-OTT's state, needed when the mode is BR-OTT (without it, it renders as CLASSIC)
+	void render(std::span<StereoSample> buffer, q31_t volAdjustL, q31_t volAdjustR, q31_t finalVolume,
+	            deluge::dsp::BrOtt* ott = nullptr);
 
 	/// Render the compressor with neutral left/right gain and with the finalVolume tweaked so the compressor applies
 	/// 0db gain change at theshold zero. Used by the per-clip compressors because the clip volume is applied without
 	/// the compressor being involved.
-	void renderVolNeutral(std::span<StereoSample> buffer, q31_t finalVolume);
+	void renderVolNeutral(std::span<StereoSample> buffer, q31_t finalVolume, deluge::dsp::BrOtt* ott = nullptr);
 
 	/// Compute an updated envelope value, using the attack time constant if desired > current and the release time
 	/// constant otherwise.
@@ -127,7 +145,7 @@ public:
 	}
 
 	/// Get the current sidechain cutoff frequency as a full-scale (0 to 2^31) integer
-	q31_t getSidechain() { return sideChainKnobPos; }
+	[[nodiscard]] q31_t getSidechain() const { return sideChainKnobPos; }
 
 	/// Get the current sidechain cutoff frequency in hertz.
 	[[nodiscard]] inline constexpr float getSidechainForDisplay() const { return fc_hz; }
@@ -147,7 +165,7 @@ public:
 	}
 
 	/// returns blend in q31
-	constexpr q31_t getBlend() { return wet; }
+	[[nodiscard]] constexpr q31_t getBlend() const { return wet; }
 	/// returns blend as an integer percentage
 	constexpr int32_t getBlendForDisplay() { return wet > (127 << 24) ? 100 : 100 * (wet >> 24) >> 7; }
 
@@ -209,6 +227,9 @@ private:
 	/// tanh working values for output saturation
 	uint32_t lastSaturationTanHWorkingValue[2] = {0};
 	bool onLastTime = false;
+	// These two sit in the padding after onLastTime, so they cost no room
+	deluge::dsp::CompMode mode_ = deluge::dsp::CompMode::CLASSIC;
+	bool ottRanLastTime_ = false; ///< false: BR-OTT's next block starts from a reset (and fades in)
 
 	// sidechain filter
 	deluge::dsp::filter::BasicFilterComponent hpfL;

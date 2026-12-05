@@ -569,6 +569,10 @@ void ModControllableAudio::writeTagsToFile(Serializer& writer) {
 	writer.writeAttribute("ratio", compressor.getRatio());
 	writer.writeAttribute("compHPF", compressor.getSidechain());
 	writer.writeAttribute("compBlend", compressor.getBlend());
+	if (compressor.getMode() != deluge::dsp::CompMode::CLASSIC) {
+		// Only when it isn't CLASSIC, so files stay as they were for older firmware
+		writer.writeAttribute("mode", deluge::dsp::compModeToString(compressor.getMode()));
+	}
 	writer.closeTag();
 
 	// Stutter
@@ -1028,6 +1032,10 @@ doReadPatchedParam:
 				q31_t masterCompressorBlend = reader.readTagOrAttributeValueInt();
 				compressor.setBlend(masterCompressorBlend);
 				reader.exitTag("compBlend");
+			}
+			else if (!strcmp(tagName, "mode")) {
+				compressor.setMode(deluge::dsp::stringToCompMode(reader.readTagOrAttributeValue()));
+				reader.exitTag("mode");
 			}
 			else {
 				reader.exitTag(tagName);

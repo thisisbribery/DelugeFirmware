@@ -157,7 +157,7 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	                           pan, true);
 
 	if (compThreshold > 0) {
-		compressor.renderVolNeutral(global_effectable_audio, volumePostFX);
+		compressor.renderVolNeutral(global_effectable_audio, volumePostFX, getBrOtt());
 	}
 	else {
 		compressor.reset();

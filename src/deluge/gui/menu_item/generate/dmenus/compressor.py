@@ -1,5 +1,14 @@
 from dmui.dsl import Menu, Submenu
 
+mode = Menu(
+    "audio_compressor::Mode",
+    "compModeMenu",
+    ["{name}", "{title}"],
+    "compressor/mode.md",
+    name="STRING_FOR_COMP_MODE",
+    title="STRING_FOR_COMP_MODE_MENU_TITLE",
+)
+
 threshold = Menu(
     "audio_compressor::CompParam",
     "threshold",
@@ -54,6 +63,6 @@ menu = Submenu(
     "audioCompMenu",
     ["{name}", "%%CHILDREN%%"],
     "compressor/index.md",
-    [threshold, ratio, blend, attack, release, hpf],
+    [mode, threshold, ratio, blend, attack, release, hpf],
     name="STRING_FOR_COMMUNITY_FEATURE_MASTER_COMPRESSOR",
 )

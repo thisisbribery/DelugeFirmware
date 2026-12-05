@@ -1483,6 +1483,10 @@ PLACE_SDRAM_DATA Language english{
         {STRING_FOR_STUTTER_VARIATION, "Stutter variation"},
         {STRING_FOR_MIX, "Mix"},
         {STRING_FOR_STUTTER_MIX, "Stutter mix"},
+        {STRING_FOR_COMP_MODE, "Mode"},
+        {STRING_FOR_COMP_MODE_MENU_TITLE, "Comp mode"},
+        {STRING_FOR_COMP_CLASSIC, "Classic"},
+        {STRING_FOR_COMP_BR_OTT, "BR-OTT"},
     },
 };
 } // namespace deluge::l10n::built_in

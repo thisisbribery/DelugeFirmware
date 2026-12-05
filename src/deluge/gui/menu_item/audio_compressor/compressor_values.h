@@ -85,8 +85,15 @@ public:
 		return (uint64_t)soundEditor.currentModControllable->compressor.getRatio();
 	}
 	void setCompressorValue(q31_t value, RMSFeedbackCompressor* compressor) override { compressor->setRatio(value); }
-	float getDisplayValue() override { return soundEditor.currentModControllable->compressor.getRatioForDisplay(); }
-	const char* getUnit() override { return " : 1"; }
+	// In BR-OTT, RATIO is the upward lift: 1.00 in the middle, 2.00 at the top
+	float getDisplayValue() override {
+		auto& compressor = soundEditor.currentModControllable->compressor;
+		return (compressor.getMode() == dsp::CompMode::BR_OTT) ? compressor.getUpwardForDisplay()
+		                                                       : compressor.getRatioForDisplay();
+	}
+	const char* getUnit() override {
+		return (soundEditor.currentModControllable->compressor.getMode() == dsp::CompMode::BR_OTT) ? " UP" : " : 1";
+	}
 };
 class SideHPF final : public CompressorValue {
 public:

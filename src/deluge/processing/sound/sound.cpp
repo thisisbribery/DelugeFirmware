@@ -3273,7 +3273,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	q31_t compThreshold = paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_COMPRESSOR_THRESHOLD);
 	compressor.setThreshold(compThreshold);
 	if (compThreshold > 0) {
-		compressor.renderVolNeutral(sound_stereo, postFXVolume);
+		compressor.renderVolNeutral(sound_stereo, postFXVolume, getBrOtt());
 	}
 	else {
 		compressor.reset();

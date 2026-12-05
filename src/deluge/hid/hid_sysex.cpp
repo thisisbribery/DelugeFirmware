@@ -2422,6 +2422,8 @@ enum class DKind : uint8_t {
 	STUTTER_QUANTIZE,  ///< That stutter's quantize, 0 / 1
 	STUTTER_DIRECTION, ///< The sound's stutter direction, as STUTTER > DIRECTION: 0 use song, 1 forward, 2 reversed,
 	                   ///< 3 ping pong, 4 reversed ping pong
+	COMP_MODE,         ///< The compressor's mode (dsp::CompMode)
+	COMP_VALUE, ///< A compressor setting (param: 0 ratio, 1 attack, 2 release, 3 blend, 4 HPF), as its menu's 0 to 128
 };
 struct DrumPanelControl {
 	DKind kind;
@@ -3053,6 +3055,11 @@ int32_t readControl(Sound* sound, ParamManagerForTimeline* params, const DrumPan
 			pos = panelFromStandard(patched->getValue(c.param));
 			break;
 		case DKind::UNPATCHED:
+			if (c.param == P::UNPATCHED_COMPRESSOR_THRESHOLD) {
+				// 0 (off) to full: the whole knob, where the standard mapping put off at its middle
+				pos = unpatched != nullptr ? std::clamp<int32_t>(unpatched->getValue(c.param) >> 17, 0, kPanelMax) : 0;
+				break;
+			}
 			pos = unpatched != nullptr ? panelFromStandard(unpatched->getValue(c.param)) : 0;
 			break;
 		case DKind::MOD_TRANSPOSE:
@@ -3209,6 +3216,20 @@ int32_t readControl(Sound* sound, ParamManagerForTimeline* params, const DrumPan
 		case DKind::STUTTER_QUANTIZE:
 			pos = stutterConfigOf(sound).quantized ? 1 : 0;
 			break;
+		case DKind::COMP_MODE:
+			pos = std::min<int32_t>(util::to_underlying(sound->compressor.getMode()), c.max);
+			break;
+		case DKind::COMP_VALUE: {
+			const RMSFeedbackCompressor& comp = sound->compressor;
+			const q31_t knob = c.param == 0   ? comp.getRatio()
+			                   : c.param == 1 ? comp.getAttack()
+			                   : c.param == 2 ? comp.getRelease()
+			                   : c.param == 3 ? comp.getBlend()
+			                                  : comp.getSidechain();
+			pos = panelFromSteps(std::clamp<int32_t>((knob == ONE_Q31) ? kMaxKnobPos : (knob >> 24), 0, kMaxKnobPos),
+			                     kMaxKnobPos);
+			break;
+		}
 		case DKind::STUTTER_DIRECTION: {
 			const StutterConfig& st = sound->stutterConfig;
 			pos = st.useSongStutter ? 0 : st.reversed ? (st.pingPong ? 4 : 2) : (st.pingPong ? 3 : 1);
@@ -3381,7 +3402,10 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 		setPatched(modelStack, c.param, standardFromPanel(pos));
 		break;
 	case DKind::UNPATCHED:
-		setUnpatched(modelStack, c.param, standardFromPanel(pos));
+		setUnpatched(modelStack, c.param,
+		             (c.param == P::UNPATCHED_COMPRESSOR_THRESHOLD)
+		                 ? (pos >= kPanelMax ? INT32_MAX : static_cast<int32_t>(pos) << 17)
+		                 : standardFromPanel(pos));
 		break;
 	case DKind::MOD_TRANSPOSE: {
 		const int32_t transpose = transposeFromPanel(pos);
@@ -3661,6 +3685,32 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 	case DKind::STUTTER_QUANTIZE:
 		stutterConfigOf(sound).quantized = pos != 0;
 		break;
+	case DKind::COMP_MODE:
+		sound->compressor.setMode(static_cast<deluge::dsp::CompMode>(std::min<int32_t>(pos, c.max)));
+		break;
+	case DKind::COMP_VALUE: {
+		// As the compressor's menus: blend reaches full wet at the top, the rest stop a step short
+		const int32_t v = stepsFromPanel(pos, kMaxKnobPos);
+		RMSFeedbackCompressor& comp = sound->compressor;
+		if (c.param == 3) {
+			comp.setBlend(v >= kMaxKnobPos ? ONE_Q31 : lshiftAndSaturate<24>(v));
+			break;
+		}
+		const q31_t knob = lshiftAndSaturate<24>(std::min<int32_t>(v, kMaxKnobPos - 1));
+		if (c.param == 0) {
+			comp.setRatio(knob);
+		}
+		else if (c.param == 1) {
+			comp.setAttack(knob);
+		}
+		else if (c.param == 2) {
+			comp.setRelease(knob);
+		}
+		else {
+			comp.setSidechain(knob);
+		}
+		break;
+	}
 	case DKind::STUTTER_DIRECTION: {
 		// As STUTTER > DIRECTION: following the song again takes the song's settings
 		StutterConfig& st = sound->stutterConfig;
@@ -4245,6 +4295,13 @@ constexpr SoundControl kSoundTable[] = {
     {{DKind::STUTTER_MIX}, S_STUTMICRO},
     {{DKind::STUTTER_DIRECTION, 0, 4}, S_FX},
     {{DKind::STUTTER_QUANTIZE, 0, 1}, S_FX},
+    // 118 compressor: mode, then ratio, attack, release, blend, HPF (its threshold is 98)
+    {{DKind::COMP_MODE, 0, util::to_underlying(deluge::dsp::CompMode::NUM_MODES) - 1}, S_FX},
+    {{DKind::COMP_VALUE, 0}, S_FX},
+    {{DKind::COMP_VALUE, 1}, S_FX},
+    {{DKind::COMP_VALUE, 2}, S_FX},
+    {{DKind::COMP_VALUE, 3}, S_FX},
+    {{DKind::COMP_VALUE, 4}, S_FX},
 };
 #undef SOUND_ENV
 constexpr int32_t kNumSound = sizeof(kSoundTable) / sizeof(kSoundTable[0]);

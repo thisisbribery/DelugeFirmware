@@ -1034,6 +1034,10 @@ PLACE_SDRAM_DATA Language seven_segment{
         {STRING_FOR_STUTTER_VARIATION, "VARI"},
         {STRING_FOR_MIX, "MIX"},
         {STRING_FOR_STUTTER_MIX, "MIX"},
+        {STRING_FOR_COMP_MODE, "MODE"},
+        {STRING_FOR_COMP_MODE_MENU_TITLE, "MODE"},
+        {STRING_FOR_COMP_CLASSIC, "CLAS"},
+        {STRING_FOR_COMP_BR_OTT, "BOTT"},
     },
     &built_in::english,
 };

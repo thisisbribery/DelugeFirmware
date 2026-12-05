@@ -49,17 +49,29 @@ void RMSFeedbackCompressor::updateER(float numSamples, q31_t finalVolume) {
 	er = runEnvelope(lastER, er, numSamples);
 }
 /// This renders at a 'neutral' volume, so that at threshold zero the volume in unchanged
-void RMSFeedbackCompressor::renderVolNeutral(std::span<StereoSample> buffer, q31_t finalVolume) {
+void RMSFeedbackCompressor::renderVolNeutral(std::span<StereoSample> buffer, q31_t finalVolume,
+                                             deluge::dsp::BrOtt* ott) {
 	// this is a bit gross - the compressor can inherently apply volume changes, but in the case of the per clip
 	// compressor that's already been handled by the reverb send, and the logic there is tightly coupled such that
 	// I couldn't extract correct volume levels from it.
-	render(buffer, 1 << 27, 1 << 27, finalVolume >> 3);
+	render(buffer, 1 << 27, 1 << 27, finalVolume >> 3, ott);
 }
 constexpr uint8_t saturationAmount = 3;
 void RMSFeedbackCompressor::render(std::span<StereoSample> buffer, q31_t volAdjustL, q31_t volAdjustR,
-                                   q31_t finalVolume) {
+                                   q31_t finalVolume, deluge::dsp::BrOtt* ott) {
+	// BR-OTT: its three bands replace everything below (BLEND mixed into them, the volume CLASSIC would put on with no
+	// compression, and its own soft clip in place of the tanh), so levels match CLASSIC with no compression
+	if (mode_ != deluge::dsp::CompMode::BR_OTT || thresholdKnobPos <= 0) {
+		ott = nullptr;
+	}
+	if (ott != nullptr && !ottRanLastTime_) {
+		ott->reset();
+	}
+	ottRanLastTime_ = (ott != nullptr);
+	const bool blending = (wet != ONE_Q31) && (ott == nullptr);
+
 	// make a copy for blending if we need to
-	if (wet != ONE_Q31) {
+	if (blending) {
 		memcpy(dryBuffer.data(), buffer.data(), buffer.size_bytes());
 	}
 
@@ -71,6 +83,35 @@ void RMSFeedbackCompressor::render(std::span<StereoSample> buffer, q31_t volAdju
 		    (uint32_t)lshiftAndSaturateUnknown(buffer[0].r, saturationAmount) + 2147483648u;
 		onLastTime = true;
 	}
+	if (ott != nullptr) {
+		// The same volume CLASSIC would put on with no compression (currentVolume is 5.26, the step below turns it
+		// into a multiplier of gain * volAdjust / 2^29), slid across the buffer and applied inside BR-OTT, which soft
+		// clips after it. So this skips the per-sample loop below altogether
+		const float gain = std::min<float>(std::exp(baseGain_), 31);
+		constexpr float kFromVolume = 1.f / 268435456.f; // 2^28
+		const float endL = gain * float(volAdjustL) * (1.f / 536870912.f);
+		const float endR = gain * float(volAdjustR) * (1.f / 536870912.f);
+		const float ottDown = ott->process(buffer, {
+		                                               .amount = float(thresholdKnobPos) / ONE_Q31f,
+		                                               .upward = getUpwardForDisplay(),
+		                                               .attackMs = attackMS,
+		                                               .releaseMs = releaseMS,
+		                                               .blend = float(wet) / ONE_Q31f,
+		                                               .volumeStartL = float(currentVolumeL) * kFromVolume,
+		                                               .volumeStartR = float(currentVolumeR) * kFromVolume,
+		                                               .volumeEndL = endL,
+		                                               .volumeEndR = endR,
+		                                           });
+		currentVolumeL = static_cast<q31_t>(std::clamp(endL * 268435456.f, -2147483648.f, 2147483520.f));
+		currentVolumeR = static_cast<q31_t>(std::clamp(endR * 268435456.f, -2147483648.f, 2147483520.f));
+		// CLASSIC picks up from nothing if it's switched back to
+		state = 0;
+		er = 0;
+		// for LEDs, as below: dB to nepers, then the same scaling
+		gainReduction = std::clamp<int32_t>(ottDown * (1.f / 8.6858896f) * 4 * 4, 0, 127);
+		return;
+	}
+
 	// we update this every time since we won't know if the song volume changed
 	updateER(buffer.size(), finalVolume);
 
@@ -108,7 +149,7 @@ void RMSFeedbackCompressor::render(std::span<StereoSample> buffer, q31_t volAdju
 		sample.r = multiply_32x32_rshift32(sample.r, currentVolumeR) << 4;
 		sample.r = getTanHAntialiased(sample.r, &lastSaturationTanHWorkingValue[1], saturationAmount);
 		// wet/dry blend
-		if (wet != ONE_Q31) {
+		if (blending) {
 			sample.l = multiply_32x32_rshift32(sample.l, wet);
 			sample.l = multiply_accumulate_32x32_rshift32_rounded(sample.l, dry_it->l, dry);
 			sample.l <<= 1; // correct for the two multiplications
