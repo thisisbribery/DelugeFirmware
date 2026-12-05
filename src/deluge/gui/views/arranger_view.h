@@ -128,6 +128,9 @@ public:
 
 	Clip* getClipForSelection();
 
+	/// Glass: enter that clip instance's clip, as a short press on it would
+	void openClipInstance(Output* output, ClipInstance* clipInstance);
+
 	void requestRendering(UI* ui, uint32_t whichMainRows = 0xFFFFFFFF, uint32_t whichSideRows = 0xFFFFFFFF);
 
 private:

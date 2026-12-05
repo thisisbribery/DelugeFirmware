@@ -30,6 +30,7 @@
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
 #include "gui/views/performance_view.h"
+#include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "gui/waveform/waveform_basic_navigator.h"
 #include "gui/waveform/waveform_render_data.h"
@@ -4938,14 +4939,16 @@ uint8_t viewCode() {
 }
 
 /// TRANSPORT body: version, flags (1 playing, 2 recording, 4 arrangement playing, 8 metronome, 16 recording to the
-/// arrangement), tempo times 100 (3 bytes), view code
+/// arrangement, 32 the tablet can leave a clip for song view and open clips from there), tempo times 100 (3 bytes),
+/// view code
 int32_t buildTransport(uint8_t* out) {
 	int32_t i = 0;
 	const bool playing = playbackHandler.isEitherClockActive();
 	out[i++] = kStateVersion;
 	out[i++] = (playing ? 1 : 0) | (playbackHandler.isCurrentlyRecording() ? 2 : 0)
 	           | (playing && currentPlaybackMode == &arrangement ? 4 : 0) | (playbackHandler.metronomeOn ? 8 : 0)
-	           | (playbackHandler.recording == RecordingMode::ARRANGEMENT ? 16 : 0);
+	           | (playbackHandler.recording == RecordingMode::ARRANGEMENT ? 16 : 0)
+	           | 32; // 32 = this firmware takes SONG (8 6) and open clip (31)
 	const int32_t bpm = std::clamp<int32_t>(
 	    static_cast<int32_t>(playbackHandler.calculateBPMForDisplay() * 100.0f + 0.5f), 0, (1 << 21) - 1);
 	out[i++] = (bpm >> 14) & 0x7F;
@@ -5389,11 +5392,14 @@ int32_t pendingMarkerType = -1; ///< Waveform drag: marker type (0-3 MarkerType,
 int32_t pendingMarkerFraction = 0;
 int32_t pendingKnobX = -1; ///< Knob tap: its shortcut pad
 int32_t pendingKnobY = 0;
-int32_t pendingCommand = -1; ///< Top bar: 0 play, 1 record, 2 select, 3 back, 4 select left, 5 select right
+int32_t pendingCommand = -1; ///< Top bar: 0 play, 1 record, 2 select, 3 back, 4 select left, 5 select right, 6 song
 bool pendingCommandDown = false;
-int32_t pendingClip = -1;      ///< Session clip to launch or stop
-int32_t pendingSection = -1;   ///< Section to launch
-int32_t pendingModButton = -1; ///< Gold knob tap: the mod button to press
+int32_t pendingClip = -1;        ///< Session clip to launch or stop
+int32_t pendingOpenClip = -1;    ///< Session clip to open in its clip view (from song view)
+int32_t pendingOpenLane = -1;    ///< Arranger: the track (output index) whose clip instance to open...
+int32_t pendingOpenInstance = 0; ///< ...and which of its instances in the window, counted as ARRANGER lists them
+int32_t pendingSection = -1;     ///< Section to launch
+int32_t pendingModButton = -1;   ///< Gold knob tap: the mod button to press
 
 // ---- Knob moves from the tablet: any PARAMS knob or switch, and the gold knobs. Latest move of each wins until the UI
 // timer runs; applied as a knob turn or menu change on the Deluge would make them, then PARAMS / GOLD answer.
@@ -6321,6 +6327,21 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 		}
 		return;
 	}
+	if (data[2] == 31) {
+		// 31 0 <hi> <lo> = from song view, open that session clip in its clip view (as a tap on its pads);
+		// 31 1 <track> <n> = from the arranger, open the clip of that track's n-th instance in the window
+		if (len >= 6) {
+			if (data[3] == 0) {
+				pendingOpenClip = (data[4] << 7) | data[5];
+			}
+			else if (data[3] == 1) {
+				pendingOpenLane = data[4];
+				pendingOpenInstance = data[5];
+			}
+			uiTimerManager.setTimer(TimerName::COMPANION_PICK, 1);
+		}
+		return;
+	}
 	if (data[2] == 11) {
 		// 11 <row> = select that kit row and open its sample's waveform (SHIFT + the sample start pad)
 		if (len >= 4) {
@@ -7193,11 +7214,11 @@ namespace {
 bool runPendingActions() {
 	if (sdRoutineLock) {
 		return pendingMarkerType >= 0 || pendingKnobX >= 0 || pendingCommand >= 0 || pendingClip >= 0
-		       || pendingSection >= 0 || pendingKitRow >= 0 || pendingUsbOutput >= 0 || pendingModButton >= 0
-		       || pendingPanelMask != 0 || pendingBrophetMask != 0 || pendingWaveMask != 0 || numPendingKnobs != 0
-		       || pendingGoldMask != 0 || pendingDrumMask != 0 || pendingDrumRow >= 0 || numPendingAuditions != 0
-		       || pendingTouchKind >= 0 || pendingSoundMask[0] != 0 || pendingSoundMask[1] != 0
-		       || pendingOpenSetting >= 0;
+		       || pendingOpenClip >= 0 || pendingOpenLane >= 0 || pendingSection >= 0 || pendingKitRow >= 0
+		       || pendingUsbOutput >= 0 || pendingModButton >= 0 || pendingPanelMask != 0 || pendingBrophetMask != 0
+		       || pendingWaveMask != 0 || numPendingKnobs != 0 || pendingGoldMask != 0 || pendingDrumMask != 0
+		       || pendingDrumRow >= 0 || numPendingAuditions != 0 || pendingTouchKind >= 0 || pendingSoundMask[0] != 0
+		       || pendingSoundMask[1] != 0 || pendingOpenSetting >= 0;
 	}
 	bool again = false;
 	if (pendingDrumRow >= 0) {
@@ -7328,11 +7349,26 @@ bool runPendingActions() {
 			playbackHandler.recordButtonPressed();
 			pendingCommand = -1;
 			break;
+		case 6: {
+			// SONG: leave the clip (or the menu over it) for song view, or for the arranger if the clip was entered
+			// from there, as the SONG button does. Nothing when already there (the button would then swap song view
+			// and arranger), nor under a browser or picker.
+			UI* root = getRootUI();
+			UI* now = getCurrentUI();
+			if (!pendingCommandDown
+			    && (root == nullptr || root == &sessionView || root == &arrangerView
+			        || (now != root && now != &soundEditor))) {
+				pendingCommand = -1;
+				break;
+			}
+			[[fallthrough]];
+		}
 		case 2:
 		case 3: {
 			// Press, then let go on the next run, like a finger on the button
-			const deluge::hid::Button button =
-			    pendingCommand == 2 ? deluge::hid::button::SELECT_ENC : deluge::hid::button::BACK;
+			const deluge::hid::Button button = pendingCommand == 2   ? deluge::hid::button::SELECT_ENC
+			                                   : pendingCommand == 3 ? deluge::hid::button::BACK
+			                                                         : deluge::hid::button::SESSION_VIEW;
 			const ActionResult result = Buttons::buttonAction(button, !pendingCommandDown, false);
 			if (result == ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE) {
 				again = true;
@@ -7366,6 +7402,44 @@ bool runPendingActions() {
 			uiNeedsRendering(getCurrentUI(), 0xFFFFFFFF, 0xFFFFFFFF);
 		}
 		pendingClip = -1;
+	}
+	if (pendingOpenClip >= 0) {
+		// As a short press on the clip's pads in song view. Not while recording to the arranger (the pads refuse too).
+		if (getRootUI() == &sessionView && getCurrentUI() == &sessionView && currentUIMode == UI_MODE_NONE
+		    && playbackHandler.recording != RecordingMode::ARRANGEMENT
+		    && pendingOpenClip < currentSong->sessionClips.getNumElements()) {
+			sessionView.transitionToViewForClip(currentSong->sessionClips.getClipAtIndex(pendingOpenClip));
+		}
+		pendingOpenClip = -1;
+	}
+	if (pendingOpenLane >= 0) {
+		// As a short press on that clip instance in the arranger. The instance is found as ARRANGER counted it: the
+		// track's n-th instance touching the window.
+		if (getRootUI() == &arrangerView && getCurrentUI() == &arrangerView && currentUIMode == UI_MODE_NONE
+		    && playbackHandler.recording != RecordingMode::ARRANGEMENT) {
+			Output* o = currentSong->firstOutput;
+			for (int32_t n = 0; o != nullptr && n < pendingOpenLane; n++) {
+				o = o->next;
+			}
+			if (o != nullptr) {
+				int64_t start;
+				int64_t width;
+				arrangerWindow(start, width);
+				int32_t seen = 0;
+				for (int32_t k = 0; k < o->clipInstances.getNumElements(); k++) {
+					ClipInstance* instance = o->clipInstances.getElement(k);
+					const int64_t a = instance->pos;
+					if (a + instance->length <= start || a >= start + width) {
+						continue;
+					}
+					if (seen++ == pendingOpenInstance) {
+						arrangerView.openClipInstance(o, instance);
+						break;
+					}
+				}
+			}
+		}
+		pendingOpenLane = -1;
 	}
 	if (pendingSection >= 0) {
 		if (pendingSection < kMaxNumSections) {

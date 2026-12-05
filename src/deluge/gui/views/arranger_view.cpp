@@ -1834,6 +1834,26 @@ void ArrangerView::renderDisplay() {
 	}
 }
 
+/// Glass: enter that clip instance's clip, as a short press on it would. The pads open out from the instance's start
+/// on its track's row (the bottom row if the track is scrolled off). An instance with no clip yet is left alone.
+void ArrangerView::openClipInstance(Output* output, ClipInstance* clipInstance) {
+	if (clipInstance == nullptr || clipInstance->clip == nullptr) {
+		return;
+	}
+	int32_t y = 0;
+	for (int32_t row = 0; row < kDisplayHeight; row++) {
+		if (outputsOnScreen[row] == output) {
+			y = row;
+			break;
+		}
+	}
+	yPressedEffective = y;
+	yPressedActual = y;
+	xPressed = std::clamp<int32_t>(getSquareFromPos(clipInstance->pos), 0, kDisplayWidth - 1);
+	rememberInteractionWithClipInstance(y, clipInstance);
+	transitionToClipView(clipInstance);
+}
+
 /// enter clip view
 void ArrangerView::transitionToClipView(ClipInstance* clipInstance) {
 
