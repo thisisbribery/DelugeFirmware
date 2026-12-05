@@ -106,6 +106,9 @@ size_t typeOf(SoundInstrument* synth) {
 	                      && dsp::drum_synth::isBruno106(synth->sources[0].drumPatch().engine());
 	const bool broog = synth->sources[0].oscType == OscType::DRUM_SYNTH
 	                   && dsp::drum_synth::isBroog(synth->sources[0].drumPatch().engine());
+	const bool bribersaw =
+	    synth->getSynthMode() == SynthMode::SUBTRACTIVE
+	    && (synth->sources[0].oscType == OscType::BRIBERSAW || synth->sources[1].oscType == OscType::BRIBERSAW);
 	const bool wavetable =
 	    synth->getSynthMode() == SynthMode::SUBTRACTIVE
 	    && (synth->sources[0].oscType == OscType::WAVETABLE || synth->sources[1].oscType == OscType::WAVETABLE);
@@ -114,12 +117,13 @@ size_t typeOf(SoundInstrument* synth) {
 		if (type.init) {
 			continue;
 		}
-		if (rings      ? type.rings
-		    : brophet  ? type.brophet
-		    : bruno106 ? type.bruno106
-		    : broog    ? type.broog
-		    : dx       ? type.dx
-		               : (!type.dx && !type.rings && !type.brophet && !type.bruno106 && !type.broog
+		if (rings       ? type.rings
+		    : brophet   ? type.brophet
+		    : bruno106  ? type.bruno106
+		    : broog     ? type.broog
+		    : bribersaw ? type.bribersaw
+		    : dx        ? type.dx
+		                : (!type.dx && !type.rings && !type.brophet && !type.bruno106 && !type.broog && !type.bribersaw
                     && type.mode == synth->getSynthMode() && type.wavetable == wavetable)) {
 			return i;
 		}
@@ -200,6 +204,9 @@ bool previewSynthInit(size_t type) {
 	auto* synth = static_cast<SoundInstrument*>(clip->output);
 	if (synthType.dx && synth->sources[0].oscType == OscType::DX7) {
 		setDx7InitVoice(synth->sources[0]);
+	}
+	if (synthType.bribersaw && synth->sources[0].oscType != OscType::BRIBERSAW) {
+		synth->sources[0].setOscType(OscType::BRIBERSAW);
 	}
 	if (synthType.mode == SynthMode::TB303) {
 		synth->setSynthMode(SynthMode::TB303, currentSong);

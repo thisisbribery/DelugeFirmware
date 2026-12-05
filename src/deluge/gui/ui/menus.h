@@ -134,6 +134,16 @@ bool tb303ShortcutColumn(int32_t x);
 bool isVibratoShortcut(MenuItem const* item);
 /// The shortcut pad of a 303 mode menu item, if it has one
 bool tb303ShortcutFor(MenuItem* item, int32_t* x, int32_t* y);
+class Sound;
+/// Whether either of a sound's oscs is a BRIBERSAW (outside FM and 303 mode)
+bool isBribersawSound(const Sound* sound);
+/// A BRIBERSAW osc's own setting on a FM modulator pad (osc 1's column 4, osc 2's column 5), or nullptr
+MenuItem* bribersawShortcutAt(const Sound* sound, int32_t x, int32_t y);
+/// Whether Pad Guides lights a pad on a BRIBERSAW sound: its own settings' pads (own set) or its osc's DETUNE, SHAPE
+/// and SHIFT (WAVE INDEX, PULSE WIDTH, FEEDBACK) pads
+bool bribersawGuidePad(const Sound* sound, int32_t x, int32_t y, bool* own);
+/// Whether a column holds a BRIBERSAW osc's pads (kept lit for Pad Guides)
+bool bribersawGuideColumn(const Sound* sound, int32_t x);
 extern MenuItem* paramShortcutsForSoundsSecondLayer[kDisplayWidth][kDisplayHeight];
 /// Delay feedback / tone for a kit, audio clip or song delay amount / rate pad pressed twice, or nullptr
 MenuItem* globalDelaySecondLayer(MenuItem const* item);

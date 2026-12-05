@@ -2064,11 +2064,12 @@ struct PadGuidesGlowState {
 	const Sound* sound; ///< Compared, never read: nullptr while nothing glows
 	deluge::dsp::drum_synth::Engine engine;
 	bool tb303;       ///< A 303's pads (tb303ShortcutAt), not a drum synth layout
+	bool bribersaw;   ///< A BRIBERSAW osc's pads (bribersawGuidePad), not a drum synth layout
 	bool overOverlay; ///< Drawn over the SHIFT shortcut overlay, not over the clip
 	bool onPads;      ///< Drawn in the image the pads show, not in a transition's store
 	uint8_t level;    ///< The pulse level the pads were last drawn at
 	RGB glow;
-	RGB altGlow;                             ///< On a 303, Shikaka Piranha's pads
+	RGB altGlow;                             ///< On a 303, Shikaka Piranha's pads; on a BRIBERSAW, its own settings
 	uint16_t pads[kDisplayHeight];           ///< Bit x of pads[y]: that pad glows
 	uint16_t alt[kDisplayHeight];            ///< Bit x of alt[y]: that pad glows altGlow
 	RGB base[kDisplayHeight][kDisplayWidth]; ///< What is under each glowing pad
@@ -2085,17 +2086,26 @@ RGB padGuidesPulseColour(const PadGuidesGlowState& state, RGB base, bool alt = f
 	return RGB::blend(glow, base, state.level * 180); // 14% to 70% glow
 }
 
-/// Whether a pad holds one of a Pad Guides sound's controls: a drum synth's layout pads, or a 303's
-bool padGuidesPad(bool tb303, deluge::dsp::drum_synth::Engine engine, int32_t x, int32_t y) {
-	return tb303 ? tb303ShortcutAt(x, y) != nullptr : drumLayoutItemAt(engine, x, y) != nullptr;
+/// Whether a pad holds one of a Pad Guides sound's controls: a drum synth's layout pads, a 303's or a BRIBERSAW's.
+/// alt is set for the pads that glow the second colour: Shikaka Piranha's, and BRIBERSAW's own settings
+bool padGuidesPad(const Sound* sound, const PadGuidesGlowState& state, int32_t x, int32_t y, bool* alt) {
+	*alt = false;
+	if (state.tb303) {
+		*alt = tb303ShikakaPad(x, y);
+		return tb303ShortcutAt(x, y) != nullptr;
+	}
+	if (state.bribersaw) {
+		return bribersawGuidePad(sound, x, y, alt);
+	}
+	return drumLayoutItemAt(state.engine, x, y) != nullptr;
 }
 
 /// Pad Guides: while SHIFT is held on a drum synth (the synth, or the kit's selected row), the pads of its layout glow
-/// and pulse: soft pink on a drum engine, purple on a synth engine (RINGS, BROPHET, BRUNO106) and on a 303, whose
-/// Shikaka Piranha pads glow Bribery pink. The pulse is the one a
-/// synth track's section pad has in song view (see beatPulseBrightness), and tells these pads from the stock shortcut
-/// colours when the SHIFT shortcut overlay is on: there the glow is drawn over the overlay (overOverlay) and left out
-/// of its greyout (see isPadGuidesGlowPad). With no overlay it is blended over the clip.
+/// and pulse: soft pink on a drum engine, purple on a synth engine (RINGS, BROPHET, BRUNO106), on a 303, whose
+/// Shikaka Piranha pads glow Bribery pink, and on a BRIBERSAW osc, whose own settings glow Bribery pink. The pulse is
+/// the one a synth track's section pad has in song view (see beatPulseBrightness), and tells these pads from the stock
+/// shortcut colours when the SHIFT shortcut overlay is on: there the glow is drawn over the overlay (overOverlay) and
+/// left out of its greyout (see isPadGuidesGlowPad). With no overlay it is blended over the clip.
 void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth],
                               bool overOverlay = false) {
 	PadGuidesGlowState& state = padGuidesGlow;
@@ -2111,8 +2121,10 @@ void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 	constexpr RGB kShikakaGlow{255, 31, 214};
 	const auto engine = sound->sources[0].drumPatch().engine();
 	const bool tb303 = sound->isTb303();
+	const bool bribersaw = !tb303 && !isDrumSynth(sound) && isBribersawSound(sound);
 	const bool sameAsBefore = state.sound == sound && state.engine == engine && state.tb303 == tb303
-	                          && state.overOverlay == overOverlay && state.onPads == (image == PadLEDs::image);
+	                          && state.bribersaw == bribersaw && state.overOverlay == overOverlay
+	                          && state.onPads == (image == PadLEDs::image);
 	if (!sameAsBefore) {
 		memset(state.pads, 0, sizeof(state.pads));
 		memset(state.alt, 0, sizeof(state.alt));
@@ -2124,9 +2136,10 @@ void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 	state.sound = sound;
 	state.engine = engine;
 	state.tb303 = tb303;
+	state.bribersaw = bribersaw;
 	state.overOverlay = overOverlay;
 	state.onPads = image == PadLEDs::image;
-	state.glow = (tb303 || isSynthLayout(engine)) ? kSynthGlow : kDrumGlow;
+	state.glow = (tb303 || bribersaw || isSynthLayout(engine)) ? kSynthGlow : kDrumGlow;
 	state.altGlow = kShikakaGlow;
 	// In the sound editor the layout's columns are left out of its greyout (see SoundEditor::getGreyoutColsAndRows),
 	// so grey their empty pads without a setting here, as the rest of the grid is. The overlay greys every pad itself.
@@ -2139,8 +2152,7 @@ void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 			if (!(whichRows & (1 << y))) {
 				continue;
 			}
-			if (padGuidesPad(tb303, engine, x, y)) {
-				const bool alt = tb303 && tb303ShikakaPad(x, y);
+			if (bool alt; padGuidesPad(sound, state, x, y, &alt)) {
 				state.base[y][x] = overOverlay ? deluge::gui::colours::black : image[y][x];
 				state.pads[y] |= (1 << x);
 				if (alt) {
@@ -2166,6 +2178,9 @@ void renderDrumSynthShiftGlow(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 bool InstrumentClipView::padGuidesColumn(const Sound* sound, int32_t x) {
 	if (sound->isTb303()) {
 		return tb303ShortcutColumn(x);
+	}
+	if (!isDrumSynth(sound)) {
+		return bribersawGuideColumn(sound, x);
 	}
 	return drumLayoutColumn(sound->sources[0].drumPatch().engine(), x);
 }
@@ -2261,7 +2276,8 @@ const Sound* InstrumentClipView::padGuidesGlowSound() {
 		return nullptr;
 	}
 	const Sound* sound = soundEditor.shortcutSound();
-	return (isDrumSynth(sound) || (sound != nullptr && sound->isTb303())) ? sound : nullptr;
+	return (isDrumSynth(sound) || (sound != nullptr && (sound->isTb303() || isBribersawSound(sound)))) ? sound
+	                                                                                                   : nullptr;
 }
 
 bool InstrumentClipView::createNewDrumSynthKit(deluge::dsp::drum_synth::PresetKit type) {

@@ -98,6 +98,86 @@ void addSaw(float* sum, int32_t blocks, uint32_t start, uint32_t increment, floa
 	}
 }
 
+/// Add N free running saws to a sum (or, with overwrite, write it). Their phases stay in registers through the chunk
+/// and each saw gets its own multiply, so the saws' work overlaps instead of each one waiting to load the sum the last
+/// one stored. scale as addSaw's
+template <int32_t N, bool kShape>
+void addSaws(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* increment, const float* scale,
+             float shape, bool overwrite) {
+	const int32x4_t kHalf = vdupq_n_s32(static_cast<int32_t>(0x80000000u));
+	int32x4_t x[N];
+	int32x4_t incrementVector[N];
+	int32x4_t step[N];
+	float shapeScale[N];
+	for (int32_t j = 0; j < N; j++) {
+		const uint32_t i = increment[j];
+		const uint32_t p = start[j];
+		incrementVector[j] = vdupq_n_s32(static_cast<int32_t>(i));
+		step[j] = vdupq_n_s32(static_cast<int32_t>(i * 4));
+		x[j] = int32x4_t{static_cast<int32_t>(p + i), static_cast<int32_t>(p + 2 * i), static_cast<int32_t>(p + 3 * i),
+		                 static_cast<int32_t>(p + 4 * i)};
+		shapeScale[j] = -shape * scale[j];
+	}
+	for (int32_t b = 0; b < blocks; b++) {
+		float32x4_t terms[N];
+		for (int32_t j = 0; j < N; j++) {
+			float32x4_t v = vmulq_n_f32(parabolaStep(x[j], incrementVector[j]), scale[j]);
+			if constexpr (kShape) {
+				// Minus itself half a cycle on: saw to square
+				v = vmlaq_n_f32(v, parabolaStep(vaddq_s32(x[j], kHalf), incrementVector[j]), shapeScale[j]);
+			}
+			terms[j] = v;
+			x[j] = vaddq_s32(x[j], step[j]);
+		}
+		float32x4_t total = terms[0];
+		for (int32_t j = 1; j < N; j++) {
+			total = vaddq_f32(total, terms[j]);
+		}
+		if (!overwrite) {
+			total = vaddq_f32(total, vld1q_f32(sum + 4 * b));
+		}
+		vst1q_f32(sum + 4 * b, total);
+	}
+}
+
+/// count free running saws into a sum, written over it, three at a time (the most whose state fits in the NEON
+/// registers with SHAPE)
+void addSawList(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* increment, const float* scale,
+                int32_t count, float shape) {
+	bool overwrite = true;
+	const bool shaped = shape > 0.f;
+	for (int32_t j = 0; j < count;) {
+		const int32_t take = std::min<int32_t>(3, count - j);
+		switch (take * 2 + (shaped ? 1 : 0)) {
+		case 2:
+			addSaws<1, false>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
+			break;
+		case 3:
+			addSaws<1, true>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
+			break;
+		case 4:
+			addSaws<2, false>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
+			break;
+		case 5:
+			addSaws<2, true>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
+			break;
+		case 6:
+			addSaws<3, false>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
+			break;
+		default:
+			addSaws<3, true>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
+			break;
+		}
+		overwrite = false;
+		j += take;
+	}
+	if (count == 0) {
+		for (int32_t b = 0; b < blocks; b++) {
+			vst1q_f32(sum + 4 * b, vdupq_n_f32(0.f));
+		}
+	}
+}
+
 /// Add a saw hard synced to a master at start / increment, running ratio (16.16) times as fast. Between restarts
 /// it's a DPW saw; on the sample where the master restarts it, the slave's plain value, so the restart is a step
 void addSyncedSaw(float* sum, int32_t blocks, uint32_t start, uint32_t increment, uint32_t ratio, float weight,
@@ -210,6 +290,24 @@ void Bribersaw::render(int32_t* out, int32_t* outR, int32_t numSamples, const Se
 	const float gainNear = std::sqrt(1.f + w);
 	const float gainFar = std::sqrt(1.f - w);
 
+	// Free running, each sum's saws in a list (the stereo groups their own), with their scales
+	uint32_t listIncrement[3][kMaxSaws];
+	float listScale[3][kMaxSaws];
+	uint8_t listSaw[3][kMaxSaws];
+	int32_t listCount[3] = {0, 0, 0};
+	if (!shifting) {
+		for (int32_t k = 0; k < numSaws; k++) {
+			if (increments[k] == 0) {
+				continue;
+			}
+			const int32_t g = stereo ? kGroup[k] : 0;
+			const int32_t c = listCount[g]++;
+			listIncrement[g][c] = increments[k];
+			listScale[g][c] = weight * 2.f / (kTwoTo31 * static_cast<float>(increments[k]));
+			listSaw[g][c] = k;
+		}
+	}
+
 	const float32x4_t ramp = {1.f, 2.f, 3.f, 4.f};
 	float amp = static_cast<float>(amplitude);
 	const float ampStep = static_cast<float>(amplitudeIncrement);
@@ -219,25 +317,32 @@ void Bribersaw::render(int32_t* out, int32_t* outR, int32_t numSamples, const Se
 		const int32_t blocks = (n + 3) >> 2;
 		alignas(16) float sums[3][kChunk];
 		const int32_t numSums = stereo ? 3 : 1;
-		for (int32_t g = 0; g < numSums; g++) {
-			for (int32_t b = 0; b < blocks; b++) {
-				vst1q_f32(sums[g] + 4 * b, vdupq_n_f32(0.f));
+
+		if (shifting) {
+			for (int32_t g = 0; g < numSums; g++) {
+				for (int32_t b = 0; b < blocks; b++) {
+					vst1q_f32(sums[g] + 4 * b, vdupq_n_f32(0.f));
+				}
+			}
+			for (int32_t k = 0; k < numSaws; k++) {
+				const uint32_t increment = increments[k];
+				if (increment == 0) {
+					continue;
+				}
+				const uint32_t start = phase_[k];
+				phase_[k] = start + increment * static_cast<uint32_t>(n);
+				addSyncedSaw(sums[stereo ? kGroup[k] : 0], blocks, start, increment, ratios[k], weight, shape);
 			}
 		}
-
-		for (int32_t k = 0; k < numSaws; k++) {
-			const uint32_t increment = increments[k];
-			if (increment == 0) {
-				continue;
-			}
-			const uint32_t start = phase_[k];
-			phase_[k] = start + increment * static_cast<uint32_t>(n);
-			float* sum = sums[stereo ? kGroup[k] : 0];
-			if (shifting) {
-				addSyncedSaw(sum, blocks, start, increment, ratios[k], weight, shape);
-			}
-			else {
-				addSaw(sum, blocks, start, increment, weight * 2.f / (kTwoTo31 * static_cast<float>(increment)), shape);
+		else {
+			for (int32_t g = 0; g < numSums; g++) {
+				uint32_t starts[kMaxSaws];
+				for (int32_t c = 0; c < listCount[g]; c++) {
+					const int32_t k = listSaw[g][c];
+					starts[c] = phase_[k];
+					phase_[k] = starts[c] + increments[k] * static_cast<uint32_t>(n);
+				}
+				addSawList(sums[g], blocks, starts, listIncrement[g], listScale[g], listCount[g], shape);
 			}
 		}
 

@@ -1,6 +1,7 @@
 #include "hid/hid_sysex.h"
 #include "drivers/usb/usb_audio.h"
 #include "dsp/drum_synth/drum_synth.h"
+#include "dsp/oscillators/bribersaw.h"
 #include "extern.h"
 #include "gui/colour/rgb.h"
 #include "gui/context_menu/context_menu.h"
@@ -1814,7 +1815,7 @@ void notePanelKind(uint8_t kind) {
 }
 constexpr int32_t kNumBrophetPanel = 43;
 
-/// PANEL body: version, which panel (0 none, 1 BRUNO106, 2 BROPHET, 3 WAVE, 4 to 15 the table built ones), count, then
+/// PANEL body: version, which panel (0 none, 1 BRUNO106, 2 BROPHET, 3 WAVE, 4 to 17 the table built ones), count, then
 /// each control's position (2 bytes). The drum panels then add the voice (see putDrumPanelExtras) and the kit's rows of
 /// that engine family.
 int32_t buildPanel(uint8_t* out) {
@@ -2418,6 +2419,10 @@ enum class DKind : uint8_t {
 	REVERB_EXTRA,      ///< A VOID control (param: 0 feedback, 1 warp, 2 density, 3 mod rate, 4 mod depth), 0 to 50
 	STUTTER_MODE,      ///< The stutter this sound plays (its own, or the song's when it follows the song): StutterMode
 	STUTTER_VARIATION, ///< That stutter's variation, A to D
+	// BRIBERSAW
+	BS_SETTING,        ///< A BRIBERSAW osc's own setting (param: osc * 4 + 0 DENSITY, 1 WIDTH, 2 SUB, 3 SUB SHAPE)
+	BS_HALF,           ///< An osc's PULSE WIDTH (SHAPE) on its own 0 to 50 scale (param: the patched param)
+	BS_OSC2,           ///< Osc 2 a BRIBERSAW (1) or a plain square (0)
 	STUTTER_MIX,       ///< That stutter's micro-loop mix, 0 to 50
 	STUTTER_QUANTIZE,  ///< That stutter's quantize, 0 / 1
 	STUTTER_DIRECTION, ///< The sound's stutter direction, as STUTTER > DIRECTION: 0 use song, 1 forward, 2 reversed,
@@ -2445,6 +2450,7 @@ constexpr int32_t kNumSubtractivePanel = 40;
 constexpr int32_t kNumFmPanel = 32;
 constexpr int32_t kNumRingmodPanel = 33;
 constexpr int32_t kNumBroogPanel = 40;
+constexpr int32_t kNumBribersawPanel = 39;
 constexpr int32_t kMaxDrumPanel = 40;
 constexpr int32_t kDrumTranspose = 48;
 using PC = DrumPanelControl;
@@ -2676,11 +2682,11 @@ constexpr DrumPanelControl kDx7Tail[7] = {
 		DKind::STANDARD, P::LOCAL_ENV_##e##_RELEASE                                                                    \
 	}
 constexpr DrumPanelControl kSubtractivePanel[kNumSubtractivePanel] = {
-    {DKind::OSC_TYPE, 0, 7},
+    {DKind::OSC_TYPE, 0, 8},
     {DKind::TRANSPOSE, 0},
     {DKind::STANDARD, P::LOCAL_OSC_A_PHASE_WIDTH},
     {DKind::STANDARD, P::LOCAL_OSC_A_VOLUME},
-    {DKind::OSC_TYPE, 1, 7},
+    {DKind::OSC_TYPE, 1, 8},
     {DKind::TRANSPOSE, 1},
     {DKind::STANDARD, P::LOCAL_OSC_B_PHASE_WIDTH},
     {DKind::STANDARD, P::LOCAL_OSC_B_VOLUME},
@@ -2740,10 +2746,10 @@ constexpr DrumPanelControl kFmPanel[kNumFmPanel] = {
     {DKind::UNPATCHED, P::UNPATCHED_PORTAMENTO},
 };
 constexpr DrumPanelControl kRingmodPanel[kNumRingmodPanel] = {
-    {DKind::OSC_TYPE, 0, 7},
+    {DKind::OSC_TYPE, 0, 8},
     {DKind::TRANSPOSE, 0},
     {DKind::STANDARD, P::LOCAL_OSC_A_PHASE_WIDTH},
-    {DKind::OSC_TYPE, 1, 7},
+    {DKind::OSC_TYPE, 1, 8},
     {DKind::TRANSPOSE, 1},
     {DKind::STANDARD, P::LOCAL_OSC_B_PHASE_WIDTH},
     {DKind::SYNC},
@@ -2814,6 +2820,42 @@ constexpr DrumPanelControl kBroogPanel[kNumBroogPanel] = {
     {DKind::STANDARD, P::GLOBAL_REVERB_AMOUNT},                                  // 38 reverb
     {DKind::CHOICE, DP::BROOG_MIX_OFF, 15},                                      // 39 mixer rockers (bits: off)
 };
+// BRIBERSAW: the hypersaw (osc 1, then osc 2), the filter and its envelope, the amp, the motion, the FX and the voice
+constexpr DrumPanelControl kBribersawPanel[kNumBribersawPanel] = {
+    {DKind::STANDARD, P::LOCAL_OSC_A_WAVE_INDEX},                                    // 0 detune
+    {DKind::BS_HALF, P::LOCAL_OSC_A_PHASE_WIDTH},                                    // 1 shape
+    {DKind::STANDARD, P::LOCAL_CARRIER_0_FEEDBACK},                                  // 2 shift
+    {DKind::BS_SETTING, 0, 8},                                                       // 3 density (1 to 9)
+    {DKind::BS_SETTING, 1},                                                          // 4 width
+    {DKind::BS_SETTING, 2},                                                          // 5 sub
+    {DKind::BS_SETTING, 3, 1},                                                       // 6 sub shape
+    {DKind::TRANSPOSE, 0},                                                           // 7 tune
+    {DKind::STANDARD, P::LOCAL_OSC_A_VOLUME},                                        // 8 level
+    {DKind::BS_OSC2, 0, 1},                                                          // 9 osc 2 on
+    {DKind::STANDARD, P::LOCAL_OSC_B_WAVE_INDEX},                                    // 10 detune
+    {DKind::STANDARD, P::LOCAL_CARRIER_1_FEEDBACK},                                  // 11 shift
+    {DKind::BS_SETTING, 4, 8},                                                       // 12 density
+    {DKind::TRANSPOSE, 1},                                                           // 13 tune
+    {DKind::STANDARD, P::LOCAL_OSC_B_VOLUME},                                        // 14 level
+    {DKind::BS_HALF, P::LOCAL_OSC_B_PHASE_WIDTH},                                    // 15 shape
+    {DKind::STANDARD, P::LOCAL_LPF_FREQ},                                            // 16 cutoff
+    {DKind::STANDARD, P::LOCAL_LPF_RESONANCE},                                       // 17 resonance
+    {DKind::STANDARD, P::LOCAL_LPF_MORPH},                                           // 18 drive
+    {DKind::CABLE, P::LOCAL_LPF_FREQ, 0, PatchSource::ENVELOPE_1, kBroogEnvMax},     // 19 env amount
+    {DKind::STANDARD, P::LOCAL_HPF_FREQ},                                            // 20 HPF
+    DELUGE_ENVELOPES(0),                                                             // 21 to 24 amp
+    DELUGE_ENVELOPES(1),                                                             // 25 to 28 filter env
+    {DKind::STANDARD, P::LOCAL_LFO_LOCAL_FREQ_1},                                    // 29 LFO 2 rate
+    {DKind::CABLE, P::LOCAL_OSC_A_WAVE_INDEX, 0, PatchSource::LFO_LOCAL_1, 1 << 29}, // 30 LFO 2 to detune
+    {DKind::MODFX_TYPE, 0, kNumModFXTypes - 1},                                      // 31 mod FX
+    {DKind::STANDARD, P::GLOBAL_MOD_FX_DEPTH},                                       // 32 depth
+    {DKind::STANDARD, P::GLOBAL_DELAY_FEEDBACK},                                     // 33 delay
+    {DKind::STANDARD, P::GLOBAL_DELAY_RATE},                                         // 34 delay rate
+    {DKind::STANDARD, P::GLOBAL_REVERB_AMOUNT},                                      // 35 reverb
+    {DKind::STANDARD, P::GLOBAL_VOLUME_POST_FX},                                     // 36 level
+    {DKind::UNPATCHED, P::UNPATCHED_PORTAMENTO},                                     // 37 glide
+    {DKind::POLY, 0, 3},                                                             // 38 voice
+};
 /// KEYBOARD CONTROL's switches as tracking (CA-72's KEYBOARD_CONTROL: 1, 2, both), and back
 constexpr float kBroogKbdShares[4] = {0.f, 0.3276f, 0.6486f, 0.9555f};
 #undef DELUGE_ENVELOPES
@@ -2879,6 +2921,9 @@ uint8_t drumPanelKind(Sound* sound) {
 	if (source.oscType > OscType::ANALOG_SAW_2 && source.oscType != OscType::BRIBERSAW) {
 		return 0;
 	}
+	if (mode == SynthMode::SUBTRACTIVE && source.oscType == OscType::BRIBERSAW) {
+		return 17;
+	}
 	return mode == SynthMode::RINGMOD ? 15 : 13;
 }
 
@@ -2910,6 +2955,8 @@ int32_t drumPanelCount(uint8_t kind) {
 		return kNumRingmodPanel;
 	case 16:
 		return kNumBroogPanel;
+	case 17:
+		return kNumBribersawPanel;
 	default:
 		return 0;
 	}
@@ -2973,6 +3020,8 @@ DrumPanelControl drumPanelControl(Sound* sound, uint8_t kind, int32_t id) {
 		return kFmPanel[id];
 	case 16:
 		return kBroogPanel[id];
+	case 17:
+		return kBribersawPanel[id];
 	default:
 		return kRingmodPanel[id];
 	}
@@ -3241,6 +3290,30 @@ int32_t readControl(Sound* sound, ParamManagerForTimeline* params, const DrumPan
 		case DKind::PAN_SPREAD:
 			pos = panelFromSteps(sound->voiceStereoSpread, kMaxVoiceStereoSpread);
 			break;
+		case DKind::BS_SETTING: {
+			const Source& source = sound->sources[c.param >> 2];
+			switch (c.param & 3) {
+			case 0:
+				pos = source.bsDensity - 1;
+				break;
+			case 1:
+				pos = panelFromSteps(source.bsWidth, deluge::dsp::Bribersaw::kMaxWidth);
+				break;
+			case 2:
+				pos = panelFromSteps(source.bsSub, deluge::dsp::Bribersaw::kMaxSub);
+				break;
+			default:
+				pos = source.bsSubSquare;
+				break;
+			}
+			break;
+		}
+		case DKind::BS_HALF:
+			pos = std::clamp<int32_t>(patched->getValue(c.param) >> 17, 0, kPanelMax);
+			break;
+		case DKind::BS_OSC2:
+			pos = sound->sources[1].oscType == OscType::BRIBERSAW ? 1 : 0;
+			break;
 		}
 		return pos;
 	}
@@ -3415,8 +3488,8 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 		break;
 	}
 	case DKind::OSC_TYPE: {
-		// Only the plain waves: a wavetable or a sample needs a file, picked on the Deluge
-		if (pos > util::to_underlying(OscType::ANALOG_SAW_2)) {
+		// Only the plain waves and BRIBERSAW: a wavetable or a sample needs a file, picked on the Deluge
+		if (pos > util::to_underlying(OscType::ANALOG_SAW_2) && pos != util::to_underlying(OscType::BRIBERSAW)) {
 			break;
 		}
 		Source& source = sound->sources[c.param];
@@ -3426,7 +3499,7 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 			break;
 		}
 		// As the osc type menu: voices go before leaving a sample, wavetable or other engine
-		if (from > OscType::ANALOG_SAW_2) {
+		if (from > OscType::ANALOG_SAW_2 && from != OscType::BRIBERSAW) {
 			sound->killAllVoices();
 		}
 		source.setOscType(to);
@@ -3735,6 +3808,44 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 	case DKind::PAN_SPREAD:
 		sound->voiceStereoSpread = static_cast<uint8_t>(stepsFromPanel(pos, kMaxVoiceStereoSpread));
 		break;
+	case DKind::BS_SETTING: {
+		Source& source = sound->sources[c.param >> 2];
+		switch (c.param & 3) {
+		case 0:
+			source.bsDensity = std::clamp<int32_t>(pos + 1, 1, deluge::dsp::Bribersaw::kMaxSaws);
+			break;
+		case 1:
+			source.bsWidth = stepsFromPanel(pos, deluge::dsp::Bribersaw::kMaxWidth);
+			break;
+		case 2:
+			source.bsSub = stepsFromPanel(pos, deluge::dsp::Bribersaw::kMaxSub);
+			break;
+		default:
+			source.bsSubSquare = pos != 0;
+			break;
+		}
+		break;
+	}
+	case DKind::BS_HALF:
+		setPatched(modelStack, c.param, pos >= kPanelMax ? INT32_MAX : static_cast<int32_t>(pos) << 17);
+		break;
+	case DKind::BS_OSC2: {
+		// As the osc type menu: the BRIBERSAW, or back to the Deluge's own square
+		Source& source = sound->sources[1];
+		const OscType to = pos != 0 ? OscType::BRIBERSAW : OscType::SQUARE;
+		if (source.oscType == to) {
+			break;
+		}
+		const OscType from = source.oscType;
+		if (from > OscType::ANALOG_SAW_2 && from != OscType::BRIBERSAW) {
+			sound->killAllVoices();
+		}
+		source.setOscType(to);
+		if (from == OscType::SQUARE || to == OscType::SQUARE) {
+			sound->setupPatchingForAllParamManagers(currentSong);
+		}
+		break;
+	}
 	}
 }
 
@@ -5813,9 +5924,9 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 		return;
 	}
 	if (data[2] == 20) {
-		// 20 <panel> <control> <hi> <lo> = move a table built panel's control there (panels 4 to 16). Moves for
+		// 20 <panel> <control> <hi> <lo> = move a table built panel's control there (panels 4 to 17). Moves for
 		// another panel than the waiting ones replace them.
-		if (len >= 7 && data[3] >= 4 && data[3] <= 16 && data[4] < kMaxDrumPanel) {
+		if (len >= 7 && data[3] >= 4 && data[3] <= 17 && data[4] < kMaxDrumPanel) {
 			if (data[3] != pendingDrumKind) {
 				pendingDrumMask = 0;
 				pendingDrumKind = data[3];
@@ -5845,7 +5956,7 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 	if (data[2] == 23 || data[2] == 24) {
 		// 23 <panel> <control> = a panel control was touched: light the mod button whose gold knobs turn it.
 		// 24 <panel> <control> = the same, and open its setting (SHIFT + its shortcut pad).
-		if (len >= 5 && data[3] >= 1 && data[3] <= 16) {
+		if (len >= 5 && data[3] >= 1 && data[3] <= 17) {
 			pendingTouchKind = data[3];
 			pendingTouchId = data[4];
 			pendingTouchShortcut = data[2] == 24;
@@ -6586,6 +6697,13 @@ int32_t panelControlParam(Sound* sound, uint8_t kind, int32_t id, int32_t& slot)
 	case DKind::SLOT:
 	case DKind::LXR:
 		return ds::kDrumControlParams[drumSlotOf(c)];
+	case DKind::BS_SETTING: {
+		// Its pad: osc 1's in column 4, osc 2's in column 5 (see bribersawShortcuts): SUB, SUB SHAPE, DENSITY, WIDTH
+		constexpr int8_t kRow[4] = {2, 3, 0, 1};
+		slot = (c.param >> 2) * kDisplayHeight + kRow[c.param & 3];
+		return -1;
+	}
+	case DKind::BS_HALF:
 	case DKind::STANDARD:
 		return c.param;
 	case DKind::UNPATCHED:

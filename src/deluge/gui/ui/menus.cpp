@@ -2417,9 +2417,14 @@ MenuItem* companionSettingItem(int32_t which, int32_t& source) {
 	}
 }
 
+MenuItem* bribersawShortcutAt(const Sound* sound, int32_t x, int32_t y); // Defined with its table, below
+
 MenuItem* soundShortcutFor(const Sound* sound, int32_t x, int32_t y) {
 	MenuItem* usual = paramShortcutsForSounds[x][y];
 	if (!isDrumSynth(sound)) {
+		if (MenuItem* bribersaw = bribersawShortcutAt(sound, x, y)) {
+			return bribersaw;
+		}
 		return usual;
 	}
 	const auto engine = sound->sources[0].drumPatch().engine();
@@ -2604,6 +2609,61 @@ bool tb303ShortcutFor(MenuItem* item, int32_t* x, int32_t* y) {
 		}
 	}
 	return false;
+}
+
+// BRIBERSAW's own settings, on the FM modulators' pads (no use outside FM): osc 1's in column 4, osc 2's in column 5,
+// each beside the osc pad it belongs with: SUB by LEVEL, SUB SHAPE by TRANSPOSE, DENSITY by TYPE, WIDTH by PULSE
+// WIDTH. Its DETUNE, SHAPE and SHIFT are the osc's own WAVE INDEX, PULSE WIDTH and FEEDBACK pads, which Pad Guides
+// light too (bribersawGuidePad).
+struct BribersawShortcut {
+	uint8_t x;
+	uint8_t y;
+	MenuItem* item;
+};
+PLACE_SDRAM_DATA BribersawShortcut bribersawShortcuts[] = {
+    {4, 0, &osc0BribersawSubMenu},     {4, 1, &osc0BribersawSubShapeMenu}, {4, 2, &osc0BribersawDensityMenu},
+    {4, 3, &osc0BribersawWidthMenu},   {5, 0, &osc1BribersawSubMenu},      {5, 1, &osc1BribersawSubShapeMenu},
+    {5, 2, &osc1BribersawDensityMenu}, {5, 3, &osc1BribersawWidthMenu},
+};
+
+namespace {
+bool bribersawSource(const Sound* sound, int32_t s) {
+	return sound != nullptr
+	       && (sound->getSynthMode() == SynthMode::SUBTRACTIVE || sound->getSynthMode() == SynthMode::RINGMOD)
+	       && sound->sources[s].oscType == OscType::BRIBERSAW;
+}
+} // namespace
+
+bool isBribersawSound(const Sound* sound) {
+	return bribersawSource(sound, 0) || bribersawSource(sound, 1);
+}
+
+MenuItem* bribersawShortcutAt(const Sound* sound, int32_t x, int32_t y) {
+	if (x != 4 && x != 5) {
+		return nullptr;
+	}
+	if (!bribersawSource(sound, x - 4)) {
+		return nullptr;
+	}
+	for (BribersawShortcut& shortcut : bribersawShortcuts) {
+		if (shortcut.x == x && shortcut.y == y) {
+			return shortcut.item;
+		}
+	}
+	return nullptr;
+}
+
+bool bribersawGuidePad(const Sound* sound, int32_t x, int32_t y, bool* own) {
+	*own = false;
+	if (x == 2 || x == 3) {
+		return bribersawSource(sound, x - 2) && (y == 3 || y == 5 || y == 6);
+	}
+	*own = bribersawShortcutAt(sound, x, y) != nullptr;
+	return *own;
+}
+
+bool bribersawGuideColumn(const Sound* sound, int32_t x) {
+	return x >= 2 && x <= 5 && bribersawSource(sound, x & 1);
 }
 PLACE_SDRAM_BSS bend_range::PerFinger drumBendRangeMenu{STRING_FOR_BEND_RANGE}; // The single option available for Drums
 PLACE_SDRAM_BSS patched_param::Integer volumeMenu{STRING_FOR_VOLUME_LEVEL, STRING_FOR_MASTER_LEVEL,

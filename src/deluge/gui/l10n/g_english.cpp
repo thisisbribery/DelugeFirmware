@@ -209,6 +209,7 @@ PLACE_SDRAM_DATA Language english{
         {STRING_FOR_BRIBERSAW_WIDTH, "Width"},
         {STRING_FOR_BRIBERSAW_SUB, "Sub"},
         {STRING_FOR_BRIBERSAW_SUB_SHAPE, "Sub shape"},
+        {STRING_FOR_SYNTH_TYPE_BRIBERSAW, "Bribersaw"},
         {STRING_FOR_ERROR_DELETING_FILE, "Error deleting file"},
         {STRING_FOR_FILE_DELETED, "File deleted"},
         {STRING_FOR_CLONE, "Clone"},

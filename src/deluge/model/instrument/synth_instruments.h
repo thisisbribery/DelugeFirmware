@@ -46,12 +46,15 @@ struct SynthInstrument {
 	bool bruno106 = false;
 	/// BROOG (CA-72's light voice in SYNTH MODE). As BROPHET: its presets are the way in.
 	bool broog = false;
+	/// BRIBERSAW: a subtractive synth on the BRIBERSAW osc (a hypersaw). An empty folder gives a blank synth with osc 1
+	/// a BRIBERSAW.
+	bool bribersaw = false;
 };
 
 // BROPHET goes after DX7, and BRUNO106 after BROPHET, so the types saved before them (Defaults > Synth instrument) keep
 // their numbers. DX7 only shows
 // with its setting on, so it usually comes straight after BRINGS.
-inline constexpr std::array<SynthInstrument, 11> kSynthInstruments{{
+inline constexpr std::array<SynthInstrument, 12> kSynthInstruments{{
     {l10n::String::STRING_FOR_SYNTH_TYPE_SUBT, "SYNTHS/SUBT", SynthMode::SUBTRACTIVE, false, false, false, false,
      false},
     {l10n::String::STRING_FOR_SYNTH_TYPE_FM, "SYNTHS/FM", SynthMode::FM, false, false, false, false, false},
@@ -70,6 +73,9 @@ inline constexpr std::array<SynthInstrument, 11> kSynthInstruments{{
     // BROOG: after the 303, so the types saved before it keep their numbers
     {l10n::String::STRING_FOR_SYNTH_TYPE_BROOG, "SYNTHS/BROOG", SynthMode::SUBTRACTIVE, false, false, false, false,
      false, false, true},
+    // BRIBERSAW: after BROOG, so the types saved before it keep their numbers
+    {l10n::String::STRING_FOR_SYNTH_TYPE_BRIBERSAW, "SYNTHS/BRIBERSAW", SynthMode::SUBTRACTIVE, false, false, false,
+     false, false, false, false, true},
     {l10n::String::STRING_FOR_SYNTH_TYPE_INIT, "SYNTHS", SynthMode::SUBTRACTIVE, false, false, false, false, true},
 }};
 
@@ -115,9 +121,20 @@ inline constexpr std::array<SynthCategory, 6> kDx7Categories{{
     {l10n::String::STRING_FOR_SYNTH_CATEGORY_MISC, "MISC"},
 }};
 
+/// BRIBERSAW's categories: trance and Virus territory, its stabs and plucks in their own
+inline constexpr std::array<SynthCategory, 6> kBribersawCategories{{
+    {l10n::String::STRING_FOR_SYNTH_CATEGORY_LEAD, "LEAD"},
+    {l10n::String::STRING_FOR_SYNTH_CATEGORY_PAD, "PAD"},
+    {l10n::String::STRING_FOR_SYNTH_CATEGORY_MISC, "STAB", "STAB"},
+    {l10n::String::STRING_FOR_SYNTH_CATEGORY_MISC, "PLUK", "PLUK"},
+    {l10n::String::STRING_FOR_SYNTH_CATEGORY_BASS, "BASS"},
+    {l10n::String::STRING_FOR_SYNTH_CATEGORY_MISC, "MISC"},
+}};
+
 /// The most categories any type has
 inline constexpr size_t kMaxSynthCategories = kBrophetCategories.size();
 static_assert(kDx7Categories.size() <= kMaxSynthCategories);
+static_assert(kBribersawCategories.size() <= kMaxSynthCategories);
 
 /// A type's categories
 inline std::span<const SynthCategory> categoriesFor(const SynthInstrument& type) {
@@ -126,6 +143,9 @@ inline std::span<const SynthCategory> categoriesFor(const SynthInstrument& type)
 	}
 	if (type.dx) {
 		return kDx7Categories;
+	}
+	if (type.bribersaw) {
+		return kBribersawCategories;
 	}
 	return kSynthCategories;
 }
