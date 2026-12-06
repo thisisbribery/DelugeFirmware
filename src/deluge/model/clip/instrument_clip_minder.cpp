@@ -29,10 +29,10 @@
 #include "gui/ui/save/save_midi_device_definition_ui.h"
 #include "gui/ui/save/save_pattern_ui.h"
 #include "gui/ui/sound_editor.h"
+#include "gui/views/affect_all.h"
 #include "gui/views/arranger_view.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
-#include "gui/views/kit_affect_all.h"
 #include "gui/views/view.h"
 #include "hid/button.h"
 #include "hid/buttons.h"
@@ -453,13 +453,14 @@ ActionResult InstrumentClipMinder::buttonAction(deluge::hid::Button b, bool on, 
 	// Affect-entire
 	else if (b == AFFECT_ENTIRE) {
 		if (on && currentUIMode == UI_MODE_NONE) {
-			if (getCurrentOutputType() == OutputType::KIT) {
-				auto& affectAll = deluge::kit_affect_all::kitAffectAll;
-				if (Buttons::isShiftButtonPressed()) {
-					affectAll.shiftAffectEntirePressed(getCurrentInstrumentClip());
-				}
+			auto& affectAll = deluge::affect_all::affectAll;
+			// SHIFT + AFFECT ENTIRE: the snapshot, on any kind of track
+			if (Buttons::isShiftButtonPressed()) {
+				affectAll.shiftAffectEntirePressed(getCurrentInstrumentClip());
+			}
+			else if (getCurrentOutputType() == OutputType::KIT) {
 				// In affect all it swaps all voices / kit FX, keeping the snapshot
-				else if (!affectAll.affectEntirePressed(getCurrentInstrumentClip())) {
+				if (!affectAll.affectEntirePressed(getCurrentInstrumentClip())) {
 					getCurrentInstrumentClip()->affectEntire = !getCurrentInstrumentClip()->affectEntire;
 					view.setActiveModControllableTimelineCounter(getCurrentInstrumentClip());
 				}

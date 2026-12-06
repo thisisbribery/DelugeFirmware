@@ -18,6 +18,7 @@
 #include "model/output.h"
 #include "definitions_cxx.hpp"
 #include "drivers/usb/usb_audio.h"
+#include "gui/views/affect_all.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/clip.h"
@@ -46,6 +47,7 @@ Output::Output(OutputType newType) : type(newType) {
 }
 
 Output::~Output() {
+	deluge::affect_all::affectAll.outputGone(this);
 	removeRecorder();
 	// if another output is recording this one, we need to tell the other output to clear the pointer since we don't
 	// exist

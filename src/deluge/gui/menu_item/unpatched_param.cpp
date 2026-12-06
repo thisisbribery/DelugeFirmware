@@ -18,8 +18,8 @@
 #include "unpatched_param.h"
 #include "gui/menu_item/value_scaling.h"
 #include "gui/ui/sound_editor.h"
+#include "gui/views/affect_all.h"
 #include "gui/views/automation_view.h"
-#include "gui/views/kit_affect_all.h"
 #include "gui/views/view.h"
 #include "model/clip/clip.h"
 #include "model/clip/instrument_clip.h"
@@ -70,7 +70,7 @@ void UnpatchedParam::writeCurrentValue() {
 	// Or, the normal case of just one sound
 	else {
 		modelStackWithParam->autoParam->setCurrentValueInResponseToUserInput(value, modelStackWithParam);
-		deluge::kit_affect_all::kitAffectAll.menuValueChanged(modelStackWithParam, oldValue);
+		deluge::affect_all::affectAll.menuValueChanged(modelStackWithParam, oldValue);
 	}
 
 	// send midi follow feedback

@@ -51,18 +51,21 @@ Swapping sounds clears the undo history.
 
 ## Affect all
 
-Affect all is a performance mode for LXR, Cycles and GIN kits. It takes a temporary snapshot of the kit, lets you push every drum around at once, then puts it all back on the next bar.
+Affect all is a temporary snapshot for performing: push the sound around, then drop it back to where it was, in time. It works in every clip (kit, synth, MIDI, CV and audio) and, from song view, on the whole song at once.
 
-1. In a preset kit's clip, press **SHIFT + AFFECT ENTIRE**. The kit is snapshotted and **AFFECT ENTIRE** flashes (**ALL**). You start in **All voices**.
-2. **All voices:** turn any gold knob, or open a setting (**SHIFT** + a shortcut pad) and turn **SELECT**, and every drum synth row moves by the same amount, each from where it was. Each row moves its own engine's control on that knob or pad, so on a kit mixing engines (a Cycles kit with a BXIA row added, say) Sweep moves the sweep on every row. A row pushed to the end of a setting keeps its place against the others when you turn back.
-3. **Kit FX:** press **AFFECT ENTIRE** on its own to swap to the kit's FX (**FX**), the same as AFFECT ENTIRE normally does, and again to go back to **All voices**. Swap as often as you like: the snapshot holds both.
-4. Press **SHIFT + AFFECT ENTIRE** again. **AFFECT ENTIRE** flashes twice as fast (**BACK**), and on the next bar every row and the kit's FX go back to the snapshot, before that bar's first hits. When stopped, it goes back straight away (**DONE**).
+1. Press **SHIFT + AFFECT ENTIRE**. **AFFECT ENTIRE** flashes.
+   - **In a synth, MIDI, CV or audio clip** (**SNAP**): the snapshot covers that clip. Everything you change on it from here goes back.
+   - **In a kit clip** (**ALL**): you start in **All voices**. Turn any gold knob, or open a setting (**SHIFT** + a shortcut pad) and turn **SELECT**, and every sound row moves by the same amount, each from where it was and each on its own engine's control for that knob or pad. Press **AFFECT ENTIRE** on its own to swap to the kit's FX (**FX**) and again to go back to **All voices**: the snapshot holds both.
+   - **In song view or the arranger** (**SONG**): the snapshot covers the whole song, and a gold knob moves that control on every track at once, each from where it was. A synth moves its own setting for that knob, a kit and an audio track their own FX, a MIDI track the CC on that knob in its clip, a CV track its knob when CV2 lock is on. The song's own master FX stay where they are, and the display shows how far the knob has turned. Changes made inside any clip while it is on go back too.
+2. Press **SHIFT + AFFECT ENTIRE** again. **AFFECT ENTIRE** flashes twice as fast (**BACK**), and everything goes back where a launch would land: a clip's snapshot where launching that clip would start it, a song's at the end of the longest playing clip, and on the next bar in the arranger. When stopped it goes back straight away (**DONE**).
 
-- Only drum synth rows move, including ones added to the kit since. Sample rows, synth rows and the 303 are left alone.
-- Changes in affect all are never recorded as automation, so the snapshot always puts the kit back exactly. Holding notes and turning a knob still parameter locks that row, as normal.
-- Settings that are choices (waves, modes, filter type), patch cable amounts and transpose stay on the one row.
-- The snapshot is held in memory only. It isn't saved, and loading another song drops it.
-- On any other kit, **SHIFT + AFFECT ENTIRE** shows **CANT**.
+- Nothing is copied when the snapshot is taken. A setting is remembered the first time something changes it, so the snapshot costs nothing until it is used.
+- A track or row pushed to the end of a setting keeps its place against the others when you turn back.
+- Changes are never recorded as automation, so the snapshot always puts things back exactly. Holding notes and turning a knob still parameter locks, as normal, and those locks stay.
+- **SHIFT + AFFECT ENTIRE** in song view while a clip's snapshot is on widens it to the whole song: nothing goes back until the song's snapshot does. Taking a snapshot in another clip puts the first one back straight away.
+- MIDI and CV tracks go back by sending the old values again, for the controls that were touched only.
+- Settings that are choices (waves, modes, filter type) and transpose are not part of the snapshot. In a kit, patch cable amounts stay on the one row.
+- One snapshot at a time, held in memory only. Saving while it is on saves the values from before it, and loading another song drops it.
 
 ## Pad editor
 

@@ -18,6 +18,7 @@
 #include "modulation/automation/auto_param.h"
 #include "definitions_cxx.hpp"
 #include "gui/l10n/l10n.h"
+#include "gui/views/affect_all.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/link_clips.h"
 #include "gui/views/view.h"
@@ -106,6 +107,9 @@ void AutoParam::setCurrentValueInResponseToUserInput(int32_t value, ModelStackWi
 	bool automatedBefore = isAutomated();
 	bool automationChanged = false;
 	resetInterpolationIncrement();
+
+	// Affect all: a snapshot remembers where anything it covers was, the first time it changes
+	deluge::affect_all::affectAll.paramChanging(modelStack, oldValue);
 
 	bool isPlaying =
 	    (playbackHandler.isEitherClockActive() && !playbackHandler.ticksLeftInCountIn
@@ -2011,7 +2015,10 @@ void AutoParam::writeToFile(Serializer& writer, bool writeAutomation, int32_t* v
 
 	writer.write("0x");
 
-	int32_t valueNow = (valueForOverride && isAutomated()) ? *valueForOverride : currentValue;
+	// Affect all: a snapshot is never saved, so anything it has moved is written as it was before
+	int32_t valueNow = (valueForOverride && isAutomated())
+	                       ? *valueForOverride
+	                       : deluge::affect_all::affectAll.valueForFile(this, currentValue);
 
 	intToHex(valueNow, buffer);
 	writer.write(buffer);

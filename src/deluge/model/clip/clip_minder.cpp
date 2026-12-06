@@ -17,10 +17,22 @@
 
 #include "model/clip/clip_minder.h"
 #include "definitions_cxx.hpp"
+#include "gui/ui/ui.h"
+#include "gui/views/affect_all.h"
 #include "gui/views/arranger_view.h"
 #include "gui/views/session_view.h"
+#include "hid/buttons.h"
+#include "model/clip/clip.h"
+#include "model/song/song.h"
 
 ActionResult ClipMinder::buttonAction(deluge::hid::Button b, bool on) {
+	// SHIFT + AFFECT ENTIRE in an audio clip: the snapshot (instrument clips handle theirs before getting here)
+	if (b == deluge::hid::button::AFFECT_ENTIRE && on && currentUIMode == UI_MODE_NONE
+	    && Buttons::isShiftButtonPressed() && getCurrentClip() != nullptr
+	    && getCurrentClip()->type == ClipType::AUDIO) {
+		deluge::affect_all::affectAll.shiftAffectEntirePressed(getCurrentClip());
+		return ActionResult::DEALT_WITH;
+	}
 	return ActionResult::NOT_DEALT_WITH;
 }
 

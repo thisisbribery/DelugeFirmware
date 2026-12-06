@@ -35,10 +35,10 @@
 #include "gui/ui/sound_editor.h"
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
+#include "gui/views/affect_all.h"
 #include "gui/views/arranger_view.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
-#include "gui/views/kit_affect_all.h"
 #include "gui/views/kit_pattern_mode.h"
 #include "gui/views/link_clips.h"
 #include "gui/views/performance_view.h"
@@ -888,10 +888,15 @@ void View::modEncoderAction_nonExistentParam(int32_t whichModEncoder, int32_t of
 
 void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offset,
                                           ModelStackWithAutoParam* modelStackWithParam, bool noteTailsAllowedBefore) {
-	// Affect all on a kit moves every drum row, or the kit FX without recording (holding notes still parameter locks)
-	if (!modLength
-	    && deluge::kit_affect_all::kitAffectAll.modEncoderTurned(modelStackWithParam, whichModEncoder, offset)) {
-		return;
+	// Affect all: a kit's knobs move every sound row, the song's every track. Anything else its snapshot covers moves
+	// as normal but is never recorded, so it can all be put back (holding notes still parameter locks)
+	bool inSnapshot = false;
+	if (!modLength && deluge::affect_all::affectAll.isOn()) {
+		auto knob = deluge::affect_all::affectAll.modEncoderTurned(modelStackWithParam, whichModEncoder, offset);
+		if (knob == deluge::affect_all::AffectAll::Knob::DONE) {
+			return;
+		}
+		inSnapshot = (knob == deluge::affect_all::AffectAll::Knob::TRACKED);
 	}
 
 	char modelStackTempMemory[MODEL_STACK_MAX_SIZE];
@@ -953,7 +958,7 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 
 	// Hack to make it so stutter can't be automated
 	if (modelStackWithParam->timelineCounterIsSet()
-	    && !modelStackWithParam->paramCollection->doesParamIdAllowAutomation(modelStackWithParam)) {
+	    && (inSnapshot || !modelStackWithParam->paramCollection->doesParamIdAllowAutomation(modelStackWithParam))) {
 		copyModelStack(newModelStackMemory, modelStackWithParam, sizeof(ModelStackWithAutoParam));
 		modelStackWithParam = (ModelStackWithAutoParam*)newModelStackMemory;
 		modelStackWithParam->setTimelineCounter(nullptr);
@@ -1791,9 +1796,7 @@ void View::setModLedStates() {
 	}
 	indicator_leds::setLedState(IndicatorLED::AFFECT_ENTIRE, affectEntire);
 	deluge::link_clips::refreshLed(); // Starts or stops the LINK pulse on the CLIP LED
-	if (!itsTheSong) {
-		deluge::kit_affect_all::kitAffectAll.refreshLed();
-	}
+	deluge::affect_all::affectAll.refreshLed();
 
 	bool onAutomationClipView = false;
 

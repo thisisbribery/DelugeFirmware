@@ -19,7 +19,7 @@
 #include "definitions_cxx.hpp"
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
-#include "gui/views/kit_affect_all.h"
+#include "gui/views/affect_all.h"
 #include "gui/views/view.h"
 #include "hid/buttons.h"
 #include "hid/display/display.h"

@@ -35,6 +35,7 @@
 #include "gui/ui/sound_editor.h"
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
+#include "gui/views/affect_all.h"
 #include "gui/views/arranger_view.h"
 #include "gui/views/audio_clip_view.h"
 #include "gui/views/automation_view.h"
@@ -402,8 +403,14 @@ moveAfterClipInstance:
 	// Affect-entire button
 	else if (b == AFFECT_ENTIRE) {
 		if (on && currentUIMode == UI_MODE_NONE) {
-			currentSong->affectEntire = !currentSong->affectEntire;
-			view.setActiveModControllableTimelineCounter(currentSong);
+			// SHIFT + AFFECT ENTIRE: the whole song's snapshot
+			if (Buttons::isShiftButtonPressed()) {
+				deluge::affect_all::affectAll.shiftAffectEntirePressedInSong();
+			}
+			else {
+				currentSong->affectEntire = !currentSong->affectEntire;
+				view.setActiveModControllableTimelineCounter(currentSong);
+			}
 		}
 	}
 

@@ -29,6 +29,7 @@
 #include "gui/ui/sound_editor.h"
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
+#include "gui/views/affect_all.h"
 #include "gui/views/audio_clip_view.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
@@ -235,9 +236,15 @@ ActionResult ArrangerView::buttonAction(deluge::hid::Button b, bool on, bool inC
 			if (inCardRoutine) {
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
-			currentSong->affectEntire = !currentSong->affectEntire;
-			// setLedStates();
-			view.setActiveModControllableTimelineCounter(currentSong);
+			// SHIFT + AFFECT ENTIRE: the whole song's snapshot
+			if (Buttons::isShiftButtonPressed()) {
+				deluge::affect_all::affectAll.shiftAffectEntirePressedInSong();
+			}
+			else {
+				currentSong->affectEntire = !currentSong->affectEntire;
+				// setLedStates();
+				view.setActiveModControllableTimelineCounter(currentSong);
+			}
 		}
 	}
 
