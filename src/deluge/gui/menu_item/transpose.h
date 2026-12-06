@@ -18,6 +18,9 @@
 #include "decimal.h"
 #include "definitions_cxx.hpp"
 #include "gui/menu_item/patched_param.h"
+#include "gui/views/scenes.h"
+#include "model/model_stack.h"
+#include <algorithm>
 
 #include <hid/buttons.h>
 
@@ -48,6 +51,28 @@ public:
 	}
 
 	void unlearnAction() final { MenuItemWithCCLearning::unlearnAction(); }
+
+protected:
+	// Scenes. A transpose is not a setting a scene can hold, so with a scene armed the edit is locked into that scene
+	// on this item's pitch setting instead, and the sound's own transpose stays as it is.
+	/// What to show: the sound's own transpose, plus what the armed scene adds to it
+	[[nodiscard]] int32_t shownWithScene(int32_t own) {
+		char modelStackMemory[MODEL_STACK_MAX_SIZE];
+		int32_t shown = deluge::scenes::scenes.tuningShown(PatchedParam::getModelStack(modelStackMemory), own);
+		return std::clamp<int32_t>(shown, getMinValue(), getMaxValue());
+	}
+	/// The menu's value has just changed. True: the armed scene took it, and there is nothing else to write
+	bool lockedIntoScene(int32_t own) {
+		char modelStackMemory[MODEL_STACK_MAX_SIZE];
+		if (!deluge::scenes::scenes.tuningEdited(PatchedParam::getModelStack(modelStackMemory), own,
+		                                         this->getValue())) {
+			return false;
+		}
+		this->setValue(shownWithScene(own)); // What the lock really took: it reaches four octaves each way
+		return true;
+	}
+
+public:
 	bool allowsLearnMode() final { return MenuItemWithCCLearning::allowsLearnMode(); }
 	void learnKnob(::MIDICable* cable, int32_t whichKnob, int32_t modKnobMode, int32_t midiChannel) final {
 		MenuItemWithCCLearning::learnKnob(cable, whichKnob, modKnobMode, midiChannel);

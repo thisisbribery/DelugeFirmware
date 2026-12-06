@@ -22,6 +22,7 @@
 #include "gui/ui/sound_editor.h"
 #include "gui/ui_timer_manager.h"
 #include "gui/views/affect_all.h"
+#include "gui/views/scenes.h"
 #include "hid/display/display.h"
 #include "io/debug/log.h"
 #include "memory/general_memory_allocator.h"
@@ -193,6 +194,7 @@ Error StorageManager::createXMLFile(char const* filePath, XMLSerializer& writer,
 		writer.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
 	}
 	deluge::affect_all::affectAll.fileOpened();
+	deluge::scenes::scenes.fileOpened();
 	return Error::NONE;
 }
 
@@ -210,6 +212,7 @@ Error StorageManager::createJsonFile(char const* filePath, JsonSerializer& write
 	writer.writeFIL = created.value().inner();
 	writer.reset();
 	deluge::affect_all::affectAll.fileOpened();
+	deluge::scenes::scenes.fileOpened();
 	return Error::NONE;
 }
 
@@ -1058,6 +1061,7 @@ Error FileWriter::writeBufferToFile() {
 // Returns Error::WRITE_FAIL on any error, including errors while writing
 Error FileWriter::closeAfterWriting(char const* path, char const* beginningString, char const* endString) {
 	deluge::affect_all::affectAll.fileClosed();
+	deluge::scenes::scenes.fileClosed();
 
 	if (fileAccessFailedDuringWrite) {
 		return Error::WRITE_FAIL; // Calling f_close if this is false might be dangerous - if access has failed, we

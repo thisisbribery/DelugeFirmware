@@ -23,6 +23,7 @@
 #include "gui/ui_timer_manager.h"
 #include "gui/views/arranger_view.h"
 #include "gui/views/link_clips.h"
+#include "gui/views/scenes.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "model/mod_controllable/mod_controllable.h"
@@ -113,12 +114,19 @@ ActionResult buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) {
 		goto dealtWith;
 	}
 
+	// Scenes: hold AFFECT ENTIRE and press SONG, in song view or a clip view, for scene mode
+	if (b == SESSION_VIEW && on && isButtonPressed(AFFECT_ENTIRE)
+	    && deluge::scenes::scenes.songPressedWithAffectEntire()) {
+		goto dealtWith;
+	}
+
 	if (b == AFFECT_ENTIRE) {
 		if (on) {
 			display->cancelPopup();
 		}
 		// Before the clip view sees it: a kit toggles its AFFECT ENTIRE on the press
 		deluge::link_clips::affectEntireButton(on);
+		deluge::scenes::scenes.affectEntireButton(on);
 		if (on && isShiftButtonPressed() && isButtonPressed(LEARN)) {
 			if (runtimeFeatureSettings.get(RuntimeFeatureSettingType::EmulatedDisplay)
 			    != RuntimeFeatureStateEmulatedDisplay::Hardware) {

@@ -28,6 +28,7 @@
 #include "gui/views/audio_clip_view.h"
 #include "gui/views/instrument_clip_view.h"
 #include "gui/views/performance_view.h"
+#include "gui/views/scenes.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "hid/display/oled.h"
@@ -222,6 +223,7 @@ Song::Song() : backedUpParamManagers(sizeof(BackedUpParamManager)) {
 
 Song::~Song() {
 	deluge::affect_all::affectAll.songGone(this);
+	deluge::scenes::scenes.songGone(this);
 
 	// Delete existing Clips, if any
 	for (int32_t c = 0; c < sessionClips.getNumElements(); c++) {
@@ -1259,6 +1261,7 @@ weAreInArrangementEditorOrInClipInstance:
 	}
 
 	writer.writeAttribute("affectEntire", affectEntire);
+	deluge::scenes::scenes.writeAttributesToFile(writer, this);
 	writer.writeAttribute("activeModFunction", globalEffectable.modKnobMode);
 
 	if (lastSelectedParamID != params::kNoParamID) {
@@ -1462,6 +1465,9 @@ weAreInArrangementEditorOrInClipInstance:
 		}
 		writer.writeArrayEnding("sessionMacros");
 	}
+
+	// Scenes: each scene's locks (which scenes are on the fader is up with the song's attributes)
+	deluge::scenes::scenes.writeLocksToFile(writer, this);
 
 	// Scale stuff
 	writer.writeOpeningTag("scales");
@@ -1837,6 +1843,15 @@ unknownTag:
 			else if (!strcmp(tagName, "affectEntire")) {
 				affectEntire = reader.readTagOrAttributeValueInt();
 				reader.exitTag("affectEntire");
+			}
+
+			else if (deluge::scenes::scenes.readAttributeFromFile(reader, this, tagName)) {
+				// Scenes: the fader and what is on it
+			}
+
+			else if (!strcmp(tagName, "sceneLocks")) {
+				deluge::scenes::scenes.readLocksFromFile(reader, this);
+				reader.exitTag("sceneLocks");
 			}
 
 			else if (!strcmp(tagName, "lastSelectedParamID")) {
@@ -2426,6 +2441,10 @@ skipInstance:
 			c--;
 		}
 	}
+
+	// Scenes: the locks were saved against track and kit row numbers. Find them while the tracks are still in file
+	// order
+	deluge::scenes::scenes.resolveAfterLoad(this);
 
 	// Pre V1.2...
 	if (song_firmware_version < FirmwareVersion::official({1, 2, 0})) {
@@ -3586,6 +3605,9 @@ void Song::replaceInstrument(Instrument* oldOutput, Instrument* newOutput, bool 
 			FREEZE_WITH_ERROR("i009");
 		}
 	}
+
+	// Scenes: the track's locks move to the new instrument
+	deluge::scenes::scenes.outputReplaced(this, oldOutput, newOutput);
 
 	// We don't detach the Instrument's activeClip here anymore. This happens in InstrumentClip::changeInstrument(),
 	// called below. If we changed it here, near-future calls to the audio routine could cause new voices to be

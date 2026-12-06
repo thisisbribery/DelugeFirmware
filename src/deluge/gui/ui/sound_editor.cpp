@@ -26,6 +26,7 @@
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
 #include "gui/views/performance_view.h"
+#include "gui/views/scenes.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "hid/buttons.h"
@@ -780,7 +781,28 @@ ActionResult SoundEditor::buttonAction(deluge::hid::Button b, bool on, bool inCa
 
 	// Save button
 	else if (b == SAVE) {
-		if (on && (currentUIMode == UI_MODE_NONE) && !inSettingsMenu() && isUIInstrumentClipView) {
+		// Scenes: with a scene held (AFFECT ENTIRE in a clip with scene mode on, a scene pad in song view), SAVE/DELETE
+		// takes the lock on the setting on screen out of it
+		if (on && !inSettingsMenu() && deluge::scenes::scenes.holding()) {
+			if (inCardRoutine) {
+				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+			}
+			MenuItem* item = getCurrentMenuItem();
+			deluge::modulation::params::Kind kind = item->getParamKind();
+			char modelStackMemory[MODEL_STACK_MAX_SIZE];
+			ModelStackWithThreeMainThings* modelStack = getCurrentModelStack(modelStackMemory);
+			ModelStackWithAutoParam* withParam = nullptr;
+			if (kind == deluge::modulation::params::Kind::PATCHED) {
+				withParam = modelStack->getPatchedAutoParamFromId(item->getParamIndex());
+			}
+			else if (kind == deluge::modulation::params::Kind::UNPATCHED_SOUND
+			         || kind == deluge::modulation::params::Kind::UNPATCHED_GLOBAL) {
+				withParam = modelStack->getUnpatchedAutoParamFromId(item->getParamIndex());
+			}
+			deluge::scenes::scenes.removeArmedLock(withParam);
+			item->readValueAgain();
+		}
+		else if (on && (currentUIMode == UI_MODE_NONE) && !inSettingsMenu() && isUIInstrumentClipView) {
 			if (inCardRoutine) {
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
@@ -832,7 +854,14 @@ ActionResult SoundEditor::buttonAction(deluge::hid::Button b, bool on, bool inCa
 
 	// Affect-entire button
 	else if (b == AFFECT_ENTIRE && isUIInstrumentClipView && !inNoteEditor() && !inNoteRowEditor()) {
-		if (editingKitRow() && getCurrentMenuItem()->usesAffectEntire()) {
+		// Scenes: with scene mode on, AFFECT ENTIRE held is the scene. Turning SELECT locks this setting into it, on
+		// this row alone, so the whole-kit edit below stands down
+		if (editingKitRow() && getCurrentMenuItem()->usesAffectEntire() && deluge::scenes::scenes.isOn()
+		    && !Buttons::isShiftButtonPressed() && (currentUIMode == UI_MODE_NONE || !on)
+		    && currentUIMode != UI_MODE_HOLDING_AFFECT_ENTIRE_IN_SOUND_EDITOR) {
+			deluge::scenes::scenes.affectEntireInClip(on);
+		}
+		else if (editingKitRow() && getCurrentMenuItem()->usesAffectEntire()) {
 			if (inCardRoutine) {
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}

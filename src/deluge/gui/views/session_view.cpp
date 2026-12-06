@@ -41,6 +41,7 @@
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
 #include "gui/views/performance_view.h"
+#include "gui/views/scenes.h"
 #include "gui/views/view.h"
 #include "gui/waveform/waveform_renderer.h"
 #include "hid/button.h"
@@ -225,6 +226,17 @@ ActionResult SessionView::buttonAction(deluge::hid::Button b, bool on, bool inCa
 		return clipCreationButtonPressed(b, on, inCardRoutine);
 	}
 
+	// Scenes: with a scene pad held, SAVE/DELETE clears that scene. Again brings it back
+	if (b == SAVE && deluge::scenes::scenes.padHeld()) {
+		if (on) {
+			if (inCardRoutine) {
+				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+			}
+			deluge::scenes::scenes.clearHeldScene();
+		}
+		return ActionResult::DEALT_WITH;
+	}
+
 	// Clip-view button
 	if (b == CLIP_VIEW) {
 		bool isGridView = currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid;
@@ -402,7 +414,14 @@ moveAfterClipInstance:
 
 	// Affect-entire button
 	else if (b == AFFECT_ENTIRE) {
-		if (on && currentUIMode == UI_MODE_NONE) {
+		// Scenes: with an A or B scene pad held, AFFECT ENTIRE mutes that end of the fader
+		if (on && deluge::scenes::scenes.padHeld()) {
+			if (inCardRoutine) {
+				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+			}
+			deluge::scenes::scenes.muteHeldScene();
+		}
+		else if (on && currentUIMode == UI_MODE_NONE) {
 			// SHIFT + AFFECT ENTIRE: the whole song's snapshot
 			if (Buttons::isShiftButtonPressed()) {
 				deluge::affect_all::affectAll.shiftAffectEntirePressedInSong();
@@ -711,6 +730,31 @@ ActionResult SessionView::padAction(int32_t xDisplay, int32_t yDisplay, int32_t 
 	// and you're in the volume/pan mod knob mode (0)
 	if (xDisplay >= kDisplayWidth && view.displayVUMeter && (view.getModKnobMode() == 0)) {
 		return ActionResult::DEALT_WITH;
+	}
+
+	// Scenes: with scene mode on, the audition column (the section column in the grid) is the eight scene pads
+	if (xDisplay >= kDisplayWidth && (deluge::scenes::scenes.isOn() || deluge::scenes::scenes.padHeld())) {
+		bool grid = (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid);
+		int32_t sceneColumn = grid ? kDisplayWidth : (kDisplayWidth + 1);
+		if (xDisplay == sceneColumn
+		    && (deluge::scenes::scenes.padHeld() || currentUIMode == UI_MODE_NONE
+		        || currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW)) {
+			if (sdRoutineLock) {
+				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+			}
+			deluge::scenes::scenes.padAction(yDisplay, on);
+			return ActionResult::DEALT_WITH;
+		}
+		// With a scene pad held, a track's mute pad locks that track out of the scene, or back in
+		if (!grid && xDisplay == kDisplayWidth && deluge::scenes::scenes.padHeld()) {
+			if (sdRoutineLock) {
+				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+			}
+			if (on) {
+				deluge::scenes::scenes.levelLockPressed(getClipOnScreen(yDisplay));
+			}
+			return ActionResult::DEALT_WITH;
+		}
 	}
 
 	if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
@@ -1531,7 +1575,10 @@ ActionResult SessionView::verticalScrollOneSquare(int32_t direction) {
 // Section pads show each track's type by how they move (see trackTypeBrightness). Refreshed from the graphics
 // routine, which only runs while the pads' UART has room, so it can't hold up anything else.
 void SessionView::animateTrackTypes() {
-	if (currentSong->sessionLayout != SessionLayoutType::SessionLayoutTypeRows || getCurrentUI() != this
+	// Scenes: the scene pads pulse in the grid too, on its section column
+	bool sceneGrid =
+	    (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) && deluge::scenes::scenes.isOn();
+	if ((currentSong->sessionLayout != SessionLayoutType::SessionLayoutTypeRows && !sceneGrid) || getCurrentUI() != this
 	    || PadLEDs::renderingLock || view.midiLearnFlashOn) {
 		return;
 	}
@@ -1544,6 +1591,12 @@ void SessionView::animateTrackTypes() {
 
 	bool changed = false;
 	for (int32_t y = 0; y < kDisplayHeight; y++) {
+		if (sceneGrid) {
+			const RGB before = PadLEDs::image[y][kDisplayWidth];
+			PadLEDs::image[y][kDisplayWidth] = deluge::scenes::scenes.padColour(y);
+			changed = changed || !(PadLEDs::image[y][kDisplayWidth] == before);
+			continue;
+		}
 		const RGB before = PadLEDs::image[y][kDisplayWidth + 1];
 		drawSectionSquare(y, PadLEDs::image[y]);
 		changed = changed || !(PadLEDs::image[y][kDisplayWidth + 1] == before);
@@ -1588,6 +1641,10 @@ void SessionView::drawStatusSquare(uint8_t yDisplay, RGB thisImage[]) {
 	}
 	else {
 		thisColour = view.getClipMuteSquareColour(clip, thisColour);
+		// Scenes: with a scene pad held, the tracks that scene locks out show pink and the rest sit back
+		if (deluge::scenes::scenes.padHeld()) {
+			thisColour = deluge::scenes::scenes.levelLocked(clip) ? RGB(255, 0, 140) : thisColour.adjust(60, 1);
+		}
 	}
 }
 
@@ -1637,6 +1694,12 @@ uint8_t trackTypeBrightness(OutputType type) {
 
 void SessionView::drawSectionSquare(uint8_t yDisplay, RGB thisImage[]) {
 	RGB& thisColour = thisImage[kDisplayWidth + 1];
+
+	// Scenes: the audition column is the eight scene pads
+	if (deluge::scenes::scenes.isOn()) {
+		thisColour = deluge::scenes::scenes.padColour(yDisplay);
+		return;
+	}
 
 	Clip* clip = getClipOnScreen(yDisplay);
 
@@ -3378,7 +3441,12 @@ bool SessionView::gridRenderSidebar(uint32_t whichRows, RGB image[][kDisplayWidt
 	// Section column
 	uint32_t sectionColumnIndex = kDisplayWidth;
 	for (int32_t y = (kGridHeight - 1); y >= 0; --y) {
-		if (gridModeActive == SessionGridModeMacros) {
+		// Scenes: the section column is the eight scene pads
+		if (deluge::scenes::scenes.isOn()) {
+			occupancyMask[y][sectionColumnIndex] = 64;
+			image[y][sectionColumnIndex] = deluge::scenes::scenes.padColour(y);
+		}
+		else if (gridModeActive == SessionGridModeMacros) {
 			view.renderMacros(sectionColumnIndex, y, selectedMacro, image, occupancyMask);
 		}
 		else {

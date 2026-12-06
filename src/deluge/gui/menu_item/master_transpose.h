@@ -18,6 +18,7 @@
 #include "gui/menu_item/transpose.h"
 #include "gui/menu_item/value_scaling.h"
 #include "gui/ui/sound_editor.h"
+#include "gui/views/scenes.h"
 #include "model/clip/instrument_clip.h"
 #include "model/instrument/kit.h"
 #include "model/model_stack.h"
@@ -32,11 +33,14 @@ public:
 	    : Transpose(name, title, deluge::modulation::params::LOCAL_PITCH_ADJUST) {}
 
 	bool usesAffectEntire() override { return true; }
-	void readCurrentValue() override {
-		this->setValue(
-		    computeCurrentValueForTranspose(soundEditor.currentSound->transpose, soundEditor.currentSound->cents));
+	[[nodiscard]] int32_t ownTuning() const {
+		return computeCurrentValueForTranspose(soundEditor.currentSound->transpose, soundEditor.currentSound->cents);
 	}
+	void readCurrentValue() override { this->setValue(shownWithScene(ownTuning())); }
 	void writeCurrentValue() override {
+		if (lockedIntoScene(ownTuning())) {
+			return; // Scenes: locked into the armed scene, and the sound's own tuning stays as it is
+		}
 
 		int32_t transpose, cents;
 		computeFinalValuesForTranspose(this->getValue(), &transpose, &cents);

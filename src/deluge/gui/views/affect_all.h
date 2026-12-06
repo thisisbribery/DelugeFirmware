@@ -64,9 +64,20 @@ public:
 
 	[[nodiscard]] bool isOn() const { return mode_ != Mode::OFF; }
 	[[nodiscard]] bool covers(Clip const* clip) const;
+	/// Whether the snapshot covers what is on screen: this clip, or with a song snapshot the song view. While it does
+	/// the gold knobs are the snapshot's, and scene mode stands down
+	[[nodiscard]] bool coversView() const;
 
 	/// A gold knob turned on a param that exists
 	Knob modEncoderTurned(ModelStackWithAutoParam* modelStack, int32_t whichModEncoder, int32_t offset);
+	/// A gold knob turned in a kit clip with AFFECT ENTIRE on, where the kit's own FX have nothing on that knob (decay
+	/// and drive, attack and release, pitch): it moves what each sound row has there instead, every row by the same
+	/// number of steps. Snapshot or not. False if that isn't where the knobs are, or no row has anything there
+	bool kitKnobOnRows(int32_t whichModEncoder, int32_t offset);
+	/// Where that knob sits on the row the kit has selected (or the first with something there), for its LEDs.
+	/// kNoKnobPos if kitKnobOnRows would do nothing
+	static constexpr int32_t kNoKnobPos = INT32_MIN;
+	[[nodiscard]] int32_t kitKnobPosOnRows(int32_t whichModEncoder) const;
 	/// The sound menu just set a param from oldValue: in a kit, move the other rows the same way
 	void menuValueChanged(ModelStackWithAutoParam const* modelStack, int32_t oldValue);
 	/// From AutoParam, as anything the user does is about to change a param: remember where it was

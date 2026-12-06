@@ -32,13 +32,17 @@ public:
 
 	[[nodiscard]] std::string_view getTitle() const override { return FormattedTitle::title(); }
 
-	void readCurrentValue() override {
-		this->setValue(computeCurrentValueForTranspose(soundEditor.currentSound->modulatorTranspose[source_id_],
-		                                               soundEditor.currentSound->modulatorCents[source_id_]));
+	[[nodiscard]] int32_t ownTuning() const {
+		return computeCurrentValueForTranspose(soundEditor.currentSound->modulatorTranspose[source_id_],
+		                                       soundEditor.currentSound->modulatorCents[source_id_]);
 	}
+	void readCurrentValue() override { this->setValue(shownWithScene(ownTuning())); }
 
 	bool usesAffectEntire() override { return true; }
 	void writeCurrentValue() override {
+		if (lockedIntoScene(ownTuning())) {
+			return; // Scenes: locked into the armed scene, and the modulator's own transpose stays as it is
+		}
 		int32_t transpose, cents;
 		computeFinalValuesForTranspose(this->getValue(), &transpose, &cents);
 

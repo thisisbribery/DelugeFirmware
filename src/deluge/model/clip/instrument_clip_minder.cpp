@@ -33,6 +33,7 @@
 #include "gui/views/arranger_view.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
+#include "gui/views/scenes.h"
 #include "gui/views/view.h"
 #include "hid/button.h"
 #include "hid/buttons.h"
@@ -452,7 +453,14 @@ ActionResult InstrumentClipMinder::buttonAction(deluge::hid::Button b, bool on, 
 
 	// Affect-entire
 	else if (b == AFFECT_ENTIRE) {
-		if (on && currentUIMode == UI_MODE_NONE) {
+		bool tapped = on && currentUIMode == UI_MODE_NONE;
+		// Scenes: with scene mode on, AFFECT ENTIRE held is the focus scene held by hand (push a gold knob to take
+		// its lock out). Its own job waits for the release, and only happens if nothing else was touched
+		if (deluge::scenes::scenes.isOn() && !Buttons::isShiftButtonPressed()
+		    && (currentUIMode == UI_MODE_NONE || !on)) {
+			tapped = deluge::scenes::scenes.affectEntireInClip(on) && currentUIMode == UI_MODE_NONE;
+		}
+		if (tapped) {
 			auto& affectAll = deluge::affect_all::affectAll;
 			// SHIFT + AFFECT ENTIRE: the snapshot, on any kind of track
 			if (Buttons::isShiftButtonPressed()) {

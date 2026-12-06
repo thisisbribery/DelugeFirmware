@@ -21,6 +21,7 @@
 #include "gui/l10n/l10n.h"
 #include "gui/ui/root_ui.h"
 #include "gui/ui/sound_editor.h"
+#include "gui/views/scenes.h"
 #include "gui/views/view.h"
 #include "hid/buttons.h"
 #include "hid/display/display.h"
@@ -3935,7 +3936,11 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 	controls.fishRange = tb303FishRange;
 	controls.oversampling = tb303Oversampling;
 	tb303_->setControls(controls);
-	tb303_->setPitchOffset((float)transpose + (float)cents * 0.01f);
+	// Scenes: a lock on the pitch setting (which is how a scene holds tuning) moves the 303's pitch by as much. The
+	// pitch setting's own value does nothing on a 303, as ever
+	const float scenePitch = (float)deluge::scenes::scenes.shiftOn(&patchedParams->params[params::LOCAL_PITCH_ADJUST])
+	                         * (12.f / 536870912.f);
+	tb303_->setPitchOffset((float)transpose + (float)cents * 0.01f + scenePitch);
 	tb303_->render(buffer, kOutputGain);
 
 	// The sound's saturation, at the same point and level the voices get it

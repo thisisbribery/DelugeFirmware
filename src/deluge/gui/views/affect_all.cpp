@@ -21,6 +21,7 @@
 #include "gui/ui/sound_editor.h"
 #include "gui/ui/ui.h"
 #include "gui/views/instrument_clip_view.h"
+#include "gui/views/scenes.h"
 #include "gui/views/view.h"
 #include "hid/display/display.h"
 #include "hid/led/indicator_leds.h"
@@ -181,6 +182,46 @@ ModelStackWithAutoParam* knobOnRow(void* memory, Clip* clip, SoundDrum* drum, in
 	return withoutAutomation(withParam);
 }
 
+/// The same, with the clip still in the stack
+ModelStackWithAutoParam* knobOnRowInClip(void* memory, Clip* clip, SoundDrum* drum, int32_t whichModEncoder) {
+	ModelStackWithThreeMainThings* modelStack = rowModelStack(memory, clip, drum);
+	if (modelStack == nullptr) {
+		return nullptr;
+	}
+	ModelStackWithAutoParam* withParam = drum->getParamFromModEncoder(whichModEncoder, modelStack, true);
+	if (withParam == nullptr || withParam->autoParam == nullptr
+	    || !isRowParam(withParam->paramCollection->getParamKind())) {
+		return nullptr;
+	}
+	return withParam;
+}
+
+/// The kit clip whose gold knobs are on the kit's own FX just now (its AFFECT ENTIRE is on), on a knob the kit's FX
+/// have nothing of their own on. nullptr otherwise
+Clip* kitClipWithEmptyKnob(int32_t whichModEncoder) {
+	ModelStackWithThreeMainThings& active = view.activeModControllableModelStack;
+	if (currentSong == nullptr || active.modControllable == nullptr || !active.timelineCounterIsSet()
+	    || active.paramManager == nullptr) {
+		return nullptr;
+	}
+	TimelineCounter* counter = active.getTimelineCounter();
+	if (counter == static_cast<TimelineCounter*>(currentSong)) {
+		return nullptr;
+	}
+	Clip* clip = static_cast<Clip*>(counter); // The only other kind there is
+	if (!isKitClip(clip) || active.modControllable != clip->output->toModControllable()
+	    || active.paramManager != &clip->paramManager) {
+		return nullptr;
+	}
+	auto* kit = static_cast<Kit*>(clip->output);
+	// The compressor's page has its own controls on both knobs
+	int32_t modButton = *kit->getModKnobMode();
+	if (modButton == 4 || kit->knobParamForModButton(modButton, whichModEncoder) != 255) {
+		return nullptr;
+	}
+	return clip;
+}
+
 /// The param on another row doing the job a menu just edited on this one. Engines keep their controls on different
 /// params, so a drum control is matched by the shortcut pad, then the gold knob, it sits on. Every other param means
 /// the same on every row. kNoParamID where the other row's engine has nothing there.
@@ -299,6 +340,13 @@ bool AffectAll::covers(Clip const* clip) const {
 	return mode_ == Mode::SONG || clip == clip_;
 }
 
+bool AffectAll::coversView() const {
+	if (mode_ == Mode::OFF || song_ != currentSong) {
+		return false;
+	}
+	return rootUIIsClipMinderScreen() ? covers(getCurrentClip()) : (mode_ == Mode::SONG);
+}
+
 bool AffectAll::stillValid() const {
 	if (mode_ == Mode::OFF || song_ != currentSong) {
 		return false;
@@ -386,6 +434,7 @@ void AffectAll::shiftAffectEntirePressedInSong() {
 	}
 	popup(l10n::String::STRING_FOR_AFFECT_ALL_SONG);
 	refreshLed();
+	view.setKnobIndicatorLevels(); // Scenes: the top knob stops being the fader while the snapshot is on
 }
 
 bool AffectAll::affectEntirePressed(InstrumentClip* clip) {
@@ -510,6 +559,8 @@ AffectAll::Entry* AffectAll::entryFor(Owner const& owner, ModelStackWithAutoPara
 	if (snapshot_.size() >= kMaxEntries) {
 		return nullptr;
 	}
+	// A setting a scene holds: what the snapshot remembers, moves and puts back is the track's own value underneath
+	valueBefore = deluge::scenes::scenes.ownValue(modelStack->autoParam, valueBefore);
 	snapshot_.push_back(
 	    {owner.clip, owner.clip->output, owner.drum, nullptr, modelStack->paramId, valueBefore, 0, kind});
 	return &snapshot_.back();
@@ -525,11 +576,17 @@ void AffectAll::remember(ModelStackWithAutoParam const* modelStack, int32_t valu
 void AffectAll::moveBy(Entry& entry, ModelStackWithAutoParam* modelStack, int64_t amount) {
 	// From wherever it is now. What an end cuts off is kept, up to a full sweep, and comes back first on the way back
 	constexpr int64_t kFullSweep = (int64_t)1 << 32;
-	int64_t wanted = (int64_t)modelStack->autoParam->getCurrentValue() + entry.over + amount;
+	auto& sceneEngine = deluge::scenes::scenes;
+	AutoParam* param = modelStack->autoParam;
+	int64_t wanted = (int64_t)param->getCurrentValue() + entry.over + amount;
 	int32_t value = clampToParam(wanted);
 	entry.over = std::clamp<int64_t>(wanted - value, -kFullSweep, kFullSweep);
+	// A setting a scene holds: the move is heard on top of the scene, and the track's own value stays underneath
+	if (sceneEngine.rideTo(param, value)) {
+		return;
+	}
 	busy_ = true;
-	modelStack->autoParam->setCurrentValueInResponseToUserInput(value, modelStack, false);
+	param->setCurrentValueInResponseToUserInput(value, modelStack, false);
 	busy_ = false;
 }
 
@@ -593,6 +650,117 @@ void AffectAll::rowKnobTurned(Owner const& owner, ModelStackWithAutoParam* model
 	    modelStack->paramCollection->paramValueToKnobPos(modelStack->autoParam->getCurrentValue(), modelStack);
 	view.displayModEncoderValuePopup(kind, modelStack->paramId, knobPos);
 	view.sendMidiFollowFeedback(modelStack, knobPos);
+}
+
+bool AffectAll::kitKnobOnRows(int32_t whichModEncoder, int32_t offset) {
+	if (view.modLength != 0) {
+		return false; // Holding a step: nothing of the kit's to parameter lock here
+	}
+	Clip* clip = kitClipWithEmptyKnob(whichModEncoder);
+	if (clip == nullptr) {
+		return false;
+	}
+	auto* kit = static_cast<Kit*>(clip->output);
+	auto& sceneEngine = deluge::scenes::scenes;
+	bool locking = sceneEngine.arming(); // Scenes: each row's control is locked into the scene instead
+	bool tracked = !locking && mode_ != Mode::OFF && stillValid() && covers(clip);
+	bool any = false;
+
+	for (Drum* drum = kit->firstDrum; drum != nullptr; drum = drum->next) {
+		if (!isSoundRow(drum)) {
+			continue;
+		}
+		auto* row = static_cast<SoundDrum*>(drum);
+		char modelStackMemory[MODEL_STACK_MAX_SIZE];
+		ModelStackWithAutoParam* onRow = knobOnRowInClip(modelStackMemory, clip, row, whichModEncoder);
+		if (onRow == nullptr) {
+			continue;
+		}
+		any = true;
+		if (locking) {
+			sceneEngine.lockTurn(onRow, offset);
+			continue;
+		}
+		int64_t amount = knobStep(onRow) * offset;
+		if (tracked) {
+			// A snapshot is on: it goes back with everything else
+			Entry* entry = entryFor({clip, row}, onRow, onRow->autoParam->getCurrentValue());
+			if (entry != nullptr) {
+				moveBy(*entry, withoutAutomation(onRow), amount);
+			}
+		}
+		// A setting a scene holds: the row's own value moves underneath it
+		else if (sceneEngine.nudgeHeld(onRow->autoParam, amount)) {
+			continue;
+		}
+		else {
+			withoutAutomation(onRow);
+			int32_t value = clampToParam((int64_t)onRow->autoParam->getCurrentValue() + amount);
+			onRow->autoParam->setCurrentValueInResponseToUserInput(value, onRow, false);
+		}
+	}
+	if (!any) {
+		return false;
+	}
+
+	// Each row sits somewhere else: show the selected one's
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	SoundDrum* shown = nullptr;
+	ModelStackWithAutoParam* onRow = nullptr;
+	if (isSoundRow(kit->selectedDrum)) {
+		shown = static_cast<SoundDrum*>(kit->selectedDrum);
+		onRow = knobOnRowInClip(modelStackMemory, clip, shown, whichModEncoder);
+	}
+	for (Drum* drum = kit->firstDrum; drum != nullptr && onRow == nullptr; drum = drum->next) {
+		if (isSoundRow(drum)) {
+			shown = static_cast<SoundDrum*>(drum);
+			onRow = knobOnRowInClip(modelStackMemory, clip, shown, whichModEncoder);
+		}
+	}
+	if (onRow != nullptr) {
+		params::Kind kind = onRow->paramCollection->getParamKind();
+		int32_t knobPos = onRow->paramCollection->paramValueToKnobPos(onRow->autoParam->getCurrentValue(), onRow);
+		view.displayModEncoderValuePopup(kind, onRow->paramId, knobPos);
+		view.sendMidiFollowFeedback(onRow, knobPos);
+	}
+	view.setKnobIndicatorLevel(whichModEncoder);
+	return true;
+}
+
+int32_t AffectAll::kitKnobPosOnRows(int32_t whichModEncoder) const {
+	Clip* clip = kitClipWithEmptyKnob(whichModEncoder);
+	if (clip == nullptr) {
+		return kNoKnobPos;
+	}
+	auto* kit = static_cast<Kit*>(clip->output);
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithThreeMainThings* modelStack = nullptr;
+	ModelStackWithAutoParam* onRow = nullptr;
+	// For the LEDs: just look, never make anything
+	auto look = [&](Drum* drum) {
+		auto* row = static_cast<SoundDrum*>(drum);
+		modelStack = rowModelStack(modelStackMemory, clip, row);
+		if (modelStack == nullptr) {
+			return;
+		}
+		ModelStackWithAutoParam* withParam = row->getParamFromModEncoder(whichModEncoder, modelStack, false);
+		if (withParam != nullptr && withParam->autoParam != nullptr
+		    && isRowParam(withParam->paramCollection->getParamKind())) {
+			onRow = withParam;
+		}
+	};
+	if (isSoundRow(kit->selectedDrum)) {
+		look(kit->selectedDrum);
+	}
+	for (Drum* drum = kit->firstDrum; drum != nullptr && onRow == nullptr; drum = drum->next) {
+		if (isSoundRow(drum)) {
+			look(drum);
+		}
+	}
+	if (onRow == nullptr) {
+		return kNoKnobPos;
+	}
+	return onRow->paramCollection->paramValueToKnobPos(onRow->autoParam->getCurrentValue(), onRow);
 }
 
 void AffectAll::songKnobTurned(ModelStackWithAutoParam* modelStack, int32_t whichModEncoder, int32_t offset) {
@@ -695,6 +863,10 @@ void AffectAll::restore() {
 			if (modelStack == nullptr) {
 				continue;
 			}
+			// A setting a scene holds: the snapshot's move comes off the top, and the scene sounds as it did
+			if (deluge::scenes::scenes.setOwn(modelStack->autoParam, entry.value)) {
+				continue;
+			}
 			// Only the clip a track is playing drives its sound (and sends its MIDI): any other just gets the value
 			if (entry.output->getActiveClip() == entry.clip) {
 				modelStack->autoParam->setCurrentValueInResponseToUserInput(entry.value, modelStack, false);
@@ -704,6 +876,7 @@ void AffectAll::restore() {
 			}
 		}
 		busy_ = false;
+		deluge::scenes::scenes.dropRides();
 
 		if (kitClip_ != nullptr && clipInSong(kitClip_)) {
 			kitClip_->affectEntire = affectEntireBefore_;
@@ -780,6 +953,7 @@ void AffectAll::clipGone(Clip* clip) {
 		kitClip_ = nullptr;
 	}
 	if (clip_ == clip) {
+		deluge::scenes::scenes.dropRides();
 		forget();
 		indicator_leds::stopLedBlinking(IndicatorLED::AFFECT_ENTIRE);
 	}

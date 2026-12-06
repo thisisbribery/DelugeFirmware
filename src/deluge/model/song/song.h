@@ -31,6 +31,7 @@
 #include "model/scale/preset_scales.h"
 #include "model/scale/scale_change.h"
 #include "model/scale/scale_mapper.h"
+#include "model/song/scene_data.h"
 #include "model/swing/swing_style.h"
 #include "model/sync.h"
 #include "model/timeline_counter.h"
@@ -239,6 +240,9 @@ public:
 	String name;
 
 	bool affectEntire;
+
+	/// Scenes: eight sets of locks and the two on the fader (see gui/views/scenes.h)
+	deluge::scenes::SongScenes scenes;
 
 	SessionLayoutType sessionLayout = FlashStorage::defaultSessionLayout;
 	int32_t songGridScrollX = 0;

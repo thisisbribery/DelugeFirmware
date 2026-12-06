@@ -23,6 +23,7 @@
 #include "gui/views/instrument_clip_view.h"
 #include "gui/views/link_clips.h"
 #include "gui/views/performance_view.h"
+#include "gui/views/scenes.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "hid/display/display.h"
@@ -233,6 +234,7 @@ void UITimerManager::routine() {
 					if (uartGetTxBufferSpace(UART_ITEM_PIC_PADS) > kNumBytesInColUpdateMessage) {
 						getCurrentUI()->graphicsRoutine();
 					}
+					deluge::scenes::scenes.routine(); // Scenes: keep up with a new song, new clips, deleted tracks
 					setTimer(TimerName::GRAPHICS_ROUTINE, 15);
 					break;
 

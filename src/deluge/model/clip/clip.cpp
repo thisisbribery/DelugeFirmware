@@ -21,6 +21,7 @@
 #include "gui/ui/ui.h"
 #include "gui/views/affect_all.h"
 #include "gui/views/automation_view.h"
+#include "gui/views/scenes.h"
 #include "gui/views/view.h"
 #include "io/debug/log.h"
 #include "memory/general_memory_allocator.h"
@@ -77,6 +78,7 @@ Clip::Clip(ClipType newType) : type(newType) {
 
 Clip::~Clip() {
 	deluge::affect_all::affectAll.clipGone(this);
+	deluge::scenes::scenes.clipGone(this);
 	// currentSong is null while the old song is being torn down in deleteOldSongBeforeLoadingNew() (it's nulled before
 	// the delete), so guard against it - getCurrentClip() dereferences currentSong.
 	if (currentSong && getCurrentClip() == this) {

@@ -380,7 +380,13 @@ public:
 	void reset();
 
 	/// Semitones added to every note, for the sound's transpose
-	void setPitchOffset(float semitones) { pitchOffset = semitones; }
+	/// A note already sounding follows a change, at the slide's speed
+	void setPitchOffset(float semitones) {
+		if (semitones != pitchOffset) {
+			oscFreq *= std::exp(0.057762265046662109f * (semitones - pitchOffset));
+			pitchOffset = semitones;
+		}
+	}
 
 	bool isSounding() const { return sounding; }
 	bool isNoteHeld(int32_t note) const {

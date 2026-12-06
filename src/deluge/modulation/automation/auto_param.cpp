@@ -21,6 +21,7 @@
 #include "gui/views/affect_all.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/link_clips.h"
+#include "gui/views/scenes.h"
 #include "gui/views/view.h"
 #include "hid/buttons.h"
 #include "hid/display/display.h"
@@ -110,6 +111,10 @@ void AutoParam::setCurrentValueInResponseToUserInput(int32_t value, ModelStackWi
 
 	// Affect all: a snapshot remembers where anything it covers was, the first time it changes
 	deluge::affect_all::affectAll.paramChanging(modelStack, oldValue);
+
+	// Scenes: if a scene is holding this setting, the new value is the track's own, kept underneath, and what gets set
+	// is where the fader puts it
+	value = deluge::scenes::scenes.userSetting(modelStack, value);
 
 	bool isPlaying =
 	    (playbackHandler.isEitherClockActive() && !playbackHandler.ticksLeftInCountIn
@@ -306,7 +311,9 @@ getOut:
 	bool automatedNow = isAutomated();
 	// LINK: the same move in the track's other clips. Not while recording automation, and not on a setting this clip
 	// automates (a knob there only overrides it until the next node).
-	deluge::link_clips::paramChanged(modelStack, oldValue, value, automationChanged || automatedBefore);
+	// Nor on an edit scenes took (a lock, or a setting a scene holds): that already holds in every clip of the track.
+	deluge::link_clips::paramChanged(modelStack, oldValue, value,
+	                                 automationChanged || automatedBefore || deluge::scenes::scenes.tookEdit());
 	modelStack->paramCollection->notifyParamModifiedInSomeWay(modelStack, oldValue, automationChanged, automatedBefore,
 	                                                          automatedNow);
 }
@@ -442,6 +449,11 @@ int32_t AutoParam::processCurrentPos(ModelStackWithAutoParam const* modelStack, 
 			howFarUntilThisNode += effectiveLength;
 		}
 		return howFarUntilThisNode;
+	}
+
+	// Scenes: a setting a scene is holding stays put. Look again next tick, for the node after this one
+	if (deluge::scenes::scenes.holds(this)) [[unlikely]] {
+		return 1;
 	}
 
 	int32_t valueJustReached = nodeJustReached->value;
@@ -1542,7 +1554,7 @@ returnLeftNodeValue:
 
 // Returns whether a change was made to currentValue
 bool AutoParam::grabValueFromPos(uint32_t pos, ModelStackWithAutoParam const* modelStack) {
-	if (!nodes.getNumElements()) {
+	if (!nodes.getNumElements() || deluge::scenes::scenes.holds(this)) {
 		return false;
 	}
 
@@ -1555,7 +1567,8 @@ void AutoParam::setPlayPos(uint32_t pos, ModelStackWithAutoParam const* modelSta
 
 	resetInterpolationIncrement(); // We may calculate this, below
 	renewedOverridingAtTime = 0;
-	if (nodes.getNumElements()) {
+	// Scenes: a setting a scene is holding keeps the fader's value when its clip starts
+	if (nodes.getNumElements() && !deluge::scenes::scenes.holds(this)) {
 		int32_t oldValue = currentValue;
 		currentValue = getValueAtPos(pos, modelStack, reversed);
 
@@ -2016,9 +2029,11 @@ void AutoParam::writeToFile(Serializer& writer, bool writeAutomation, int32_t* v
 	writer.write("0x");
 
 	// Affect all: a snapshot is never saved, so anything it has moved is written as it was before
-	int32_t valueNow = (valueForOverride && isAutomated())
-	                       ? *valueForOverride
-	                       : deluge::affect_all::affectAll.valueForFile(this, currentValue);
+	// Scenes: a setting a scene is holding is written as the track itself has it, not as the fader has it now
+	int32_t valueNow =
+	    (valueForOverride && isAutomated())
+	        ? *valueForOverride
+	        : deluge::affect_all::affectAll.valueForFile(this, deluge::scenes::scenes.valueForFile(this, currentValue));
 
 	intToHex(valueNow, buffer);
 	writer.write(buffer);

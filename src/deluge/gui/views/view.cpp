@@ -42,6 +42,7 @@
 #include "gui/views/kit_pattern_mode.h"
 #include "gui/views/link_clips.h"
 #include "gui/views/performance_view.h"
+#include "gui/views/scenes.h"
 #include "gui/views/session_view.h"
 #include "hid/buttons.h"
 #include "hid/display/display.h"
@@ -857,6 +858,11 @@ void View::modEncoderAction(int32_t whichModEncoder, int32_t offset) {
 	//  	return;
 	//  }
 
+	// Scenes: in song view with scene mode on, the top gold knob is the fader between scene A and scene B
+	if (deluge::scenes::scenes.faderTurned(whichModEncoder, offset)) {
+		return;
+	}
+
 	if (activeModControllableModelStack.modControllable) {
 
 		bool noteTailsAllowedBefore;
@@ -884,19 +890,31 @@ void View::modEncoderAction_nonExistentParam(int32_t whichModEncoder, int32_t of
 	if (result == ActionResult::ACTIONED_AND_CAUSED_CHANGE) {
 		setKnobIndicatorLevel(whichModEncoder);
 	}
+	// A kit with AFFECT ENTIRE on has nothing of its own on some knobs (decay and drive, attack and release, pitch):
+	// there the knob moves what each sound row has on it, all rows together
+	else if (result == ActionResult::NOT_DEALT_WITH) {
+		deluge::affect_all::affectAll.kitKnobOnRows(whichModEncoder, offset);
+	}
 }
 
 void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offset,
                                           ModelStackWithAutoParam* modelStackWithParam, bool noteTailsAllowedBefore) {
 	// Affect all: a kit's knobs move every sound row, the song's every track. Anything else its snapshot covers moves
-	// as normal but is never recorded, so it can all be put back (holding notes still parameter locks)
+	// as normal but is never recorded, so it can all be put back (holding notes still parameter locks). It comes
+	// before scene mode: what a snapshot moves goes back, it is not a lock. A scene held by hand still takes the turn.
 	bool inSnapshot = false;
-	if (!modLength && deluge::affect_all::affectAll.isOn()) {
+	if (!modLength && deluge::affect_all::affectAll.isOn() && !deluge::scenes::scenes.holding()) {
 		auto knob = deluge::affect_all::affectAll.modEncoderTurned(modelStackWithParam, whichModEncoder, offset);
 		if (knob == deluge::affect_all::AffectAll::Knob::DONE) {
 			return;
 		}
 		inSnapshot = (knob == deluge::affect_all::AffectAll::Knob::TRACKED);
+	}
+
+	// Scenes: with scene mode on, or a scene held, the turn is locked into that scene. A setting a scene is holding
+	// moves underneath it
+	if (deluge::scenes::scenes.knobTurned(modelStackWithParam, whichModEncoder, offset)) {
+		return;
 	}
 
 	char modelStackTempMemory[MODEL_STACK_MAX_SIZE];
@@ -1446,6 +1464,11 @@ void View::modEncoderButtonAction(uint8_t whichModEncoder, bool on) {
 		return;
 	}
 
+	// Scenes: with a scene pad held (or AFFECT ENTIRE in a clip) a push takes that setting's lock out of the scene
+	if (on && deluge::scenes::scenes.knobPushed(whichModEncoder)) {
+		return;
+	}
+
 	if (activeModControllableModelStack.modControllable) {
 
 		if (Buttons::isShiftButtonPressed() && on) {
@@ -1507,9 +1530,23 @@ void View::setKnobIndicatorLevels() {
 	else {
 		indicator_leds::clearKnobIndicatorLevels();
 	}
+
+	// Scenes: the top knob's LEDs show the fader while it is the fader
+	if (deluge::scenes::scenes.faderIsOnKnob(1) && !indicator_leds::isKnobIndicatorBlinking(1)) {
+		setKnobIndicatorLevel(1);
+	}
 }
 
 void View::setKnobIndicatorLevel(uint8_t whichModEncoder) {
+	if (deluge::scenes::scenes.faderIsOnKnob(whichModEncoder)) {
+		int32_t pos = deluge::scenes::scenes.faderPos();
+		indicator_leds::setKnobIndicatorLevel(whichModEncoder, (pos >= deluge::scenes::kFaderMax) ? 128 : pos);
+		return;
+	}
+	if (activeModControllableModelStack.modControllable == nullptr) {
+		return;
+	}
+
 	// timelineCounter and paramManager could be NULL - if the user is holding down an audition pad in Arranger,
 	// and that Output has no Clips. Especially if it's a MIDIInstrument (no ParamManager).
 	ModelStackWithAutoParam* modelStackWithParam =
@@ -1521,6 +1558,10 @@ void View::setKnobIndicatorLevel(uint8_t whichModEncoder) {
 
 	if (modelStackWithParam->autoParam) {
 		int32_t value = modelStackWithParam->autoParam->getValuePossiblyAtPos(modPos, modelStackWithParam);
+		if (!modLength) {
+			// Scenes: a knob that is turning a scene's lock shows the lock
+			value = deluge::scenes::scenes.valueOnKnob(modelStackWithParam, value);
+		}
 		ParamCollection* paramCollection = modelStackWithParam->paramCollection;
 		params::Kind kind = paramCollection->getParamKind();
 		isBipolar = isParamBipolar(kind, modelStackWithParam->paramId);
@@ -1561,8 +1602,15 @@ void View::setKnobIndicatorLevel(uint8_t whichModEncoder) {
 	}
 	else {
 		if (modelStackWithParam->paramId == 255) {
-			knobPos = modelStackWithParam->modControllable->getKnobPosForNonExistentParam(whichModEncoder,
-			                                                                              modelStackWithParam);
+			// A kit with AFFECT ENTIRE on, on a knob that moves every sound row: show the selected row's
+			int32_t rowPos = deluge::affect_all::affectAll.kitKnobPosOnRows(whichModEncoder);
+			if (rowPos != deluge::affect_all::AffectAll::kNoKnobPos) {
+				knobPos = std::clamp<int32_t>(rowPos, -64, 64);
+			}
+			else {
+				knobPos = modelStackWithParam->modControllable->getKnobPosForNonExistentParam(whichModEncoder,
+				                                                                              modelStackWithParam);
+			}
 			knobPos += kKnobPosOffset;
 		}
 		// is it not just a param? then its a patch cable

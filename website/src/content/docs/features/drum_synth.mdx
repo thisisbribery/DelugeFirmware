@@ -65,7 +65,42 @@ Affect all is a temporary snapshot for performing: push the sound around, then d
 - **SHIFT + AFFECT ENTIRE** in song view while a clip's snapshot is on widens it to the whole song: nothing goes back until the song's snapshot does. Taking a snapshot in another clip puts the first one back straight away.
 - MIDI and CV tracks go back by sending the old values again, for the controls that were touched only.
 - Settings that are choices (waves, modes, filter type) and transpose are not part of the snapshot. In a kit, patch cable amounts stay on the one row.
+- With [scene mode](#scenes) on, a snapshot comes first: while it is on the knobs are the snapshot's, nothing is locked into a scene, and what it moves is heard on top of the scenes and comes back off them.
 - One snapshot at a time, held in memory only. Saving while it is on saves the values from before it, and loading another song drops it.
+
+## Scenes
+
+Eight scenes per song, after the Octatrack's. A scene is a handful of locks: settings held at a value. Two scenes sit on a fader, **A** on the left end and **B** on the right. With the fader on A every lock in scene A is in force, on B every lock in scene B, and in between each setting slides from one to the other.
+
+- A setting only one of the two scenes has locked slides to where the track itself has it. A setting neither has locked is never touched.
+- A lock belongs to the track, not to a clip: it holds in whichever of the track's clips is playing, and each clip keeps its own value underneath. A lock can also sit on one sound row of a kit, or on the song's own master FX.
+- While a scene holds a setting it beats that setting's automation.
+
+**Scene mode:** hold **AFFECT ENTIRE** and press **SONG**, in song view or in a clip (**SCEN** / **OFF**). **SONG** pulses in every view while it is on. In song view the audition column becomes the eight scene pads and the top gold knob is the fader.
+
+Scene mode on is armed: whatever you change, in song view or in a clip, is locked into the **focus scene** and the track itself stays as it was. A gold knob, a menu, a shortcut pad's setting, a learned MIDI knob, Glass. The focus scene is the A or B scene you pressed last, wherever the fader is. Scene mode off: everything edits the track as usual, and the scenes keep sounding.
+
+| In song view, scene mode on | |
+|---|---|
+| Tap a pad | An A or B pad: makes it the focus. Any other: puts it on A (yellow) and makes it the focus |
+| **SHIFT** + tap a pad | Puts it on B (red) and makes it the focus |
+| Turn the top gold knob | The fader |
+| Hold a pad + turn a knob or change a setting | Lock into that scene, whichever it is |
+| Hold a pad + push a gold knob | Take that lock out (**FREE**) |
+| Hold a pad + a track's mute pad | Lock that track silent in the scene (**OUT**), or back in (**IN**) |
+| Hold a pad + tap another | Copy the scene there (**COPY**) |
+| Hold a pad + **SAVE/DELETE** | Clear the scene (**CLR**). Again brings it back (**UNDO**) |
+| Hold an A or B pad + **AFFECT ENTIRE** | Mute that end of the fader (**MUTE** / **UNMU**) |
+
+- The A and B pads show where the fader is: each brightens as the fader comes its way, full at its end. The focus pad flashes twice every second. Scenes with locks that aren't on the fader pulse blue, empty ones sit dim.
+- A gold knob's LEDs show the lock it is turning, even where the fader is too far off for it to be heard.
+- **In a clip,** with scene mode on, hold **AFFECT ENTIRE** and push a gold knob to take its lock out of the focus scene, or hold it and press **SAVE/DELETE** in a menu for the setting on screen.
+- **Transpose** (master, oscillator and FM modulator) locks too: with a scene armed the menu sets that scene's pitch, up to 48 semitones either side, and the sound's own transpose stays as it is.
+- Not locked: the arranger, performance view and the automation editor, the stutter knob, MPE, and a knob turned while a step is held (a parameter lock, as ever). Choices (waves, modes, types) can't be locked and still change the track.
+- A scene holds up to 128 locks (**FULL**).
+- Saved in the song. Saving writes each held setting as the track has it, not as the fader has it now. Other firmware ignores the scenes.
+
+With AFFECT ENTIRE on in a kit, the gold knobs with no kit FX behind them (attack and release) now move every sound row's own control on that knob: decay and drive on drum engines, attack and release on sample rows.
 
 ## Pad editor
 

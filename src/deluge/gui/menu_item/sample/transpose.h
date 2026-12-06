@@ -35,7 +35,10 @@ public:
 
 	[[nodiscard]] std::string_view getTitle() const override { return FormattedTitle::title(); }
 
-	void readCurrentValue() override {
+	void readCurrentValue() override { this->setValue(shownWithScene(ownTuning())); }
+
+	/// The oscillator's own transpose, as the sound has it
+	[[nodiscard]] int32_t ownTuning() const {
 		int32_t transpose = 0;
 		int32_t cents = 0;
 
@@ -54,12 +57,15 @@ public:
 			transpose = source.transpose;
 			cents = source.cents;
 		}
-		this->setValue(computeCurrentValueForTranspose(transpose, cents));
+		return computeCurrentValueForTranspose(transpose, cents);
 	}
 
 	bool usesAffectEntire() override { return true; }
 
 	void writeCurrentValue() override {
+		if (lockedIntoScene(ownTuning())) {
+			return; // Scenes: locked into the armed scene, and the oscillator's own transpose stays as it is
+		}
 		int32_t transpose, cents;
 		computeFinalValuesForTranspose(this->getValue(), &transpose, &cents);
 
