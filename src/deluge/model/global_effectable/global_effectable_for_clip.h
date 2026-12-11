@@ -75,4 +75,16 @@ protected:
 	virtual bool willRenderAsOneChannelOnlyWhichWillNeedCopying() { return false; }
 
 	bool renderedLastTime = false;
+
+private:
+	// Render skipping (community #5247): once nothing renders and the FX tails have died away, renderOutput() skips the
+	// FX chain, only asking renderGlobalEffectableForClip() whether it has anything yet
+	bool skippingRendering = false;
+	uint32_t startSkippingRenderingAtTime = 0; // Valid when not 0: when to start skipping, after grain / comp tails
+	int32_t getSamplesUntilFXTailsEnd(ParamManager* paramManager);
+	void reassessRenderSkippingStatus(ParamManager* paramManager, bool recording);
+	void startSkippingRendering();
+	void stopSkippingRendering();
+	void tickParamAutomation(ModelStackWithTimelineCounter* modelStack, ParamManager* paramManagerForClip,
+	                         size_t numSamples, bool isClipActive);
 };

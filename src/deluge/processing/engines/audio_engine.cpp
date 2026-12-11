@@ -67,6 +67,7 @@
 #include "util/functions.h"
 #include "util/misc.h"
 #include <algorithm>
+#include <arm_neon.h>
 #include <array>
 #include <bits/ranges_algo.h>
 #include <cstdint>
@@ -122,14 +123,125 @@ int16_t zeroMPEValues[kNumExpressionDimensions] = {0, 0, 0};
 
 namespace AudioEngine {
 
-// used for culling. This can be high now since it's decoupled from the time between renders, and
-// will spill into a second render and output if needed so as long as we always render 128 samples in under 128/44100
-// seconds it will work maybe this should be user configurable? Values from 60-100 all seem justifiable. 100
-// occasionally crackles but means more voices. 60 keeps the modulation updating at about 800hz and LFO2 goes up to
-// 100ish
+// Culling and direness work from the predicted margin: how much of what's queued for the codec will be left when the
+// next render is done, in samples. (Not the time the audio routine takes: when catching up it renders twice, or renders
+// bigger blocks, which takes longer without the CPU being any more overloaded.) Culling starts when the margin is
+// kCullMargin or less, and a hard cull happens 32 below that. Direness starts rising 30 above it.
+// (Community #5277 / #5280 / #5347, Mark Adams; ported without #5340's voice-start budget, which Bribes doesn't have)
+constexpr int32_t kCullMargin = 48;
+// The scale cullVoices() and the direness work on, which the margin is mapped onto: numSamplesLimit at kCullMargin
 constexpr int32_t numSamplesLimit = 80;
 // used for decisions in rendering engine
 constexpr int32_t direnessThreshold = numSamplesLimit - 30;
+
+// What recent renders have cost for predicting how long the next will take. Each render has a fixed cost (for every
+// Output, Sound and effect) as well as one per sample so a linear fit is fairly good
+// Times are in samples (of time) and leave out the song tick (see songTickCost)
+struct RenderCost {
+	float count = 0;
+	float size = 0;
+	float time = 0;
+	float sizeSquared = 0;
+	float sizeTime = 0;
+
+	void add(float renderSize, float renderTime) {
+		constexpr float kDecay = 15.f / 16.f;
+		count = count * kDecay + 1;
+		size = size * kDecay + renderSize;
+		time = time * kDecay + renderTime;
+		sizeSquared = sizeSquared * kDecay + renderSize * renderSize;
+		sizeTime = sizeTime * kDecay + renderSize * renderTime;
+	}
+
+	/// How long a render of renderSize samples should take
+	[[nodiscard]] float predict(float renderSize) const {
+		if (size == 0) {
+			return renderSize;
+		}
+		// Only fit a line if recent renders' sizes have varied enough (by more than about 8 samples)
+		float spread = count * sizeSquared - size * size;
+		if (spread > count * count * 64) {
+			float perSample = (count * sizeTime - size * time) / spread;
+			float fixed = (time - perSample * size) / count;
+			if (perSample > 0 && fixed >= 0) {
+				return fixed + perSample * renderSize;
+			}
+		}
+		// Otherwise, just what they've cost per sample
+		return time / size * renderSize;
+	}
+
+	/// The biggest render that should take no longer than renderTime
+	[[nodiscard]] float sizeFor(float renderTime) const {
+		if (size == 0 || time <= 0) {
+			return renderTime;
+		}
+		float spread = count * sizeSquared - size * size;
+		if (spread > count * count * 64) {
+			float perSample = (count * sizeTime - size * time) / spread;
+			float fixed = (time - perSample * size) / count;
+			if (perSample > 0 && fixed >= 0) {
+				return (renderTime - fixed) / perSample;
+			}
+		}
+		return renderTime * size / time;
+	}
+};
+RenderCost renderCost;
+
+// Time a song tick before a render can take (starting notes, mostly), in samples of time. Ticks that start notes come
+// only every so often (on beats, say), and can cost a lot, so it's the most one has taken in the last 2 seconds, to
+// keep headroom for the next. Kept as the most in each of 8 quarter-second slots, so an unusually expensive tick (a
+// clip launch, say) is forgotten 2 seconds later
+class SongTickCost {
+public:
+	void add(float tickTime, uint32_t now) {
+		uint32_t slotsPassed = (now - currentSlotStart) / kSlotLength;
+		if (slotsPassed) {
+			currentSlotStart += slotsPassed * kSlotLength;
+			for (uint32_t i = 0; i < std::min<uint32_t>(slotsPassed, kNumSlots); i++) {
+				currentSlot = (currentSlot + 1) % kNumSlots;
+				slots[currentSlot] = 0;
+			}
+			most = *std::max_element(slots.begin(), slots.end());
+		}
+		slots[currentSlot] = std::max(slots[currentSlot], tickTime);
+		most = std::max(most, tickTime);
+	}
+
+	/// The most a song tick has taken lately
+	[[nodiscard]] float get() const { return most; }
+
+private:
+	static constexpr uint32_t kNumSlots = 8;
+	static constexpr uint32_t kSlotLength = kSampleRate / 4;
+	std::array<float, kNumSlots> slots{};
+	uint32_t currentSlot = 0;
+	uint32_t currentSlotStart = 0;
+	float most = 0;
+};
+SongTickCost songTickCost;
+
+/// The time to keep for a song tick before the next render: songTickCost if one's due at the start of its window, and
+/// none otherwise. Ticks are only ever actioned there - a window that a tick falls in is cut short, so the tick starts
+/// the next one - so a render without one due at its start won't have one at all
+float songTickReserve(int32_t timeTilNextTick) {
+	return timeTilNextTick <= 0 ? songTickCost.get() : 0.f;
+}
+
+// How much of what's queued for the codec a render (and song tick) shouldn't be predicted to use up, in samples, for
+// other tasks and the occasional slower render. Bigger renders are only done if they fit within the rest. Renders
+// whose cost jumps (the one right after a song tick that ends a chord, say) can take 8-15 samples longer than
+// predicted. And it's above where cullVoices() hard culls (32 below kCullMargin), with room for rounding the render up
+// to a multiple of 4 samples, so that catching up can't cause a hard cull by itself
+constexpr int32_t kRenderSafetyMargin = kCullMargin - 32 + 4;
+
+// For this many renders after one that starts with a song tick, the margin is expected to dip: the tick took time, and
+// the notes it started and stopped are being rendered while the queue catches up. Outside that, a margin under the cull
+// limit means the voices playing don't fit
+constexpr uint32_t kTickRecoveryRenders = 3;
+// Renders since the last one that started with a song tick
+uint32_t rendersSinceSongTick = kTickRecoveryRenders + 1;
 
 // 7 can overwhelm SD bandwidth if we schedule the loads badly. It could be improved by starting future loads
 // earlier for now we provide an outlet in culling a single voice if we're under MIN_VOICES and still getting close
@@ -171,6 +283,8 @@ SampleRecorder* firstRecorder = nullptr;
 int32_t cpuDireness = 0;
 uint32_t timeDirenessChanged;
 uint32_t timeThereWasLastSomeReverb = 0x8FFFFFFF;
+uint32_t timeReverbLastAudible = 0x8FFFFFFF;
+bool reverbRunning = false;
 int32_t numSamplesLastTime = 0;
 uint32_t nextVoiceState = 1;
 bool renderInStereo = true;
@@ -200,6 +314,8 @@ uint16_t lastRoutineTime;
 
 alignas(CACHE_LINE_SIZE) std::array<StereoSample, SSI_TX_BUFFER_NUM_SAMPLES> renderingMemory;
 alignas(CACHE_LINE_SIZE) std::array<int32_t, 2 * SSI_TX_BUFFER_NUM_SAMPLES> reverbMemory;
+// The reverb's own output, before it's mixed into renderingMemory, so we can tell when its tail has died away
+alignas(CACHE_LINE_SIZE) std::array<StereoSample, SSI_TX_BUFFER_NUM_SAMPLES> reverbOutputMemory;
 
 StereoSample* renderingBufferOutputPos = renderingMemory.begin();
 StereoSample* renderingBufferOutputEnd = renderingMemory.begin();
@@ -490,10 +606,12 @@ void cullVoices(size_t numSamples, int32_t numAudio, int32_t numVoice) {
 			culled = true;
 		}
 
-		// Or if it's just a little bit dire, do a soft cull with fade-out, but only cull for sure if numSamples
-		// is increasing
+		// Or if it's just a little bit dire, do a soft cull with fade-out. Right after a song tick, only if numSamples
+		// is increasing - the margin dips there while the queue catches up with the tick - but otherwise for sure: the
+		// load then is the voices playing, and they don't fit
 		else if (num_samples_over_limit >= 0) {
-			if (last_num_samples_over > 0 && num_samples_over_limit >= last_num_samples_over) {
+			bool afterTick = rendersSinceSongTick <= kTickRecoveryRenders;
+			if (!afterTick || (last_num_samples_over > 0 && num_samples_over_limit >= last_num_samples_over)) {
 				forceReleaseOneVoice(numSamples);
 				cpu_meter::culls++;
 				if (numRoutines > 0) {
@@ -524,22 +642,95 @@ void cullVoices(size_t numSamples, int32_t numAudio, int32_t numVoice) {
 
 // not in header (private to audio engine)
 /// set the direness level and cull any voices
-inline void setDireness(size_t numSamples) { // Consider direness and culling - before increasing the number of samples
-	// number of samples it took to do the last render
-	auto dspTime = (int32_t)(getAverageRunTimeForTask(routine_task_id) * 44100.);
-	size_t nonDSP = numSamples - dspTime;
-	// we don't care about the number that were rendered in the last go, only the ones taken by the first routine call
-	numSamples = std::max<int32_t>(dspTime - (int32_t)(numRoutines * numSamples), 0);
+/// How many samples to render, given how many there's space for in the output buffer. Can be up to 128
+size_t getRenderSize(size_t numSamples, int32_t timeTilNextTick) {
+	size_t const spaceInBuffer = numSamples;
+	// Double the number of samples we're going to do - within some constraints
+	int32_t sampleThreshold = 6; // If too low, it'll lead to bigger audio windows and stuff
+	constexpr size_t maxAdjustedNumSamples = SSI_TX_BUFFER_NUM_SAMPLES;
+
+	if (numSamples < maxAdjustedNumSamples) {
+		int32_t samplesOverThreshold = numSamples - sampleThreshold;
+		if (samplesOverThreshold > 0) {
+			samplesOverThreshold = samplesOverThreshold << 1;
+			numSamples = sampleThreshold + samplesOverThreshold;
+		}
+	}
+	numSamples = std::min(numSamples, maxAdjustedNumSamples);
+
+	// But not so many that the render (and a song tick before it) would use up what's still queued for the codec -
+	// when the CPU's busy, doubling can make a render take longer than the backlog it's catching up on. Never fewer
+	// than there's space for, though
+	if (numSamples > spaceInBuffer) {
+		float timeAvailable = (float)(SSI_TX_BUFFER_NUM_SAMPLES - (int32_t)spaceInBuffer - kRenderSafetyMargin)
+		                      - songTickReserve(timeTilNextTick);
+		float sizeAllowed = renderCost.sizeFor(timeAvailable);
+		if (sizeAllowed < (float)numSamples) {
+			numSamples = std::max(spaceInBuffer, (size_t)std::max(sizeAllowed, 0.f));
+		}
+	}
+
+	// Want to round to be doing a multiple of 4 samples so the NEON functions can be utilized most efficiently.
+	// Note - this can take numSamples up as high as SSI_TX_BUFFER_NUM_SAMPLES (currently 128).
+	if (numSamples >= 3) {
+		numSamples = (numSamples + 2) & ~3;
+	}
+	return numSamples;
+}
+
+// not in header (private to audio engine)
+/// set the direness level and cull any voices - before increasing the number of samples
+inline void setDireness(size_t numSamples, int32_t timeTilNextTick) {
+	// numSamples is the space in the output buffer, so the rest is still queued for the codec. The next render won't
+	// output anything until it's done, so predict how long it'll take from its size and what recent renders have cost,
+	// plus a song tick if one's due first
+	int32_t queued = SSI_TX_BUFFER_NUM_SAMPLES - (int32_t)numSamples;
+	size_t renderSize = getRenderSize(numSamples, timeTilNextTick);
+	// If a tick falls within the window, tickSongFinalizeWindows() will cut the render short there
+	if (timeTilNextTick > 0) {
+		renderSize = std::min<size_t>(renderSize, timeTilNextTick);
+	}
+	int32_t predicted = (int32_t)(songTickReserve(timeTilNextTick) + renderCost.predict(renderSize));
+	int32_t margin = queued - predicted;
+
+	// Direness (cheaper oscillators, interpolation and filters) is for when the voices playing take more time than
+	// there is, so it goes by the smallest render that keeps up - one that fills the space - not the bigger one
+	// getRenderSize() may pick to catch up, whose margin it shrinks towards kRenderSafetyMargin whatever the load. And
+	// not right after a song tick: the margin dips there while the queue catches up with the tick, and cheaper voices
+	// wouldn't help that - they'd just stay cheap for the rest of the step, as direness only falls 1 per 1/8 s
+	int32_t keepUpSize = numSamples;
+	if (timeTilNextTick > 0) {
+		keepUpSize = std::min<int32_t>(keepUpSize, timeTilNextTick);
+	}
+	int32_t keepUpMargin =
+	    queued - (int32_t)(songTickReserve(timeTilNextTick) + renderCost.predict(std::max<int32_t>(keepUpSize, 0)));
+	int32_t direnessLevel = std::max<int32_t>(numSamplesLimit + kCullMargin - keepUpMargin, 0);
+	bool afterTick = rendersSinceSongTick <= kTickRecoveryRenders;
+	numSamples = std::max<int32_t>(numSamplesLimit + kCullMargin - margin, 0);
 
 	// don't smooth this - used for other decisions as well
-	if (numSamples >= direnessThreshold) {
-
-		int32_t newDireness = std::min<int32_t>(numSamples - (direnessThreshold - 1), 14);
-
+	if (direnessLevel >= direnessThreshold && !afterTick) {
+		int32_t newDireness = std::min<int32_t>(direnessLevel - (direnessThreshold - 1), 14);
 		if (newDireness >= cpuDireness) {
 			cpuDireness = newDireness;
 			timeDirenessChanged = audioSampleTimer;
 		}
+	}
+	// otherwise lower it (with some hysteresis to avoid jittering
+	else if (direnessLevel < direnessThreshold - 3) {
+		if ((int32_t)(audioSampleTimer - timeDirenessChanged) >= (kSampleRate >> 3)) { // Only if it's been long enough
+			timeDirenessChanged = audioSampleTimer;
+			cpuDireness--;
+			if (cpuDireness < 0) {
+				cpuDireness = 0;
+			}
+			else {
+				D_PRINTLN("direness:  %d", cpuDireness);
+			}
+		}
+	}
+
+	if (numSamples >= direnessThreshold) {
 		auto numAudio = currentSong ? currentSong->countAudioVoices() : 0;
 		auto numVoice = getNumVoices();
 		if (!bypassCulling) {
@@ -551,20 +742,6 @@ inline void setDireness(size_t numSamples) { // Consider direness and culling - 
 			if (num_samples_over_limit >= 0) {
 				D_PRINTLN("numSamples %d, numVoice %d, numAudio %d", numSamples, numVoice, numAudio);
 				logAction("skipped cull");
-			}
-		}
-	}
-	// otherwise lower it (with some hysteresis to avoid jittering
-	else if (numSamples < direnessThreshold - 3) {
-
-		if ((int32_t)(audioSampleTimer - timeDirenessChanged) >= (kSampleRate >> 3)) { // Only if it's been long enough
-			timeDirenessChanged = audioSampleTimer;
-			cpuDireness--;
-			if (cpuDireness < 0) {
-				cpuDireness = 0;
-			}
-			else {
-				D_PRINTLN("direness:  %d", cpuDireness);
 			}
 		}
 	}
@@ -734,6 +911,7 @@ void renderSongFX(size_t numSamples);
 void renderSamplePreview(size_t numSamples);
 void renderReverb(size_t numSamples);
 void tickSongFinalizeWindows(size_t& numSamples);
+int32_t getTimeTilNextSongTick(int32_t* nextTickType = nullptr);
 void flushMIDIGateBuffers();
 void renderAudio(size_t numSamples);
 void renderAudioForStemExport(size_t numSamples);
@@ -778,32 +956,21 @@ bool calledFromScheduler = false;
 
 	drum_gates::tick();
 	flushMIDIGateBuffers();
-	setDireness(numSamples);
+
+	// Whether the song ticks at the start of this window - and if not, where the window will be cut short for one
+	int32_t const timeTilNextTick = getTimeTilNextSongTick();
+	rendersSinceSongTick = (timeTilNextTick <= 0) ? 0 : std::min(rendersSinceSongTick + 1, kTickRecoveryRenders + 1);
+	setDireness(numSamples, timeTilNextTick);
 
 	// What's left of the TX buffer is still waiting for the codec, in front of this render
 	size_t const txQueued = SSI_TX_BUFFER_NUM_SAMPLES - numSamples;
 
-	// Double the number of samples we're going to do - within some constraints
-	int32_t sampleThreshold = 6; // If too low, it'll lead to bigger audio windows and stuff
-	constexpr size_t maxAdjustedNumSamples = SSI_TX_BUFFER_NUM_SAMPLES;
-
-	if (numSamples < maxAdjustedNumSamples) {
-		int32_t samplesOverThreshold = numSamples - sampleThreshold;
-		if (samplesOverThreshold > 0) {
-			samplesOverThreshold = samplesOverThreshold << 1;
-			numSamples = sampleThreshold + samplesOverThreshold;
-		}
-	}
-	numSamples = std::min(numSamples, maxAdjustedNumSamples);
-
-	// Want to round to be doing a multiple of 4 samples, so the NEON functions can be utilized most efficiently.
-	// Note - this can take numSamples up as high as SSI_TX_BUFFER_NUM_SAMPLES (currently 128).
-	if (numSamples >= 3) {
-		numSamples = (numSamples + 2) & ~3;
-	}
+	numSamples = getRenderSize(numSamples, timeTilNextTick);
 	voices_started_this_render = 0;
 
+	uint32_t const tickStartTicks = getSystemTicks();
 	tickSongFinalizeWindows(numSamples);
+	uint32_t const tickEndTicks = getSystemTicks();
 
 	numSamplesLastTime = numSamples;
 
@@ -813,6 +980,9 @@ bool calledFromScheduler = false;
 	uint32_t renderStartTicks = getSystemTicks();
 	renderAudio(numSamples);
 	const uint32_t renderEndTicks = getSystemTicks();
+	// Predict from the render itself (the USB input fill included, as it scales with the render), and the tick apart
+	renderCost.add(numSamples, (float)((renderEndTicks - tickEndTicks) << 8) / kSystemTicksPerSampleQ8);
+	songTickCost.add((float)((tickEndTicks - tickStartTicks) << 8) / kSystemTicksPerSampleQ8, audioSampleTimer);
 	cpu_meter::audio.add(renderStartTicks, renderEndTicks, numSamples);
 	if (cpu_meter::rendersToTimeVoices > 0) {
 		cpu_meter::rendersToTimeVoices--;
@@ -974,27 +1144,41 @@ void flushMIDIGateBuffers() {
 	}
 }
 
-void tickSongFinalizeWindows(size_t& numSamples) {
-	// If a timer-tick is due during or directly after this window of audio samples...
+/// How many samples from the start of the next render window (audioSampleTimer) the next song tick - timer or swung -
+/// is due: 0 or less if it's due right at the start, so the render will action it first. Only looks, so it can be
+/// called ahead of tickSongFinalizeWindows(). 9999 if no clock is running, or no tick is scheduled yet (following an
+/// external clock, before the next input tick)
+int32_t getTimeTilNextSongTick(int32_t* nextTickType) {
+	int32_t tickType = 0;
+	uint32_t timeNextTick = audioSampleTimer + 9999;
+
 	if (playbackHandler.isEitherClockActive()) {
-
-startAgain:
-		int32_t nextTickType = 0;
-		uint32_t timeNextTick = audioSampleTimer + 9999;
-
 		if (playbackHandler.isInternalClockActive()) {
 			timeNextTick = playbackHandler.timeNextTimerTickBig >> 32;
-			nextTickType = TICK_TYPE_TIMER;
+			tickType = TICK_TYPE_TIMER;
 		}
 
 		// Or if a swung tick is scheduled sooner...
 		if (playbackHandler.swungTickScheduled
 		    && (int32_t)(playbackHandler.scheduledSwungTickTime - timeNextTick) < 0) {
 			timeNextTick = playbackHandler.scheduledSwungTickTime;
-			nextTickType = TICK_TYPE_SWUNG;
+			tickType = TICK_TYPE_SWUNG;
 		}
+	}
 
-		int32_t timeTilNextTick = timeNextTick - audioSampleTimer;
+	if (nextTickType != nullptr) {
+		*nextTickType = tickType;
+	}
+	return (int32_t)(timeNextTick - audioSampleTimer);
+}
+
+void tickSongFinalizeWindows(size_t& numSamples) {
+	// If a timer-tick is due during or directly after this window of audio samples...
+	if (playbackHandler.isEitherClockActive()) {
+
+startAgain:
+		int32_t nextTickType = 0;
+		int32_t timeTilNextTick = getTimeTilNextSongTick(&nextTickType);
 
 		// If tick occurs right now at the start of this window - which is fairly likely, cos we would have cut the
 		// previous window short if it had such a tick during it...
@@ -1061,6 +1245,36 @@ startAgain:
 void feedReverbBackdoorForGrain(int index, q31_t value) {
 	reverbMemory[index] += value;
 }
+namespace {
+// About where the whole mix's level used to stop the reverb (approxRMSLevel of 9, a mean of e^9), so a tail on its own
+// rings for at least as long as it did. 0.5 s more after it falls below, so a quiet moment in the tail can't cut it
+constexpr int32_t kReverbAudibleLevel = 8192;
+constexpr uint32_t kReverbAudibleHoldSamples = kSampleRate / 2;
+
+/// Adds source into dest and returns source's peak absolute value
+int32_t mixInAndFindPeak(std::span<StereoSample const> source, std::span<StereoSample> dest) {
+	int32_t const* __restrict__ in = &source.data()->l;
+	int32_t* __restrict__ out = &dest.data()->l;
+	size_t numValues = source.size() * 2;
+	int32x4_t peak = vdupq_n_s32(0);
+	size_t i = 0;
+	for (; i + 4 <= numValues; i += 4) {
+		int32x4_t wet = vld1q_s32(in + i);
+		vst1q_s32(out + i, vaddq_s32(vld1q_s32(out + i), wet));
+		peak = vmaxq_s32(peak, vqabsq_s32(wet));
+	}
+	int32x2_t peakPair = vpmax_s32(vget_low_s32(peak), vget_high_s32(peak));
+	int32_t peakValue = vget_lane_s32(vpmax_s32(peakPair, peakPair), 0);
+	for (; i < numValues; i++) {
+		out[i] = (int32_t)((uint32_t)out[i] + (uint32_t)in[i]);
+		peakValue =
+		    std::max(peakValue, in[i] == std::numeric_limits<int32_t>::min() ? std::numeric_limits<int32_t>::max()
+		                                                                     : std::abs(in[i]));
+	}
+	return peakValue;
+}
+} // namespace
+
 void renderReverb(size_t numSamples) {
 	std::span renderingBuffer{renderingMemory.data(), numSamples};
 	std::span reverbBuffer{reverbMemory.data(), numSamples};
@@ -1083,33 +1297,51 @@ void renderReverb(size_t numSamples) {
 	int32_t reverbAmplitudeL;
 	int32_t reverbAmplitudeR;
 
-	// Stop reverb after 12 seconds of inactivity
+	// Run the reverb for 12 seconds after anything last sent to it, and after that for as long as its own output is
+	// still audible. (Not the whole mix's level, which includes the dry sound, so would keep a reverb nothing sends to
+	// running whenever anything plays.) Community #5385 (b6d9dafcd, Mark Adams)
 	bool reverbOn = ((uint32_t)(audioSampleTimer - timeThereWasLastSomeReverb) < kSampleRate * 12);
-	// around the mutable noise floor, ~70dB from peak
-	reverbOn |= (std::max(approxRMSLevel.l, approxRMSLevel.r) > 9);
+	reverbOn |= reverbRunning && ((uint32_t)(audioSampleTimer - timeReverbLastAudible) < kReverbAudibleHoldSamples);
 
-	if (reverbOn) {
-		// Patch that to reverb volume
-		int32_t positivePatchedValue =
-		    multiply_32x32_rshift32(sidechainOutput, reverbSidechainVolumeInEffect) + 0x20000000;
-		int32_t reverbOutputVolume = (positivePatchedValue >> 15) * (positivePatchedValue >> 14);
-
-		// Reverb panning
-		bool thisDoPanning = (renderInStereo && shouldDoPanning(reverbPan, &reverbAmplitudeL, &reverbAmplitudeR));
-
-		if (thisDoPanning) {
-			reverbAmplitudeL = multiply_32x32_rshift32(reverbAmplitudeL, reverbOutputVolume) << 2;
-			reverbAmplitudeR = multiply_32x32_rshift32(reverbAmplitudeR, reverbOutputVolume) << 2;
+	if (!reverbOn) {
+		if (reverbRunning) {
+			// Otherwise the tail left in the delay lines plays when it next starts. (Not VOID: its lines are megabytes
+			// in SDRAM, too much to clear in one render, so it keeps its old behaviour of resuming where it stopped)
+			reverb.clear();
+			reverbRunning = false;
 		}
-		else {
-			reverbAmplitudeL = reverbAmplitudeR = reverbOutputVolume;
-		}
-
-		// Mix reverb into main render
-		reverb.setPanLevels(reverbAmplitudeL, reverbAmplitudeR);
-		reverb.process(reverbBuffer, renderingBuffer);
-		logAction("Reverb complete");
+		return;
 	}
+	if (!reverbRunning) {
+		reverbRunning = true;
+		timeReverbLastAudible = audioSampleTimer;
+	}
+
+	// Patch that to reverb volume
+	int32_t positivePatchedValue = multiply_32x32_rshift32(sidechainOutput, reverbSidechainVolumeInEffect) + 0x20000000;
+	int32_t reverbOutputVolume = (positivePatchedValue >> 15) * (positivePatchedValue >> 14);
+
+	// Reverb panning
+	bool thisDoPanning = (renderInStereo && shouldDoPanning(reverbPan, &reverbAmplitudeL, &reverbAmplitudeR));
+
+	if (thisDoPanning) {
+		reverbAmplitudeL = multiply_32x32_rshift32(reverbAmplitudeL, reverbOutputVolume) << 2;
+		reverbAmplitudeR = multiply_32x32_rshift32(reverbAmplitudeR, reverbOutputVolume) << 2;
+	}
+	else {
+		reverbAmplitudeL = reverbAmplitudeR = reverbOutputVolume;
+	}
+
+	// Render the reverb on its own, then mix it into the main render. The reverbs add their output with plain
+	// (wrapping) adds, so this gives exactly what rendering it straight into the main buffer would
+	std::span reverbOutput{reverbOutputMemory.data(), numSamples};
+	memset(reverbOutput.data(), 0, reverbOutput.size_bytes());
+	reverb.setPanLevels(reverbAmplitudeL, reverbAmplitudeR);
+	reverb.process(reverbBuffer, reverbOutput);
+	if (mixInAndFindPeak(reverbOutput, renderingBuffer) > kReverbAudibleLevel) {
+		timeReverbLastAudible = audioSampleTimer;
+	}
+	logAction("Reverb complete");
 }
 void renderSamplePreview(size_t numSamples) { // Previewing sample
 	std::span renderingBuffer{renderingMemory.data(), numSamples};

@@ -51,8 +51,9 @@ public:
 		float g, k, inv; ///< Stage gain, loop gain, the Newton step's 1 / (1 + k g^4)
 	};
 
+	struct Run; ///< A buffer's ramps and gains
+
 private:
-	struct Run;
 	[[nodiscard]] Run runFor(int32_t numSamples);
 	void done();
 

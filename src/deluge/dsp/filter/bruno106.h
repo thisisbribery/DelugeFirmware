@@ -39,12 +39,15 @@ public:
 		cached_ = false;
 	}
 
-private:
 	/// g1 and invDen step across a buffer, from where the last ended to this one's target
 	struct Ramp {
 		float g1, dg1, invDen, dInvDen;
 	};
+
+private:
 	[[nodiscard]] Ramp rampFor(int32_t numSamples) const;
+	/// Samples a coefficient set holds for: kParRun while the cutoff moves, else the whole buffer
+	static int32_t runLength(const Ramp& rp, int32_t n);
 
 	bruno106::State l;
 	bruno106::State r;

@@ -605,14 +605,13 @@ void renderChunk(Voice& v, const Settings& s, const OscRun& o1, const OscRun& o2
 	v.gain = {v.gain[0] + step[0] * n, v.gain[1] + step[1] * n, v.gain[2] + step[2] * n};
 	v.noiseGain += step[3] * n;
 
-	// The coupling: the waveforms' droop
+	// The coupling: the waveforms' droop. The TPT one pole (lp = hp + g(x - hp), hp moving on by twice that) folded
+	// so only one multiply-add waits on the last sample
 	float hp = v.hp;
 	for (int32_t i = 0; i < n; i++) {
 		const float x = out[i];
-		const float dv = (x - hp) * kCouplingG;
-		const float lp = hp + dv;
-		hp = lp + dv;
-		out[i] = x - lp;
+		out[i] = (x - hp) * (1.f - kCouplingG);
+		hp = hp * (1.f - 2.f * kCouplingG) + (2.f * kCouplingG) * x;
 	}
 	v.hp = hp;
 }

@@ -91,7 +91,7 @@ public:
 	void render(const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples);
 
 	[[nodiscard]] bool finished() const { return finished_; }
-	/// The amp envelope, 0 to 1. The voice ends once this falls below -72 dB.
+	/// The amp envelope, 0 to 1. The voice ends once this falls below -60 dB.
 	[[nodiscard]] float level() const { return finished_ ? 0.f : level_; }
 
 private:

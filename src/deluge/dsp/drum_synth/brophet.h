@@ -45,7 +45,7 @@ struct Settings {
 
 /// One voice's running state. All zeros, then trigger(), is a valid start.
 struct Voice {
-	float oscillatorA_Phase, oscillatorB_Phase; ///< -1 to 1: a cycle is 2
+	uint32_t phaseA, phaseB; ///< A cycle is 2^32, Pro-54's -1 to 1 being the phase as a signed 32 bit number
 	float oscillatorA_Saw_AA2, oscillatorA_Pulse_AA2;
 	float oscillatorB_Saw_AA2, oscillatorB_Pulse_AA2;
 	float oscillatorA_F, oscillatorB_F; ///< Phase per sample, before poly mod

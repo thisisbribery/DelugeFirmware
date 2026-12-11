@@ -100,46 +100,76 @@ namespace {
 // Each loop works on local copies of the channel state (kept in registers, not written back every sample), and comes in
 // two kinds: with drive, through the drive clipper, and without, which skips it (and its divide) altogether.
 
+namespace {
+/// The stage frequencies for a run of m samples, done into the buffer, at the ramp's middle
+[[gnu::always_inline]] inline BrophetFilter::Coefs coefsAt(BrophetFilter::Coefs from, float stepF, float stepFn,
+                                                           int32_t done, int32_t m) {
+	const float mid = static_cast<float>(done) + 0.5f * static_cast<float>(m + 1);
+	return {from.f + stepF * mid, from.fn + stepFn * mid};
+}
+} // namespace
+
+// The plain loops run the parallel form (tickPar), its coefficients stepping every kRun samples while the cutoff moves
+// and held across the buffer when it doesn't. The voice FEEDBACK loops run tick(), ramping every sample.
+
 template <bool kDrive>
 void BrophetFilter::runMono(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
 	const int32_t n = static_cast<int32_t>((endSample - startSample + sampleIncrement - 1) / sampleIncrement);
-	ramp(n, [&](auto&& next) {
-		const float d = d_, dn = dn_, inGain = inGain_, outGain = outGain_, ceil = ceil_, invCeil = invCeil_,
-		            wet = wet_;
-		State st = l;
-		for (q31_t* s = startSample; s < endSample; s += sampleIncrement) {
+	const Coefs from = coefsFor(w_);
+	const Coefs to = coefsFor(wTarget_);
+	const float inv = (n > 0) ? 1.f / static_cast<float>(n) : 0.f;
+	const float stepF = (to.f - from.f) * inv, stepFn = (to.fn - from.fn) * inv;
+	const int32_t len = (stepF != 0.f || stepFn != 0.f) ? kRun : std::max<int32_t>(n, 1);
+	const float d = d_, dn = dn_, inGain = inGain_, outGain = outGain_, ceil = ceil_, invCeil = invCeil_, wet = wet_;
+	State st = l;
+	q31_t* s = startSample;
+	for (int32_t done = 0; done < n; done += len) {
+		const int32_t m = std::min(len, n - done);
+		const Par p = parFor(coefsAt(from, stepF, stepFn, done, m), d, dn);
+		float y0 = y0For(st, p);
+		for (int32_t i = 0; i < m; i++, s += sampleIncrement) {
 			float x = static_cast<float>(*s) * inGain;
 			if constexpr (kDrive) {
 				x = driveIn(x, ceil, invCeil, wet);
 			}
-			*s = toQ31(tick(x, st, next(), d, dn) * outGain);
+			*s = toQ31(tickPar(x, st, y0, p) * outGain);
 		}
-		l = st;
-	});
+	}
+	l = st;
+	w_ = wTarget_;
 }
 
 template <bool kDrive>
 void BrophetFilter::runStereo(q31_t* startSample, q31_t* endSample) {
 	const int32_t n = static_cast<int32_t>((endSample - startSample) >> 1);
-	ramp(n, [&](auto&& next) {
-		const float d = d_, dn = dn_, inGain = inGain_, outGain = outGain_, ceil = ceil_, invCeil = invCeil_,
-		            wet = wet_;
-		State sl = l;
-		State sr = r;
-		for (q31_t* s = startSample; s < endSample; s += 2) {
-			const Coefs c = next();
+	const Coefs from = coefsFor(w_);
+	const Coefs to = coefsFor(wTarget_);
+	const float inv = (n > 0) ? 1.f / static_cast<float>(n) : 0.f;
+	const float stepF = (to.f - from.f) * inv, stepFn = (to.fn - from.fn) * inv;
+	const int32_t len = (stepF != 0.f || stepFn != 0.f) ? kRun : std::max<int32_t>(n, 1);
+	const float d = d_, dn = dn_, inGain = inGain_, outGain = outGain_, ceil = ceil_, invCeil = invCeil_, wet = wet_;
+	State sl = l;
+	State sr = r;
+	q31_t* s = startSample;
+	for (int32_t done = 0; done < n; done += len) {
+		const int32_t m = std::min(len, n - done);
+		const Par p = parFor(coefsAt(from, stepF, stepFn, done, m), d, dn);
+		float y0l = y0For(sl, p);
+		float y0r = y0For(sr, p);
+		for (int32_t i = 0; i < m; i++, s += 2) {
 			float xl = static_cast<float>(s[0]) * inGain;
 			float xr = static_cast<float>(s[1]) * inGain;
 			if constexpr (kDrive) {
 				xl = driveIn(xl, ceil, invCeil, wet);
 				xr = driveIn(xr, ceil, invCeil, wet);
 			}
-			s[0] = toQ31(tick(xl, sl, c, d, dn) * outGain);
-			s[1] = toQ31(tick(xr, sr, c, d, dn) * outGain);
+			s[0] = toQ31(tickPar(xl, sl, y0l, p) * outGain);
+			s[1] = toQ31(tickPar(xr, sr, y0r, p) * outGain);
 		}
-		l = sl;
-		r = sr;
-	});
+	}
+	l = sl;
+	r = sr;
+	w_ = wTarget_;
 }
 
 template <bool kDrive>

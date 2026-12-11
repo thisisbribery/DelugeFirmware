@@ -30,8 +30,8 @@ namespace {
 
 constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
 constexpr int32_t kKnobMax = 0x7F00;
-/// A voice is done once its envelope is 72 dB down (q31)
-constexpr int32_t kEndEnvelope = 0x80000;
+/// A voice is done once its envelope is 60 dB down (q31)
+constexpr int32_t kEndEnvelope = 0x200000;
 constexpr int32_t kPitchMax = 0x870000;
 
 /// The EMAC's signed fractional multiply-accumulate into a clear accumulator, then read with saturation

@@ -54,10 +54,10 @@ inline float onePole(float hz, float sampleRate) {
 }
 
 constexpr int32_t kChunk = 64;
-constexpr float kEndLevel = 2.5118864e-4f; ///< -72 dB
-constexpr float kHoldDecay = 0.995f;       ///< Decay at or above this holds
-constexpr float kGone = 1e-5f;             ///< An envelope below this is off: -100 dB
-constexpr float kLevel = 0.891f;           ///< -1 dB: the loudest any setting peaks
+constexpr float kEndLevel = 1e-3f;   ///< -60 dB
+constexpr float kHoldDecay = 0.995f; ///< Decay at or above this holds
+constexpr float kGone = 1e-5f;       ///< An envelope below this is off: -100 dB
+constexpr float kLevel = 0.891f;     ///< -1 dB: the loudest any setting peaks
 
 } // namespace
 

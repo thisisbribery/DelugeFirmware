@@ -72,23 +72,29 @@ public:
 	/// hands its mixer. phaseIncrement is the note's pitch, 2^32 = one cycle per sample.
 	void render(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
 	            int32_t numSamples);
+	/// The same, added into out at the Deluge's level rather than replacing it: each sample (1 = full scale) times
+	/// amplitude, which steps on by amplitudeIncrement before each sample. amplitude comes back moved on numSamples.
+	void renderAdd(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
+	               int32_t numSamples, int32_t& amplitude, int32_t amplitudeIncrement);
 
 	/// True once the amp envelope has died away, so the Deluge voice can be freed
 	[[nodiscard]] bool finished() const { return finished_; }
 	/// The voice's overall level, 0 to 1: the amp envelope (and, on Vtg Snr, the snares' own), through the fade at the
-	/// end. The voice ends once this falls below -72 dB.
+	/// end. The voice ends once this falls below -60 dB.
 	[[nodiscard]] float level() const { return finished_ ? 0.f : common_.level; }
 
 	// Per-engine running state. Public for the engine functions in cyc.cpp; nothing else should touch them.
 	struct Common {
-		float amp;        ///< Amp envelope
-		float ampCoef;    ///< Per sample amp decay multiplier
-		float punchEnv;   ///< Punch's short boost
+		float amp;        ///< Amp envelope, at the next sample
+		float ampAnchor;  ///< The amp decay at the start of its current group of four (see runFill() in cyc.cpp)
+		float punchEnv;   ///< Punch's short boost, at the start of its current group of four
 		float level;      ///< What level() reports, as of the end of the last render
 		uint32_t rng;     ///< Noise generator state
 		uint32_t ampHold; ///< Samples before the amp decay starts
 		uint32_t pos;     ///< Samples since the note started. Work is done in chunks of 64 counted from here
-		bool ending;      ///< Fading out over the current chunk, then finished
+		uint8_t ampLane;  ///< How far into its group of four the amp decay is
+		uint8_t punchLane;
+		bool ending; ///< Fading out over the current chunk, then finished
 	};
 	struct Osc {
 		uint32_t phase;
@@ -214,6 +220,8 @@ public:
 		// For every engine
 		float hz; ///< The note's frequency
 		float ampCoef, driveGain, punchCoef;
+		std::array<float, 4> ampPow, punchPow; ///< 1, c, c^2, c^3 of ampCoef and punchCoef, for runs of four
+		float ampCoef4, punchCoef4;            ///< c^4 of each
 		union {
 			KikCoefs kik;
 			SnrCoefs snr;

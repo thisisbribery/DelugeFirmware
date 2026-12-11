@@ -27,8 +27,12 @@
 #include "dsp/drum_synth/drum_synth.h"
 #include "util/fixedpoint.h"
 #include <algorithm>
+#include <arm_neon.h>
 #include <cmath>
 #include <limits>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 extern "C" const int8_t drumSynthTransientData[deluge::dsp::drum_synth::kNumTransientSamples][2205];
 // The Deluge's 256-point sine, from util/lookuptables. Declared here rather than through util/waves.h so this file
@@ -56,8 +60,8 @@ constexpr float kNoiseMaxRate = 22000.f;
 constexpr float kNoiseGain = 0.9f;
 constexpr float kCutoffMin = 30.f;
 constexpr float kCutoffMax = 16000.f;
-/// A voice is done once its own decay is 72 dB down, and counts as quiet for culling at 40 dB
-constexpr float kEndLevel = 2.5e-4f;
+/// A voice is done once its own decay is 60 dB down, and counts as quiet for culling at 40 dB
+constexpr float kEndLevel = 1e-3f;
 constexpr float kQuietLevel = 0.01f;
 /// RINGS is never over before it has had this long to sound (100 ms)
 constexpr int32_t kRingsMinSamples = 4410;
@@ -76,6 +80,27 @@ uint32_t toPhaseIncrement(float f) {
 	const int32_t strength2 = (phase >> 8) & 65535;
 	const int32_t strength1 = 65536 - strength2;
 	return sineWaveSmall[index] * strength1 + sineWaveSmall[index + 1] * strength2;
+}
+
+/// Add a chunk of an engine's q31 output into out at the Deluge's amplitude, which steps on by amplitudeIncrement
+/// before each sample: halved, which leaves it q30 like the LXR engines', then up 2 bits. Four at a time where there's
+/// NEON (to within 3 of the 2^31 scale of the one at a time sum).
+void addAtAmplitude(int32_t* out, const int32_t* in, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement) {
+	int32_t i = 0;
+#if defined(__ARM_NEON)
+	int32x4_t amps = vaddq_s32(vdupq_n_s32(amplitude), vmulq_n_s32(int32x4_t{1, 2, 3, 4}, amplitudeIncrement));
+	const int32x4_t step = vdupq_n_s32(amplitudeIncrement * 4);
+	for (; i + 4 <= n; i += 4) {
+		// (x * a) >> 31, the same as ((x >> 1) * a >> 32) << 2 but for its last two bits
+		vst1q_s32(out + i, vaddq_s32(vld1q_s32(out + i), vqdmulhq_s32(vld1q_s32(in + i), amps)));
+		amps = vaddq_s32(amps, step);
+	}
+	amplitude += amplitudeIncrement * i;
+#endif
+	for (; i < n; i++) {
+		amplitude += amplitudeIncrement;
+		out[i] += multiply_32x32_rshift32(in[i] >> 1, amplitude) << 2;
+	}
 }
 
 /// Full-range triangle, starting at its lowest point
@@ -1502,7 +1527,7 @@ void Voice::renderLxrDriven(int32_t* buffer, int32_t numSamples, uint32_t basePh
 		}
 		out += n;
 	}
-	// Once the decay has died away, so has the voice: 72 dB down, counting the drive's gain
+	// Once the decay has died away, so has the voice: 60 dB down, counting the drive's gain
 	const float level = lxrLevel_ * std::max(gain, 1.f);
 	xiaFinished_ = level < kEndLevel;
 	lxrQuiet_ = level < kQuietLevel;
@@ -1684,22 +1709,10 @@ void Voice::renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS
 	settings.drive = knob(DrumControls::CYC_DRIVE);
 	settings.punch = p[Patch::XIA_PUNCH] != 0;
 
-	constexpr int32_t kChunk = 64;
-	std::array<int32_t, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		xia_.cyc.render(cycKind(engine), settings, basePhaseIncrement, static_cast<float>(kSampleRate), chunk.data(),
-		                n);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// Like the XIA engines: the Cycles' level halved, which leaves it q30 like the LXR engines'
-			out[i] += multiply_32x32_rshift32(chunk[i] >> 1, amplitude) << 2;
-		}
-		out += n;
-		remaining -= n;
-	}
+	// Like the XIA engines: the Cycles' level halved, which leaves it q30 like the LXR engines'. Added straight into
+	// the buffer at the Deluge's amplitude, in the engine's own output pass.
+	xia_.cyc.renderAdd(cycKind(engine), settings, basePhaseIncrement, static_cast<float>(kSampleRate), buffer,
+	                   numSamples, amplitude, amplitudeIncrement);
 	xiaFinished_ = xia_.cyc.finished();
 }
 
@@ -1746,11 +1759,7 @@ void Voice::renderGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		xia_.gin.render(s, basePhaseIncrement, chunk.data(), n);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// Halved like the Cyc engines, which leaves it q30 like the LXR engines'
-			out[i] += multiply_32x32_rshift32(chunk[i] >> 1, amplitude) << 2;
-		}
+		addAtAmplitude(out, chunk.data(), n, amplitude, amplitudeIncrement);
 		out += n;
 		remaining -= n;
 	}
@@ -1926,6 +1935,39 @@ void Voice::renderRings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 
 namespace deluge::dsp::drum_synth {
 
+namespace {
+
+/// The poly float engines' (BROPHET, BRUNO106, BROOG) chunk into the voice's q31 buffer: out += chunk * amplitude,
+/// the amplitude ramping a step each sample, saturating. Eight at once in NEON (two independent fours, so the A9 has
+/// one to issue while the other waits), the same sums as one at a time: chunk * amplitude converted with no fraction
+/// is q31_from_float(chunk * amplitude / 2^31), both saturating.
+void addFloatChunk(int32_t* out, const float* chunk, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement) {
+	int32_t i = 0;
+	if (n >= 8) {
+		const int32x4_t step8 = vdupq_n_s32(amplitudeIncrement * 8);
+		int32x4_t ampsA = {amplitude + amplitudeIncrement, amplitude + amplitudeIncrement * 2,
+		                   amplitude + amplitudeIncrement * 3, amplitude + amplitudeIncrement * 4};
+		int32x4_t ampsB = vaddq_s32(ampsA, vdupq_n_s32(amplitudeIncrement * 4));
+		for (; i + 8 <= n; i += 8) {
+			const float32x4_t xA = vmulq_f32(vld1q_f32(chunk + i), vcvtq_f32_s32(ampsA));
+			const float32x4_t xB = vmulq_f32(vld1q_f32(chunk + i + 4), vcvtq_f32_s32(ampsB));
+			const int32x4_t oA = vld1q_s32(out + i);
+			const int32x4_t oB = vld1q_s32(out + i + 4);
+			vst1q_s32(out + i, vqaddq_s32(oA, vcvtq_s32_f32(xA)));
+			vst1q_s32(out + i + 4, vqaddq_s32(oB, vcvtq_s32_f32(xB)));
+			ampsA = vaddq_s32(ampsA, step8);
+			ampsB = vaddq_s32(ampsB, step8);
+		}
+		amplitude += amplitudeIncrement * i;
+	}
+	for (; i < n; i++) {
+		amplitude += amplitudeIncrement;
+		out[i] = add_saturate(out[i], q31_from_float(chunk[i] * static_cast<float>(amplitude) * (1.f / 2147483648.f)));
+	}
+}
+
+} // namespace
+
 brophet::Settings brophetSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
 	using S = DrumControls;
 	using namespace brophet;
@@ -2021,12 +2063,8 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		brophet::render(xia_.brophet, s, basePhaseIncrement, env, chunk.data(), n);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// A full saw lands as the LXR engines' full sine does. q31_from_float saturates in the one instruction.
-			out[i] =
-			    add_saturate(out[i], q31_from_float(chunk[i] * static_cast<float>(amplitude) * (1.f / 2147483648.f)));
-		}
+		// A full saw lands as the LXR engines' full sine does.
+		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
 		out += n;
 		remaining -= n;
 	}
@@ -2090,12 +2128,8 @@ void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		bruno106::render(xia_.bruno106, s, basePhaseIncrement, chunk.data(), n);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// A full saw lands as BROPHET's does. q31_from_float saturates in the one instruction.
-			out[i] =
-			    add_saturate(out[i], q31_from_float(chunk[i] * static_cast<float>(amplitude) * (1.f / 2147483648.f)));
-		}
+		// A full saw lands as BROPHET's does.
+		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
 		out += n;
 		remaining -= n;
 	}
@@ -2176,11 +2210,7 @@ void Voice::renderTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		xia_.tribe.render(kind, s, basePhaseIncrement, static_cast<float>(kSampleRate), chunk.data(), n);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// Halved like the Cyc engines, which leaves it q30 like the LXR engines'
-			out[i] += multiply_32x32_rshift32(chunk[i] >> 1, amplitude) << 2;
-		}
+		addAtAmplitude(out, chunk.data(), n, amplitude, amplitudeIncrement);
 		out += n;
 		remaining -= n;
 	}
@@ -2290,12 +2320,8 @@ void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 		const int32_t n = std::min(remaining, kChunk);
 		broog::render(xia_.broog, s, basePhaseIncrement, chunk.data(), n,
 		              (fmOut != nullptr) ? fmOut + (out - buffer) : nullptr);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// A full sawtooth lands as BRUNO106's does. q31_from_float saturates in the one instruction.
-			out[i] =
-			    add_saturate(out[i], q31_from_float(chunk[i] * static_cast<float>(amplitude) * (1.f / 2147483648.f)));
-		}
+		// A full sawtooth lands as BRUNO106's does.
+		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
 		out += n;
 		remaining -= n;
 	}

@@ -11,6 +11,7 @@
 
 #include "dsp/drum_synth/bruno106.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace deluge::dsp::drum_synth::bruno106 {
@@ -141,6 +142,17 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 	const float dNoise = (noiseTarget - v.noise) * inv;
 	const float sawOn = s.sawOn ? 1.f : 0.f;
 	const float pulseOn = s.pulseOn ? 1.f : 0.f;
+	// A switch fades over a few ms; once within kGainEps (-80 dB) of where it's going it lands there, so a settled
+	// voice does no fade maths and its levels hold for the buffer
+	if (std::fabs(sawOn - v.sawGain) < kGainEps) {
+		v.sawGain = sawOn;
+	}
+	if (std::fabs(pulseOn - v.pulseGain) < kGainEps) {
+		v.pulseGain = pulseOn;
+	}
+	// Compared as bits: tested every sample, a float compare would wait on the FPU's flags
+	const bool sawFade = std::bit_cast<uint32_t>(v.sawGain) != std::bit_cast<uint32_t>(sawOn);
+	const bool pulseFade = std::bit_cast<uint32_t>(v.pulseGain) != std::bit_cast<uint32_t>(pulseOn);
 	const bool pulse = s.pulseOn || v.pulseGain > kGainEps;
 	const bool sub = subTarget > 0.f || v.sub > 0.f;
 	const bool noise = noiseTarget > 0.f || v.noise > 0.f;
@@ -151,6 +163,7 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 	// Locals, so the loop keeps them in registers
 	uint32_t phase = v.phase, subLow = v.subLow, pwPhase = v.pwPhase;
 	float sawGain = v.sawGain, pulseGain = v.pulseGain;
+	float sawAmp = sawLevel * sawGain, pulseAmp = pulseLevel * pulseGain;
 	float subLvl = v.sub, noiseLvl = v.noise, dc = v.dc, nLp = v.noiseLp, nHp = v.noiseHp;
 	uint32_t seed = v.seed;
 
@@ -158,21 +171,27 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 		phase += inc;
 		subLow ^= static_cast<uint32_t>(phase < inc); // wrapped: the sub flips every cycle
 		const float pos = static_cast<float>(phase) * (1.f / 4294967296.f);
-		sawGain += (sawOn - sawGain) * kSwitchRamp;
+		if (sawFade) {
+			sawGain += (sawOn - sawGain) * kSwitchRamp;
+			sawAmp = sawLevel * sawGain;
+		}
 
 		float blepReset = 0.f;
 		if (phase < inc2 || phase > nearTop) [[unlikely]] {
 			blepReset = polyBlep(pos, cps, invDt);
 		}
-		float x = (2.f * pos - 1.f - blepReset) * sawLevel * sawGain;
+		float x = (2.f * pos - 1.f - blepReset) * sawAmp;
 		if (pulse) {
-			pulseGain += (pulseOn - pulseGain) * kSwitchRamp;
+			if (pulseFade) {
+				pulseGain += (pulseOn - pulseGain) * kSwitchRamp;
+				pulseAmp = pulseLevel * pulseGain;
+			}
 			float p = kSign[phase < pwPhase] - blepReset; // low for the first part of the cycle
 			const uint32_t pw2 = phase - pwPhase;         // the phase since the rising edge, wrapped
 			if (pw2 < inc2 || pw2 > nearTop) [[unlikely]] {
 				p += polyBlep(static_cast<float>(pw2) * (1.f / 4294967296.f), cps, invDt);
 			}
-			x += p * pulseLevel * pulseGain;
+			x += p * pulseAmp;
 			pwPhase += dPw;
 		}
 		if (sub) {
@@ -186,11 +205,11 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 			nHp = kNoiseHpA * nHp + (1.f - kNoiseHpA) * nLp;
 			x += (nLp - nHp) * noiseLvl;
 		}
-		// The coupling cap after the DCO: takes the pulse's DC off
-		const float dv = (x - dc) * kDcG;
-		const float lp = dc + dv;
-		dc = lp + dv;
-		out[i] = x - lp;
+		// The coupling cap after the DCO: takes the pulse's DC off. The TPT one pole (lp = dc + g'(x - dc), dc moving
+		// on by twice that) folded so only one multiply-add waits on the last sample: out = (x - dc)(1 - g'),
+		// dc = dc(1 - 2g') + 2g' x
+		out[i] = (x - dc) * (1.f - kDcG);
+		dc = dc * (1.f - 2.f * kDcG) + (2.f * kDcG) * x;
 	}
 
 	v.phase = phase;
