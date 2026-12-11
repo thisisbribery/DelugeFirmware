@@ -23,6 +23,10 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define DELUGE_CRUSHER_NEON 1
+#endif
 
 namespace deluge::dsp {
 
@@ -175,15 +179,15 @@ public:
 		}
 		switch (c.type) {
 		case CrushType::VINTAGE:
-			return run<CrushType::VINTAGE>(c, interleaved, numFrames, s);
+			return dispatch<CrushType::VINTAGE>(c, interleaved, numFrames, s);
 		case CrushType::ULAW:
-			return run<CrushType::ULAW>(c, interleaved, numFrames, s);
+			return dispatch<CrushType::ULAW>(c, interleaved, numFrames, s);
 		case CrushType::JITTER:
-			return run<CrushType::JITTER>(c, interleaved, numFrames, s);
+			return dispatch<CrushType::JITTER>(c, interleaved, numFrames, s);
 		case CrushType::DECAY:
 			return runDecay(c, interleaved, numFrames, s);
 		default:
-			return run<CrushType::HARD>(c, interleaved, numFrames, s);
+			return dispatch<CrushType::HARD>(c, interleaved, numFrames, s);
 		}
 	}
 
@@ -372,6 +376,201 @@ public:
 			buf[2 * i + 1] = toQ31(x[1] * c.outScale);
 		}
 	}
+
+	template <CrushType T>
+	static void dispatch(const Config& c, int32_t* buf, size_t numFrames, State& s) {
+#ifdef DELUGE_CRUSHER_NEON
+		if (c.decimate) {
+			return runHeld<T>(c, buf, numFrames, s);
+		}
+		if (c.crush) {
+			return runEvery<T>(c, buf, numFrames, s);
+		}
+#endif
+		run<T>(c, buf, numFrames, s);
+	}
+
+#ifdef DELUGE_CRUSHER_NEON
+	// --- NEON versions of run(): the same sums in the same order, so the same output (bit for bit). Float compares
+	// are lane masks (no FPSCR waits). Without decimation every frame is quantised, 4 frames a pass. With it, the
+	// clock is worked out a hold at a time: between grabs the countdown only steps down by whole samples, which is
+	// exact in float, so the frames to the next grab are ceil(countdown), and only the grab's own step rounds. The
+	// held frames in between are then just stores (or VINTAGE's one pole). ---
+
+	using V = float32x4_t;
+
+	/// A float's bits as a signed int: they order the same way as the floats do, as long as one isn't negative, so
+	/// compares against a positive constant (or the sign) need no FPSCR wait
+	static int32_t bits(float f) { return std::bit_cast<int32_t>(f); }
+
+	/// Stops -ffast-math from merging the countdown's steps into one sum (the scalar code's branches keep them apart,
+	/// and the rounding of each step decides which sample is grabbed)
+	static float step(float f) {
+#if defined(__arm__)
+		asm("" : "+t"(f));
+#else
+		asm("" : "+w"(f));
+#endif
+		return f;
+	}
+
+	static V shapeInV(V x) { // VINTAGE: the scalar shapeIn()
+		x = vminq_f32(vmaxq_f32(vmulq_n_f32(x, 0.5f), vdupq_n_f32(-1.f)), vdupq_n_f32(1.f));
+		return vmulq_n_f32(vsubq_f32(x, vmulq_n_f32(vmulq_f32(vmulq_f32(x, x), x), 1.f / 3.f)), 2.f);
+	}
+
+	static V fastFloorV(V v) {
+		int32x4_t i = vcvtq_s32_f32(v);
+		return vcvtq_f32_s32(vaddq_s32(i, vreinterpretq_s32_u32(vcltq_f32(v, vcvtq_f32_s32(i)))));
+	}
+
+	/// quantise() on 4 lanes. d is the JITTER dither, per lane.
+	template <CrushType T>
+	static V quantiseV(const Config& c, V x, V d) {
+		if constexpr (T == CrushType::ULAW) {
+			constexpr float kScale = 8159.f;
+			const V bias = vdupq_n_f32(c.muBias);
+			V a = vaddq_f32(vmulq_n_f32(vminq_f32(vabsq_f32(x), vdupq_n_f32(8.f)), kScale), bias);
+			uint32x4_t e = vandq_u32(vshrq_n_u32(vreinterpretq_u32_f32(a), 23), vdupq_n_u32(0xFF));
+			V segment = vreinterpretq_f32_u32(vshlq_n_u32(e, 23));
+			V invSegment = vreinterpretq_f32_u32(vshlq_n_u32(vsubq_u32(vdupq_n_u32(254), e), 23));
+			V step = vmulq_n_f32(segment, c.muStep);
+			V q = vmulq_f32(
+			    vaddq_f32(fastFloorV(vmulq_n_f32(vmulq_f32(a, invSegment), c.invMuStep)), vdupq_n_f32(0.5f)), step);
+			q = vmulq_n_f32(vmaxq_f32(vsubq_f32(q, bias), vdupq_n_f32(0.f)), 1.f / kScale);
+			uint32x4_t signBit = vdupq_n_u32(0x80000000u);
+			q = vreinterpretq_f32_u32(vorrq_u32(vbicq_u32(vreinterpretq_u32_f32(q), signBit),
+			                                    vandq_u32(vreinterpretq_u32_f32(x), signBit))); // copysign
+			return vbslq_f32(vceqq_f32(x, vdupq_n_f32(0.f)), vdupq_n_f32(0.f), q);
+		}
+		else {
+			V v = vmulq_n_f32(vminq_f32(vmaxq_f32(x, vdupq_n_f32(-64.f)), vdupq_n_f32(64.f)), c.invStep);
+			v = vaddq_f32(v, vdupq_n_f32(0.5f));
+			if constexpr (T == CrushType::JITTER) {
+				v = vaddq_f32(v, d);
+			}
+			return vmulq_n_f32(fastFloorV(v), c.step);
+		}
+	}
+
+	static int32x4_t toQ31V(V v) {
+		return vcvtq_s32_f32(vminq_f32(vmaxq_f32(v, vdupq_n_f32(-2147483520.f)), vdupq_n_f32(2147483520.f)));
+	}
+
+	/// No decimation, crush on: every frame quantised
+	template <CrushType T>
+	[[gnu::noinline]] static void runEvery(const Config& c, int32_t* buf, size_t numFrames, State& s) {
+		const size_t numVector = numFrames & ~size_t{3};
+		V lastB = vdupq_n_f32(0.f);
+		for (size_t i = 0; i < numVector; i += 4) {
+			int32_t* p = buf + 2 * i;
+			V a = vmulq_n_f32(vcvtq_f32_s32(vld1q_s32(p)), c.inScale);
+			V b = vmulq_n_f32(vcvtq_f32_s32(vld1q_s32(p + 4)), c.inScale);
+			if constexpr (T == CrushType::VINTAGE) {
+				a = shapeInV(a);
+				b = shapeInV(b);
+			}
+			V da = vdupq_n_f32(0.f), db = da;
+			if constexpr (T == CrushType::JITTER) {
+				// One dither value a frame, in order: noise() four times
+				const float d0 = c.dither * noise(s.rng);
+				const float d1 = c.dither * noise(s.rng);
+				const float d2 = c.dither * noise(s.rng);
+				const float d3 = c.dither * noise(s.rng);
+				da = vcombine_f32(vdup_n_f32(d0), vdup_n_f32(d1));
+				db = vcombine_f32(vdup_n_f32(d2), vdup_n_f32(d3));
+			}
+			a = quantiseV<T>(c, a, da);
+			b = quantiseV<T>(c, b, db);
+			lastB = b;
+			vst1q_s32(p, toQ31V(vmulq_n_f32(a, c.outScale)));
+			vst1q_s32(p + 4, toQ31V(vmulq_n_f32(b, c.outScale)));
+		}
+		if (numVector != 0) {
+			s.heldL = vgetq_lane_f32(lastB, 2);
+			s.heldR = vgetq_lane_f32(lastB, 3);
+		}
+		if (numVector < numFrames) {
+			run<T>(c, buf + 2 * numVector, numFrames - numVector, s);
+		}
+	}
+
+	/// Decimation on: a hold at a time
+	template <CrushType T>
+	[[gnu::noinline]] static void runHeld(const Config& c, int32_t* buf, size_t numFrames, State& s) {
+		float countdown = s.countdown;
+		float32x2_t held = vset_lane_f32(s.heldL, vdup_n_f32(s.heldR), 0);
+		float32x2_t lp = vset_lane_f32(s.lpL, vdup_n_f32(s.lpR), 0); // VINTAGE
+		int32_t* p = buf;
+		int32_t* const end = buf + 2 * numFrames;
+
+		auto toQ31Pair = [&](float32x2_t v) {
+			v = vmul_n_f32(v, c.outScale);
+			return vcvt_s32_f32(vmin_f32(vmax_f32(v, vdup_n_f32(-2147483520.f)), vdup_n_f32(2147483520.f)));
+		};
+		// n frames of the held value
+		auto hold = [&](size_t n) {
+			if constexpr (T == CrushType::VINTAGE) {
+				for (; n != 0; n--, p += 2) {
+					lp = vmla_n_f32(lp, vsub_f32(held, lp), c.lpCoef);
+					vst1_s32(p, toQ31Pair(lp));
+				}
+			}
+			else {
+				const int32x2_t q = toQ31Pair(held);
+				for (; n != 0; n--, p += 2) {
+					vst1_s32(p, q);
+				}
+			}
+		};
+
+		while (p != end) {
+			const size_t left = (end - p) / 2;
+			// Frames to the next grab, counting it: ceil(countdown), at least 1
+			size_t n = 1;
+			if (bits(countdown) > bits(1.f)) {
+				const int32_t whole = static_cast<int32_t>(countdown);
+				n = whole + (bits(static_cast<float>(whole)) < bits(countdown));
+			}
+			if (n > left) {
+				hold(left);
+				countdown = step(countdown - static_cast<float>(left));
+				break;
+			}
+			hold(n - 1);
+			// The grab: the same steps as the scalar code
+			countdown = step(step(countdown - static_cast<float>(n - 1)) - 1.f);
+			float period = c.period;
+			if constexpr (T == CrushType::JITTER) {
+				period *= 1.f + c.jitter * noise(s.rng);
+			}
+			countdown = step(countdown + period);
+			if (bits(countdown) < 0) { // < 0 (it's never -0)
+				countdown = period;
+			}
+			float32x2_t x = vmul_n_f32(vcvt_f32_s32(vld1_s32(p)), c.inScale);
+			if constexpr (T == CrushType::VINTAGE) {
+				x = vget_low_f32(shapeInV(vcombine_f32(x, x)));
+			}
+			if (c.crush) {
+				float d = 0.f;
+				if constexpr (T == CrushType::JITTER) {
+					d = c.dither * noise(s.rng);
+				}
+				x = vget_low_f32(quantiseV<T>(c, vcombine_f32(x, x), vdupq_n_f32(d)));
+			}
+			held = x;
+			hold(1);
+		}
+		s.countdown = countdown;
+		s.heldL = vget_lane_f32(held, 0);
+		s.heldR = vget_lane_f32(held, 1);
+		if constexpr (T == CrushType::VINTAGE) {
+			s.lpL = vget_lane_f32(lp, 0);
+			s.lpR = vget_lane_f32(lp, 1);
+		}
+	}
+#endif
 
 	template <CrushType T>
 	static void run(const Config& c, int32_t* buf, size_t numFrames, State& s) {

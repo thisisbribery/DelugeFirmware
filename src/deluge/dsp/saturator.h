@@ -22,6 +22,10 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define DELUGE_SATURATOR_NEON 1
+#endif
 
 namespace deluge::dsp {
 
@@ -130,6 +134,12 @@ public:
 
 	/// Mono buffer, or one channel of a buffer with the given stride.
 	void process(int32_t* buffer, size_t numSamples, Channel& ch, size_t stride = 1) const {
+#ifdef DELUGE_SATURATOR_NEON
+		if (stride == 1) {
+			Channel* chans[2] = {&ch, &ch};
+			return processVector<1>(buffer, numSamples, chans);
+		}
+#endif
 		switch (type_) {
 		case SaturationType::WARM:
 			return run<SaturationType::WARM>(buffer, numSamples, ch, stride);
@@ -146,8 +156,13 @@ public:
 
 	/// Interleaved stereo.
 	void processStereo(int32_t* buffer, size_t numFrames, Channel& l, Channel& r) const {
+#ifdef DELUGE_SATURATOR_NEON
+		Channel* chans[2] = {&l, &r};
+		processVector<2>(buffer, numFrames * 2, chans);
+#else
 		process(buffer, numFrames, l, 2);
 		process(buffer + 1, numFrames, r, 2);
+#endif
 	}
 
 	// Where the knee and ceiling sit for a synth voice and for a whole kit or audio clip. The old saturation put
@@ -309,6 +324,349 @@ private:
 		}
 		ch = c;
 	}
+
+#ifdef DELUGE_SATURATOR_NEON
+	// --- NEON: 8 samples a pass, as two vectors A and B whose steps are written side by side (the A9's NEON unit
+	// issues in order and each float step takes several cycles, so one vector's chain of steps would mostly wait).
+	// Stereo goes through in one pass, interleaved. Each step is the scalar code's step, in the same order, so the
+	// output is the same, with one exception: the antialiasing divide is a reciprocal estimate and two Newton steps
+	// (a few ulp; the A9 has no vector divide and the scalar one is slow). Float compares are lane masks, so there
+	// are no FPSCR waits. Constants that multiply are lanes of 2-float registers, so both chains get registers.
+	// Out of line, so a voice's render doesn't grow. ---
+
+	using V = float32x4_t;
+	using H = float32x2_t;
+	struct Q {
+		V a, b;
+	}; ///< vectors A and B
+	struct M {
+		uint32x4_t a, b;
+	}; ///< their lane masks
+	static V dup(float v) { return vdupq_n_f32(v); }
+	static H pair(float a, float b) { return vset_lane_f32(b, vdup_n_f32(a), 1); }
+
+	static Q add(Q x, Q y) { return {vaddq_f32(x.a, y.a), vaddq_f32(x.b, y.b)}; }
+	static Q add(Q x, V c) { return {vaddq_f32(x.a, c), vaddq_f32(x.b, c)}; }
+	static Q sub(Q x, Q y) { return {vsubq_f32(x.a, y.a), vsubq_f32(x.b, y.b)}; }
+	static Q sub(Q x, V c) { return {vsubq_f32(x.a, c), vsubq_f32(x.b, c)}; }
+	static Q sub(V c, Q x) { return {vsubq_f32(c, x.a), vsubq_f32(c, x.b)}; }
+	static Q mul(Q x, Q y) { return {vmulq_f32(x.a, y.a), vmulq_f32(x.b, y.b)}; }
+	static Q mul(V c, Q x) { return {vmulq_f32(c, x.a), vmulq_f32(c, x.b)}; }
+	template <int L>
+	static Q mul(Q x, H k) {
+		return {vmulq_lane_f32(x.a, k, L), vmulq_lane_f32(x.b, k, L)};
+	}
+	static Q mla(V c, Q x, Q y) { return {vmlaq_f32(c, x.a, y.a), vmlaq_f32(c, x.b, y.b)}; } // c + x * y
+	template <int L>
+	static Q mla(Q s, Q x, H k) {
+		return {vmlaq_lane_f32(s.a, x.a, k, L), vmlaq_lane_f32(s.b, x.b, k, L)};
+	}
+	template <int L>
+	static Q mla(V c, Q x, H k) {
+		return {vmlaq_lane_f32(c, x.a, k, L), vmlaq_lane_f32(c, x.b, k, L)};
+	}
+	template <int L>
+	static Q mls(V c, Q x, H k) {
+		return {vmlsq_lane_f32(c, x.a, k, L), vmlsq_lane_f32(c, x.b, k, L)};
+	} // c - x * k
+	static Q abs(Q x) { return {vabsq_f32(x.a), vabsq_f32(x.b)}; }
+	static Q clamp(Q x, V lo, V hi) { return {vminq_f32(vmaxq_f32(x.a, lo), hi), vminq_f32(vmaxq_f32(x.b, lo), hi)}; }
+	static M ge(Q x, V c) { return {vcgeq_f32(x.a, c), vcgeq_f32(x.b, c)}; }
+	static M lt(Q x, V c) { return {vcltq_f32(x.a, c), vcltq_f32(x.b, c)}; }
+	static Q select(M m, Q x, Q y) { return {vbslq_f32(m.a, x.a, y.a), vbslq_f32(m.b, x.b, y.b)}; }
+
+	/// What the curves multiply by, as lanes. Each type uses some of them.
+	struct Lanes {
+		H scaleHalf;    ///< {the type's input scale, 0.5}
+		H hardOutScale; ///< {hardness, the integral's output scale}
+		H coefs;        ///< {the integral's inner coefficient, the quintic's (TAPE) / FOLD's 0.25}
+	};
+	template <SaturationType T>
+	Lanes lanes() const {
+		if constexpr (T == SaturationType::TAPE) {
+			return {pair(kQuinticScale, 0.5f), pair(hardness_, 1.f / kQuinticScale), pair(0.0625f, 0.375f)};
+		}
+		else {
+			return {pair(2.f / 3.f, 0.5f), pair(hardness_, 1.5f), pair(0.125f, 0.25f)};
+		}
+	}
+
+	// z * (1.875f + z2 * (-1.25f + 0.375f * z2))
+	static Q quinticV(Q z, const Lanes& k) {
+		Q z2 = mul(z, z);
+		return mul(z, mla(dup(1.875f), z2, mla<1>(dup(-1.25f), z2, k.coefs)));
+	}
+	// z2 * (0.9375f + z2 * (-0.3125f + 0.0625f * z2))
+	static Q quinticIntegralV(Q z, const Lanes& k) {
+		Q z2 = mul(z, z);
+		return mul(z2, mla(dup(0.9375f), z2, mla<0>(dup(-0.3125f), z2, k.coefs)));
+	}
+	// z * (1.5f - 0.5f * z * z)
+	static Q cubicV(Q z, const Lanes& k) { return mul(z, sub(dup(1.5f), mul(mul<1>(z, k.scaleHalf), z))); }
+	// z2 * (0.75f - 0.125f * z2)
+	static Q cubicIntegralV(Q z, const Lanes& k) {
+		Q z2 = mul(z, z);
+		return mul(z2, mls<0>(dup(0.75f), z2, k.coefs));
+	}
+	static Q triangleV(Q x, M& rising, const Lanes& k) {
+		Q u = add(x, dup(1.f));
+		Q q = mul<1>(u, k.coefs);
+		int32x4_t wa = vcvtq_s32_f32(q.a), wb = vcvtq_s32_f32(q.b);
+		wa = vaddq_s32(wa, vreinterpretq_s32_u32(vcgtq_f32(vcvtq_f32_s32(wa), q.a))); // floor
+		wb = vaddq_s32(wb, vreinterpretq_s32_u32(vcgtq_f32(vcvtq_f32_s32(wb), q.b)));
+		u = sub(u, mul(dup(4.f), Q{vcvtq_f32_s32(wa), vcvtq_f32_s32(wb)}));
+		rising = lt(u, dup(2.f));
+		return select(rising, sub(u, dup(1.f)), sub(dup(3.f), u));
+	}
+	static Q hardCurveV(Q x) { return clamp(x, dup(-1.f), dup(1.f)); }
+	static Q hardIntegralV(Q x, const Lanes& k) {
+		Q a = abs(x);
+		return select(ge(a, dup(1.f)), add(a, dup(-0.5f)), mul(mul<1>(a, k.scaleHalf), a));
+	}
+
+	template <SaturationType T>
+	static Q softCurveV(Q x, const Lanes& k) {
+		if constexpr (T == SaturationType::WARM) {
+			// x / sqrt(1 + x^2), as x times a reciprocal square root estimate and two Newton steps
+			Q a = mla(dup(1.f), x, x);
+			Q e = {vrsqrteq_f32(a.a), vrsqrteq_f32(a.b)};
+			e = mul(e, mls<1>(dup(1.5f), mul(mul(a, e), e), k.scaleHalf));
+			e = mul(e, mls<1>(dup(1.5f), mul(mul(a, e), e), k.scaleHalf));
+			return mul(x, e);
+		}
+		else if constexpr (T == SaturationType::CLIP) {
+			return cubicV(hardCurveV(mul<0>(x, k.scaleHalf)), k);
+		}
+		else if constexpr (T == SaturationType::HARD) {
+			return hardCurveV(x);
+		}
+		else if constexpr (T == SaturationType::FOLD) {
+			M rising;
+			return cubicV(triangleV(mul<0>(x, k.scaleHalf), rising, k), k);
+		}
+		else {
+			return quinticV(hardCurveV(mul<0>(x, k.scaleHalf)), k);
+		}
+	}
+
+	static V sqrtLanes(V a) {
+		V r = vsetq_lane_f32(std::sqrt(vgetq_lane_f32(a, 0)), a, 0);
+		r = vsetq_lane_f32(std::sqrt(vgetq_lane_f32(a, 1)), r, 1);
+		r = vsetq_lane_f32(std::sqrt(vgetq_lane_f32(a, 2)), r, 2);
+		return vsetq_lane_f32(std::sqrt(vgetq_lane_f32(a, 3)), r, 3);
+	}
+
+	template <SaturationType T>
+	static Q softIntegralV(Q x, const Lanes& k) {
+		if constexpr (T == SaturationType::WARM) {
+			// The square root has to be the exact one here, as the antialiasing divides its differences by small steps
+			Q a = mla(dup(1.f), x, x);
+			return sub(Q{sqrtLanes(a.a), sqrtLanes(a.b)}, dup(1.f));
+		}
+		else if constexpr (T == SaturationType::CLIP) {
+			Q z = mul<0>(abs(x), k.scaleHalf);
+			return mul<1>(select(ge(z, dup(1.f)), sub(z, dup(0.375f)), cubicIntegralV(z, k)), k.hardOutScale);
+		}
+		else if constexpr (T == SaturationType::HARD) {
+			return hardIntegralV(x, k);
+		}
+		else if constexpr (T == SaturationType::FOLD) {
+			M rising;
+			Q c = cubicIntegralV(triangleV(mul<0>(x, k.scaleHalf), rising, k), k);
+			return mul<1>(select(rising, c, sub(dup(1.25f), c)), k.hardOutScale);
+		}
+		else {
+			Q z = mul<0>(abs(x), k.scaleHalf);
+			return mul<1>(select(ge(z, dup(1.f)), add(z, dup(-0.3125f)), quinticIntegralV(z, k)), k.hardOutScale);
+		}
+	}
+
+	// HARD and FOLD have no hardness, and the others none below a point on the knob. Blending by 0 leaves the soft
+	// curve exactly as it is (the curves never give -0), so it's skipped then.
+	static constexpr bool hasBias(SaturationType t) { return t != SaturationType::HARD && t != SaturationType::FOLD; }
+	template <SaturationType T, bool kBlend>
+	static Q curveV(Q x, const Lanes& k) {
+		Q s = softCurveV<T>(x, k);
+		if constexpr (kBlend) {
+			s = mla<0>(s, sub(hardCurveV(x), s), k.hardOutScale);
+		}
+		return s;
+	}
+	template <SaturationType T, bool kBlend>
+	static Q antiderivativeV(Q x, const Lanes& k) {
+		Q s = softIntegralV<T>(x, k);
+		if constexpr (kBlend) {
+			s = mla<0>(s, sub(hardIntegralV(x, k), s), k.hardOutScale);
+		}
+		return s;
+	}
+
+	/// C = 1: mono, chans[0]. C = 2: interleaved stereo, chans[0] and [1]. numSamples counts both channels.
+	template <SaturationType T, bool kBlend, int C>
+	[[gnu::noinline]] void runVector(int32_t* buffer, size_t numSamples, Channel* const* chans) const {
+		constexpr float kDcCoef = 0.9993f;
+		constexpr bool kDcBlock = hasBias(T); // bias_ != 0
+		constexpr int kShift = 4 - C;         // lanes back to the same channel's previous sample
+		const float hardness = hardness_;
+
+		float prev[4] = {}, prevF[4] = {}, dcIn[4] = {};
+		float dcOut[2] = {};
+		for (int c = 0; c < C; c++) {
+			Channel& ch = *chans[c];
+			if (ch.prevType != T || ch.prevHardness != hardness) {
+				ch.prevF = antiderivative<T>(ch.prev, hardness);
+				ch.prevType = T;
+				ch.prevHardness = hardness;
+			}
+			prev[kShift + c] = ch.prev;
+			prevF[kShift + c] = ch.prevF;
+			dcIn[kShift + c] = ch.dcIn;
+			dcOut[c] = ch.dcOut;
+		}
+		V xLast = vld1q_f32(prev);
+		V fLast = vld1q_f32(prevF);
+		V yLast = vld1q_f32(dcIn);
+		// Mono: the DC blocker's state in lane 1. Stereo: L and R
+		H dc = (C == 2) ? vld1_f32(dcOut) : vdup_n_f32(dcOut[0]);
+
+		const Lanes k = lanes<T>();
+		const H gains = pair(inGain_, outGain_);
+		const H biases = pair(bias_, biasOffset_);
+		const H dcCoefEpsilon = pair(kDcCoef, kAntialiasEpsilon);
+
+		// The DC blocker, y - dcIn + kDcCoef * dcOut a sample at a time, is the one serial part. It runs a pass
+		// behind, on the previous pass's samples, its steps put between this pass's (so the NEON unit doesn't wait
+		// on them). The first pass has nothing before it: its steps run on zeros and are thrown away.
+		const size_t numVector = numSamples & ~size_t{7};
+		int32_t scratch[8];
+		int32_t* pendingOut = scratch;
+		Q pending = {vdupq_n_f32(0.f), vdupq_n_f32(0.f)};
+		uint32x2_t first = vdup_n_u32(0xFFFFFFFFu);
+		H even = dc, out[4];
+		auto dcStep = [&]<int J>() {
+			if constexpr (kDcBlock) {
+				const H u = (J & 4) ? ((J & 2) ? vget_high_f32(pending.b) : vget_low_f32(pending.b))
+				                    : ((J & 2) ? vget_high_f32(pending.a) : vget_low_f32(pending.a));
+				if constexpr (C == 2) { // L and R side by side, a frame a step
+					if constexpr (J < 4) {
+						const H uf = (J & 2) ? ((J & 1) ? vget_high_f32(pending.b) : vget_low_f32(pending.b))
+						                     : ((J & 1) ? vget_high_f32(pending.a) : vget_low_f32(pending.a));
+						dc = vmla_lane_f32(uf, dc, dcCoefEpsilon, 0);
+						out[J] = dc;
+					}
+				}
+				else if constexpr (J % 2 == 0) { // lane 0 from the previous step's lane 1
+					even = vmla_lane_f32(u, vdup_lane_f32(dcCoefEpsilon, 0), dc, 1);
+				}
+				else { // lane 1 from lane 0
+					dc = vmla_lane_f32(u, vdup_lane_f32(dcCoefEpsilon, 0), even, 0);
+					out[J / 2] = vbsl_f32(vreinterpret_u32_u64(vdup_n_u64(0xFFFFFFFFu)), even, dc);
+				}
+			}
+		};
+		// No clamp needed before the conversion: |y| stays under 3 (the curves' ceiling plus the DC blocker's
+		// overshoot), so y * unit stays well inside the q31 range for both units
+		auto store = [&](Q y, int32_t* p) {
+			y = mul<1>(y, gains);
+			vst1q_s32(p, vcvtq_s32_f32(y.a));
+			vst1q_s32(p + 4, vcvtq_s32_f32(y.b));
+		};
+		auto storePending = [&]() { store(Q{vcombine_f32(out[0], out[1]), vcombine_f32(out[2], out[3])}, pendingOut); };
+
+		for (size_t i = 0; i < numVector; i += 8) {
+			const H dcBefore = dc;
+			const V bias = vdupq_lane_f32(biases, 0);
+			Q x = mul<0>(Q{vcvtq_f32_s32(vld1q_s32(buffer + i)), vcvtq_f32_s32(vld1q_s32(buffer + i + 4))}, gains);
+			dcStep.template operator()<0>();
+			x = clamp(add(x, bias), dup(-kMaxInput), dup(kMaxInput));
+			Q xp = {vextq_f32(xLast, x.a, kShift), vextq_f32(x.a, x.b, kShift)};
+			Q d = sub(x, xp);
+			Q r = {vrecpeq_f32(d.a), vrecpeq_f32(d.b)};
+			dcStep.template operator()<1>();
+			Q f = antiderivativeV<T, kBlend>(x, k);
+			dcStep.template operator()<2>();
+			r = mul(r, Q{vmlsq_f32(dup(2.f), d.a, r.a), vmlsq_f32(dup(2.f), d.b, r.b)});
+			Q fp = {vextq_f32(fLast, f.a, kShift), vextq_f32(f.a, f.b, kShift)};
+			xLast = x.b;
+			fLast = f.b;
+			dcStep.template operator()<3>();
+			r = mul(r, Q{vmlsq_f32(dup(2.f), d.a, r.a), vmlsq_f32(dup(2.f), d.b, r.b)});
+			Q mid = curveV<T, kBlend>(mul<1>(add(x, xp), k.scaleHalf), k);
+			dcStep.template operator()<4>();
+			Q y = mul(sub(f, fp), r);
+			const V epsilon = vdupq_lane_f32(dcCoefEpsilon, 1);
+			M small = {vcaltq_f32(d.a, epsilon), vcaltq_f32(d.b, epsilon)};
+			dcStep.template operator()<5>();
+			y = sub(select(small, mid, y), vdupq_lane_f32(biases, 1));
+			dcStep.template operator()<6>();
+
+			if constexpr (kDcBlock) {
+				Q u = sub(y, Q{vextq_f32(yLast, y.a, kShift), vextq_f32(y.a, y.b, kShift)});
+				yLast = y.b;
+				dcStep.template operator()<7>();
+				storePending();
+				dc = vbsl_f32(first, dcBefore, dc); // the first pass's steps were on nothing
+				first = vdup_n_u32(0);
+				pending = u;
+				pendingOut = buffer + i;
+			}
+			else {
+				store(y, buffer + i);
+			}
+		}
+		if constexpr (kDcBlock) {
+			if (numVector != 0) {
+				dcStep.template operator()<0>();
+				dcStep.template operator()<1>();
+				dcStep.template operator()<2>();
+				dcStep.template operator()<3>();
+				dcStep.template operator()<4>();
+				dcStep.template operator()<5>();
+				dcStep.template operator()<6>();
+				dcStep.template operator()<7>();
+				storePending();
+			}
+		}
+
+		vst1q_f32(prev, xLast);
+		vst1q_f32(prevF, fLast);
+		vst1q_f32(dcIn, yLast);
+		vst1_f32(dcOut, dc);
+		for (int c = 0; c < C; c++) {
+			Channel& ch = *chans[c];
+			ch.prev = prev[kShift + c];
+			ch.prevF = prevF[kShift + c];
+			if constexpr (kDcBlock) {
+				ch.dcIn = dcIn[kShift + c];
+				ch.dcOut = dcOut[C == 2 ? c : 1];
+			}
+			// What's left (none for a usual buffer): the scalar loop, divide and all
+			if (numVector < numSamples) {
+				run<T>(buffer + numVector + c, (numSamples - numVector) / C, ch, C);
+			}
+		}
+	}
+
+	template <int C>
+	void processVector(int32_t* buffer, size_t numSamples, Channel* const* chans) const {
+		const bool blend = hardness_ != 0.f;
+		switch (type_) {
+		case SaturationType::WARM:
+			return blend ? runVector<SaturationType::WARM, true, C>(buffer, numSamples, chans)
+			             : runVector<SaturationType::WARM, false, C>(buffer, numSamples, chans);
+		case SaturationType::CLIP:
+			return blend ? runVector<SaturationType::CLIP, true, C>(buffer, numSamples, chans)
+			             : runVector<SaturationType::CLIP, false, C>(buffer, numSamples, chans);
+		case SaturationType::HARD:
+			return runVector<SaturationType::HARD, false, C>(buffer, numSamples, chans);
+		case SaturationType::FOLD:
+			return runVector<SaturationType::FOLD, false, C>(buffer, numSamples, chans);
+		default:
+			return blend ? runVector<SaturationType::TAPE, true, C>(buffer, numSamples, chans)
+			             : runVector<SaturationType::TAPE, false, C>(buffer, numSamples, chans);
+		}
+	}
+#endif
 
 	SaturationType type_ = SaturationType::TAPE;
 	float inGain_ = 0.f;
