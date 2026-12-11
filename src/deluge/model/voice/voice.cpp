@@ -1174,6 +1174,27 @@ skipAutoRelease: {}
 	// Checking if filters should run now happens within the filterset
 	FilterMode lpfMode = doLPF ? sound.lpfMode : FilterMode::OFF;
 	FilterMode hpfMode = doHPF ? sound.hpfMode : FilterMode::OFF;
+
+	// Open-filter skip. Every row carries the default Y -> LPF FREQ cable, which makes Sound::render pass doLPF even
+	// with the LPF knob fully open, where stock otherwise treats the filter as off. So per voice: if the patched cutoff
+	// is still at or above the knob-open value (Sound::render's 0x7FFFFFD2 test, mapped into the final-value domain),
+	// morph is at minimum, resonance is low enough that the open ladder is level-matched to no filter (host check:
+	// within 0.6 dB, exact at resonance 0), there's no voice FEEDBACK loop round the filter, and the LPF didn't run on
+	// the previous block, render this block without it. Once the LPF has come in (a downward Y gesture), it stays on
+	// for the rest of the voice, so there's never an on -> off jump mid-note; off -> on fades in as when the knob
+	// leaves fully open. Only the 24 dB ladder (the default): 12 dB, DRIVE, SVF and the engine filters always run as
+	// before.
+	constexpr int32_t kOpenFilterSkipMaxResonance = 268435456; // resonance knob 25 (of 50)
+	if (lpfMode == FilterMode::TRANSISTOR_24DB && !filterSet.isLPFOn() && paramFinalValues[params::LOCAL_LPF_MORPH] <= 0
+	    && paramFinalValues[params::LOCAL_LPF_RESONANCE] <= kOpenFilterSkipMaxResonance
+	    && paramFinalValues[params::LOCAL_VOICE_FEEDBACK] <= 0) {
+		const int32_t openFreq =
+		    getFinalParameterValueExp(paramNeutralValues[params::LOCAL_LPF_FREQ],
+		                              multiply_32x32_rshift32(0x7FFFFFD2, paramRanges[params::LOCAL_LPF_FREQ]));
+		if (paramFinalValues[params::LOCAL_LPF_FREQ] >= openFreq) {
+			lpfMode = FilterMode::OFF;
+		}
+	}
 	filterGain = filterSet.setConfig(
 	    paramFinalValues[params::LOCAL_LPF_FREQ], paramFinalValues[params::LOCAL_LPF_RESONANCE], lpfMode,
 	    paramFinalValues[params::LOCAL_LPF_MORPH], paramFinalValues[params::LOCAL_HPF_FREQ],
