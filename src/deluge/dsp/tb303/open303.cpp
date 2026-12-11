@@ -23,11 +23,15 @@
 #include <cmath>
 #include <complex>
 
-// Nine render loops (three filters at three rates): don't let the compiler copy each one again for every on/off switch
-// inside it. The switches are steady through a buffer, so their branches cost next to nothing, while the copies would
-// push the rest of the audio code out of the instruction cache.
+// The render loops (three filters at two rates, plain or not): don't let the compiler copy each one again for every
+// on/off switch inside it. The switches are steady through a buffer, so their branches cost next to nothing, while the
+// copies would push the rest of the audio code out of the instruction cache. And no SLP vectorising: on the A9 it packs
+// scalar state (a biquad's, the filter coefficients a call returns) through the stack into NEON registers, and a 64 bit
+// load of two 32 bit stores just made waits for them to reach the cache. Pushed and popped, as this file is built
+// inside a unity file with others after it.
 #if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC optimize("no-unswitch-loops")
+#pragma GCC push_options
+#pragma GCC optimize("no-unswitch-loops", "no-tree-slp-vectorize")
 #endif
 
 namespace deluge::dsp::tb303 {
@@ -69,6 +73,15 @@ float envelopeCoeff(float timeMs, float sampleRate) {
 } // namespace
 
 // Wavetables
+
+/// The FAST / SLOW accent sweep's charge and discharge coefficients, leakyCoeff() of fixed times, worked out once with
+/// the wavetables rather than in every render
+namespace {
+struct SweepCoeffs {
+	float upFast, downFast, upSlow, downSlow;
+};
+SweepCoeffs sweepCoeffs{};
+} // namespace
 
 namespace wavetables {
 namespace {
@@ -166,6 +179,8 @@ void ensureBuilt() {
 	if (isBuilt) {
 		return;
 	}
+	sweepCoeffs = {leakyCoeff(3.f, Open303::kSampleRate), leakyCoeff(15.f, Open303::kSampleRate),
+	               leakyCoeff(60.f, Open303::kSampleRate), leakyCoeff(400.f, Open303::kSampleRate)};
 	fillSaw();
 	buildMipMap(tables[SAW]);
 	fillSquare();
@@ -288,7 +303,7 @@ Open303::Open303() {
 	notch.setupNotch(7.5164f, 4.7f, kSampleRate);
 	ampDeClicker.setupLowpass(200.f, 0.70710678f, kSampleRate);
 	rc2Coeff = leakyCoeff(15.f, kSampleRate);
-	setControls(controls);
+	applyControls(controls, true);
 	setAccentState(false);
 	reset();
 }
@@ -310,17 +325,34 @@ void Open303::setOversampling(int32_t oversampling) {
 }
 
 void Open303::setControls(Controls const& newControls) {
+	applyControls(newControls, false);
+}
+
+void Open303::applyControls(Controls const& newControls, bool all) {
+	// It's called every buffer with the knobs mostly still, so only what changed is worked out again (each one is the
+	// same sum as ever, so it lands on the same value). Compared on the bits, which keeps the float compares (a vmrs
+	// each) out of it: a value that only changes its bits, -0 to 0, is just worked out again.
+	auto changed = [](float a, float b) { return floatBits(a) != floatBits(b); };
 	const int32_t oversampling = (newControls.oversampling >= 2) ? 2 : 1;
-	if (oversampling != oversampling_) {
+	const bool rateChanged = oversampling != oversampling_;
+	if (rateChanged) {
 		setOversampling(oversampling);
 	}
-	bool resonanceChanged = newControls.resonance != controls.resonance;
+	const bool driveChanged = all || rateChanged || changed(newControls.drive, controls.drive);
+	const bool decayChanged =
+	    all || changed(newControls.decay, controls.decay) || changed(newControls.accentDecay, controls.accentDecay);
+	const bool slideChanged = all || changed(newControls.slideTime, controls.slideTime);
+	const bool ampDecayChanged = all || changed(newControls.ampDecay, controls.ampDecay);
+	const bool envModChanged = all || changed(newControls.envMod, controls.envMod)
+	                           || changed(newControls.cutoff, controls.cutoff)
+	                           || newControls.fishRange != controls.fishRange;
+	bool resonanceChanged = changed(newControls.resonance, controls.resonance);
 	if (newControls.hiResonance != controls.hiResonance || newControls.fishRange != controls.fishRange) {
 		filterJump = true;
 	}
 	// Open303 applies these at once, so the filter jumps to them rather than gliding. The cutoff knob counts too, as it
 	// moves the envelope's scaling and offset.
-	if (resonanceChanged || newControls.cutoff != controls.cutoff || newControls.envMod != controls.envMod
+	if (resonanceChanged || changed(newControls.cutoff, controls.cutoff) || changed(newControls.envMod, controls.envMod)
 	    || newControls.filterMode != controls.filterMode) {
 		filterJump = true;
 	}
@@ -330,16 +362,26 @@ void Open303::setControls(Controls const& newControls) {
 	}
 	filter.setMode(controls.filterMode);
 	filter.setHot(controls.hiResonance);
-	filter.setLimited(controls.hiResonance || controls.filterFm != 0.f);
+	filter.setLimited(controls.hiResonance || !isZero(controls.filterFm));
 	filter.setLowestCutoff(controls.fishRange ? 40.f : 200.f);
 	if (controls.fishRange != fishBass) {
 		setBass(controls.fishRange);
 	}
-	setDrive(controls.drive);
-	mainEnvCoeff = std::exp(-1.f / (0.001f * (accented ? controls.accentDecay : controls.decay) * kSampleRate));
-	pitchSlewCoeff = leakyCoeff(controls.slideTime, kSampleRate);
-	ampDecayCoeff = envelopeCoeff(controls.ampDecay, kSampleRate);
-	calculateEnvModScalerAndOffset();
+	if (driveChanged) {
+		setDrive(controls.drive);
+	}
+	if (decayChanged) {
+		mainEnvCoeff = std::exp(-1.f / (0.001f * (accented ? controls.accentDecay : controls.decay) * kSampleRate));
+	}
+	if (slideChanged) {
+		pitchSlewCoeff = leakyCoeff(controls.slideTime, kSampleRate);
+	}
+	if (ampDecayChanged) {
+		ampDecayCoeff = envelopeCoeff(controls.ampDecay, kSampleRate);
+	}
+	if (envModChanged) {
+		calculateEnvModScalerAndOffset();
+	}
 }
 
 void Open303::calculateEnvModScalerAndOffset() {
@@ -514,7 +556,7 @@ void Open303::reset() {
 	sweepAmount = 0.f;
 }
 
-template <FilterMode mode, int32_t oversampling>
+template <FilterMode mode, int32_t oversampling, bool plain>
 void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	// Glide the cutoff across the buffer so turning the knob doesn't zipper
 	const int32_t size = (int32_t)buffer.size();
@@ -548,8 +590,8 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	const bool fast = controls.sweepSpeed == SweepSpeed::FAST;
 	const float sweepKick = sweepKickNow;
 	const bool accentOn = isPositive(accentGain); // Set by the note, so tested here rather than every sample
-	const float sweepUp = leakyCoeff(fast ? 3.f : 60.f, kSampleRate);
-	const float sweepDown = leakyCoeff(fast ? 15.f : 400.f, kSampleRate);
+	const float sweepUp = fast ? sweepCoeffs.upFast : sweepCoeffs.upSlow;
+	const float sweepDown = fast ? sweepCoeffs.downFast : sweepCoeffs.downSlow;
 	// The FAST sweep cools off over about a quarter second: -1 / (250 ms) in log2 per sample
 	constexpr float kFatigueLog2 = -1.4426950f / (0.25f * kSampleRate);
 	// The VCA: the main envelope lifts it, and more on an accent while the sweep circuit is in
@@ -572,8 +614,28 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	AntiAliasFilter decimator = antiAlias;
 	float amp = lastAmp;
 
+	// The plain loop's amplitude: the note steady through the buffer, so its decay or release as one sum. A note just
+	// started jumps to 1, held there for its first sample by a coefficient of 0.
+	const float ampTarget = ampNoteOn ? controls.ampSustain : 0.f;
+	const float ampCoeff = ampNoteOn ? ampDecayCoeff : ampReleaseCoeff;
+	const float vcaAmount = ampNoteOn ? vcaEnvelope : 0.f;
+	float ampCoeffNow = ampCoeff;
+	if (plain && ampAttackPending) {
+		ampEnv = 1.f;
+		ampAttackPending = false;
+		ampCoeffNow = 0.f;
+	}
+	// And the one wave it reads, at the level the general loop gives it
+	const wavetables::Wave waveOnly = sawOnly ? wavetables::SAW : wavetables::SQUARE;
+	const float waveLevel = sawOnly ? 1.f : 0.5f;
+	Biquad deClicker = ampDeClicker;
+	OnePole allpassNow = allpass;
+	OnePole highpass2Now = highpass2;
+	Biquad notchNow = notch;
+
 	constexpr int32_t fracBits = 32 - wavetables::kLengthMagnitude;
 	int32_t* sample = buffer.data();
+
 	for (int32_t done = 0; done < size;) {
 		const int32_t n = std::min(kControlInterval, size - done);
 
@@ -629,99 +691,146 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			}
 		}
 
-		for (int32_t i = 0; i < n; i++) {
-			// Oscillator pitch, through the slide
-			pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
-			if (isPositive(pitchSlew) && isBelow(pitchSlew, 20000.f)) {
-				increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * oversampling)));
-			}
+		if constexpr (plain) {
+			// The same sums in the same order as the general loop below, with every switch the plain case leaves off
+			// taken out, so the whole sample is one run of code with no branches for the A9 to schedule across.
+			// Amplitude: the note's decay, or the release (the same sum with a target of 0), and on the first sample of
+			// a note a coefficient of 0, which leaves the envelope on the 1 it starts at.
+			for (int32_t i = 0; i < n; i++) {
+				ampEnv += ampCoeffNow * (ampTarget - ampEnv);
+				ampCoeffNow = ampCoeff;
+				amp = deClicker.process(ampEnv + vcaAmount * envelope[i]);
 
-			// Amplitude
-			if (ampAttackPending) {
-				ampEnv = 1.f;
-				ampAttackPending = false;
-			}
-			else if (ampNoteOn) {
-				ampEnv += ampDecayCoeff * (controls.ampSustain - ampEnv);
-			}
-			else {
-				ampEnv -= ampReleaseCoeff * ampEnv;
-			}
-			amp = ampEnv;
-			if (ampNoteOn) {
-				amp += vcaEnvelope * envelope[i];
-			}
-			if (isBelow(attackRamp, 1.f)) {
-				attackRamp = clampTo(attackRamp + attackStep, 0.f, 1.f);
-				amp *= attackRamp;
-			}
-			amp = ampDeClicker.process(amp);
-
-			// Like Open303: choose the table from the increment, with an octave of headroom. At 2x that keeps the
-			// harmonics between 22 and 44 kHz, for the decimator to take off. 1x has no decimator, so the octave holds
-			// them under 22 kHz: from 11 kHz at the bottom of each octave.
-			int32_t octave = (31 - __builtin_clz(increment | 1)) - (32 - wavetables::kLengthMagnitude);
-			int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
-			const float* saw = wavetables::tables[wavetables::SAW][table];
-			const float* square = wavetables::tables[wavetables::SQUARE][table];
-
-			if (fmOn) {
-				float swing = clampTo(fmDepth * fmLast, -8.f, 8.f);
-				TeeBeeFilter::Coefficients c = filter.coefficientsFor(cutoffs[i] * fastExp2(swing));
-				ladder.jumpTo(c, c, 1);
-			}
-			ladder.step();
-			float out = 0.f;
-			for (int32_t j = 0; j < oversampling; j++) {
-				int32_t index = phaseNow >> fracBits;
-				float frac = (float)(phaseNow & ((1u << fracBits) - 1)) * (1.f / (1u << fracBits));
-				phaseNow += increment;
-				if (sawOnly) {
-					out = readTable(saw, index, frac);
+				pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
+				if (isPositive(pitchSlew) && isBelow(pitchSlew, 20000.f)) {
+					increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * oversampling)));
 				}
-				else if (squareOnly) {
-					out = 0.5f * readTable(square, index, frac);
+				int32_t octave = (31 - __builtin_clz(increment | 1)) - (32 - wavetables::kLengthMagnitude);
+				int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
+				const float* wave = wavetables::tables[waveOnly][table];
+
+				ladder.step();
+				float out = 0.f;
+#pragma GCC unroll 2
+				for (int32_t j = 0; j < oversampling; j++) {
+					int32_t index = phaseNow >> fracBits;
+					float frac = (float)(phaseNow & ((1u << fracBits) - 1)) * (1.f / (1u << fracBits));
+					phaseNow += increment;
+					float x = waveLevel * readTable(wave, index, frac);
+					x = inputHighpass.process(-x);
+					x = ladder.process<mode, true>(x);
+					out = (oversampling > 1) ? decimator.process(x) : x;
+				}
+				out = allpassNow.process(out);
+				out = highpass2Now.process(out);
+				out = notchNow.process(out);
+				out *= amp;
+				fmLast = out;
+				out *= gain;
+				*sample++ += toInt32Saturated(out);
+			}
+		}
+		else {
+			for (int32_t i = 0; i < n; i++) {
+				// Oscillator pitch, through the slide
+				pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
+				if (isPositive(pitchSlew) && isBelow(pitchSlew, 20000.f)) {
+					increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * oversampling)));
+				}
+
+				// Amplitude
+				if (ampAttackPending) {
+					ampEnv = 1.f;
+					ampAttackPending = false;
+				}
+				else if (ampNoteOn) {
+					ampEnv += ampDecayCoeff * (controls.ampSustain - ampEnv);
 				}
 				else {
-					out = sawLevel * readTable(saw, index, frac) + squareLevel * readTable(square, index, frac);
+					ampEnv -= ampReleaseCoeff * ampEnv;
 				}
-				out = inputHighpass.process(-out);
-				out = ladder.process<mode>(out);
-				if (driven) {
-					float x = out * amp * drivePre;
-					lowIn += kDriveLowCoeff * (x - lowIn);
-					x = overdrive(x - kDriveLowCut * lowIn);
-					x += kDriveLowCut * lowOut;
-					lowOut += kDriveLowCoeff * (x - lowOut);
-					tone += toneCoeff * (x - tone);
-					out = tone * drivePost;
+				amp = ampEnv;
+				if (ampNoteOn) {
+					amp += vcaEnvelope * envelope[i];
 				}
-				else if (muffled) {
+				if (isBelow(attackRamp, 1.f)) {
+					attackRamp = clampTo(attackRamp + attackStep, 0.f, 1.f);
+					amp *= attackRamp;
+				}
+				amp = ampDeClicker.process(amp);
+
+				// Like Open303: choose the table from the increment, with an octave of headroom. At 2x that keeps the
+				// harmonics between 22 and 44 kHz, for the decimator to take off. 1x has no decimator, so the octave
+				// holds them under 22 kHz: from 11 kHz at the bottom of each octave.
+				int32_t octave = (31 - __builtin_clz(increment | 1)) - (32 - wavetables::kLengthMagnitude);
+				int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
+				const float* saw = wavetables::tables[wavetables::SAW][table];
+				const float* square = wavetables::tables[wavetables::SQUARE][table];
+
+				if (fmOn) {
+					float swing = clampTo(fmDepth * fmLast, -8.f, 8.f);
+					TeeBeeFilter::Coefficients c = filter.coefficientsFor(cutoffs[i] * fastExp2(swing));
+					ladder.jumpTo(c, c, 1);
+				}
+				ladder.step();
+				float out = 0.f;
+				for (int32_t j = 0; j < oversampling; j++) {
+					int32_t index = phaseNow >> fracBits;
+					float frac = (float)(phaseNow & ((1u << fracBits) - 1)) * (1.f / (1u << fracBits));
+					phaseNow += increment;
+					if (sawOnly) {
+						out = readTable(saw, index, frac);
+					}
+					else if (squareOnly) {
+						out = 0.5f * readTable(square, index, frac);
+					}
+					else {
+						out = sawLevel * readTable(saw, index, frac) + squareLevel * readTable(square, index, frac);
+					}
+					out = inputHighpass.process(-out);
+					out = ladder.process<mode>(out);
+					if (driven) {
+						float x = out * amp * drivePre;
+						lowIn += kDriveLowCoeff * (x - lowIn);
+						x = overdrive(x - kDriveLowCut * lowIn);
+						x += kDriveLowCut * lowOut;
+						lowOut += kDriveLowCoeff * (x - lowOut);
+						tone += toneCoeff * (x - tone);
+						out = tone * drivePost;
+					}
+					else if (muffled) {
+						out *= amp;
+					}
+					if (muffled) {
+						// The bass goes round the clipper
+						mLow += kMufflerCoeff * (out - mLow);
+						float high = out - mLow;
+						high = (muffler == Muffler::HARD) ? muffle<Muffler::HARD>(high) : muffle<Muffler::SOFT>(high);
+						out = mLow + high;
+					}
+					if constexpr (oversampling > 1) {
+						out = decimator.process(out);
+					}
+				}
+				out = allpass.process(out);
+				out = highpass2.process(out);
+				out = notch.process(out);
+				if (!driven && !muffled) {
 					out *= amp;
 				}
-				if (muffled) {
-					// The bass goes round the clipper
-					mLow += kMufflerCoeff * (out - mLow);
-					float high = out - mLow;
-					high = (muffler == Muffler::HARD) ? muffle<Muffler::HARD>(high) : muffle<Muffler::SOFT>(high);
-					out = mLow + high;
-				}
-				if constexpr (oversampling > 1) {
-					out = decimator.process(out);
-				}
+				fmLast = out;
+				out *= gain;
+				*sample++ += toInt32Saturated(out);
 			}
-			out = allpass.process(out);
-			out = highpass2.process(out);
-			out = notch.process(out);
-			if (!driven && !muffled) {
-				out *= amp;
-			}
-			fmLast = out;
-			out *= gain;
-			*sample++ += toInt32Saturated(out);
 		}
 	}
 
+	if constexpr (plain) {
+		ampDeClicker = deClicker;
+		allpass = allpassNow;
+		highpass2 = highpass2Now;
+		notch = notchNow;
+	}
 	phase = phaseNow;
 	phaseIncrement = increment;
 	highpass1 = inputHighpass;
@@ -737,15 +846,31 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 
 template <int32_t oversampling>
 void Open303::renderAt(std::span<int32_t> buffer, float gain) {
+	// Plain: what a stock 303 patch uses. Anything else takes the general loop. Only at 2x: at 1x the plain loop saves
+	// too little to be worth another 10 KB of code.
+	const float blend = controls.waveform;
+	const bool plain = oversampling > 1 && !isPositive(controls.drive) && controls.muffler == Muffler::OFF
+	                   && !controls.hiResonance && isZero(controls.filterFm) && !isBelow(attackRamp, 1.f)
+	                   && (isZero(blend) || floatBits(blend) == floatBits(1.f));
+	auto run = [&](auto modeTag) {
+		constexpr FilterMode mode = decltype(modeTag)::value;
+		if constexpr (oversampling > 1) {
+			if (plain) {
+				renderVoice<mode, oversampling, true>(buffer, gain);
+				return;
+			}
+		}
+		renderVoice<mode, oversampling, false>(buffer, gain);
+	};
 	switch (filter.mode()) {
 	case FilterMode::CLASSIC:
-		renderVoice<FilterMode::CLASSIC, oversampling>(buffer, gain);
+		run(std::integral_constant<FilterMode, FilterMode::CLASSIC>{});
 		break;
 	case FilterMode::LP18:
-		renderVoice<FilterMode::LP18, oversampling>(buffer, gain);
+		run(std::integral_constant<FilterMode, FilterMode::LP18>{});
 		break;
 	case FilterMode::DIRT:
-		renderVoice<FilterMode::DIRT, oversampling>(buffer, gain);
+		run(std::integral_constant<FilterMode, FilterMode::DIRT>{});
 		break;
 	}
 }
@@ -769,3 +894,7 @@ void Open303::render(std::span<int32_t> buffer, float gain) {
 }
 
 } // namespace deluge::dsp::tb303
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
