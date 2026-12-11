@@ -272,16 +272,105 @@ namespace {
 	c.k += d.k;
 	c.inv += d.inv;
 }
-/// With FILTER MOD: the corner moved by this sample's octaves
+/// With FILTER MOD: the corner moved by this sample's octaves. The stage gain (tan's Pade form N / (15 - 6 w^2), as
+/// G / (1 + G) = N / D) and the Newton step's 1 / (1 + k g^4) = D^4 / (D^4 + k N^4) share one divide.
 [[gnu::always_inline]] inline BroogFilter::Coefs modulated(const BroogFilter::Coefs& c, float w, float octaves) {
-	const float g = stageGain(w * exp2Fast(octaves));
-	const float g2 = g * g;
-	return {g, c.k, 1.f / (1.f + c.k * g2 * g2)};
+	const float x = clampNeon(w * exp2Fast(octaves), 1.4f);
+	const float x2 = x * x;
+	const float num = x * (15.f - x2);
+	const float den = (15.f - 6.f * x2) + num;
+	const float num2 = num * num, den2 = den * den;
+	const float den4 = den2 * den2;
+	const float e = den4 + c.k * (num2 * num2);
+	const float r = 1.f / (den * e);
+	return {num * e * r, c.k, den4 * den * r};
+}
+
+/// The plain ladder (no FILTER MOD) with its four stages solved side by side, as BRUNO106's (bruno106::tickPar): with
+/// the coefficients held, each stage's next state is M s + b u (u the input pair's output), the ladder's output S + g^4
+/// u and the next sample's fed back sum S' = p.s + Q u. So a sample waits only on the pair's tanh (one divide) and two
+/// multiply-adds, not on the four stages one after another. The coefficients step every kRun samples while they ramp.
+constexpr int32_t kRun = 8;
+
+struct Par {
+	float m00, m10, m11, m20, m21, m22, m30, m31, m32, m33; ///< M, lower triangular
+	float b0, b1, b2, b3;                                   ///< b
+	float c0, c1, c2, h;                                    ///< S = c.s
+	float p0, p1, p2, p3, q;                                ///< S' = p.s + q u
+	float g4;
+	float kIT;               ///< k / top: the fed back sum's share of the pair's input
+	float bU;                ///< ...and the last u's, with the Newton step's start: (k q + k g^4) / top
+	float keep, tGain, tOff; ///< u' = keep u + tGain tanh + tOff (the Newton step, the pair's limit and bias)
+};
+
+inline Par parFor(float g, float k, float inv, const Pair& pr) {
+	Par p;
+	const float g2 = g * g, g3 = g2 * g, g4 = g2 * g2, h = 1.f - g;
+	const float d = 2.f * h - 1.f, e1 = 2.f * h * g, e2 = 2.f * h * g2, e3 = 2.f * h * g3;
+	p.m00 = d;
+	p.m10 = e1, p.m11 = d;
+	p.m20 = e2, p.m21 = e1, p.m22 = d;
+	p.m30 = e3, p.m31 = e2, p.m32 = e1, p.m33 = d;
+	p.b0 = 2.f * g, p.b1 = 2.f * g2, p.b2 = 2.f * g3, p.b3 = 2.f * g4;
+	p.c0 = h * g3, p.c1 = h * g2, p.c2 = h * g, p.h = h;
+	p.p0 = p.c0 * p.m00 + p.c1 * p.m10 + p.c2 * p.m20 + h * p.m30;
+	p.p1 = p.c1 * p.m11 + p.c2 * p.m21 + h * p.m31;
+	p.p2 = p.c2 * p.m22 + h * p.m32;
+	p.p3 = h * p.m33;
+	p.q = p.c0 * p.b0 + p.c1 * p.b1 + p.c2 * p.b2 + h * p.b3;
+	p.g4 = g4;
+	p.kIT = k * pr.invTop;
+	p.bU = (k * p.q + k * g4) * pr.invTop;
+	p.keep = 1.f - inv;
+	p.tGain = inv * pr.top;
+	p.tOff = -inv * pr.restBias;
+	return p;
+}
+
+/// A channel's carried sum for the run's first sample: S = c.s, as pre + q u
+[[gnu::always_inline]] inline float preFor(const BroogFilter::State& st, const Par& p) {
+	return (p.c0 * st.s[0] + p.c1 * st.s[1]) + (p.c2 * st.s[2] + p.h * st.s[3]) - p.q * st.u;
+}
+
+/// One sample of the plain ladder in parallel form. xs is the input already as (x + bias) / top; pre carries p.s from
+/// the sample before (preFor() at a run's start).
+[[gnu::always_inline]] inline float tickPar(float xs, BroogFilter::State& st, float& pre, const Par& p) {
+	const float u = st.u;
+	const float s0 = st.s[0], s1 = st.s[1], s2 = st.s[2], s3 = st.s[3];
+	const float S = pre + p.q * u;
+	// The input pair, its Newton step from the last u: the chain
+	const float arg = clampNeon((xs - p.kIT * pre) - p.bU * u, 3.f);
+	const float a2 = arg * arg;
+	const float t = arg * (27.f + a2) / (27.f + 9.f * a2);
+	const float uNew = (p.keep * u + p.tOff) + p.tGain * t;
+	// Off the chain: the output, the next sum without this u, the states
+	pre = (p.p0 * s0 + p.p1 * s1) + (p.p2 * s2 + p.p3 * s3);
+	st.u = uNew;
+	st.s[0] = p.m00 * s0 + p.b0 * uNew;
+	st.s[1] = (p.m10 * s0 + p.m11 * s1) + p.b1 * uNew;
+	st.s[2] = (p.m20 * s0 + p.m21 * s1) + (p.m22 * s2 + p.b2 * uNew);
+	st.s[3] = (p.m30 * s0 + p.m31 * s1) + (p.m32 * s2 + p.m33 * s3) + p.b3 * uNew;
+	return S + p.g4 * uNew;
+}
+
+/// The coefficients for a run of m samples, done into the buffer, at the ramp's middle
+[[gnu::always_inline]] inline Par parAt(const BroogFilter::Coefs& c, const BroogFilter::Coefs& d, int32_t done,
+                                        int32_t m, const Pair& pr) {
+	const float mid = static_cast<float>(done) + 0.5f * static_cast<float>(m + 1);
+	return parFor(c.g + d.g * mid, c.k + d.k * mid, c.inv + d.inv * mid, pr);
 }
 } // namespace
 
 // Each loop works on local copies of the state and coefficients, kept in registers. FILTER MOD gets loops of its own,
-// so the plain ones carry nothing of it.
+// so the plain ones carry nothing of it. The plain ones run the parallel form (tickPar), FILTER MOD and the voice
+// FEEDBACK loops the stages one after another (tick).
+
+namespace {
+/// The coefficients ramp across this buffer: the parallel form steps them every kRun samples, else holds them
+[[gnu::always_inline]] inline bool moving(const BroogFilter::Run& run) {
+	return run.d.g != 0.f || run.d.k != 0.f || run.d.inv != 0.f;
+}
+} // namespace
 
 void BroogFilter::doFilter(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
 	const int32_t n = static_cast<int32_t>((endSample - startSample + sampleIncrement - 1) / sampleIncrement);
@@ -293,9 +382,17 @@ void BroogFilter::doFilter(q31_t* startSample, q31_t* endSample, int32_t sampleI
 	Coefs c = run.c;
 	*startSample = add_saturate(*startSample, static_cast<q31_t>(hiss(seed_) / run.inGain));
 	if (run.fm == nullptr) {
-		for (q31_t* s = startSample; s < endSample; s += sampleIncrement) {
-			ramp(c, run.d);
-			*s = q31_from_float(tick(static_cast<float>(*s) * run.inGain, st, c.g, c.k, c.inv, run.pair) * run.outGain);
+		// The input as (x + bias) / top in one multiply-add
+		const float xGain = run.inGain * run.pair.invTop, xOff = kBias * run.pair.invTop;
+		const int32_t len = moving(run) ? kRun : n;
+		q31_t* s = startSample;
+		for (int32_t done = 0; done < n; done += len) {
+			const int32_t m = std::min(len, n - done);
+			const Par p = parAt(run.c, run.d, done, m, run.pair);
+			float pre = preFor(st, p);
+			for (int32_t i = 0; i < m; i++, s += sampleIncrement) {
+				*s = q31_from_float(tickPar(static_cast<float>(*s) * xGain + xOff, st, pre, p) * run.outGain);
+			}
 		}
 	}
 	else {
@@ -323,11 +420,30 @@ void BroogFilter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
 	startSample[0] = add_saturate(startSample[0], kick);
 	startSample[1] = add_saturate(startSample[1], -kick);
 	const float* fm = run.fm;
-	for (q31_t* s = startSample; s < endSample; s += 2) {
-		ramp(c, run.d);
-		const Coefs m = (fm != nullptr) ? modulated(c, run.w, *fm++) : c;
-		s[0] = q31_from_float(tick(static_cast<float>(s[0]) * run.inGain, sl, m.g, m.k, m.inv, run.pair) * run.outGain);
-		s[1] = q31_from_float(tick(static_cast<float>(s[1]) * run.inGain, sr, m.g, m.k, m.inv, run.pair) * run.outGain);
+	if (fm == nullptr) {
+		const float xGain = run.inGain * run.pair.invTop, xOff = kBias * run.pair.invTop;
+		const int32_t len = moving(run) ? kRun : n;
+		q31_t* s = startSample;
+		for (int32_t done = 0; done < n; done += len) {
+			const int32_t m = std::min(len, n - done);
+			const Par p = parAt(run.c, run.d, done, m, run.pair);
+			float preL = preFor(sl, p);
+			float preR = preFor(sr, p);
+			for (int32_t i = 0; i < m; i++, s += 2) {
+				s[0] = q31_from_float(tickPar(static_cast<float>(s[0]) * xGain + xOff, sl, preL, p) * run.outGain);
+				s[1] = q31_from_float(tickPar(static_cast<float>(s[1]) * xGain + xOff, sr, preR, p) * run.outGain);
+			}
+		}
+	}
+	else {
+		for (q31_t* s = startSample; s < endSample; s += 2) {
+			ramp(c, run.d);
+			const Coefs m = modulated(c, run.w, *fm++);
+			s[0] = q31_from_float(tick(static_cast<float>(s[0]) * run.inGain, sl, m.g, m.k, m.inv, run.pair)
+			                      * run.outGain);
+			s[1] = q31_from_float(tick(static_cast<float>(s[1]) * run.inGain, sr, m.g, m.k, m.inv, run.pair)
+			                      * run.outGain);
+		}
 	}
 	l = sl;
 	r = sr;

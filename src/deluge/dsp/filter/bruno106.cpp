@@ -82,18 +82,38 @@ Bruno106Filter::Ramp Bruno106Filter::rampFor(int32_t numSamples) const {
 	return {g1_, (g1Target_ - g1_) * inv, invDen_, (invDenTarget_ - invDen_) * inv};
 }
 
-// Each loop works on local copies of the state and coefficients, kept in registers
+// Each loop works on local copies of the state and coefficients, kept in registers. The coefficients step every
+// kParRun samples while the cutoff moves (see bruno106::tickPar), and hold for the whole buffer when it doesn't.
+
+namespace {
+/// The coefficients for the run of m samples starting done samples into the buffer, at the ramp's middle
+[[gnu::always_inline]] inline bruno106::Par parAt(const Bruno106Filter::Ramp& rp, int32_t done, int32_t m,
+                                                  const bruno106::Fixed& f) {
+	const float mid = static_cast<float>(done) + 0.5f * static_cast<float>(m + 1);
+	return bruno106::parFor(rp.g1 + rp.dg1 * mid, rp.invDen + rp.dInvDen * mid, f);
+}
+} // namespace
+
+int32_t Bruno106Filter::runLength(const Ramp& rp, int32_t n) {
+	return (rp.dg1 != 0.f || rp.dInvDen != 0.f) ? bruno106::kParRun : std::max<int32_t>(n, 1);
+}
 
 void Bruno106Filter::doFilter(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
 	const int32_t n = static_cast<int32_t>((endSample - startSample + sampleIncrement - 1) / sampleIncrement);
-	Ramp rp = rampFor(n);
+	const Ramp rp = rampFor(n);
 	const bruno106::Fixed f = fixed_;
-	const float inGain = inGain_, outGain = outGain_;
+	const float inGain = inGain_, outGain = outGain_ * bruno106::kOutGain;
+	const int32_t run = runLength(rp, n);
 	bruno106::State st = l;
-	for (q31_t* s = startSample; s < endSample; s += sampleIncrement) {
-		rp.g1 += rp.dg1;
-		rp.invDen += rp.dInvDen;
-		*s = brunoToQ31(bruno106::tick(static_cast<float>(*s) * inGain, st, rp.g1, rp.invDen, f) * outGain);
+	st.s0 += 1e-20f;
+	q31_t* s = startSample;
+	for (int32_t done = 0; done < n; done += run) {
+		const int32_t m = std::min(run, n - done);
+		const bruno106::Par p = parAt(rp, done, m, f);
+		float S = bruno106::feedSum(st, p);
+		for (int32_t i = 0; i < m; i++, s += sampleIncrement) {
+			*s = brunoToQ31(bruno106::tickPar(static_cast<float>(*s) * inGain, st, S, p, f) * outGain);
+		}
 	}
 	l = st;
 	g1_ = g1Target_;
@@ -102,16 +122,24 @@ void Bruno106Filter::doFilter(q31_t* startSample, q31_t* endSample, int32_t samp
 
 void Bruno106Filter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
 	const int32_t n = static_cast<int32_t>((endSample - startSample) >> 1);
-	Ramp rp = rampFor(n);
+	const Ramp rp = rampFor(n);
 	const bruno106::Fixed f = fixed_;
-	const float inGain = inGain_, outGain = outGain_;
+	const float inGain = inGain_, outGain = outGain_ * bruno106::kOutGain;
+	const int32_t run = runLength(rp, n);
 	bruno106::State sl = l;
 	bruno106::State sr = r;
-	for (q31_t* s = startSample; s < endSample; s += 2) {
-		rp.g1 += rp.dg1;
-		rp.invDen += rp.dInvDen;
-		s[0] = brunoToQ31(bruno106::tick(static_cast<float>(s[0]) * inGain, sl, rp.g1, rp.invDen, f) * outGain);
-		s[1] = brunoToQ31(bruno106::tick(static_cast<float>(s[1]) * inGain, sr, rp.g1, rp.invDen, f) * outGain);
+	sl.s0 += 1e-20f;
+	sr.s0 += 1e-20f;
+	q31_t* s = startSample;
+	for (int32_t done = 0; done < n; done += run) {
+		const int32_t m = std::min(run, n - done);
+		const bruno106::Par p = parAt(rp, done, m, f);
+		float Sl = bruno106::feedSum(sl, p);
+		float Sr = bruno106::feedSum(sr, p);
+		for (int32_t i = 0; i < m; i++, s += 2) {
+			s[0] = brunoToQ31(bruno106::tickPar(static_cast<float>(s[0]) * inGain, sl, Sl, p, f) * outGain);
+			s[1] = brunoToQ31(bruno106::tickPar(static_cast<float>(s[1]) * inGain, sr, Sr, p, f) * outGain);
+		}
 	}
 	l = sl;
 	r = sr;
@@ -122,14 +150,24 @@ void Bruno106Filter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
 void Bruno106Filter::doFilterFeedback(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement,
                                       FeedbackChannel& fb, q31_t gain) {
 	const int32_t n = static_cast<int32_t>((endSample - startSample + sampleIncrement - 1) / sampleIncrement);
-	Ramp rp = rampFor(n);
+	const Ramp rp = rampFor(n);
 	const bruno106::Fixed f = fixed_;
-	const float inGain = inGain_, outGain = outGain_;
+	const float inGain = inGain_, outGain = outGain_ * bruno106::kOutGain;
+	const int32_t run = runLength(rp, n);
 	bruno106::State st = l;
+	st.s0 += 1e-20f;
+	bruno106::Par p;
+	float S = 0.f;
+	int32_t done = 0, left = 0;
 	feedbackLoopMono(startSample, endSample, sampleIncrement, fb, gain, [&](q31_t in) {
-		rp.g1 += rp.dg1;
-		rp.invDen += rp.dInvDen;
-		return brunoToQ31(bruno106::tick(static_cast<float>(in) * inGain, st, rp.g1, rp.invDen, f) * outGain);
+		if (left == 0) {
+			left = std::min(run, n - done);
+			p = parAt(rp, done, left, f);
+			S = bruno106::feedSum(st, p);
+			done += left;
+		}
+		left--;
+		return brunoToQ31(bruno106::tickPar(static_cast<float>(in) * inGain, st, S, p, f) * outGain);
 	});
 	l = st;
 	g1_ = g1Target_;
@@ -139,20 +177,32 @@ void Bruno106Filter::doFilterFeedback(q31_t* startSample, q31_t* endSample, int3
 void Bruno106Filter::doFilterStereoFeedback(q31_t* startSample, q31_t* endSample, FeedbackChannel& fbL,
                                             FeedbackChannel& fbR, q31_t gain) {
 	const int32_t n = static_cast<int32_t>((endSample - startSample) >> 1);
-	Ramp rp = rampFor(n);
+	const Ramp rp = rampFor(n);
 	const bruno106::Fixed f = fixed_;
-	const float inGain = inGain_, outGain = outGain_;
+	const float inGain = inGain_, outGain = outGain_ * bruno106::kOutGain;
+	const int32_t run = runLength(rp, n);
 	bruno106::State sl = l;
 	bruno106::State sr = r;
+	sl.s0 += 1e-20f;
+	sr.s0 += 1e-20f;
+	bruno106::Par p;
+	float Sl = 0.f, Sr = 0.f;
+	int32_t done = 0, left = 0;
 	feedbackLoopStereo(
 	    startSample, endSample, fbL, fbR, gain,
 	    [&](q31_t in) {
-		    rp.g1 += rp.dg1; // left runs first on each sample, then right uses the same coefficients
-		    rp.invDen += rp.dInvDen;
-		    return brunoToQ31(bruno106::tick(static_cast<float>(in) * inGain, sl, rp.g1, rp.invDen, f) * outGain);
+		    if (left == 0) { // left runs first on each sample, then right uses the same coefficients
+			    left = std::min(run, n - done);
+			    p = parAt(rp, done, left, f);
+			    Sl = bruno106::feedSum(sl, p);
+			    Sr = bruno106::feedSum(sr, p);
+			    done += left;
+		    }
+		    left--;
+		    return brunoToQ31(bruno106::tickPar(static_cast<float>(in) * inGain, sl, Sl, p, f) * outGain);
 	    },
 	    [&](q31_t in) {
-		    return brunoToQ31(bruno106::tick(static_cast<float>(in) * inGain, sr, rp.g1, rp.invDen, f) * outGain);
+		    return brunoToQ31(bruno106::tickPar(static_cast<float>(in) * inGain, sr, Sr, p, f) * outGain);
 	    });
 	l = sl;
 	r = sr;

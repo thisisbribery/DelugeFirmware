@@ -170,6 +170,83 @@ inline float noiseFor(const State& s) {
 	return y4 * kOutGain;
 }
 
+/// The four linear stages solved side by side. With the stage gain held, the cascade is linear in its states s and the
+/// OTA's output u: each stage's next state is M s + b u, its output y4 = S + g1^4 u, and the next sample's fed back sum
+/// S' = m.s + Q u. So the only maths waiting on the sample before is the BA662 (one divide) and two multiply-adds, not
+/// the four stages one after another: about a third of tick()'s chain on the A9. The stage gain and invDen step every
+/// kParRun samples (tick() ramps them every sample), each run at the ramp's value in its middle.
+constexpr int32_t kParRun = 8;
+
+/// Everything a run of samples needs, from g1 and invDen
+struct Par {
+	float m00, m10, m11, m20, m21, m22, m30, m31, m32, m33; ///< M, lower triangular
+	float b0, b1, b2, b3;                                   ///< b
+	float c0, c1, c2;                                       ///< S = c.s (c3 = h)
+	float p0, p1, p2, p3;                                   ///< m: S' = p.s + Q u
+	float q, g4, h;
+	float inD;  ///< kDirectGain invDen: the input's share of u
+	float otaD; ///< k invKFb invDen: the OTA's share of u
+};
+
+inline Par parFor(float g1, float invDen, const Fixed& f) {
+	Par p;
+	const float g2 = g1 * g1, g3 = g2 * g1, g4 = g2 * g2, h = 1.f - g1;
+	const float d = 2.f * h - 1.f, e1 = 2.f * h * g1, e2 = 2.f * h * g2, e3 = 2.f * h * g3;
+	// s_k' = 2 y_k - s_k, y_k = h sum_{j<=k} g1^(k-j) s_j + g1^(k+1) u
+	p.m00 = d;
+	p.m10 = e1, p.m11 = d;
+	p.m20 = e2, p.m21 = e1, p.m22 = d;
+	p.m30 = e3, p.m31 = e2, p.m32 = e1, p.m33 = d;
+	p.b0 = 2.f * g1, p.b1 = 2.f * g2, p.b2 = 2.f * g3, p.b3 = 2.f * g4;
+	p.c0 = h * g3, p.c1 = h * g2, p.c2 = h * g1, p.h = h;
+	// m = c M, Q = c.b
+	p.p0 = p.c0 * p.m00 + p.c1 * p.m10 + p.c2 * p.m20 + h * p.m30;
+	p.p1 = p.c1 * p.m11 + p.c2 * p.m21 + h * p.m31;
+	p.p2 = p.c2 * p.m22 + h * p.m32;
+	p.p3 = h * p.m33;
+	p.q = p.c0 * p.b0 + p.c1 * p.b1 + p.c2 * p.b2 + h * p.b3;
+	p.g4 = g4;
+	p.inD = kDirectGain * invDen;
+	p.otaD = f.k * f.invKFb * invDen;
+	return p;
+}
+
+/// S for a channel's states at these coefficients (a run's first sample)
+[[gnu::always_inline]] inline float feedSum(const State& st, const Par& p) {
+	return p.c0 * st.s0 + p.c1 * st.s1 + p.c2 * st.s2 + p.h * st.s3;
+}
+
+/// One sample of the parallel form: as tick(), S being the fed back sum for this sample (from feedSum(), or the last
+/// sample's return through S). Returns y4 (kOutGain not applied).
+[[gnu::always_inline]] inline float tickPar(float in, State& st, float& S, const Par& p, const Fixed& f) {
+	st.seed = st.seed * 196314165u + 907633515u;
+	union {
+		uint32_t u;
+		float fl;
+	} n;
+	n.u = (st.seed >> 9) | 0x40000000u;
+	in += (n.fl - 3.f) * f.noise;
+
+	const float s0 = st.s0, s1 = st.s1, s2 = st.s2, s3 = st.s3;
+	// Off the chain: the next fed back sum without this sample's u, and the input's share of u
+	const float pre = (p.p0 * s0 + p.p1 * s1) + (p.p2 * s2 + p.p3 * s3);
+	const float uIn = in * p.inD;
+
+	// The chain: the BA662, its divide, then u
+	const float dd = clampF((in * kInputRatio - S) * f.kFb, -3.f, 3.f);
+	const float dd2 = dd * dd;
+	const float otaOut = dd * (27.f + dd2) / (27.f + 9.f * dd2);
+	const float u = uIn + p.otaD * otaOut;
+
+	const float y4 = S + p.g4 * u;
+	S = pre + p.q * u;
+	st.s0 = p.m00 * s0 + p.b0 * u;
+	st.s1 = (p.m10 * s0 + p.m11 * s1) + p.b1 * u;
+	st.s2 = (p.m20 * s0 + p.m21 * s1) + (p.m22 * s2 + p.b2 * u);
+	st.s3 = (p.m30 * s0 + p.m31 * s1) + (p.m32 * s2 + p.m33 * s3) + p.b3 * u;
+	return y4;
+}
+
 /// One sample with KR-106's nonlinear stages, each solved by a Newton step (kept for the host comparison: too heavy for
 /// the Deluge, about 1 us a voice)
 [[gnu::always_inline]] inline float tickFull(float in, State& st, float g1, float invDen, const Fixed& f) {

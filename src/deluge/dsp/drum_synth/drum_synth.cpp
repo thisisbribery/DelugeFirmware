@@ -27,6 +27,7 @@
 #include "dsp/drum_synth/drum_synth.h"
 #include "util/fixedpoint.h"
 #include <algorithm>
+#include <arm_neon.h>
 #include <cmath>
 #include <limits>
 
@@ -1926,6 +1927,39 @@ void Voice::renderRings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 
 namespace deluge::dsp::drum_synth {
 
+namespace {
+
+/// The poly float engines' (BROPHET, BRUNO106, BROOG) chunk into the voice's q31 buffer: out += chunk * amplitude,
+/// the amplitude ramping a step each sample, saturating. Eight at once in NEON (two independent fours, so the A9 has
+/// one to issue while the other waits), the same sums as one at a time: chunk * amplitude converted with no fraction
+/// is q31_from_float(chunk * amplitude / 2^31), both saturating.
+void addFloatChunk(int32_t* out, const float* chunk, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement) {
+	int32_t i = 0;
+	if (n >= 8) {
+		const int32x4_t step8 = vdupq_n_s32(amplitudeIncrement * 8);
+		int32x4_t ampsA = {amplitude + amplitudeIncrement, amplitude + amplitudeIncrement * 2,
+		                   amplitude + amplitudeIncrement * 3, amplitude + amplitudeIncrement * 4};
+		int32x4_t ampsB = vaddq_s32(ampsA, vdupq_n_s32(amplitudeIncrement * 4));
+		for (; i + 8 <= n; i += 8) {
+			const float32x4_t xA = vmulq_f32(vld1q_f32(chunk + i), vcvtq_f32_s32(ampsA));
+			const float32x4_t xB = vmulq_f32(vld1q_f32(chunk + i + 4), vcvtq_f32_s32(ampsB));
+			const int32x4_t oA = vld1q_s32(out + i);
+			const int32x4_t oB = vld1q_s32(out + i + 4);
+			vst1q_s32(out + i, vqaddq_s32(oA, vcvtq_s32_f32(xA)));
+			vst1q_s32(out + i + 4, vqaddq_s32(oB, vcvtq_s32_f32(xB)));
+			ampsA = vaddq_s32(ampsA, step8);
+			ampsB = vaddq_s32(ampsB, step8);
+		}
+		amplitude += amplitudeIncrement * i;
+	}
+	for (; i < n; i++) {
+		amplitude += amplitudeIncrement;
+		out[i] = add_saturate(out[i], q31_from_float(chunk[i] * static_cast<float>(amplitude) * (1.f / 2147483648.f)));
+	}
+}
+
+} // namespace
+
 brophet::Settings brophetSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
 	using S = DrumControls;
 	using namespace brophet;
@@ -2021,12 +2055,8 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		brophet::render(xia_.brophet, s, basePhaseIncrement, env, chunk.data(), n);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// A full saw lands as the LXR engines' full sine does. q31_from_float saturates in the one instruction.
-			out[i] =
-			    add_saturate(out[i], q31_from_float(chunk[i] * static_cast<float>(amplitude) * (1.f / 2147483648.f)));
-		}
+		// A full saw lands as the LXR engines' full sine does.
+		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
 		out += n;
 		remaining -= n;
 	}
@@ -2090,12 +2120,8 @@ void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		bruno106::render(xia_.bruno106, s, basePhaseIncrement, chunk.data(), n);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// A full saw lands as BROPHET's does. q31_from_float saturates in the one instruction.
-			out[i] =
-			    add_saturate(out[i], q31_from_float(chunk[i] * static_cast<float>(amplitude) * (1.f / 2147483648.f)));
-		}
+		// A full saw lands as BROPHET's does.
+		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
 		out += n;
 		remaining -= n;
 	}
@@ -2290,12 +2316,8 @@ void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 		const int32_t n = std::min(remaining, kChunk);
 		broog::render(xia_.broog, s, basePhaseIncrement, chunk.data(), n,
 		              (fmOut != nullptr) ? fmOut + (out - buffer) : nullptr);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// A full sawtooth lands as BRUNO106's does. q31_from_float saturates in the one instruction.
-			out[i] =
-			    add_saturate(out[i], q31_from_float(chunk[i] * static_cast<float>(amplitude) * (1.f / 2147483648.f)));
-		}
+		// A full sawtooth lands as BRUNO106's does.
+		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
 		out += n;
 		remaining -= n;
 	}

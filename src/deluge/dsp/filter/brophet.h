@@ -73,6 +73,84 @@ public:
 		return out;
 	}
 
+	/// The two stages solved for a run of samples with their frequencies held. Both stages are linear in the input
+	/// x = in - sat, so the output is y = Y0 + G x, Y0 what the states alone give, and the next sample's Y0 a sum of
+	/// the states and x. A sample then waits only on its own clipper and one multiply-add (tick() waits on all six
+	/// integrator steps): about a third of tick()'s chain on the A9.
+	struct Par {
+		float a11, a12, a21, a22; ///< First stage: bpf' = a11 bpf + a12 lpf + f x, lpf' = a21 bpf + a22 lpf + f^2 x
+		float f, f2;
+		float fd2, a33, a34; ///< Second stage: nbpf' = fd2 lpf' + a33 nbpf + a34 nlpf, nlpf' = nlpf + fn nbpf'
+		float fn;
+		float r0, r1, r2, r3, rx, rc; ///< The next sample's Y0 = r.s + rx x + rc
+		float g;                      ///< G
+	};
+
+	/// The coefficients at stage frequencies c and the dampings
+	static Par parFor(Coefs c, float d, float dn) {
+		Par p;
+		const float f = c.f, fn = c.fn;
+		p.f = f;
+		p.f2 = f * f;
+		p.a11 = 1.f - f * d;
+		p.a12 = -f;
+		p.a21 = f * p.a11;
+		p.a22 = 1.f - p.f2;
+		p.fn = fn;
+		p.fd2 = fn * dn;
+		p.a33 = 1.f - p.fd2;
+		p.a34 = -fn;
+		// Y0 of a state (as the sample's output with x = 0): fn fd2 lpf' + a33' nbpf ... written out
+		const float y0bpf = fn * p.fd2 * p.a21, y0lpf = fn * p.fd2 * p.a22, y0nbpf = fn * p.a33,
+		            y0nlpf = 1.f + fn * p.a34;
+		const float y0c = fn * p.fd2 * 1.0e-7f;
+		p.g = fn * p.fd2 * p.f2;
+		// The states one sample on, as sums of these states, x and a constant (the 1e-7)
+		const float A[4][4] = {{p.a11, p.a12, 0.f, 0.f},
+		                       {p.a21, p.a22, 0.f, 0.f},
+		                       {p.fd2 * p.a21, p.fd2 * p.a22, p.a33, p.a34},
+		                       {fn * p.fd2 * p.a21, fn * p.fd2 * p.a22, fn * p.a33, 1.f + fn * p.a34}};
+		const float ax[4] = {f, p.f2, p.fd2 * p.f2, fn * p.fd2 * p.f2};
+		const float ac[4] = {0.f, 1.0e-7f, p.fd2 * 1.0e-7f, fn * p.fd2 * 1.0e-7f};
+		const float y0[4] = {y0bpf, y0lpf, y0nbpf, y0nlpf};
+		float r[4] = {0.f, 0.f, 0.f, 0.f};
+		float rx = 0.f, rc = y0c;
+		for (int32_t k = 0; k < 4; k++) {
+			for (int32_t j = 0; j < 4; j++) {
+				r[j] += y0[k] * A[k][j];
+			}
+			rx += y0[k] * ax[k];
+			rc += y0[k] * ac[k];
+		}
+		p.r0 = r[0], p.r1 = r[1], p.r2 = r[2], p.r3 = r[3], p.rx = rx, p.rc = rc;
+		return p;
+	}
+
+	/// Y0 for a channel's states at these coefficients (a run's first sample)
+	[[gnu::always_inline]] static inline float y0For(const State& s, const Par& p) {
+		return p.fn * p.fd2 * (p.a21 * s.bpf + p.a22 * s.lpf + 1.0e-7f) + p.fn * p.a33 * s.nbpf
+		       + (1.f + p.fn * p.a34) * s.nlpf;
+	}
+
+	/// tick() in the parallel form: y0 carries Y0 from the sample before (y0For() at a run's start)
+	[[gnu::always_inline]] static inline float tickPar(float in, State& s, float& y0, const Par& p) {
+		const float x = in - s.sat;
+		// The chain: the output, its clipper
+		const float y = y0 + p.g * x;
+		const float yc = fastClamp(y, -4.f, 4.f);
+		s.sat = yc * (0.13335f - (0.13335f * 0.125f) * std::fabs(yc));
+		// Off it: the states, the next Y0, the DC blocker
+		const float bpf = s.bpf, lpf = s.lpf, nbpf = s.nbpf, nlpf = s.nlpf;
+		y0 = ((p.r0 * bpf + p.r1 * lpf) + (p.r2 * nbpf + p.r3 * nlpf)) + (p.rx * x + p.rc);
+		s.bpf = (p.a11 * bpf + p.a12 * lpf) + p.f * x;
+		s.lpf = (p.a21 * bpf + p.a22 * lpf) + (p.f2 * x + 1.0e-7f);
+		s.nbpf = (p.fd2 * s.lpf + p.a33 * nbpf) + p.a34 * nlpf;
+		s.nlpf = nlpf + p.fn * s.nbpf;
+		const float out = y - s.dc;
+		s.dc += out * kDcCoef;
+		return out;
+	}
+
 	/// Drive: the input pushed into a soft clipper (tanh-like) whose ceiling rises with the drive, so a driven filter
 	/// also runs hot into its own fed back clipper. wet fades the clipper in over the knob's first eighth.
 	[[gnu::always_inline]] static inline float driveIn(float x, float ceil, float invCeil, float wet) {
@@ -96,6 +174,8 @@ public:
 private:
 	template <typename Loop>
 	[[gnu::always_inline]] inline void ramp(int32_t numSamples, Loop&& loop);
+	/// Samples a coefficient set holds for in the parallel form while the cutoff moves
+	static constexpr int32_t kRun = 8;
 	template <bool kDrive>
 	void runMono(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement);
 	template <bool kDrive>
