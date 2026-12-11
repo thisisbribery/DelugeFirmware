@@ -15,6 +15,7 @@
 #include "util/functions.h"
 #include <algorithm>
 #include <arm_neon.h>
+#include <bit>
 #include <cmath>
 
 namespace deluge::dsp::filter {
@@ -88,13 +89,21 @@ constexpr float kRingAt[15] = {6.34f,  6.79f,  7.26f,  7.74f,  8.31f,  8.88f,  9
 constexpr float kRingLevel[15] = {1.738f, 1.352f, 1.239f, 1.236f, 1.205f, 1.212f, 1.228f, 1.235f,
                                   1.226f, 1.244f, 1.264f, 1.300f, 1.350f, 1.376f, 1.451f};
 
+/// A float's bits as a signed integer: for the tables' breakpoints (all above 0) these order as the floats do, and
+/// any x at or below 0 falls below them all, so the search below compares integers. A float compare would wait for
+/// its flags (vmrs) at every step, and the A9's FPU drains for each.
+[[gnu::always_inline]] inline int32_t orderBits(float x) {
+	return std::bit_cast<int32_t>(x);
+}
+
 template <size_t N>
 float interp(const float (&xs)[N], const float (&ys)[N], float x) {
-	if (x <= xs[0]) {
+	const int32_t xb = orderBits(x);
+	if (xb <= orderBits(xs[0])) {
 		return ys[0];
 	}
 	for (size_t i = 1; i < N; i++) {
-		if (x <= xs[i]) {
+		if (xb <= orderBits(xs[i])) {
 			return ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1]);
 		}
 	}
@@ -103,7 +112,7 @@ float interp(const float (&xs)[N], const float (&ys)[N], float x) {
 
 /// atan for 0 to 8 (the Deluge's tanned cutoff), within about 0.002 rad
 float atanSmall(float x) {
-	const bool big = x > 1.f;
+	const bool big = std::bit_cast<int32_t>(x) > std::bit_cast<int32_t>(1.f); // x > 1, x being above 0
 	const float t = big ? 1.f / x : x;
 	const float t2 = t * t;
 	const float a = t * (0.9998660f + t2 * (-0.3302995f + t2 * (0.1801410f + t2 * (-0.0851330f + t2 * 0.0208351f))));
@@ -200,13 +209,15 @@ q31_t BroogFilter::setConfig(q31_t frequency, q31_t resonance, FilterMode mode, 
 	lastMorph_ = morph;
 
 	// The Deluge's cutoff as tan(pi fc / fs), 1 = 2^28, as its ladders take it: where this one rings
-	const float tanned =
-	    std::max(static_cast<float>(instantTan(lshiftAndSaturate<5>(frequency))) * (1.f / 268435456.f), 1e-5f);
+	// (Floors and clamps here by the integers or NEON, not VFP compares: each of those waits for the FPU to drain.)
+	// 2684 / 2^28 is the last tan below the floor of 1e-5
+	const int32_t tanInt = instantTan(lshiftAndSaturate<5>(frequency));
+	const float tanned = (tanInt <= 2684) ? 1e-5f : static_cast<float>(tanInt) * (1.f / 268435456.f);
 	const float w0 = atanSmall(tanned);
 	const float log2Hz = log2f(w0 * (kRate / kPi));
 
 	// EMPHASIS: the loop gain at this cutoff, between the fitted ones
-	const float e = std::clamp(static_cast<float>(resonance) * (1.f / 536870912.f), 0.f, 1.f);
+	const float e = static_cast<float>(std::clamp<q31_t>(resonance, 0, 536870912)) * (1.f / 536870912.f);
 	const float at = e * (kEmphasisPoints - 1);
 	const int32_t ei = std::min<int32_t>(static_cast<int32_t>(at), kEmphasisPoints - 2);
 	const float ef = at - static_cast<float>(ei);
@@ -229,10 +240,10 @@ q31_t BroogFilter::setConfig(q31_t frequency, q31_t resonance, FilterMode mode, 
 	// DRIVE (the morph knob, 0 to 1): up to 24 dB into the pair, its limit lowered as the circuit's every stage holds
 	// a driven input; ringing, the limit raised for the ring's level. About a third of it taken back off after, so it
 	// grows louder as it saturates.
-	const float drive = std::clamp(static_cast<float>(morph) * (1.f / 2147483648.f), 0.f, 1.f);
+	const float drive = static_cast<float>(std::max<q31_t>(morph, 0)) * (1.f / 2147483648.f);
 	const float gain = exp2f(4.f * drive);
 	const float lift = 1.f + (1.f - corner) * (interp(kRingAt, kRingLevel, log2Hz) - 1.f);
-	top_ = std::min(exp2f(4.f * drive * kDriveCeiling), 1.f) * lift;
+	top_ = vget_lane_f32(vmin_f32(vdup_n_f32(exp2f(4.f * drive * kDriveCeiling)), vdup_n_f32(1.f)), 0) * lift;
 	invTop_ = 1.f / top_;
 	restBias_ = top_ * pairTanh(kBias * invTop_);
 	inGain_ = kPairDrive * gain / kUnit;
@@ -353,6 +364,57 @@ inline Par parFor(float g, float k, float inv, const Pair& pr) {
 	return S + p.g4 * uNew;
 }
 
+/// The input pair's Newton step for one sample: the chain everything else waits on. c is the sample's input less the
+/// fed back sum, (xs - kIT pre); k is keep u + tOff.
+[[gnu::always_inline]] inline float pairStep(float c, float u, float k, const Par& p) {
+	const float arg = clampNeon(c - p.bU * u, 3.f);
+	const float a2 = arg * arg;
+	const float t = arg * (27.f + a2) / (27.f + 9.f * a2);
+	return k + p.tGain * t;
+}
+
+/// A run of m samples of the plain mono ladder in parallel form, as tickPar() one sample at a time gives them, bit for
+/// bit, with its work moved round so the A9 has something to issue while it waits: its VFP issues in order, so a
+/// sample's chain (the pair's tanh and its divide, about 60 cycles) used to hold up the state update and the output
+/// behind it. Here a sample's state update, the next sample's input and fed back sum and the last sample's output all
+/// wait on nothing the chain is working out, so they fill its gaps. xGain / xOff take the input to (x + bias) / top.
+[[gnu::always_inline]] inline void runParMono(q31_t* s, int32_t m, int32_t inc, BroogFilter::State& st, const Par& p,
+                                              float xGain, float xOff, float outGain) {
+	float s0 = st.s[0], s1 = st.s[1], s2 = st.s[2], s3 = st.s[3];
+	// Sample 0: its state is already up to date
+	float pre = preFor(st, p);
+	float u = st.u;
+	float sum = pre + p.q * u; // S for this sample
+	float uN = pairStep((static_cast<float>(*s) * xGain + xOff) - p.kIT * pre, u, p.keep * u + p.tOff, p);
+	// The next sample's fed back sum and input, ready before its chain starts
+	pre = (p.p0 * s0 + p.p1 * s1) + (p.p2 * s2 + p.p3 * s3);
+	q31_t* const end = s + (m - 1) * inc;
+	float c = (static_cast<float>(*std::min(s + inc, end)) * xGain + xOff) - p.kIT * pre;
+	for (q31_t* at = s + inc; at <= end; at += inc) {
+		// uN is this sample's u, c its input less the fed back sum; s0..s3 the last sample's states
+		const float uNext = pairStep(c, uN, p.keep * uN + p.tOff, p);
+		// Off the chain: the last sample's output, its state update with the u it made, this sample's S, and the
+		// next sample's fed back sum and input (this one's again on the last, unused)
+		*s = q31_from_float((sum + p.g4 * uN) * outGain);
+		s = at;
+		sum = pre + p.q * uN;
+		const float n0 = p.m00 * s0 + p.b0 * uN;
+		const float n1 = (p.m10 * s0 + p.m11 * s1) + p.b1 * uN;
+		const float n2 = (p.m20 * s0 + p.m21 * s1) + (p.m22 * s2 + p.b2 * uN);
+		const float n3 = (p.m30 * s0 + p.m31 * s1) + (p.m32 * s2 + p.m33 * s3) + p.b3 * uN;
+		s0 = n0, s1 = n1, s2 = n2, s3 = n3;
+		pre = (p.p0 * s0 + p.p1 * s1) + (p.p2 * s2 + p.p3 * s3);
+		c = (static_cast<float>(*std::min(at + inc, end)) * xGain + xOff) - p.kIT * pre;
+		uN = uNext;
+	}
+	*s = q31_from_float((sum + p.g4 * uN) * outGain);
+	st.s[0] = p.m00 * s0 + p.b0 * uN;
+	st.s[1] = (p.m10 * s0 + p.m11 * s1) + p.b1 * uN;
+	st.s[2] = (p.m20 * s0 + p.m21 * s1) + (p.m22 * s2 + p.b2 * uN);
+	st.s[3] = (p.m30 * s0 + p.m31 * s1) + (p.m32 * s2 + p.m33 * s3) + p.b3 * uN;
+	st.u = uN;
+}
+
 /// The coefficients for a run of m samples, done into the buffer, at the ramp's middle
 [[gnu::always_inline]] inline Par parAt(const BroogFilter::Coefs& c, const BroogFilter::Coefs& d, int32_t done,
                                         int32_t m, const Pair& pr) {
@@ -389,10 +451,8 @@ void BroogFilter::doFilter(q31_t* startSample, q31_t* endSample, int32_t sampleI
 		for (int32_t done = 0; done < n; done += len) {
 			const int32_t m = std::min(len, n - done);
 			const Par p = parAt(run.c, run.d, done, m, run.pair);
-			float pre = preFor(st, p);
-			for (int32_t i = 0; i < m; i++, s += sampleIncrement) {
-				*s = q31_from_float(tickPar(static_cast<float>(*s) * xGain + xOff, st, pre, p) * run.outGain);
-			}
+			runParMono(s, m, sampleIncrement, st, p, xGain, xOff, run.outGain);
+			s += m * sampleIncrement;
 		}
 	}
 	else {
