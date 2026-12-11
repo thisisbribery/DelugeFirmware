@@ -99,6 +99,25 @@ public:
 	}
 	[[nodiscard]] const reverb::Massive::Extra& getMassiveExtra() const { return massive_extra_; }
 
+	/// Empty the delay lines, so a tail left in them when the reverb stopped running can't play again when it restarts.
+	/// Not VOID, whose lines are too big to clear within one render (community #5385, b6d9dafcd, Mark Adams)
+	void clear() {
+		using namespace reverb;
+		switch (model_) {
+		case Model::FREEVERB:
+			reverb_as<Freeverb>().mute();
+			break;
+		case Model::MUTABLE:
+			reverb_as<Mutable>().Clear();
+			break;
+		case Model::DIGITAL:
+			reverb_as<Digital>().Clear();
+			break;
+		default:
+			break;
+		}
+	}
+
 	void setPanLevels(const int32_t amplitude_left, const int32_t amplitude_right) {
 		base_->setPanLevels(amplitude_left, amplitude_right);
 	}
