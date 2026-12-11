@@ -342,10 +342,7 @@ void Delay::process(std::span<StereoSample> buffer, const State& delayWorkingSta
 
 		// Native read
 		if (primaryBuffer.isNative()) {
-			for (StereoSample& sample : working_buffer) {
-				wrapped = primaryBuffer.clearAndMoveOn() || wrapped;
-				sample = primaryBuffer.current();
-			}
+			wrapped = primaryBuffer.clearAndReadNative(working_buffer);
 		}
 
 		// Or, resampling read
