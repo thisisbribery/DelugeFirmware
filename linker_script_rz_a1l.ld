@@ -201,6 +201,50 @@ SECTIONS
 		*(.text._Unwind_* .text.___Unwind_* .text.__gnu_unwind_* .text.__gnu_Unwind_* .text.unwind_phase2*)
 		*(.text.__gxx_personality_v0 .text.__cxa_* .text._strerror_r .text.__xpg_strerror_r)
 		*(.text.strstr .text.two_way_*)
+
+		/* Bribes: this tree doesn't have upstream's deluge::gui namespace move, so the GUI classes
+		 * still in the global namespace are picked by class name: views, browsers, load/save/rename
+		 * screens, the sound editor, slicer, marker editor, QWERTY and waveform drawing.
+		 * UITimerManager (runs every main-loop pass) and AudioRecorder (drives recording) stay internal.
+		 * Checked against the audio path from the ELF (cpu-pass/c-core/tools/sdram_text_check.py). */
+		*(.text._ZN18InstrumentClipView* .text._ZNK18InstrumentClipView* .text._ZN11SessionView* .text._ZNK11SessionView*)
+		*(.text._ZN12ArrangerView* .text._ZNK12ArrangerView* .text._ZN14AutomationView* .text._ZNK14AutomationView*)
+		*(.text._ZN13AudioClipView* .text._ZNK13AudioClipView* .text._ZN15PerformanceView* .text._ZNK15PerformanceView*)
+		*(.text._ZN8ClipView* .text._ZNK8ClipView* .text._ZN12TimelineView* .text._ZNK12TimelineView* .text._ZN26ClipNavigationTimelineView* .text._ZNK26ClipNavigationTimelineView*)
+		*(.text._ZN4View* .text._ZNK4View* .text._ZN2UI* .text._ZNK2UI* .text._ZN6RootUI* .text._ZNK6RootUI*)
+		*(.text._ZN11SoundEditor* .text._ZNK11SoundEditor* .text._ZN7Browser* .text._ZNK7Browser* .text._ZN13SampleBrowser* .text._ZNK13SampleBrowser* .text._ZN11SlotBrowser* .text._ZNK11SlotBrowser*)
+		*(.text._ZN6LoadUI* .text._ZNK6LoadUI* .text._ZN10LoadSongUI* .text._ZNK10LoadSongUI* .text._ZN22LoadInstrumentPresetUI* .text._ZNK22LoadInstrumentPresetUI*)
+		*(.text._ZN13LoadPatternUI* .text._ZNK13LoadPatternUI* .text._ZN26LoadMidiDeviceDefinitionUI* .text._ZNK26LoadMidiDeviceDefinitionUI*)
+		*(.text._ZN6SaveUI* .text._ZNK6SaveUI* .text._ZN10SaveSongUI* .text._ZNK10SaveSongUI* .text._ZN22SaveInstrumentPresetUI* .text._ZNK22SaveInstrumentPresetUI*)
+		*(.text._ZN12SaveKitRowUI* .text._ZNK12SaveKitRowUI* .text._ZN13SavePatternUI* .text._ZNK13SavePatternUI* .text._ZN26SaveMidiDeviceDefinitionUI* .text._ZNK26SaveMidiDeviceDefinitionUI*)
+		*(.text._ZN8RenameUI* .text._ZNK8RenameUI* .text._ZN12RenameClipUI* .text._ZNK12RenameClipUI* .text._ZN12RenameDrumUI* .text._ZNK12RenameDrumUI*)
+		*(.text._ZN14RenameMidiCCUI* .text._ZNK14RenameMidiCCUI* .text._ZN14RenameOutputUI* .text._ZNK14RenameOutputUI* .text._ZN8QwertyUI* .text._ZNK8QwertyUI*)
+		*(.text._ZN6Slicer* .text._ZNK6Slicer* .text._ZN18SampleMarkerEditor* .text._ZNK18SampleMarkerEditor*)
+		*(.text._ZN16WaveformRenderer* .text._ZNK16WaveformRenderer* .text._ZN22WaveformBasicNavigator* .text._ZNK22WaveformBasicNavigator*)
+		/* Bribes: setup that upstream marks PLACE_SDRAM_TEXT in the source (#5387), by name here. */
+		*(.text.deluge_main .text._Z14setupBlankSongv .text._Z16setupStartupSongv .text._Z16dx_init_lut_datav)
+		*(.text._ZN9EngineMkIC* .text._ZNK17FavouritesManager18getFilenameForSave* .text._ZN4SongC*)
+		*(.text._ZN4Song12setupDefault* .text._ZN5SoundC* .text._ZN10StemExport22startStemExportProcess*)
+		*(.text._ZN16AudioFileManager4initEv* .text._ZN9WaveTable5setup*)
+		/* Bribes: kit and synth preset setup, new-track defaults. */
+		*(.text._ZN6deluge10preset_kit* .text._ZN6deluge19default_instruments* .text._ZN5Sound16setupAsDrumSynth*)
+		/* Bribes: Glass companion (HIDSysex, from the MIDI receive path and UI timers), its larger
+		 * anonymous-namespace helpers by exact name (no other file has these names). */
+		*(.text._ZN8HIDSysex*)
+		*(.text._ZN12_GLOBAL__N_110applyPanelEP29ModelStackWithThreeMainThingsP5SoundP23ParamManagerForTimelinell* .text._ZN12_GLOBAL__N_110buildPanelEPh*)
+		*(.text._ZN12_GLOBAL__N_110buildSoundEPh* .text._ZN12_GLOBAL__N_110buildStateEPh*)
+		*(.text._ZN12_GLOBAL__N_110sendFramedER9MIDICablePKhbS3_l* .text._ZN12_GLOBAL__N_110soundShowsEP5SoundRKNS_12SoundControlE*)
+		*(.text._ZN12_GLOBAL__N_110updateWaveERKNS_8WaveViewE* .text._ZN12_GLOBAL__N_111clipPatternEP4Clip*)
+		*(.text._ZN12_GLOBAL__N_111readControlEP5SoundP23ParamManagerForTimelineRKNS_16DrumPanelControlE* .text._ZN12_GLOBAL__N_112applyControlEP29ModelStackWithThreeMainThingsP5SoundP23ParamManagerForTimelineRKNS_16DrumPanelControlEl*)
+		*(.text._ZN12_GLOBAL__N_112updatePickerEv* .text._ZN12_GLOBAL__N_113addVoiceHeadsERNS_8WaveViewEP5Soundl*)
+		*(.text._ZN12_GLOBAL__N_113drumPanelKindEP5Sound* .text._ZN12_GLOBAL__N_113knobAvailableENS_8KnobRuleEP5Sound*)
+		*(.text._ZN12_GLOBAL__N_113panelRowSetupEP29ModelStackWithThreeMainThingsP5SoundP23ParamManagerForTimelineRKN6deluge3dsp10drum_synth8RowSetupE* .text._ZN12_GLOBAL__N_113resolveStringESt17basic_string_viewIcSt11char_traitsIcEEb*)
+		*(.text._ZN12_GLOBAL__N_113updateBrowserEv* .text._ZN12_GLOBAL__N_114runPendingGoldEv*)
+		*(.text._ZN12_GLOBAL__N_114sendWaveExtrasEb* .text._ZN12_GLOBAL__N_114waveTableCheckEP5Soundlb*)
+		*(.text._ZN12_GLOBAL__N_115currentWaveViewEv* .text._ZN12_GLOBAL__N_116drumPanelControlEP5Soundhl*)
+		*(.text._ZN12_GLOBAL__N_117panelControlParamEP5SoundhlRl* .text._ZN12_GLOBAL__N_121runPendingOpenSettingEv*)
+		*(.text._ZN12_GLOBAL__N_18setCableEP29ModelStackWithThreeMainThings11PatchSourcell* .text._ZN12_GLOBAL__N_19buildGoldEPh*)
+		*(.text._ZN12_GLOBAL__N_19buildTextEPh*)
 		. = ALIGN(4);
 		PROVIDE(__sdram_text_end = .);
 	} > SDRAM
