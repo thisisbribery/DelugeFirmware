@@ -259,7 +259,10 @@ public:
 
 	/// Glides the coefficients from where they are to target over the next numSamples calls to step()
 	[[gnu::always_inline]] inline void glideTo(Coefficients const& target, int32_t numSamples) {
-		float scale = 1.f / (float)numSamples;
+		// 1 / numSamples. The control blocks are 4 samples or fewer, so it's from a table (the same values a divide
+		// gives, as both round correctly), which saves the A9 a 15 cycle divide every block.
+		static constexpr float kInverse[5] = {0.f, 1.f, 1.f / 2.f, 1.f / 3.f, 1.f / 4.f};
+		float scale = (numSamples <= 4) ? kInverse[numSamples] : 1.f / (float)numSamples;
 		step_ = {(target.b0 - now.b0) * scale, (target.a1 - now.a1) * scale, (target.k - now.k) * scale,
 		         (target.g - now.g) * scale};
 	}
@@ -280,15 +283,16 @@ public:
 		now = {now.b0 + step_.b0, now.a1 + step_.a1, now.k + step_.k, now.g + step_.g};
 	}
 
-	template <FilterMode mode>
+	/// plain: the caller has checked hot_ and limited_ are both off, so the loop it's in has no branches
+	template <FilterMode mode, bool plain = false>
 	[[gnu::always_inline]] inline float process(float in) {
 		if constexpr (mode == FilterMode::CLASSIC) {
 			float feedback = feedbackHighpass.process(now.k * y4);
-			if (hot_) {
+			if (!plain && hot_) {
 				feedback += hotClip(hotAmount_ * feedback, 0.1f);
 			}
 			float y0 = in - feedback;
-			if (limited_) {
+			if (!plain && limited_) {
 				y0 = hotClip(y0, 2.f);
 			}
 			y1 += 2.f * now.b0 * (y0 - y1 + y2);
@@ -304,7 +308,7 @@ public:
 			float feedback = feedbackHighpass.process(now.k * y4);
 			float y0 = dirt(0.5f * in - feedback);
 			// The extra feedback goes round the saturating stage, so the whistle can't squash the note there
-			if (hot_) {
+			if (!plain && hot_) {
 				y0 -= hotClip(hotAmount_ * feedback, 0.05f);
 			}
 			y1 += 2.f * now.b0 * (y0 - y1 + y2);
@@ -315,11 +319,11 @@ public:
 		}
 		else {
 			float feedback = feedbackHighpass.process(now.k * y4);
-			if (hot_) {
+			if (!plain && hot_) {
 				feedback += hotClip(hotAmount_ * feedback, 0.008f);
 			}
 			float y0 = 0.125f * in - feedback;
-			if (limited_) {
+			if (!plain && limited_) {
 				y0 = hotClip(y0, 0.25f);
 			}
 			y1 = y0 + now.a1 * (y0 - y1);
@@ -402,13 +406,17 @@ public:
 	void render(std::span<int32_t> buffer, float gain);
 
 private:
-	template <FilterMode mode, int32_t oversampling>
+	/// plain: none of drive, clipper, high resonance, filter FM, soft attack or a saw/square blend, so the sample loop
+	/// has no branches and the compiler can overlap its long chains of float maths. Same maths, same order.
+	template <FilterMode mode, int32_t oversampling, bool plain>
 	void renderVoice(std::span<int32_t> buffer, float gain);
 	template <int32_t oversampling>
 	void renderAt(std::span<int32_t> buffer, float gain);
 	/// The rate the oscillator, filter and drive run at, from the oversampling setting
 	void setOversampling(int32_t oversampling);
 	float oversampledRate() const { return kSampleRate * (float)oversampling_; }
+	/// setControls(), redoing only the coefficients whose controls changed (all of them if all)
+	void applyControls(Controls const& newControls, bool all);
 	void triggerNote(int32_t note, bool accent);
 	void slideToNote(int32_t note, bool accent);
 	void releaseNote();
