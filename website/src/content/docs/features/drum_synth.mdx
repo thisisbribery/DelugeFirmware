@@ -385,7 +385,7 @@ Cycle through them with **SHIFT + KIT** on a GIN kit (see [Kit presets](#kit-pre
 - Velocity sets level through the Deluge's usual velocity patch, not GIN's per-layer velocity settings.
 - There's no A / B morph: parameter locks and automation do that job.
 - Settings follow the knobs while a hit plays, where GIN fixes them at the hit.
-- A hit ends once both layers are 72 dB down (80 dB before v1.17).
+- A hit ends once both layers are 60 dB down (72 dB before v1.62, 80 dB before v1.17).
 
 ## ULTRAKIK
 
@@ -450,7 +450,7 @@ For a grime or trap 808 line, put ULTRAKIK on a synth with polyphony LEGATO and 
 
 **Level.** Every setting peaks at about -1 dB, with a soft knee above that so the click and grit can't push it past full scale. Turning Drive up makes it louder without making it peak higher.
 
-**CPU.** About 1.4 times a Cyc Kik voice at the defaults (under 1% of the CPU per hit), and under 1.8 times with everything on, measured against Cyc Kik on a computer rather than on the Deluge. Each stage runs only while it's doing something: the click stops after its burst, grit once the body is too quiet to carry it, the sweep once it's over. A hit ends once it's 72 dB down, counting the drive's gain.
+**CPU.** About 1.4 times a Cyc Kik voice at the defaults (under 1% of the CPU per hit), and under 1.8 times with everything on, measured against Cyc Kik on a computer rather than on the Deluge. Each stage runs only while it's doing something: the click stops after its burst, grit once the body is too quiet to carry it, the sweep once it's over. A hit ends once it's 60 dB down (72 dB before v1.62), counting the drive's gain.
 
 ## TRIBE
 
@@ -522,7 +522,7 @@ Any voice can also go on any row from SYNTH MODE (TRIBE KICK and so on), startin
 
 **Level.** Every voice peaks about 1.5 dB under full scale at its centred knobs, the same at any 808 > 909 setting, so morphing doesn't jump in level.
 
-**CPU.** No TRIBE voice costs more than its Cyc counterpart (kick against Cyc Kik, snare against Cyc Snr, clap against the clap engine, tom and rim against Cyc Perc, hat, cymbal and cowbell against Cyc Metal), at any setting. That's measured on a computer at the worst of hundreds of random and extreme settings, every extra up, over the attack and over the whole hit, in each of the eight combinations of Punch, Drive and a knob being modulated (with Cyc at its defaults and the same Punch, Drive and modulation). The worst cases come to 89% of Cyc for the kick and tom, 81% for the rim, 59% for the snare, 41% for the clap and about a third for the metal voices. To get there TRIBE works four samples at a time (the oscillators run on the Deluge's NEON), runs the snare, clap and rim's noise filters at half rate (their bands sit well under it), and works out its numbers with its own fast maths rather than the library's, which matters most when a knob is automated or patched. As on the other engines, each layer stops once it's inaudible, and a hit ends once it's 72 dB down.
+**CPU.** No TRIBE voice costs more than its Cyc counterpart (kick against Cyc Kik, snare against Cyc Snr, clap against the clap engine, tom and rim against Cyc Perc, hat, cymbal and cowbell against Cyc Metal), at any setting. That's measured on a computer at the worst of hundreds of random and extreme settings, every extra up, over the attack and over the whole hit, in each of the eight combinations of Punch, Drive and a knob being modulated (with Cyc at its defaults and the same Punch, Drive and modulation). The worst cases come to 89% of Cyc for the kick and tom, 81% for the rim, 59% for the snare, 41% for the clap and about a third for the metal voices. To get there TRIBE works four samples at a time (the oscillators run on the Deluge's NEON), runs the snare, clap and rim's noise filters at half rate (their bands sit well under it), and works out its numbers with its own fast maths rather than the library's, which matters most when a knob is automated or patched. As on the other engines, each layer stops once it's inaudible, and a hit ends once it's 60 dB down (72 dB before v1.62).
 
 ## Gate out
 
@@ -570,7 +570,7 @@ One sample lasts 22,676 ns, so a Voice reading of 900 means each playing voice u
 
 Voice and Drum are only measured while this page is open, so timing them costs nothing the rest of the time.
 
-**How long a hit lasts (from v1.17).** A drum synth voice keeps running until its own decay is 72 dB down, then stops (Cyc engines fade out over the last 64 samples). Before v1.17 they ran to 100 dB down, so long tails (cymbals, open hats, toms, Chord, Tone) kept a voice busy for about a third longer than you could hear. Once a hit is 40 dB down, the Deluge treats it like a releasing note when it runs short of CPU, so it cuts that tail before notes you can still hear. A Decay of 127 still holds for as long as the note does.
+**How long a hit lasts (from v1.17, shorter from v1.62).** A drum synth voice keeps running until its own decay is 60 dB down (72 dB from v1.17 to v1.61), then stops (Cyc engines fade out over the last 64 samples). Before v1.17 they ran to 100 dB down, so long tails (cymbals, open hats, toms, Chord, Tone) kept a voice busy for about a third longer than you could hear. From v1.62 a hit ends 12 dB sooner again, which makes each hit 16 to 21% shorter; in a mix the last 12 dB is very hard to hear. Once a hit is 40 dB down, the Deluge treats it like a releasing note when it runs short of CPU, so it cuts that tail before notes you can still hear. A Decay of 127 still holds for as long as the note does.
 
 **Cyc engines from v1.18.** The Cyc engines build their sines from a lookup table and do their phase modulation in whole numbers, instead of working each sine out in floating point every sample. Metal, Chord, Vtg Snr, Perc and Tone cost about a third to a quarter of what they did, so a Cycles kit and an LXR kit can play together with a 303 and a synth. The sound is the same: the table is accurate to about -106 dB. Metal's chaotic feedback means its waveform never comes out exactly the same from one build to the next, but its sound does.
 
