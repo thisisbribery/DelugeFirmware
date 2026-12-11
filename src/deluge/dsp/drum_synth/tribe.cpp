@@ -41,10 +41,10 @@ using sine_q31::sinef;
 
 constexpr float kFullScale = 2147483520.f; ///< The largest float below 2^31, so clipping can't wrap
 constexpr int32_t kChunk = 64;
-constexpr float kEndLevel = 2.5118864e-4f; ///< -72 dB: the voice fades out over a chunk and ends
-constexpr float kGone = 3e-6f;             ///< A layer under this (-110 dB) is skipped
-constexpr float kHoldKnob = 0.995f;        ///< Decay at or above this holds
-constexpr float kSweepOver = 0x1p-20f;     ///< A pitch envelope under this has finished
+constexpr float kEndLevel = 1e-3f;     ///< -60 dB: the voice fades out over a chunk and ends
+constexpr float kGone = 3e-6f;         ///< A layer under this (-110 dB) is skipped
+constexpr float kHoldKnob = 0.995f;    ///< Decay at or above this holds
+constexpr float kSweepOver = 0x1p-20f; ///< A pitch envelope under this has finished
 
 // Fast maths for working out the numbers when settings change, which can be every buffer when a knob is patched or
 // automated. The library's powf, expf and tanf cost hundreds of cycles each on the Deluge's ARMv7, these a few tens.

@@ -117,7 +117,7 @@ private:
 	float distDrive_, distGain_, distClip_, distBias_;
 	bool useEq_;
 	bool filterNoise_; ///< The noise filter is on (off, its biquad passes the noise straight through)
-	float endTime_;    ///< Seconds after the hit when both envelopes are 72 dB down
+	float endTime_;    ///< Seconds after the hit when both envelopes are 60 dB down
 	float quietTime_;  ///< And 40 dB down
 	Biquad noiseFilter_, eq_;
 

@@ -23,8 +23,8 @@ constexpr float kPhaseToCycles = 1.f / 4294967296.f;
 
 constexpr float kEnvFloor = 0.001f; ///< Envelopes run from here to 1 and back: 60 dB
 constexpr float kEnvSpan = 1.f / kEnvFloor;
-/// Envelope time for 72 dB rather than 60: where the voice is called finished
-constexpr float kEndScale = 72.f / 60.f;
+/// Envelope time to 60 dB down: where the voice is called finished
+constexpr float kEndScale = 1.f;
 /// And for 40 dB, where culling treats it like a releasing voice
 constexpr float kQuietScale = 40.f / 60.f;
 constexpr float kOneThird = 1.f / 3.f;
@@ -271,7 +271,7 @@ void Voice::prepare(const Settings& s) {
 		distBias_ = -11.f / 27.f;
 	}
 
-	// Done once each layer that can be heard is 72 dB down, and quiet at 40 dB
+	// Done once each layer that can be heard is 60 dB down, and quiet at 40 dB
 	float end = 0.f;
 	float quiet = 0.f;
 	if (oscGain_ > 0.f) {

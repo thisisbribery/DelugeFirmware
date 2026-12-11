@@ -26,6 +26,13 @@ constexpr float kFullScale = 2147483520.f; ///< The largest float below 2^31, so
 /// sin(2 pi phase / 2^32), q31: the drum synth's shared table (sine_q31.h)
 using sine_q31::sine;
 
+/// The same, from the nearest of the table's 1024 steps without interpolating: within 0.3% of full scale (-50 dB), for
+/// modulators (where the error is a little phase noise) and for Metal's dense noise. Two instructions rather than
+/// seven.
+[[gnu::always_inline]] inline int32_t sineStep(uint32_t phase) {
+	return sine_q31::kTable[(phase + (1u << (31 - sine_q31::kBits))) >> (32 - sine_q31::kBits)];
+}
+
 /// q31 to a float, -1 to 1
 inline float toFloat(int32_t x) {
 	return static_cast<float>(x) * (1.f / 2147483648.f);
@@ -62,15 +69,6 @@ inline float noise(uint32_t& state) {
 	return static_cast<float>(static_cast<int32_t>(state)) * (1.f / 2147483648.f);
 }
 
-/// Step the noise on n samples without using them, so the noise after is as if they had been
-inline void skipNoise(uint32_t& state, int32_t n) {
-	for (int32_t i = 0; i < n; i++) {
-		state ^= state << 13;
-		state ^= state >> 17;
-		state ^= state << 5;
-	}
-}
-
 /// A TPT state variable filter, after Andrew Simper's
 using SvfCoefs = Voice::SvfCoefs;
 
@@ -104,15 +102,40 @@ inline float softClip(float x) {
 	return x * (27.f + x * x) / (27.f + 9.f * x * x);
 }
 
+#if defined(__ARM_NEON)
+/// 1 / d, four at a time: a reciprocal estimate and two Newton steps, to a couple of bits of float. No divide, which
+/// the A9 does one at a time in 15 cycles.
+[[gnu::always_inline]] inline float32x4_t recip4(float32x4_t d) {
+	float32x4_t r = vrecpeq_f32(d);
+	r = vmulq_f32(r, vrecpsq_f32(d, r));
+	return vmulq_f32(r, vrecpsq_f32(d, r));
+}
+/// softClip(), four at a time
+[[gnu::always_inline]] inline float32x4_t softClip4(float32x4_t x) {
+	x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-3.f)), vdupq_n_f32(3.f));
+	const float32x4_t x2 = vmulq_f32(x, x);
+	const float32x4_t num = vmulq_f32(x, vaddq_f32(vdupq_n_f32(27.f), x2));
+	return vmulq_f32(num, recip4(vmlaq_n_f32(vdupq_n_f32(27.f), x2, 9.f)));
+}
+#endif
+
+/// Groups of four from n samples: the passes that run four at a time go on past n to the end of the group, into the
+/// rest of the chunk buffer, so a part chunk costs no extra pass and the samples kept come out the same as in a whole
+/// one
+inline int32_t roundUp4(int32_t n) {
+	return (n + 3) & ~3;
+}
+
 constexpr float kHoldKnob = 0.995f;
 
 /// Samples per chunk. Which layers still sound is looked at once a chunk, the chunks counted from the start of the
 /// note, so it sounds the same at any host block size.
 constexpr int32_t kChunk = 64;
-/// A voice ends once its level is below -72 dB, fading out over a chunk so it doesn't click
-constexpr float kEndLevel = 2.5118864e-4f;
-/// An envelope times the deepest sweep below this leaves 1 + depth * envelope exactly 1: the sweep is over to the bit
-constexpr float kSweepOver = 0x1p-24f;
+/// A voice ends once its level is below -60 dB, fading out over a chunk so it doesn't click
+constexpr float kEndLevel = 1e-3f;
+/// An envelope times the deepest sweep below this leaves the pitch within 0.02 cents of where it settles: the sweep is
+/// over, and the oscillators go on at their resting pitch
+constexpr float kSweepOver = 1e-5f;
 /// A layer whose part of the output has fallen below this, at full scale, is left out: -110 dB, so a few left out
 /// together still come to less than -100 dB
 constexpr float kInaudible = 3e-6f;
@@ -290,10 +313,10 @@ void prepareKik(Voice& v, const Ctx& c) {
 	p.clickCoef = decayFor(0.004f, c.sr);
 }
 
-void renderKik(Voice& v, float* out, int32_t n, bool chunkStart) {
+[[gnu::always_inline]] inline void renderKik(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	auto& k = v.s_.kik;
 	const auto& p = v.p_.e.kik;
-	if (k.pitchEnv * kKikMaxDepth < kSweepOver) {
+	if (chunkStart && k.pitchEnv * kKikMaxDepth < kSweepOver) {
 		k.pitchEnv = 0.f; // Over, at any Sweep
 	}
 	if (chunkStart && kKikMaxKnock * 2.f * k.clickEnv < goneFor(Kind::KIK)) {
@@ -301,6 +324,9 @@ void renderKik(Voice& v, float* out, int32_t n, bool chunkStart) {
 	}
 	const bool sweeping = k.pitchEnv != 0.f;
 	const bool full = p.spikes || k.clickEnv != 0.f; // Spikes or knock, both riding on the noise
+	// Color's soft clip runs four at a time after the loop, the knock added after it
+	const bool colored = p.colored;
+	float clicks[kChunk];
 
 	for (int32_t i = 0; i < n; i++) {
 		if (sweeping) {
@@ -326,13 +352,32 @@ void renderKik(Voice& v, float* out, int32_t n, bool chunkStart) {
 		else {
 			x *= p.spikeNorm;
 		}
-		if (p.colored) {
-			x = p.dry * x + softClip(p.drive * x) * p.driveNorm;
+		if (colored) {
+			out[i] = x;
+			clicks[i] = click;
 		}
-		out[i] = kKikLevel * x + click;
+		else {
+			out[i] = kKikLevel * x + click;
+		}
 	}
-	if (!full) {
-		skipNoise(v.common_.rng, n);
+	if (colored) {
+		const int32_t groups = roundUp4(n);
+		std::fill(clicks + n, clicks + groups, 0.f);
+#if defined(__ARM_NEON)
+		const float dry = kKikLevel * p.dry;
+		const float wet = kKikLevel * p.driveNorm;
+		for (int32_t i = 0; i < groups; i += 4) {
+			const float32x4_t x = vld1q_f32(out + i);
+			float32x4_t y = vmulq_n_f32(softClip4(vmulq_n_f32(x, p.drive)), wet);
+			y = vmlaq_n_f32(y, x, dry);
+			vst1q_f32(out + i, vaddq_f32(y, vld1q_f32(clicks + i)));
+		}
+#else
+		for (int32_t i = 0; i < n; i++) {
+			const float x = out[i];
+			out[i] = kKikLevel * (p.dry * x + softClip(p.drive * x) * p.driveNorm) + clicks[i];
+		}
+#endif
 	}
 }
 
@@ -387,11 +432,11 @@ void prepareSnr(Voice& v, const Ctx& c) {
 	p.hp = svfCoefs(500.f, 0.7f, c.sr);
 }
 
-void renderSnr(Voice& v, float* out, int32_t n, bool chunkStart) {
+[[gnu::always_inline]] inline void renderSnr(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	auto& d = v.s_.snr;
 	const auto& p = v.p_.e.snr;
 	const float noteHz = v.p_.hz;
-	if (d.pitchEnv * kSnrMaxDepth < kSweepOver) {
+	if (chunkStart && d.pitchEnv * kSnrMaxDepth < kSweepOver) {
 		d.pitchEnv = 0.f;
 	}
 	if (chunkStart) {
@@ -430,9 +475,9 @@ void renderSnr(Voice& v, float* out, int32_t n, bool chunkStart) {
 
 		d.mod.phase += p.modInc;
 		d.rattle[0].phase += p.carInc;
-		const float rattle =
-		    toFloat(rattleMod ? sine(d.rattle[0].phase + pmOffset(sine(d.mod.phase), depthQ29(p.index * d.rattleEnv)))
-		                      : sine(d.rattle[0].phase));
+		const float rattle = toFloat(
+		    rattleMod ? sine(d.rattle[0].phase + pmOffset(sineStep(d.mod.phase), depthQ29(p.index * d.rattleEnv)))
+		              : sine(d.rattle[0].phase));
 		float noisy = 0.f;
 		if (noiseOn) {
 			const float nz = svf(d.noiseBp, p.hp, noise(v.common_.rng)).hp;
@@ -442,14 +487,13 @@ void renderSnr(Voice& v, float* out, int32_t n, bool chunkStart) {
 		d.rattleEnv *= p.rattleCoef;
 		out[i] = kSnrBody * body + d.attack * (kSnrRattle * rattle + noisy);
 	}
-	if (!noiseOn) {
-		skipNoise(v.common_.rng, n);
-	}
 }
 
 // Cyc Metal -----------------------------------------------------------------------------------------------------------
 // Three phase modulation pairs at inharmonic ratios around five times the note, cross-coupled, driven hard enough to
-// spread into a dense forest of partials, then high passed. Hats at short decays, cymbals and bells at long ones.
+// spread into a dense forest of partials, then high passed. Each pair's modulator is rocked by the last sample of the
+// pair before it, so the three pairs run side by side rather than one after another. Hats at short decays, cymbals and
+// bells at long ones.
 // - Color: how far the ratios are pulled apart, from clustered to wide and bright
 // - Shape: modulation depth, from a few metallic tones to dense noise
 // - Sweep: a pitch drop on all partials at the start
@@ -496,14 +540,21 @@ void prepareMetal(Voice& v, const Ctx& c) {
 	p.cutHi = 1.f - expf(-6.2831853f * std::min(15000.f, 0.4f * c.sr) / c.sr);
 }
 
-void renderMetal(Voice& v, float* out, int32_t n, bool chunkStart) {
+[[gnu::always_inline]] inline void renderMetal(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	auto& m = v.s_.metal;
 	const auto& p = v.p_.e.metal;
 	constexpr float kLevel = 0.14f;
-	if (m.pitchEnv * kMetalMaxDepth < kSweepOver) {
+	if (chunkStart && m.pitchEnv * kMetalMaxDepth < kSweepOver) {
 		m.pitchEnv = 0.f;
 	}
+	// Contour's low pass: once fully closed, it stays there (and its envelope doesn't sink into denormals)
+	if (chunkStart && m.brightEnv < 1e-6f) {
+		m.brightEnv = 0.f;
+	}
 	const bool sweeping = m.pitchEnv != 0.f;
+	int32_t x0 = m.osc[0].last;
+	int32_t x1 = m.osc[2].last;
+	int32_t x2 = m.osc[4].last;
 
 	for (int32_t i = 0; i < n; i++) {
 		if (sweeping) {
@@ -518,14 +569,13 @@ void renderMetal(Voice& v, float* out, int32_t n, bool chunkStart) {
 				m.osc[k].phase += p.restInc[k];
 			}
 		}
-		// Pairs: 1 > 0, 3 > 2, 5 > 4, and each pair's output also rocks the next pair's modulator
-		const int32_t a = sine(m.osc[1].phase + pmOffset(m.osc[4].last, p.halfIndex));
-		const int32_t x0 = sine(m.osc[0].phase + pmOffset(a, p.index));
-		const int32_t b = sine(m.osc[3].phase + pmOffset(x0, p.halfIndex));
-		const int32_t x1 = sine(m.osc[2].phase + pmOffset(b, p.index));
-		const int32_t d = sine(m.osc[5].phase + pmOffset(x1, p.halfIndex));
-		const int32_t x2 = sine(m.osc[4].phase + pmOffset(d, p.index));
-		m.osc[4].last = x2;
+		// Pairs: 1 > 0, 3 > 2, 5 > 4, and each pair's last output also rocks the next pair's modulator
+		const int32_t a = sineStep(m.osc[1].phase + pmOffset(x2, p.halfIndex));
+		const int32_t b = sineStep(m.osc[3].phase + pmOffset(x0, p.halfIndex));
+		const int32_t d = sineStep(m.osc[5].phase + pmOffset(x1, p.halfIndex));
+		x0 = sineStep(m.osc[0].phase + pmOffset(a, p.index));
+		x1 = sineStep(m.osc[2].phase + pmOffset(b, p.index));
+		x2 = sineStep(m.osc[4].phase + pmOffset(d, p.index));
 		float x = toFloat((x0 >> 2) + (x1 >> 2) + (x2 >> 2)) * (4.f * 0.4f);
 		x = svf(m.hp, p.hp, x).hp;
 		x += 0.35f * svf(m.ring, p.ring, x).bp; // the cymbal's ringing band
@@ -535,6 +585,9 @@ void renderMetal(Voice& v, float* out, int32_t n, bool chunkStart) {
 		m.lp += cut * (x - m.lp);
 		out[i] = kLevel * m.lp;
 	}
+	m.osc[0].last = x0;
+	m.osc[2].last = x1;
+	m.osc[4].last = x2;
 }
 
 // Cyc Perc ------------------------------------------------------------------------------------------------------------
@@ -585,11 +638,11 @@ void preparePerc(Voice& v, const Ctx& c) {
 	p.restInc[3] = static_cast<uint32_t>(std::min(c.hz * 0.52f, p.maxHz) * p.incPerHz);
 }
 
-void renderPerc(Voice& v, float* out, int32_t n, bool chunkStart) {
+[[gnu::always_inline]] inline void renderPerc(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	auto& d = v.s_.perc;
 	const auto& p = v.p_.e.perc;
 	const float noteHz = v.p_.hz;
-	if (d.pitchEnv * kPercMaxDepth < kSweepOver) {
+	if (chunkStart && d.pitchEnv * kPercMaxDepth < kSweepOver) {
 		d.pitchEnv = 0.f;
 	}
 	if (chunkStart && kPercLevel * kPercMaxOvertone * d.indexEnv < goneFor(Kind::PERC)) {
@@ -614,7 +667,7 @@ void renderPerc(Voice& v, float* out, int32_t n, bool chunkStart) {
 			d.mod2.phase += p.restInc[2];
 			d.sub.phase += p.restInc[3];
 		}
-		const int32_t a = modulated ? sine(d.car.phase + pmOffset(sine(d.sub.phase), p.index)) : sine(d.car.phase);
+		const int32_t a = modulated ? sine(d.car.phase + pmOffset(sineStep(d.sub.phase), p.index)) : sine(d.car.phase);
 		const float b = toFloat(sine(d.mod.phase));
 		const float ov = overtone ? toFloat(sine(d.mod2.phase + pmOffset(a, depthQ29(0.08f)))) * d.indexEnv : 0.f;
 		d.indexEnv *= p.overtoneCoef;
@@ -667,7 +720,7 @@ void prepareTone(Voice& v, const Ctx& c) {
 	p.burstCoef = decayFor(interp(kToneSweepKnob, kToneBurstTime, sweep * 127.f), c.sr);
 }
 
-void renderTone(Voice& v, float* out, int32_t n, bool chunkStart) {
+[[gnu::always_inline]] inline void renderTone(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	auto& d = v.s_.tone;
 	const auto& p = v.p_.e.tone;
 	if (chunkStart) {
@@ -806,31 +859,60 @@ void prepareChord(Voice& v, const Ctx& c) {
 	p.sweepCoef = (contour < 0.2f) ? 1.f : decayFor(0.15f / ((contour - 0.2f) * (contour - 0.2f) + 0.002f), c.sr);
 }
 
-void renderChord(Voice& v, float* out, int32_t n, bool chunkStart) {
+/// The chord's samples, with the odd harmonics (kOdd), the feedback (kFb), and the wave's envelope moving (kSweeping)
+/// or held. What's off costs nothing.
+template <bool kOdd, bool kFb, bool kSweeping>
+void chordLoop(Voice& v, float* __restrict out, int32_t n) {
+	auto& d = v.s_.chord;
+	const auto& p = v.p_.e.chord;
+	int32_t odd = depthQ29(d.sweepEnv * p.odd);
+	int32_t fb = depthQ29(d.sweepEnv * p.fb);
+	for (int32_t i = 0; i < n; i++) {
+		if constexpr (kSweeping) {
+			odd = depthQ29(d.sweepEnv * p.odd);
+			fb = depthQ29(d.sweepEnv * p.fb);
+			d.sweepEnv *= p.sweepCoef;
+		}
+		int32_t sum = 0; // a quarter of each voice, so four can't overflow
+		for (size_t k = 0; k < 4; k++) {
+			d.osc[k].phase += p.inc[k];
+			d.mod[k].phase += p.inc2[k];
+			uint32_t phase = d.osc[k].phase;
+			if constexpr (kOdd) {
+				phase += pmOffset(sineStep(d.mod[k].phase), odd);
+			}
+			if constexpr (kFb) {
+				phase += pmOffset(d.osc[k].last, fb);
+			}
+			const int32_t x = sine(phase);
+			d.osc[k].last = x;
+			sum += x >> 2;
+		}
+		out[i] = (4.f * kChordLevel) * toFloat(sum);
+	}
+}
+
+[[gnu::always_inline]] inline void renderChord(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	auto& d = v.s_.chord;
 	const auto& p = v.p_.e.chord;
 	// The wave moves each voice's phase by up to sweepEnv * (odd + fb) cycles
 	if (chunkStart && 4.f * kChordLevel * 6.2831853f * kChordMaxWave * d.sweepEnv < goneFor(Kind::CHORD)) {
 		d.sweepEnv = 0.f;
 	}
-	const bool shaped = d.sweepEnv != 0.f && (p.odd != 0.f || p.fb != 0.f);
-
-	for (int32_t i = 0; i < n; i++) {
-		const float bright = d.sweepEnv;
-		d.sweepEnv *= p.sweepCoef;
-		const int32_t odd = shaped ? depthQ29(bright * p.odd) : 0;
-		const int32_t fb = shaped ? depthQ29(bright * p.fb) : 0;
-		int32_t sum = 0; // a quarter of each voice, so four can't overflow
-		for (size_t k = 0; k < 4; k++) {
-			d.osc[k].phase += p.inc[k];
-			d.mod[k].phase += p.inc2[k];
-			const int32_t x =
-			    shaped ? sine(d.osc[k].phase + pmOffset(sine(d.mod[k].phase), odd) + pmOffset(d.osc[k].last, fb))
-			           : sine(d.osc[k].phase);
-			d.osc[k].last = x;
-			sum += x >> 2;
-		}
-		out[i] = (4.f * kChordLevel) * toFloat(sum);
+	const bool odd = d.sweepEnv != 0.f && p.odd != 0.f;
+	const bool fb = d.sweepEnv != 0.f && p.fb != 0.f;
+	const bool sweeping = (odd || fb) && p.sweepCoef != 1.f;
+	if (!odd && !fb) {
+		chordLoop<false, false, false>(v, out, n); // The wave's envelope waits: nothing reads it
+	}
+	else if (odd && fb) {
+		sweeping ? chordLoop<true, true, true>(v, out, n) : chordLoop<true, true, false>(v, out, n);
+	}
+	else if (odd) {
+		sweeping ? chordLoop<true, false, true>(v, out, n) : chordLoop<true, false, false>(v, out, n);
+	}
+	else {
+		sweeping ? chordLoop<false, true, true>(v, out, n) : chordLoop<false, true, false>(v, out, n);
 	}
 }
 
@@ -896,11 +978,11 @@ void prepareVsnr(Voice& v, const Ctx& c) {
 	p.bp = svfCoefs(3500.f, 0.9f, c.sr);
 }
 
-void renderVsnr(Voice& v, float* out, int32_t n, bool chunkStart) {
+[[gnu::always_inline]] inline void renderVsnr(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	auto& d = v.s_.vsnr;
 	const auto& p = v.p_.e.vsnr;
 	const float noteHz = v.p_.hz;
-	if (d.pitchEnv * kVsnrMaxDepth < kSweepOver) {
+	if (chunkStart && d.pitchEnv * kVsnrMaxDepth < kSweepOver) {
 		d.pitchEnv = 0.f;
 	}
 	if (chunkStart) {
@@ -936,7 +1018,7 @@ void renderVsnr(Voice& v, float* out, int32_t n, bool chunkStart) {
 		}
 		float body;
 		if (modulated) {
-			body = toFloat(sine(d.body.phase + pmOffset(sine(d.bodyMod.phase), depthQ29(p.modDepth * d.modEnv))));
+			body = toFloat(sine(d.body.phase + pmOffset(sineStep(d.bodyMod.phase), depthQ29(p.modDepth * d.modEnv))));
 			d.modEnv *= p.modCoef;
 		}
 		else {
@@ -951,7 +1033,7 @@ void renderVsnr(Voice& v, float* out, int32_t n, bool chunkStart) {
 			int32_t cl = 0; // a quarter of each mode
 			for (size_t k = 0; k < 4; k++) {
 				d.cluster[k].phase += p.modeInc[k];
-				cl += sine(d.cluster[k].phase + jitter * static_cast<uint32_t>(k + 1)) >> 2;
+				cl += sineStep(d.cluster[k].phase + jitter * static_cast<uint32_t>(k + 1)) >> 2;
 			}
 			const float snares = std::min(d.clusterEnv, d.sqrtAmp) * d.invAmp;
 			out[i] = kVsnrBody * body + p.clusterLevel * snares * (toFloat(cl) + 1.5f * nz);
@@ -962,9 +1044,6 @@ void renderVsnr(Voice& v, float* out, int32_t n, bool chunkStart) {
 		else {
 			out[i] = kVsnrBody * body;
 		}
-	}
-	if (!snaresOn) {
-		skipNoise(v.common_.rng, n);
 	}
 }
 
@@ -1023,7 +1102,7 @@ void prepareClap(Voice& v, const Ctx& c) {
 	p.holdSamples = 1 + static_cast<int32_t>(grit * 6.f);
 }
 
-void renderClap(Voice& v, float* out, int32_t n, bool chunkStart) {
+[[gnu::always_inline]] inline void renderClap(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	auto& d = v.s_.clap;
 	const auto& p = v.p_.e.clap;
 
@@ -1055,52 +1134,108 @@ void renderClap(Voice& v, float* out, int32_t n, bool chunkStart) {
 	}
 }
 
-/// Level trim, then drive after the amp envelope (amp, sample by sample), so the tail cleans up as it dies away
+/// Level trim, then drive after the amp envelope (amp, sample by sample), so the tail cleans up as it dies away. Added
+/// into out at the Deluge's level: each sample (1 = full scale) times amplitude, which steps by amplitudeIncrement
+/// before each sample, and amplitude comes back moved on. in and amp are read in whole groups of four, past n to the
+/// end of the group.
 #if defined(__ARM_NEON)
-/// Four samples. The drive's divide is a reciprocal estimate and two Newton steps, to a couple of bits of float
-inline void output4(const float* in, const float* amp, int32_t* out, float trim, float gain, bool driven) {
+[[gnu::always_inline]] inline float32x4_t shape4(const float* in, const float* amp, float trim, float gain,
+                                                 bool driven) {
 	float32x4_t x = vmulq_n_f32(vmulq_f32(vld1q_f32(in), vld1q_f32(amp)), trim);
 	if (driven) {
-		x = vmulq_n_f32(x, gain);
-		x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-3.f)), vdupq_n_f32(3.f));
-		const float32x4_t x2 = vmulq_f32(x, x);
-		const float32x4_t num = vmulq_f32(x, vaddq_f32(vdupq_n_f32(27.f), x2));
-		const float32x4_t den = vmlaq_n_f32(vdupq_n_f32(27.f), x2, 9.f);
-		float32x4_t r = vrecpeq_f32(den);
-		r = vmulq_f32(r, vrecpsq_f32(den, r));
-		r = vmulq_f32(r, vrecpsq_f32(den, r));
-		x = vmulq_f32(num, r);
+		x = softClip4(vmulq_n_f32(x, gain));
 	}
-	x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-1.f)), vdupq_n_f32(1.f));
-	vst1q_s32(out, vcvtq_s32_f32(vmulq_n_f32(x, kFullScale)));
+	return vminq_f32(vmaxq_f32(x, vdupq_n_f32(-1.f)), vdupq_n_f32(1.f));
 }
 
-void output(const float* in, const float* amp, int32_t* out, int32_t n, float trim, float gain, bool driven) {
+void output(const float* in, const float* amp, int32_t* out, int32_t n, float trim, float gain, bool driven,
+            int32_t& amplitude, int32_t amplitudeIncrement) {
 	const int32_t whole = n & ~3;
+	int32x4_t amps = vaddq_s32(vdupq_n_s32(amplitude), vmulq_n_s32(int32x4_t{1, 2, 3, 4}, amplitudeIncrement));
+	const int32x4_t step = vdupq_n_s32(amplitudeIncrement * 4);
 	for (int32_t i = 0; i < whole; i += 4) {
-		output4(in + i, amp + i, out + i, trim, gain, driven);
+		const float32x4_t y = shape4(in + i, amp + i, trim, gain, driven);
+		const int32x4_t add = vcvtq_s32_f32(vmulq_f32(y, vcvtq_f32_s32(amps)));
+		vst1q_s32(out + i, vaddq_s32(vld1q_s32(out + i), add));
+		amps = vaddq_s32(amps, step);
 	}
 	if (whole < n) {
 		// The last one to three, the same way, so they come out the same at any host block size
-		std::array<float, 4> inRest{}, ampRest{};
-		std::array<int32_t, 4> outRest;
-		std::copy(in + whole, in + n, inRest.begin());
-		std::copy(amp + whole, amp + n, ampRest.begin());
-		output4(inRest.data(), ampRest.data(), outRest.data(), trim, gain, driven);
-		std::copy(outRest.begin(), outRest.begin() + (n - whole), out + whole);
+		const float32x4_t y = shape4(in + whole, amp + whole, trim, gain, driven);
+		std::array<int32_t, 4> rest{};
+		std::copy(out + whole, out + n, rest.begin());
+		const int32x4_t add = vcvtq_s32_f32(vmulq_f32(y, vcvtq_f32_s32(amps)));
+		vst1q_s32(rest.data(), vaddq_s32(vld1q_s32(rest.data()), add));
+		std::copy(rest.begin(), rest.begin() + (n - whole), out + whole);
 	}
+	amplitude += amplitudeIncrement * n;
 }
 #else
-void output(const float* in, const float* amp, int32_t* out, int32_t n, float trim, float gain, bool driven) {
+void output(const float* in, const float* amp, int32_t* out, int32_t n, float trim, float gain, bool driven,
+            int32_t& amplitude, int32_t amplitudeIncrement) {
 	for (int32_t i = 0; i < n; i++) {
 		float x = in[i] * amp[i] * trim;
 		if (driven) {
 			x = driveCurve(x * gain);
 		}
-		out[i] = static_cast<int32_t>(std::clamp(x, -1.f, 1.f) * kFullScale);
+		amplitude += amplitudeIncrement;
+		out[i] += static_cast<int32_t>(std::clamp(x, -1.f, 1.f) * static_cast<float>(amplitude));
 	}
 }
 #endif
+
+/// A run of a per sample coefficient c (an envelope falling away), four at a time and the same at any host block size:
+/// kept as its value at the start of its current group of four (anchor) and how far into that group it is (lane), the
+/// groups counted from where the run began. Fills vals[0..n) and moves the run on. pow holds 1, c, c^2, c^3, and pow4
+/// is c^4.
+void runFill(float* vals, int32_t n, float& anchor, uint8_t& lane, const std::array<float, 4>& pow, float pow4) {
+	int32_t i = 0;
+	auto one = [&]() {
+		vals[i++] = anchor * pow[lane];
+		if (++lane == 4) {
+			lane = 0;
+			anchor *= pow4;
+		}
+	};
+	while (lane != 0 && i < n) {
+		one();
+	}
+#if defined(__ARM_NEON)
+	const float32x4_t p = vld1q_f32(pow.data());
+	for (; i + 4 <= n; i += 4) {
+		vst1q_f32(vals + i, vmulq_n_f32(p, anchor));
+		anchor *= pow4;
+	}
+#endif
+	while (i < n) {
+		one();
+	}
+}
+
+/// Punch: a soft clipper driven hard at the start and easing off over about 60 ms, which squares up and lifts the
+/// attack like a compressor slamming. In place on n samples (in whole groups of four), env being the punch envelope at
+/// each.
+void punch(float* buf, const float* env, int32_t n) {
+#if defined(__ARM_NEON)
+	for (int32_t i = 0; i < n; i += 4) {
+		// softClip(x * drive) * (1 + e / 2) / drive, with drive = 2 + 2e: one reciprocal rather than two divides
+		const float32x4_t e = vld1q_f32(env + i);
+		const float32x4_t drive = vmlaq_n_f32(vdupq_n_f32(2.f), e, 2.f);
+		float32x4_t z = vmulq_f32(vld1q_f32(buf + i), drive);
+		z = vminq_f32(vmaxq_f32(z, vdupq_n_f32(-3.f)), vdupq_n_f32(3.f));
+		const float32x4_t z2 = vmulq_f32(z, z);
+		const float32x4_t num =
+		    vmulq_f32(vmulq_f32(z, vaddq_f32(vdupq_n_f32(27.f), z2)), vmlaq_n_f32(vdupq_n_f32(1.f), e, 0.5f));
+		const float32x4_t den = vmulq_f32(vmlaq_n_f32(vdupq_n_f32(27.f), z2, 9.f), drive);
+		vst1q_f32(buf + i, vmulq_f32(num, recip4(den)));
+	}
+#else
+	for (int32_t i = 0; i < n; i++) {
+		const float drive = 2.f + 2.f * env[i];
+		buf[i] = softClip(buf[i] * drive) * (1.f + 0.5f * env[i]) / drive;
+	}
+#endif
+}
 
 } // namespace
 
@@ -1121,6 +1256,7 @@ void Voice::start(Kind kind, const Settings& settings, uint32_t phaseIncrement, 
 	common_ = Common{};
 	common_.rng = (seed != 0) ? seed : 0x9E3779B9u;
 	common_.amp = 1.f;
+	common_.ampAnchor = 1.f;
 	common_.punchEnv = 1.f;
 	common_.level = 1.f;
 	const Ctx c{settings, sampleRate, static_cast<float>(phaseIncrement) * kPhaseToCycles * sampleRate};
@@ -1160,7 +1296,22 @@ bool Voice::preparedFor(Kind kind, const Settings& settings, uint32_t phaseIncre
 	       && p_.punch == settings.punch;
 }
 
+/// 1, c, c^2, c^3, and c^4 into pow4, for runs of a per sample coefficient c four at a time
+inline std::array<float, 4> powers(float c, float& pow4) {
+	const float c2 = c * c;
+	pow4 = c2 * c2;
+	return {1.f, c, c2, c2 * c};
+}
+
 void Voice::prepare(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate) {
+	// A patch cable on a knob or on pitch changes one of these every buffer: only the part that changed is worked out
+	// again. Vtg Snr's engine part follows the amp decay too.
+	const bool sameAmp = prepared_ && p_.kind == kind && p_.sampleRate == sampleRate && p_.decay == settings.decay
+	                     && p_.punch == settings.punch;
+	const bool sameDrive = prepared_ && p_.drive == settings.drive;
+	const bool sameEngine = prepared_ && p_.kind == kind && p_.sampleRate == sampleRate && p_.macro == settings.macro
+	                        && p_.phaseIncrement == phaseIncrement && (sameAmp || kind != Kind::VSNR);
+	const bool sameRate = prepared_ && p_.sampleRate == sampleRate;
 	p_.macro = settings.macro;
 	p_.decay = settings.decay;
 	p_.drive = settings.drive;
@@ -1171,12 +1322,23 @@ void Voice::prepare(Kind kind, const Settings& settings, uint32_t phaseIncrement
 	prepared_ = true;
 
 	p_.hz = static_cast<float>(phaseIncrement) * kPhaseToCycles * sampleRate;
-	const DecayCurve& curve = decayCurveFor(kind);
-	const bool hold = curve.holdsAtTop && settings.decay >= kHoldKnob;
-	const float punchStretch = settings.punch ? 1.25f : 1.f;
-	p_.ampCoef = hold ? 1.f : decayFor(ampDecayTime(curve, settings.decay * 127.f) * punchStretch, sampleRate);
-	p_.driveGain = driveGainFor(settings.drive);
-	p_.punchCoef = decayFor(0.18f, sampleRate);
+	if (!sameAmp) {
+		const DecayCurve& curve = decayCurveFor(kind);
+		const bool hold = curve.holdsAtTop && settings.decay >= kHoldKnob;
+		const float punchStretch = settings.punch ? 1.25f : 1.f;
+		p_.ampCoef = hold ? 1.f : decayFor(ampDecayTime(curve, settings.decay * 127.f) * punchStretch, sampleRate);
+		p_.ampPow = powers(p_.ampCoef, p_.ampCoef4);
+	}
+	if (!sameDrive) {
+		p_.driveGain = driveGainFor(settings.drive);
+	}
+	if (!sameRate) {
+		p_.punchCoef = decayFor(0.18f, sampleRate);
+		p_.punchPow = powers(p_.punchCoef, p_.punchCoef4);
+	}
+	if (sameEngine) {
+		return;
+	}
 
 	const Ctx c{settings, sampleRate, p_.hz};
 	switch (kind) {
@@ -1211,34 +1373,45 @@ void Voice::prepare(Kind kind, const Settings& settings, uint32_t phaseIncrement
 
 void Voice::render(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
                    int32_t numSamples) {
+	// Added at full scale into a cleared buffer: the same samples as replacing it
+	std::fill(out, out + numSamples, 0);
+	int32_t amplitude = static_cast<int32_t>(kFullScale);
+	renderAdd(kind, settings, phaseIncrement, sampleRate, out, numSamples, amplitude, 0);
+}
+
+void Voice::renderAdd(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
+                      int32_t numSamples, int32_t& amplitude, int32_t amplitudeIncrement) {
+	// Nothing to play: out is left as it is, and the Deluge's amplitude moves on
+	auto silence = [&]() { amplitude += amplitudeIncrement * numSamples; };
 	if (pendingTrigger_ || kind != kind_) {
 		const bool trigger = pendingTrigger_;
 		pendingTrigger_ = false;
 		if (!trigger && kind_ == Kind::NUM_KINDS) {
 			// Never triggered: nothing to play
-			std::fill(out, out + numSamples, 0);
+			silence();
 			return;
 		}
 		start(kind, settings, phaseIncrement, sampleRate);
 	}
 	if (finished_) {
-		std::fill(out, out + numSamples, 0);
+		silence();
 		return;
 	}
 	if (!preparedFor(kind, settings, phaseIncrement, sampleRate)) {
 		prepare(kind, settings, phaseIncrement, sampleRate);
 	}
-	common_.ampCoef = p_.ampCoef;
 
 	const float trim = kLevelTrim[static_cast<size_t>(kind)];
 	const bool driven = settings.drive > 0.f;
-	float buf[kChunk];
+	// The passes that run four at a time read and write on to the end of a group of four: zeroed so that's never junk
+	float buf[kChunk] = {};
+	float amps[kChunk];
 	while (numSamples > 0) {
 		// Chunks count from the start of the note, so a host block can start or end part way through one
 		const int32_t offset = static_cast<int32_t>(common_.pos % kChunk);
 		const int32_t n = std::min(numSamples, kChunk - offset);
 		const bool chunkStart = offset == 0;
-		// Below -72 dB the voice fades out over the next chunk, then it's done
+		// Below -60 dB the voice fades out over the next chunk, then it's done
 		if (chunkStart && common_.level < kEndLevel) {
 			common_.ending = true;
 		}
@@ -1273,36 +1446,33 @@ void Voice::render(Kind kind, const Settings& settings, uint32_t phaseIncrement,
 			break;
 		}
 
-		// Punch: a soft clipper driven hard at the start and easing off over
-		// about 60 ms, which squares up and lifts the attack like a compressor slamming. The amp decay also runs a
-		// quarter longer.
+		// Punch: the amp decay also runs a quarter longer
 		if (settings.punch) {
-			float p = common_.punchEnv;
-			for (int32_t i = 0; i < n; i++) {
-				const float drive = 2.f + 2.f * p;
-				buf[i] = softClip(buf[i] * drive) * (1.f + 0.5f * p) / drive;
-				p *= p_.punchCoef;
-			}
-			common_.punchEnv = p;
+			runFill(amps, n, common_.punchEnv, common_.punchLane, p_.punchPow, p_.punchCoef4);
+			std::fill(amps + n, amps + roundUp4(n), 0.f);
+			punch(buf, amps, roundUp4(n));
 		}
 
-		// The amp envelope, which waits out any hold
-		float amps[kChunk];
+		// The amp envelope, which waits out any hold, then falls from where the hold left it
 		const int32_t held = static_cast<int32_t>(std::min(common_.ampHold, static_cast<uint32_t>(n)));
-		common_.ampHold -= held;
-		float amp = common_.amp;
-		std::fill(amps, amps + held, amp);
-		for (int32_t i = held; i < n; i++) {
-			amps[i] = amp;
-			amp *= p_.ampCoef;
+		std::fill(amps, amps + held, common_.amp);
+		if (held > 0) {
+			common_.ampHold -= held;
+			common_.ampAnchor = common_.amp;
+			common_.ampLane = 0;
 		}
-		common_.amp = amp;
+		if (common_.ampHold == 0) {
+			runFill(amps + held, n - held, common_.ampAnchor, common_.ampLane, p_.ampPow, p_.ampCoef4);
+			common_.amp = common_.ampAnchor * p_.ampPow[common_.ampLane];
+		}
+		std::fill(amps + n, amps + roundUp4(n), 0.f);
+		const float amp = common_.amp;
 		if (common_.ending) {
 			for (int32_t i = 0; i < n; i++) {
 				amps[i] *= static_cast<float>(kChunk - offset - i) * (1.f / kChunk);
 			}
 		}
-		output(buf, amps, out, n, trim, p_.driveGain, driven);
+		output(buf, amps, out, n, trim, p_.driveGain, driven, amplitude, amplitudeIncrement);
 		common_.pos += n;
 		out += n;
 		numSamples -= n;
@@ -1315,10 +1485,10 @@ void Voice::render(Kind kind, const Settings& settings, uint32_t phaseIncrement,
 			common_.level = level * static_cast<float>(kChunk - offset - n) * (1.f / kChunk);
 		}
 		else {
-			std::fill(out, out + numSamples, 0);
 			finished_ = true;
 			common_.amp = 0.f;
 			common_.level = 0.f;
+			silence();
 			return;
 		}
 	}

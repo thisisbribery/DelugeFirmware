@@ -79,7 +79,7 @@ public:
 	            int32_t numSamples);
 
 	[[nodiscard]] bool finished() const { return finished_; }
-	/// The loudest envelope, 0 to 1. The voice ends once this falls below -72 dB.
+	/// The loudest envelope, 0 to 1. The voice ends once this falls below -60 dB.
 	[[nodiscard]] float level() const { return finished_ ? 0.f : level_; }
 
 	// State and prepared numbers, public for the voice functions in tribe.cpp; nothing else should touch them
