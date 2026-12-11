@@ -98,46 +98,16 @@ void MIDICableUSB::sendSysex(const uint8_t* data, int32_t len) {
 		return;
 	}
 
-	int32_t pos = 0;
-
 	// While we are standardizing on using the 4 byte Synthstrom Deluge in our messages, it is possible that client
 	// programs have not been updated yet, so if we get a SysEx request with 0x7D as the ID, we respond in-kind. This
-	// involves skipping the the first 5 bytes and sending 0xF0, 0x7D instead. Since the USB driver batches things in 3
-	// byte groups, we must include the first byte after the address in that first group.
-	if (developerSysexCodeReceived && (data[1] != 0x7D)) {
-		// Since the message ends with 0xF7, we can assume that data[5] does exist.
-		// fake 0xF0, 0x7D, data[5] for first send
-		uint32_t packed = ((uint32_t)data[5] << 24) | 0x007DF004 | (portNumber << 4);
-		// The MIDI/gate output timer ISR writes to this buffer too
-		CriticalSectionGuard guard;
-		connectedDevice->bufferMessage(packed);
-		pos = 6;
-	}
+	// involves skipping the the first 5 bytes and sending 0xF0, 0x7D instead.
+	const bool developerId = developerSysexCodeReceived && (data[1] != 0x7D);
 
-	while (pos < len) {
-		int32_t status, byte0 = 0, byte1 = 0, byte2 = 0;
-		byte0 = data[pos];
-		if (len - pos > 3) {
-			status = 0x4; // sysex start or continue
-			byte1 = data[pos + 1];
-			byte2 = data[pos + 2];
-			pos += 3;
-		}
-		else {
-			status = 0x4 + (len - pos); // sysex end with N bytes
-			if ((len - pos) > 1) {
-				byte1 = data[pos + 1];
-			}
-			if ((len - pos) > 2) {
-				byte2 = data[pos + 2];
-			}
-			pos = len;
-		}
-		status |= (portNumber << 4);
-		uint32_t packed = ((uint32_t)byte2 << 24) | ((uint32_t)byte1 << 16) | ((uint32_t)byte0 << 8) | status;
-		CriticalSectionGuard guard;
-		connectedDevice->bufferMessage(packed);
-	}
+	// The whole message goes into the send ring under one lock: the MIDI/gate output timer ISR writes to the same ring
+	// (clock, notes), and a packet of its landing inside a sysex, or the ring filling part way through one, cut
+	// messages short on the host. If there isn't room for all of it, none of it is sent.
+	CriticalSectionGuard guard;
+	connectedDevice->bufferSysex(data, len, portNumber << 4, developerId);
 }
 
 bool MIDICableUSB::wantsToOutputMIDIOnChannel(MIDIMessage message, int32_t filter) const {

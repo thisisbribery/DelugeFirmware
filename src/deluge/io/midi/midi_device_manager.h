@@ -63,6 +63,11 @@ public:
 	MIDICableUSB* cable[4]; // If NULL, then no cable is connected here
 	ConnectedUSBMIDIDevice();
 	void bufferMessage(uint32_t fullMessage);
+	/// Put a whole sysex message (F0 ... F7) in the send ring as USB-MIDI packets, or none of it if there isn't room
+	/// for all of it. Interrupts must be off (the MIDI/gate output ISR writes to the ring too), so no other packet can
+	/// land inside the message. portBits = cable number << 4. With developerId, the message goes out as F0 7D followed
+	/// by everything after its 5-byte Synthstrom header. Returns false if nothing was buffered.
+	bool bufferSysex(const uint8_t* data, int32_t len, uint32_t portBits, bool developerId);
 	void setup();
 
 	// move data from ring buffer to dataSendingNow, assuming it is free

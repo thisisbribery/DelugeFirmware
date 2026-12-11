@@ -700,6 +700,50 @@ void ConnectedUSBMIDIDevice::bufferMessage(uint32_t fullMessage) {
 	anythingInUSBOutputBuffer = true;
 }
 
+bool ConnectedUSBMIDIDevice::bufferSysex(const uint8_t* data, int32_t len, uint32_t portBits, bool developerId) {
+	// Bytes after the optional F0 7D xx lead-in packet, and how many packets it all takes
+	const int32_t start = developerId ? 6 : 0;
+	const int32_t rest = len - start;
+	const uint32_t packetsNeeded = (developerId ? 1 : 0) + (rest + 2) / 3;
+
+	uint32_t queued = ringBufWriteIdx - ringBufReadIdx;
+	if (MIDI_SEND_BUFFER_LEN_RING - queued < packetsNeeded && !anyUSBSendingStillHappening[0]) {
+		midiEngine.flushUSBMIDIOutput(); // Get a transfer going to make room if the line is idle
+		queued = ringBufWriteIdx - ringBufReadIdx;
+	}
+	if (MIDI_SEND_BUFFER_LEN_RING - queued < packetsNeeded) {
+		return false; // Whole or nothing: a sysex with packets missing is worse than one not sent
+	}
+
+	uint32_t w = ringBufWriteIdx;
+	if (developerId) {
+		// F0 7D data[5]: CIN 4 (start / continue), or CIN 7 (end with 3 bytes) if data[5] is the F7
+		const uint32_t cin = (rest == 0) ? 0x7 : 0x4;
+		sendDataRingBuf[w++ & MIDI_SEND_RING_MASK] = ((uint32_t)data[5] << 24) | 0x007DF000 | portBits | cin;
+	}
+	int32_t pos = start;
+	while (len - pos > 3) {
+		sendDataRingBuf[w++ & MIDI_SEND_RING_MASK] = ((uint32_t)data[pos + 2] << 24) | ((uint32_t)data[pos + 1] << 16)
+		                                             | ((uint32_t)data[pos] << 8) | portBits | 0x4;
+		pos += 3;
+	}
+	if (pos < len) {
+		// Last 1-3 bytes, ending with the F7: CIN 5, 6 or 7
+		const int32_t n = len - pos;
+		const uint32_t byte1 = (n > 1) ? data[pos + 1] : 0;
+		const uint32_t byte2 = (n > 2) ? data[pos + 2] : 0;
+		sendDataRingBuf[w++ & MIDI_SEND_RING_MASK] =
+		    (byte2 << 24) | (byte1 << 16) | ((uint32_t)data[pos] << 8) | portBits | (0x4 + n);
+	}
+	ringBufWriteIdx = w;
+	anythingInUSBOutputBuffer = true;
+
+	if (!anyUSBSendingStillHappening[0]) {
+		midiEngine.flushUSBMIDIOutput();
+	}
+	return true;
+}
+
 bool ConnectedUSBMIDIDevice::hasBufferedSendData() {
 	// must be the same unsigned type as ringBufWriteIdx/ringBufReadIdx
 	uint32_t queued = ringBufWriteIdx - ringBufReadIdx;
