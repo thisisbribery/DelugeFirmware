@@ -574,6 +574,8 @@ Voice and Drum are only measured while this page is open, so timing them costs n
 
 **Cyc engines from v1.18.** The Cyc engines build their sines from a lookup table and do their phase modulation in whole numbers, instead of working each sine out in floating point every sample. Metal, Chord, Vtg Snr, Perc and Tone cost about a third to a quarter of what they did, so a Cycles kit and an LXR kit can play together with a 303 and a synth. The sound is the same: the table is accurate to about -106 dB. Metal's chaotic feedback means its waveform never comes out exactly the same from one build to the next, but its sound does.
 
+**Same sound, less CPU (v1.63).** A BROOG voice costs about a fifth less than in v1.62 and a 303 voice about an eighth less (2x, without drive, Clipper or high resonance; SHIK, drive and 1x gain a few percent), measured on the Deluge. Saturation and the crush types run several samples at once on the Deluge's NEON: on a BRIBERSAW chord the whole load fell from 75% to 64%. The output is the same as v1.62: bit for bit on BROOG, the 303 and HARD, VINTAGE, ULAW and JITTER crush, and within -90 dB on the saturation types (a reciprocal estimate stands in for one divide). BROOG's gain comes from the Deluge's processor doing one thing after another: each filter and oscillator step waited on the one before, so the steps are now ordered so the next one starts while the last finishes.
+
 ## Compatibility
 
 Drum synth rows saved by earlier test builds of this drum synth load with their choices intact, but their continuous settings (pitch amount, FM amount and so on) moved onto Deluge parameters: reload a preset or set them again.
