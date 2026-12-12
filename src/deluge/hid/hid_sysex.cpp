@@ -5665,7 +5665,7 @@ int32_t buildCpu(uint8_t* out) {
 	out[i++] = kCpuVersion;
 	out[i++] = cpuSeq;
 	cpuSeq = (cpuSeq + 1) & 0x7F;
-	out[i++] = playbackHandler.isEitherClockActive() ? 1 : 0;
+	out[i++] = (playbackHandler.isEitherClockActive() ? 1 : 0) | ((deluge::cpu_meter::variant & 0x3F) << 1);
 	for (const cpu::Counter* c : {&cpu::audio, &cpu::voices, &cpu::drumSynth}) {
 		i += put28(out + i, c->ticks);
 		i += put28(out + i, c->samples);
@@ -5845,6 +5845,13 @@ namespace {} // namespace
 
 void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 	if (len < 3) {
+		return;
+	}
+	if (data[2] == 40) {
+		// TEST BINS ONLY: 40 <bits> = bench code-path switch (cpu_meter::VariantBit), echoed in the CPU stream flags
+		if (len >= 4) {
+			deluge::cpu_meter::variant = data[3] & 0x3F;
+		}
 		return;
 	}
 	if (data[2] == 19) {

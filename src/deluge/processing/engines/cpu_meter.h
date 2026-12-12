@@ -46,6 +46,22 @@ inline Counter drumSynth;
 /// load menu keeps asking for them: it tops this up, and each render takes one off.
 inline int32_t rendersToTimeVoices = 0;
 
+/// TEST BINS ONLY (stripped before release): code paths the bench switches at run time over USB (host 03 40 <bits>),
+/// so one bin can time an old and a new path on the same song without reflashing. Echoed in the CPU stream's flags
+/// byte (bits 1-6). 0 = the new code everywhere, every option off.
+enum VariantBit : uint32_t {
+	kVar303CheapHalfband = 1u << 0, ///< 303: cheaper polyphase decimator (changes the sound: ear check)
+	kVar303ThreePass = 1u << 1,     ///< 303: three-pass plain loop
+	kVarOldBruno = 1u << 2,         ///< BRUNO106: v1.63 path
+	kVarOldBrophet = 1u << 3,       ///< BROPHET: v1.63 path
+	kVarOldBroog = 1u << 4,         ///< BROOG: v1.63 path
+	kVarOldDx7 = 1u << 5,           ///< DX7 / shared voice fix: v1.63 path
+};
+inline uint32_t variant = 0;
+[[gnu::always_inline]] inline bool variantOn(uint32_t bit) {
+	return (variant & bit) != 0;
+}
+
 /// Whole voice time by kind of sound, for the companion CPU stream: drum_synth engines by their Engine number, then the
 /// kinds below. samples = voice-samples (output samples for the 303, which has no voices).
 constexpr int32_t kMaxEngines = 40;
