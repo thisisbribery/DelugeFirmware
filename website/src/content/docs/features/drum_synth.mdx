@@ -562,7 +562,7 @@ Pick it with **SYNTH MODE > BROOG**, or **SHIFT + SYNTH > BROOG** for its preset
 
 ## CHIP
 
-**CHIP** (new in v1.66) is a chiptune synth: an oscillator type and a synth type with 32 presets. Pick **OSC TYPE > CHIP** on either oscillator, or **SHIFT + SYNTH > CHIP** for its presets (BASS, LEAD, ARP, DRUM, MISC). Its five models are after five families of sound chips, built from their published behaviour (no code or ROM from any chip):
+**CHIP** (new in v1.66) is a chiptune synth: an oscillator type and a synth type with 32 presets. Pick **OSC TYPE > CHIP** on either oscillator, or **SHIFT + SYNTH > CHIP** for its presets (BASS, LEAD, ARP, DRUM, MISC). Its five models are after five families of sound chips, built from their published behaviour:
 
 - **COMBO**, a SID-style chip: triangle, saw, pulse and noise, their combined waves, ring mod and hard sync.
 - **STEP**, an NES-style APU: the 32-step triangle, three pulse duties and the long and short noises.
@@ -623,7 +623,7 @@ ULTRAKIK (ultrakik.cpp) is original code, GPL-3.0-or-later. Not affiliated with 
 
 BROOG (broog.cpp, filter/broog.cpp) is derived from the laws of CA-72 by Idle Foundry Ltd. (GPL-3.0-or-later), its light voice's fitted model of the Minimoog Model D. Not affiliated with or endorsed by Idle Foundry or Moog Music; Minimoog is a trademark of Moog Music.
 
-CHIP (oscillators/chip.cpp, filter/chip_filter.cpp) is written from the chips' published behaviour and reSID's notes on the SID filter; no code or ROM is taken from any chip or emulator. Not affiliated with any chip's maker or with the reSID authors.
+CHIP (oscillators/chip.cpp, filter/chip_filter.cpp) is written for this build from the chips' published behaviour. COMBO's four combined waveforms (oscillators/chip_sid_waves.inc) are the 8580 tables that reSID by Dag Lem sampled from a real chip (GPL-2.0-or-later); the CHIP filter follows reSID's notes on the SID filter without taking its code. No chip ROM is used. Not affiliated with any chip's maker or with the reSID authors.
 
 TRIBE (tribe.cpp, tribe_kits.cpp) is original code, GPL-3.0-or-later, written from published descriptions of the TR-808 and TR-909 circuits. No samples are used. TR-808 and TR-909 are trademarks of Roland; TRIBE is not affiliated with or endorsed by Roland.
 
