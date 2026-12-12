@@ -60,9 +60,21 @@ struct Voice {
 /// A new note: fresh drift (analog, 0 to 1, as Pro-53's knob), random phases. seed varies per note.
 void trigger(Voice& v, float analog, uint32_t seed);
 
-/// Render n samples into out (overwriting), in Pro-54's units (a full saw is 1). baseIncrement is the Deluge's pitch
-/// for osc A, a cycle being 2^32. env is the poly mod envelope (the Deluge's envelope 2), 0 to 1.
-void render(Voice& v, const Settings& s, uint32_t baseIncrement, float env, float* out, int32_t n);
+/// Osc A's and osc B's phase steps (a cycle being 2), before poly mod
+struct Pitch {
+	float a, b;
+};
+
+/// The pitches at baseIncrement, the Deluge's pitch for osc A (a cycle being 2^32). The same for every chunk of a
+/// buffer: worked out once.
+Pitch pitchFor(const Voice& v, const Settings& s, uint32_t baseIncrement);
+
+/// Render n samples into out (overwriting), in Pro-54's units (a full saw is 1), at pitch (from pitchFor()). env is
+/// the poly mod envelope (the Deluge's envelope 2), 0 to 1.
+void render(Voice& v, const Settings& s, Pitch pitch, float env, float* out, int32_t n);
+
+/// TEST ONLY: removed at release. v1.63's render, for the bench's A/B. baseIncrement is the Deluge's pitch for osc A.
+void renderV163(Voice& v, const Settings& s, uint32_t baseIncrement, float env, float* out, int32_t n);
 
 /// The DC the mix carries at these settings: osc A's pulse, and osc B's waves (which sit above zero for poly mod)
 float mixDc(const Settings& s);

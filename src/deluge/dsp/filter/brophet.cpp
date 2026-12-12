@@ -7,6 +7,7 @@
  */
 
 #include "dsp/filter/brophet.h"
+#include "processing/engines/cpu_meter.h"
 #include "util/functions.h"
 #include <algorithm>
 #include <cmath>
@@ -109,11 +110,112 @@ namespace {
 }
 } // namespace
 
-// The plain loops run the parallel form (tickPar), its coefficients stepping every kRun samples while the cutoff moves
-// and held across the buffer when it doesn't. The voice FEEDBACK loops run tick(), ramping every sample.
+namespace {
+/// Samples the plain loops convert at a time (q31 to float in, float to q31 out), on the stack
+constexpr int32_t kChunk = 64;
+
+/// q31 in as floats times the input gain (the drive comes later): four at a time when the samples are packed
+[[gnu::always_inline]] inline void inToFloat(const q31_t* s, int32_t inc, float* x, int32_t n, float gain) {
+	int32_t i = 0;
+	if (inc == 1) {
+		for (; i + 4 <= n; i += 4) {
+			vst1q_f32(x + i, vmulq_n_f32(vcvtq_f32_s32(vld1q_s32(s + i)), gain));
+		}
+	}
+	for (; i < n; i++) {
+		x[i] = static_cast<float>(s[i * inc]) * gain;
+	}
+}
+
+/// The outputs times the output gain back to q31, saturating (as q31_from_float, vcvt.s32.f32 #31)
+[[gnu::always_inline]] inline void outToQ31(const float* y, int32_t n, q31_t* s, int32_t inc, float gain) {
+	int32_t i = 0;
+	if (inc == 1) {
+		for (; i + 4 <= n; i += 4) {
+			vst1q_s32(s + i, vcvtq_n_s32_f32(vmulq_n_f32(vld1q_f32(y + i), gain), 31));
+		}
+	}
+	for (; i < n; i++) {
+		s[i * inc] = q31_from_float(y[i] * gain);
+	}
+}
+} // namespace
+
+// The plain loops run the parallel form (tickPar, its sums as there), its coefficients stepping every kRun samples
+// while the cutoff moves and held across the buffer when it doesn't. The samples go in and out as floats through a
+// buffer, so the loop moves no value between the FPU and the integer core. The voice FEEDBACK loops run tick(),
+// ramping every sample.
+
+template <bool kDrive>
+[[gnu::noinline, gnu::hot]] void BrophetFilter::runPar(float* x, int32_t m, State& st, float& y0, const Par& pIn,
+                                                       float ceil, float invCeil, float wet) {
+	const Par p = pIn; // a copy, so the stores to x can't be the coefficients: they stay in registers
+	// The chain from one sample to the next: x - sat, y = Y0 + G x, its clipper, sat. Everything else (the next Y0,
+	// the states, the DC blocker) waits only on x - sat, so it runs while the chain does.
+	float bpf = st.bpf, lpf = st.lpf, nbpf = st.nbpf, nlpf = st.nlpf, sat = st.sat, dc = st.dc, y0v = y0;
+	for (int32_t i = 0; i < m; i++) {
+		float in = x[i];
+		if constexpr (kDrive) {
+			in = driveIn(in, ceil, invCeil, wet);
+		}
+		const float xs = in - sat;
+		const float y = y0v + p.g * xs;
+		const float yc = fastClamp(y, -4.f, 4.f);
+		sat = yc * (0.13335f - (0.13335f * 0.125f) * std::fabs(yc));
+		y0v = ((p.r0 * bpf + p.r1 * lpf) + (p.r2 * nbpf + p.r3 * nlpf)) + (p.rx * xs + p.rc);
+		const float bpf1 = (p.a11 * bpf + p.a12 * lpf) + p.f * xs;
+		const float lpf1 = (p.a21 * bpf + p.a22 * lpf) + (p.f2 * xs + 1.0e-7f);
+		nbpf = (p.fd2 * lpf1 + p.a33 * nbpf) + p.a34 * nlpf;
+		nlpf = nlpf + p.fn * nbpf;
+		bpf = bpf1, lpf = lpf1;
+		const float out = y - dc;
+		dc += out * kDcCoef;
+		x[i] = out;
+	}
+	st = {bpf, lpf, nbpf, nlpf, sat, dc};
+	y0 = y0v;
+}
 
 template <bool kDrive>
 void BrophetFilter::runMono(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
+	const int32_t n = static_cast<int32_t>((endSample - startSample + sampleIncrement - 1) / sampleIncrement);
+	const Coefs from = coefsForNoFlags(w_);
+	const Coefs to = coefsForNoFlags(wTarget_);
+	const float inv = (n > 0) ? 1.f / static_cast<float>(n) : 0.f;
+	const float stepF = (to.f - from.f) * inv, stepFn = (to.fn - from.fn) * inv;
+	const int32_t len = (nonZeroF(stepF) || nonZeroF(stepFn)) ? kRun : std::max<int32_t>(n, 1);
+	const float d = d_, inGain = inGain_, outGain = outGain_, ceil = ceil_, invCeil = invCeil_, wet = wet_;
+	State st = l;
+	Par p;
+	float y0 = 0.f;
+	int32_t runLeft = 0;
+	float x[kChunk];
+	q31_t* s = startSample;
+	for (int32_t done = 0; done < n;) {
+		const int32_t cn = std::min(kChunk, n - done);
+		inToFloat(s, sampleIncrement, x, cn, inGain);
+		for (int32_t i = 0; i < cn;) {
+			if (runLeft == 0) {
+				runLeft = std::min(len, n - done - i);
+				p = parForSame(coefsAt(from, stepF, stepFn, done + i, runLeft).f, d);
+				y0 = y0For(st, p);
+			}
+			const int32_t j = std::min(runLeft, cn - i);
+			runPar<kDrive>(x + i, j, st, y0, p, ceil, invCeil, wet);
+			i += j;
+			runLeft -= j;
+		}
+		outToQ31(x, cn, s, sampleIncrement, outGain);
+		s += cn * sampleIncrement;
+		done += cn;
+	}
+	l = st;
+	w_ = wTarget_;
+}
+
+// TEST ONLY: removed at release. v1.63's runMono(), unchanged, for the bench's A/B (cpu_meter kVarOldBrophet).
+template <bool kDrive>
+void BrophetFilter::runMonoV163(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
 	const int32_t n = static_cast<int32_t>((endSample - startSample + sampleIncrement - 1) / sampleIncrement);
 	const Coefs from = coefsFor(w_);
 	const Coefs to = coefsFor(wTarget_);
@@ -224,6 +326,15 @@ void BrophetFilter::runStereoFeedback(q31_t* startSample, q31_t* endSample, Feed
 }
 
 void BrophetFilter::doFilter(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
+	if (deluge::cpu_meter::variantOn(deluge::cpu_meter::kVarOldBrophet)) { // TEST ONLY: removed at release
+		if (wet_ > 0.f) {
+			runMonoV163<true>(startSample, endSample, sampleIncrement);
+		}
+		else {
+			runMonoV163<false>(startSample, endSample, sampleIncrement);
+		}
+		return;
+	}
 	if (wet_ > 0.f) {
 		runMono<true>(startSample, endSample, sampleIncrement);
 	}
