@@ -72,9 +72,10 @@ enum class ActionType {
 	NOTEROW_ROTATE,
 	NOTEROW_LENGTH_EDIT,
 	NOTEROW_HORIZONTAL_SHIFT,
+	SCENE_LOCKS, ///< Bribeluge scenes: one AFFECT ENTIRE or scene pad hold's changes to a scene
 };
 
-extern EnumStringMap<ActionType, 28> actionTypeMap;
+extern EnumStringMap<ActionType, 29> actionTypeMap;
 
 class Action {
 public:

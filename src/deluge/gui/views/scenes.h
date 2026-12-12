@@ -49,28 +49,30 @@ class SoundDrum;
 // LED pulses in every view while it is on. In song view the audition column becomes the eight scene pads and the top
 // gold knob the fader.
 //
-// Scene mode on is armed: whatever is changed, in song view or in a clip, is locked into the focus scene instead of
-// changing the track itself. A gold knob, a menu, a shortcut pad's setting, a learned MIDI knob, Glass. The focus scene
-// is the A or B scene last pressed, wherever the fader is (as the Octatrack's SCENE A and SCENE B buttons). Scene mode
-// off: everything edits the track as usual, and the scenes keep sounding. A snapshot (SHIFT + AFFECT ENTIRE) comes
-// first: while one covers the view the knobs are its own, the top one included, nothing is locked, and what it moves
-// goes back as ever. A setting a scene holds moves on top of the scene, so it is always heard, and comes back off it.
-// A transpose (master, oscillator, FM modulator) is not a setting a scene can hold, so with a scene armed its menu
-// locks the pitch setting beside it instead, by as far as the menu was turned.
+// With scene mode on the fader blends the A and B scenes, and nothing is written into a scene unless it is held by
+// hand: while AFFECT ENTIRE is held, whatever is changed in song view (the song's master FX) or in a clip is locked
+// into the focus scene instead of changing the track. A gold knob, a menu, a shortcut pad's setting, a learned MIDI
+// knob, Glass. Let AFFECT ENTIRE go and everything edits the track as usual. Not the arranger, performance or
+// automation views. Each hold that changed a scene (AFFECT ENTIRE or a scene pad) is one step of the usual undo: BACK
+// undoes it, SHIFT + BACK redoes it.
+//
+// The focus scene is the A or B scene last pressed, wherever the fader is (as the Octatrack's SCENE A and SCENE B
+// buttons). A snapshot (SHIFT + AFFECT ENTIRE) on a setting a scene holds moves on top of the scene, so it is always
+// heard, and comes back off it. A transpose (master, oscillator, FM modulator) is not a setting a scene can hold, so
+// with a scene held its menu locks the pitch setting beside it instead, by as far as the menu was turned.
 //   Tap a pad                      an A or B pad: makes it the focus. Any other: onto A (yellow) and the focus.
 //   SHIFT + tap a pad              onto B (red) and the focus
-//   Hold a pad + turn or edit      lock into that scene, whichever it is, scene mode on or not
+//   Hold a pad + turn or edit      lock into that scene, whichever it is
 //   Hold a pad + push the knob     take that lock out
 //   Hold a pad + a track's mute    lock that track silent in the scene: it fades out towards it
 //   Hold a pad + tap another       copy the scene there
 //   Hold a pad + SAVE/DELETE       clear the scene. Again brings it back
 //   Hold an A or B pad + AFFECT ENTIRE   mute that end of the fader
+//   AFFECT ENTIRE + push a knob    take its lock out of the focus scene (SAVE/DELETE in a menu, for the setting there)
+// Let AFFECT ENTIRE go untouched and it does its usual job.
 // The A and B pads show where the fader is: each brightens as the fader comes its way, full at its end. The focus
-// pad flashes twice every second, wherever the fader is (white where it is dim, dark where it is bright). A gold
-// knob's LEDs show the lock it is turning, even where the fader is too far off for it to be heard.
-// In a clip, with scene mode on, hold AFFECT ENTIRE and push a gold knob to take its lock out of the focus scene, or
-// hold it and press SAVE/DELETE in a menu for the setting on screen. Let AFFECT ENTIRE go untouched and it does its
-// usual job.
+// pad flashes twice every second, wherever the fader is (white where it is dim, dark where it is bright). While a scene
+// is held a gold knob's LEDs show the lock it is turning, even where the fader is too far off for it to be heard.
 //
 // It is all saved in the song. Saving writes each held setting as the track has it, not as the fader has it now.
 namespace deluge::scenes {
@@ -81,6 +83,7 @@ public:
 
 	// Song view
 	void toggleMode();
+
 	/// AFFECT ENTIRE, before any view sees it: remembers what its press is about to flip
 	void affectEntireButton(bool on);
 	/// SONG pressed with AFFECT ENTIRE held: scene mode, on and off. True if that is what it was (song view or a
@@ -101,6 +104,13 @@ public:
 
 	// Clip views. AFFECT ENTIRE pressed or released with scene mode on: true if its usual tap should happen now
 	bool affectEntireInClip(bool on);
+	/// Song view, the same. Song view's AFFECT ENTIRE is on while it is held (the knobs reach the master FX), and goes
+	/// back to how it was unless this was a tap
+	bool affectEntireInSong(bool on);
+
+	// Undo
+	/// A scene's locks being put back as they were (BEFORE) or as they were made (AFTER), by undo or redo
+	void undoneOrRedone(Song* song);
 
 	// Gold knobs
 	/// A turn before anything else looks at it: true if it was the fader
@@ -109,10 +119,10 @@ public:
 	bool knobTurned(ModelStackWithAutoParam* modelStack, int32_t whichModEncoder, int32_t offset);
 	/// A push: true if it took a lock out
 	bool knobPushed(int32_t whichModEncoder);
-	/// Whether a turn or an edit just now would be locked into a scene: scene mode is on (song view or a clip), or a
-	/// scene pad is held
+	/// Whether a turn or an edit just now would be locked into a scene: scene mode on, with AFFECT ENTIRE or a scene
+	/// pad held
 	[[nodiscard]] bool arming() const;
-	/// Whether a scene is being held just now: a scene pad in song view, AFFECT ENTIRE in a clip with scene mode on
+	/// Whether a scene is being held just now: a scene pad in song view, or AFFECT ENTIRE, with scene mode on
 	[[nodiscard]] bool holding() const;
 	/// With a scene armed: one knob turn on a setting the knob isn't itself pointed at (each row of a kit), locked
 	/// without a word. False if no scene is armed
@@ -164,8 +174,8 @@ public:
 	[[nodiscard]] int32_t faderPos() const;
 
 	// From AutoParam
-	/// Anything the user sets by another route (menu, shortcut pad, MIDI, Glass). With a scene pad held, or AFFECT
-	/// ENTIRE in a clip, it is a lock into that scene. Otherwise, if a scene holds the setting, the new value is the
+	/// Anything the user sets by another route (menu, shortcut pad, MIDI, Glass). With a scene held (a scene pad, or
+	/// AFFECT ENTIRE), it is a lock into that scene. Otherwise, if a scene holds the setting, the new value is the
 	/// track's own. Either way what should really be set is where the fader puts it: returns that
 	int32_t userSetting(ModelStackWithAutoParam const* modelStack, int32_t newValue) {
 		tookEdit_ = false;
@@ -275,6 +285,14 @@ private:
 	void redraw();
 	void padDown(int32_t scene);
 	void padUp();
+	void sayMode();
+	/// Undo: a scene is about to change. Remembers its locks as they are, once per hold
+	void beginEdit(int32_t scene);
+	/// Undo: the hold is over. If the scene changed, it goes into the undo history as one step
+	void commitEdit();
+	/// Every list of locks kept outside the song (clear's own undo, the undo history), for tracks that go or change
+	template <typename F>
+	void forEachKeptList(F&& f);
 
 	deluge::vector<Held> held_;
 	deluge::vector<Lock> undo_; ///< The scene SAVE/DELETE last cleared
@@ -293,7 +311,11 @@ private:
 	bool busy_ = false;
 	bool fileOpen_ = false;
 	bool tookEdit_ = false;
-	bool ledOpposite_ = false; ///< SONG's LED is in the short half of its pulse, the other way from usual
+	bool ledOpposite_ = false;           ///< SONG's LED is in the short half of its pulse, the other way from usual
+	bool songHoldKnown_ = false;         ///< Song view: an AFFECT ENTIRE hold is under way
+	bool songHoldBefore_ = false;        ///< Song view's AFFECT ENTIRE before that hold
+	int8_t pendingScene_ = kNoScene;     ///< Undo: the scene this hold is changing
+	deluge::vector<Lock> pendingBefore_; ///< Undo: its locks before the hold
 	int32_t clipCount_ = 0;
 };
 

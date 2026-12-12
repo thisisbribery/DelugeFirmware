@@ -94,9 +94,10 @@ Action* ActionLogger::getNewAction(ActionType newActionType, ActionAddition addT
 	// Exception for sound editor note editor UI which can edit notes on the grid
 	// Exception for sound editor note row editor UI which can edit note rows on the grid
 	// Exception for loadPatternUI which does edit note rows on the grid
+	// Exception for scenes: a hold can lock a setting from a menu, and that is one undo step like any other
 	if ((getCurrentUI() != getRootUI())
 	    && (!(getCurrentUI() == &soundEditor && (soundEditor.inNoteEditor() || soundEditor.inNoteRowEditor())))
-	    && (getCurrentUI() != &loadPatternUI)) {
+	    && (getCurrentUI() != &loadPatternUI) && newActionType != ActionType::SCENE_LOCKS) {
 		return nullptr;
 	}
 

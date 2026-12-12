@@ -300,8 +300,9 @@ skipThat: {}
 	}
 
 	// If still unautomated (or not currently playing), record value change
+	// Not an edit scenes took: a lock is its own undo step, and a setting a scene holds sounds where the fader puts it
 	if (!nodes.getNumElements() || !isPlaying) {
-		if (value != currentValue) {
+		if (value != currentValue && !deluge::scenes::scenes.tookEdit()) {
 			actionLogger.recordUnautomatedParamChange(modelStack);
 		}
 	}

@@ -34,7 +34,7 @@ ActionResult ClipMinder::buttonAction(deluge::hid::Button b, bool on) {
 		deluge::affect_all::affectAll.shiftAffectEntirePressed(getCurrentClip());
 		return ActionResult::DEALT_WITH;
 	}
-	// Scenes: in an audio clip AFFECT ENTIRE has no job of its own, so with scene mode on it only arms the lock
+	// Scenes: in an audio clip AFFECT ENTIRE has no job of its own, so with scene mode on it only holds the scene
 	if (b == deluge::hid::button::AFFECT_ENTIRE && deluge::scenes::scenes.isOn() && !Buttons::isShiftButtonPressed()
 	    && (currentUIMode == UI_MODE_NONE || !on) && getCurrentClip() != nullptr
 	    && getCurrentClip()->type == ClipType::AUDIO) {

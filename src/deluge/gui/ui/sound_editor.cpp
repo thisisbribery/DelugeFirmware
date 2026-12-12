@@ -781,7 +781,7 @@ ActionResult SoundEditor::buttonAction(deluge::hid::Button b, bool on, bool inCa
 
 	// Save button
 	else if (b == SAVE) {
-		// Scenes: with a scene held (AFFECT ENTIRE in a clip with scene mode on, a scene pad in song view), SAVE/DELETE
+		// Scenes: with a scene held (AFFECT ENTIRE, or a scene pad in song view), SAVE/DELETE
 		// takes the lock on the setting on screen out of it
 		if (on && !inSettingsMenu() && deluge::scenes::scenes.holding()) {
 			if (inCardRoutine) {

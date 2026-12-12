@@ -421,6 +421,15 @@ moveAfterClipInstance:
 			}
 			deluge::scenes::scenes.muteHeldScene();
 		}
+		// Scenes: with scene mode on, AFFECT ENTIRE held locks into the focus scene. Its own job waits for the release,
+		// and only happens if nothing else was touched
+		else if (deluge::scenes::scenes.isOn() && !Buttons::isShiftButtonPressed()
+		         && (currentUIMode == UI_MODE_NONE || !on)) {
+			if (inCardRoutine) {
+				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+			}
+			deluge::scenes::scenes.affectEntireInSong(on);
+		}
 		else if (on && currentUIMode == UI_MODE_NONE) {
 			// SHIFT + AFFECT ENTIRE: the whole song's snapshot
 			if (Buttons::isShiftButtonPressed()) {
