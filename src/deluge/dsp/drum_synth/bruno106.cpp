@@ -11,6 +11,7 @@
 
 #include "dsp/drum_synth/bruno106.h"
 #include <algorithm>
+#include <arm_neon.h>
 #include <bit>
 #include <cmath>
 
@@ -109,7 +110,309 @@ void trigger(Voice& v, float slop, uint32_t seed) {
 	v.seed = seed | 1u;
 }
 
+namespace {
+
+inline uint32_t bitsOf(float x) {
+	return std::bit_cast<uint32_t>(x);
+}
+
+/// x > y for y >= +0 (and no NaNs), compared as integers: a float compare waits on the FPU's flags (a vmrs). Past
+/// +0, floats order as their bits do, and every negative x (-0 included) has its sign bit set.
+inline bool above(float x, float y) {
+	return std::bit_cast<int32_t>(x) > std::bit_cast<int32_t>(y);
+}
+
+/// std::clamp(x, lo, hi) for 0 < lo < hi, compared as integers
+inline float clampPos(float x, float lo, float hi) {
+	const int32_t xi = std::bit_cast<int32_t>(x);
+	return (xi < std::bit_cast<int32_t>(lo)) ? lo : (xi > std::bit_cast<int32_t>(hi)) ? hi : x;
+}
+
+/// One sample of the saw, pulse and sub, as v1.63 worked it out (the noise and DC blocker come after)
+struct Dco {
+	uint32_t inc, inc2, nearTop;
+	float cps, invDt;
+	int32_t dPw;
+	float sawOn, pulseOn, sawLevel, pulseLevel, dSub;
+	bool sawFade, pulseFade, pulse, sub;
+	uint32_t phase, subLow, pwPhase;
+	float sawGain, pulseGain, sawAmp, pulseAmp, subLvl;
+
+	[[gnu::always_inline]] float step() {
+		static constexpr float kSign[2] = {1.f, -1.f};
+		phase += inc;
+		subLow ^= static_cast<uint32_t>(phase < inc); // wrapped: the sub flips every cycle
+		const float pos = static_cast<float>(phase) * (1.f / 4294967296.f);
+		if (sawFade) {
+			sawGain += (sawOn - sawGain) * kSwitchRamp;
+			sawAmp = sawLevel * sawGain;
+		}
+		float blepReset = 0.f;
+		if (phase < inc2 || phase > nearTop) {
+			blepReset = polyBlep(pos, cps, invDt);
+		}
+		float x = (2.f * pos - 1.f - blepReset) * sawAmp;
+		if (pulse) {
+			if (pulseFade) {
+				pulseGain += (pulseOn - pulseGain) * kSwitchRamp;
+				pulseAmp = pulseLevel * pulseGain;
+			}
+			float p = kSign[phase < pwPhase] - blepReset; // low for the first part of the cycle
+			const uint32_t pw2 = phase - pwPhase;         // the phase since the rising edge, wrapped
+			if (pw2 < inc2 || pw2 > nearTop) {
+				p += polyBlep(static_cast<float>(pw2) * (1.f / 4294967296.f), cps, invDt);
+			}
+			x += p * pulseAmp;
+			pwPhase += dPw;
+		}
+		if (sub) {
+			subLvl += dSub;
+			x += kSign[subLow] * (1.f - std::fabs(blepReset)) * subLvl;
+		}
+		return x;
+	}
+};
+
+constexpr int32_t kNoisePage = 64;
+
+/// (1 - kNoiseLpA) x the white noise for count samples, as v1.63's (uniform(seed) + uniform(seed)) 0.7, four samples
+/// at a time in NEON: the lanes' seeds two steps apart, moved on 8 steps a time (a^8 seed + c (a^7 + ... + 1), exact
+/// in 32 bits)
+void whiteNoise(float* to, int32_t count, uint32_t& seed) {
+	constexpr uint32_t kA = 196314165u, kC = 907633515u;
+	constexpr uint32_t kA2 = kA * kA, kC2 = kA * kC + kC;      // two steps
+	constexpr uint32_t kA4 = kA2 * kA2, kC4 = kA2 * kC2 + kC2; // four
+	constexpr uint32_t kA8 = kA4 * kA4, kC8 = kA4 * kC4 + kC4; // eight
+	int32_t k = 0;
+	if (count >= 4) {
+		uint32_t first[4];
+		uint32_t at = seed;
+		for (uint32_t& f : first) {
+			f = at * kA + kC;
+			at = f * kA + kC;
+		}
+		uint32x4_t s1 = vld1q_u32(first);
+		const uint32x4_t a8 = vdupq_n_u32(kA8), c8 = vdupq_n_u32(kC8);
+		const uint32x4_t a = vdupq_n_u32(kA), c = vdupq_n_u32(kC);
+		for (; k + 4 <= count; k += 4) {
+			const uint32x4_t s2 = vmlaq_u32(c, s1, a);
+			const float32x4_t u1 = vcvtq_n_f32_s32(vreinterpretq_s32_u32(s1), 31);
+			const float32x4_t u2 = vcvtq_n_f32_s32(vreinterpretq_s32_u32(s2), 31);
+			vst1q_f32(to + k, vmulq_n_f32(vmulq_n_f32(vaddq_f32(u1, u2), 0.7f), 1.f - kNoiseLpA));
+			seed = vgetq_lane_u32(s2, 3);
+			s1 = vmlaq_u32(c8, s1, a8);
+		}
+	}
+	for (; k < count; k++) {
+		const float white = (uniform(seed) + uniform(seed)) * 0.7f;
+		to[k] = (1.f - kNoiseLpA) * white;
+	}
+}
+
+} // namespace
+
 void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int32_t n) {
+	if (n <= 0) {
+		return;
+	}
+	// The same sums as v1.63, in two passes: the saw, pulse and sub, four samples at a time in NEON wherever no step
+	// (where the PolyBLEP works) falls among the four, then the noise and the DC blocker, whose filters go one sample
+	// at a time. Every compare is an integer one, so nothing waits on the FPU's flags.
+	Dco d;
+	// The phase in 32 bit integers, as the Deluge's own oscillators (the increment is positive: its clamp can compare
+	// bits)
+	const float incF = clampPos(static_cast<float>(baseIncrement) * v.pitchMul, 4295.f, 0.45f * 4294967296.f);
+	d.inc = static_cast<uint32_t>(incF);
+	d.inc2 = d.inc + d.inc; ///< PolyBLEP corrects within two samples of a step
+	d.nearTop = ~d.inc2;    ///< ...on either side
+	d.cps = static_cast<float>(d.inc) * (1.f / 4294967296.f);
+	d.invDt = 1.f / d.cps;
+
+	// The width as KR-106's Juno-106 path: the knob across this note's 50% to 95%, then inverted (its pulse is low for
+	// the width): low for 1 - pw of the cycle
+	const int32_t pwBits = std::bit_cast<int32_t>(s.pw);
+	const float pwKnob = (pwBits < 0) ? 0.f : (pwBits > std::bit_cast<int32_t>(1.f)) ? 1.f : s.pw;
+	const float pwTarget = clampPos(1.f - (v.pwLo + pwKnob * (v.pwHi - v.pwLo)), 0.01f, 0.99f);
+	const uint32_t pwPhaseTarget = static_cast<uint32_t>(pwTarget * 4294967296.f);
+	const float subTarget = s.sub * v.level;
+	const float noiseTarget = s.noise * v.level;
+	if (!v.started) {
+		v.pwPhase = pwPhaseTarget;
+		v.sub = subTarget;
+		v.noise = noiseTarget;
+		v.sawGain = s.sawOn ? 1.f : 0.f;
+		v.pulseGain = s.pulseOn ? 1.f : 0.f;
+		v.started = true;
+	}
+	// Ramps: worked out only when something moves (a held value ramps by 0 either way)
+	d.dPw =
+	    (pwPhaseTarget == v.pwPhase) ? 0 : static_cast<int32_t>((static_cast<int64_t>(pwPhaseTarget) - v.pwPhase) / n);
+	float dNoise = 0.f;
+	d.dSub = 0.f;
+	if (bitsOf(subTarget) != bitsOf(v.sub) || bitsOf(noiseTarget) != bitsOf(v.noise)) {
+		const float inv = 1.f / static_cast<float>(n);
+		d.dSub = (subTarget - v.sub) * inv;
+		dNoise = (noiseTarget - v.noise) * inv;
+	}
+	d.sawOn = s.sawOn ? 1.f : 0.f;
+	d.pulseOn = s.pulseOn ? 1.f : 0.f;
+	// A switch fades over a few ms; once within kGainEps (-80 dB) of where it's going it lands there, so a settled
+	// voice does no fade maths and its levels hold for the buffer
+	if (bitsOf(std::fabs(d.sawOn - v.sawGain)) < bitsOf(kGainEps)) {
+		v.sawGain = d.sawOn;
+	}
+	if (bitsOf(std::fabs(d.pulseOn - v.pulseGain)) < bitsOf(kGainEps)) {
+		v.pulseGain = d.pulseOn;
+	}
+	d.sawFade = bitsOf(v.sawGain) != bitsOf(d.sawOn);
+	d.pulseFade = bitsOf(v.pulseGain) != bitsOf(d.pulseOn);
+	d.pulse = s.pulseOn || above(v.pulseGain, kGainEps);
+	d.sub = above(subTarget, 0.f) || above(v.sub, 0.f);
+	const bool noise = above(noiseTarget, 0.f) || above(v.noise, 0.f);
+	d.sawLevel = kSawAmp * v.level;
+	d.pulseLevel = kPulseAmp * v.level;
+
+	d.phase = v.phase;
+	d.subLow = v.subLow;
+	d.pwPhase = v.pwPhase;
+	d.sawGain = v.sawGain;
+	d.pulseGain = v.pulseGain;
+	d.sawAmp = d.sawLevel * d.sawGain;
+	d.pulseAmp = d.pulseLevel * d.pulseGain;
+	d.subLvl = v.sub;
+
+	// Pass 1. Four samples go in NEON when nothing fades or ramps but the width (a step of at most 4 increments a
+	// block, for the edge test), at under fs / 16 (so the tests' sums can't wrap), and no step falls among them:
+	// samples phase + k inc, k = 1 to 4, all clear of the PolyBLEP's 2 samples each side of the wrap, and the pulse's
+	// phase since its edge likewise, stepping by inc - dPw.
+	const bool fourOk =
+	    !d.sawFade && !(d.pulse && d.pulseFade) && bitsOf(d.dSub) == 0u && d.inc < (1u << 28)
+	    && (!d.pulse || (d.dPw >= -3 * static_cast<int32_t>(d.inc) && d.dPw <= static_cast<int32_t>(d.inc)));
+	int32_t i = 0;
+	if (fourOk) {
+		const uint32_t inc4 = d.inc2 + d.inc2;
+		const uint32_t pwStep = d.inc - static_cast<uint32_t>(d.dPw);
+		const uint32_t sawRoom = ~(inc4 + d.inc2 + d.inc); // 2^32 - 1 - 7 inc
+		const uint32_t pulseRoom = ~(inc4 + 3u * pwStep);  // 2^32 - 1 - 4 inc - 3 step
+		const uint32x4_t incs = {d.inc, d.inc2, d.inc2 + d.inc, inc4};
+		const uint32x4_t dPws = {0u, static_cast<uint32_t>(d.dPw), 2u * static_cast<uint32_t>(d.dPw),
+		                         3u * static_cast<uint32_t>(d.dPw)};
+		const float32x4_t one = vdupq_n_f32(1.f);
+		const float32x4_t saw = vdupq_n_f32(d.sawAmp);
+		const float32x4_t pulseHi = vdupq_n_f32(d.pulseAmp), pulseLo = vdupq_n_f32(-d.pulseAmp);
+		// The sub's +-subLvl, set again only when the flip-flop has flipped (in a step done one sample at a time)
+		uint32_t subLowV = d.subLow;
+		float32x4_t subV = vdupq_n_f32(d.subLow ? -d.subLvl : d.subLvl);
+		while (i < n) {
+			const bool clear = i + 4 <= n && (d.phase + d.inc + d.inc2 - inc4) <= sawRoom
+			                   && (!d.pulse || (d.phase + d.inc - d.pwPhase + d.inc2 - inc4) <= pulseRoom);
+			if (!clear) {
+				out[i++] = d.step();
+				continue;
+			}
+			// x = (2 pos - 1) sawAmp (+ +-pulseAmp) (+ +-subLvl): v1.63's sums with the step corrections 0, the
+			// switch levels held. vcvt by 31 fraction bits is 2 pos exactly.
+			const uint32x4_t ph = vaddq_u32(vdupq_n_u32(d.phase), incs);
+			float32x4_t x = vmulq_f32(vsubq_f32(vcvtq_n_f32_u32(ph, 31), one), saw);
+			if (d.pulse) {
+				const uint32x4_t low = vcltq_u32(ph, vaddq_u32(vdupq_n_u32(d.pwPhase), dPws));
+				x = vaddq_f32(x, vbslq_f32(low, pulseLo, pulseHi));
+				d.pwPhase += 4u * static_cast<uint32_t>(d.dPw);
+			}
+			if (d.sub) {
+				if (d.subLow != subLowV) [[unlikely]] {
+					subLowV = d.subLow;
+					subV = vdupq_n_f32(d.subLow ? -d.subLvl : d.subLvl);
+				}
+				x = vaddq_f32(x, subV);
+			}
+			vst1q_f32(out + i, x);
+			d.phase += inc4;
+			i += 4;
+		}
+	}
+	else {
+		for (; i < n; i++) {
+			out[i] = d.step();
+		}
+	}
+
+	// Pass 2: the noise. Its white noise four samples at a time in NEON, ahead of its filters, which go one sample at a
+	// time; the low pass's next sample worked out a sample ahead, so the loop doesn't wait on it.
+	float nLp = v.noiseLp, nHp = v.noiseHp;
+	uint32_t seed = v.seed;
+	if (noise) {
+		float noiseLvl = v.noise;
+		float w[kNoisePage];
+		for (int32_t base = 0; base < n; base += kNoisePage) {
+			const int32_t m = std::min(n - base, kNoisePage);
+			whiteNoise(w, m, seed);
+			float* o = out + base;
+			float lpNext = kNoiseLpA * nLp + w[0];
+			for (int32_t k = 0; k < m - 1; k++) {
+				nLp = lpNext;
+				lpNext = kNoiseLpA * nLp + w[k + 1];
+				noiseLvl += dNoise;
+				nHp = kNoiseHpA * nHp + (1.f - kNoiseHpA) * nLp;
+				o[k] += (nLp - nHp) * noiseLvl;
+			}
+			nLp = lpNext;
+			noiseLvl += dNoise;
+			nHp = kNoiseHpA * nHp + (1.f - kNoiseHpA) * nLp;
+			o[m - 1] += (nLp - nHp) * noiseLvl;
+		}
+	}
+
+	// Pass 3: the coupling cap after the DCO, which takes the pulse's DC off. The TPT one pole (lp = dc + g'(x - dc),
+	// dc moving on by twice that) folded so only one multiply-add waits on the last sample: out = (x - dc)(1 - g'),
+	// dc = dc(1 - 2g') + 2g' x. Its next input's share worked out a sample ahead, so the loop waits only on dc's
+	// multiply-add.
+	constexpr float kDcKeep = 1.f - 2.f * kDcG, kDcIn = 2.f * kDcG, kDcOut = 1.f - kDcG;
+	float dc = v.dc;
+	float x = out[0];
+	float bx = kDcIn * x;
+	if (n >= 2) {
+		float xNext = out[1];
+		float y = (x - dc) * kDcOut;
+		dc = dc * kDcKeep + bx;
+		bx = kDcIn * xNext;
+		x = xNext;
+		for (int32_t k = 1; k < n - 1; k++) {
+			// In this order: dc's multiply first, as the loop waits on it, and kept a multiply then an add (a vmla
+			// would need its sum moved back to dc's register, on the wait); the last sample's output stored here,
+			// where it's long ready. The compiler's scheduler would put dc's update later.
+			float dm = dc * kDcKeep;
+			asm("" : "+w"(dm));
+			const float t = x - dc;
+			out[k - 1] = y;
+			xNext = out[k + 1];
+			const float bxNext = kDcIn * xNext;
+			y = t * kDcOut;
+			asm volatile("");
+			dc = dm + bx;
+			bx = bxNext;
+			x = xNext;
+		}
+		out[n - 2] = y;
+	}
+	out[n - 1] = (x - dc) * kDcOut;
+	dc = dc * kDcKeep + bx;
+
+	v.phase = d.phase;
+	v.subLow = d.subLow;
+	v.sawGain = d.sawGain;
+	v.pulseGain = d.pulse ? d.pulseGain : d.pulseOn;
+	v.pwPhase = pwPhaseTarget;
+	v.sub = subTarget;
+	v.noise = noiseTarget;
+	v.dc = dc;
+	v.noiseLp = nLp;
+	v.noiseHp = nHp;
+	v.seed = seed;
+}
+
+// TEST ONLY: removed at release. The v1.63 render, for the bench's A/B (cpu_meter::kVarOldBruno)
+void renderOld(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int32_t n) {
 	if (n <= 0) {
 		return;
 	}
