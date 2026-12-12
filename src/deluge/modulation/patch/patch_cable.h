@@ -20,6 +20,7 @@
 #include "modulation/automation/auto_param.h"
 #include "modulation/params/param_descriptor.h"
 #include "util/fixedpoint.h"
+#include <array>
 #include <cstdint>
 
 class Sound;
@@ -34,6 +35,14 @@ enum class Polarity : uint8_t {
 Polarity stringToPolarity(std::string_view string);
 std::string_view polarityToString(Polarity polarity);
 std::string_view polarityToStringShort(const Polarity polarity);
+
+/// Range adjustments for the cables of the Sound being patched right now (Patcher writes entry i for the i-th
+/// range-adjusting Destination). The last entry is the neutral value, for cables nothing adjusts the range of.
+/// A cable keeps an index into this table instead of a pointer: PatchCable 32 -> 28 bytes, so a PatchCableSet
+/// (32 cables) is 928 bytes and fits a 1 KB allocator slot instead of a 2 KB one (Bribes fast-RAM trim).
+constexpr int32_t kNeutralRangeAdjustmentValue = 536870912;
+constexpr uint8_t kNeutralRangeAdjustmentIndex = kMaxNumPatchCables;
+extern std::array<int32_t, kMaxNumPatchCables + 1> rangeFinalValues;
 
 class PatchCable {
 public:
@@ -62,13 +71,15 @@ public:
 		return (value / 2) + (std::numeric_limits<int32_t>::max() / 2); // Convert from bipolar to unipolar
 	}
 	[[gnu::always_inline]] [[nodiscard]] int32_t applyRangeAdjustment(int32_t value) const {
-		int32_t small = multiply_32x32_rshift32(value, *this->rangeAdjustmentPointer);
+		int32_t small = multiply_32x32_rshift32(value, rangeFinalValues[this->rangeAdjustmentIndex]);
 		return signed_saturate<32 - 5>(small) << 3; // Not sure if these limits are as wide as they could be...
 	}
 
 	PatchSource from{PatchSource::NONE};
 	Polarity polarity{Polarity::BIPOLAR};
+	uint8_t rangeAdjustmentIndex = kNeutralRangeAdjustmentIndex; // into rangeFinalValues; set by setupPatching()
 	ParamDescriptor destinationParamDescriptor;
 	AutoParam param; // Amounts have to be within +1073741824 and -1073741824
-	int32_t const* rangeAdjustmentPointer = nullptr;
 };
+
+static_assert(sizeof(PatchCable) == 28, "PatchCable grew: PatchCableSet must stay <= 1016 bytes (1 KB slot)");
