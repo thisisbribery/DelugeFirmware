@@ -14,6 +14,7 @@
 #include "dsp/filter/filter.h"
 #include "util/fixedpoint.h"
 #include <arm_neon.h>
+#include <bit>
 
 namespace deluge::dsp::filter {
 
@@ -126,6 +127,37 @@ public:
 		return p;
 	}
 
+	/// parFor() for this filter's own coefficients, whose two stages always share their frequency and damping (fmax_
+	/// and fnmax_, d_ and dn_ are set together, so c.f == c.fn and d == dn): the same values from the same operations,
+	/// with each term the two stages share worked out once (y0nbpf is a21, y0nlpf a22, a33 a11, a34 a12, and so on)
+	[[gnu::always_inline]] static inline Par parForSame(float f, float d) {
+		Par p;
+		p.f = f;
+		p.f2 = f * f;
+		p.a11 = 1.f - f * d;
+		p.a12 = -f;
+		p.a21 = f * p.a11;
+		p.a22 = 1.f - p.f2;
+		p.fn = f;
+		p.fd2 = f * d;
+		p.a33 = p.a11;
+		p.a34 = p.a12;
+		const float k = f * p.fd2; // fn fd2
+		const float y0bpf = k * p.a21, y0lpf = k * p.a22, y0nbpf = p.a21, y0nlpf = p.a22;
+		const float y0c = k * 1.0e-7f;
+		p.g = k * p.f2;
+		// parFor()'s sums over the rows of A without its zero terms (adding a zero product changes nothing), in its
+		// order
+		const float fd2a21 = p.fd2 * p.a21, fd2a22 = p.fd2 * p.a22;
+		p.r0 = ((y0bpf * p.a11 + y0lpf * p.a21) + y0nbpf * fd2a21) + y0nlpf * y0bpf;
+		p.r1 = ((y0bpf * p.a12 + y0lpf * p.a22) + y0nbpf * fd2a22) + y0nlpf * y0lpf;
+		p.r2 = y0nbpf * p.a33 + y0nlpf * y0nbpf;
+		p.r3 = y0nbpf * p.a34 + y0nlpf * y0nlpf;
+		p.rx = ((y0bpf * f + y0lpf * p.f2) + y0nbpf * (p.fd2 * p.f2)) + y0nlpf * p.g;
+		p.rc = ((y0c + y0lpf * 1.0e-7f) + y0nbpf * (p.fd2 * 1.0e-7f)) + y0nlpf * y0c;
+		return p;
+	}
+
 	/// Y0 for a channel's states at these coefficients (a run's first sample)
 	[[gnu::always_inline]] static inline float y0For(const State& s, const Par& p) {
 		return p.fn * p.fd2 * (p.a21 * s.bpf + p.a22 * s.lpf + 1.0e-7f) + p.fn * p.a33 * s.nbpf
@@ -167,6 +199,16 @@ public:
 		c.fn = std::clamp(w, 0.f, fnmax_);
 		return c;
 	}
+	/// coefsFor() clamping through NEON (no float compare, so no wait for its flags): the same for any cutoff (0 or
+	/// more)
+	[[nodiscard]] Coefs coefsForNoFlags(float w) const {
+		Coefs c;
+		c.f = fastClamp(w, 0.f, fmax_);
+		c.fn = fastClamp(w, 0.f, fnmax_);
+		return c;
+	}
+	/// x != 0 as an integer test (a float compare waits for the FPU's flags on the A9)
+	[[gnu::always_inline]] static inline bool nonZeroF(float x) { return (std::bit_cast<uint32_t>(x) << 1) != 0u; }
 
 	/// The DC blocker: about 0.8 Hz, as Pro-54 (pitchToFreq(-40) * 2 pi / 44100)
 	static constexpr float kDcCoef = 1.1586e-4f;
@@ -178,6 +220,12 @@ private:
 	static constexpr int32_t kRun = 8;
 	template <bool kDrive>
 	void runMono(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement);
+	/// The parallel form over m samples (x in, the outputs out, in place): runMono()'s loop
+	template <bool kDrive>
+	static void runPar(float* x, int32_t m, State& st, float& y0, const Par& p, float ceil, float invCeil, float wet);
+	/// TEST ONLY: removed at release. v1.63's runMono(), for the bench's A/B (cpu_meter kVarOldBrophet)
+	template <bool kDrive>
+	void runMonoV163(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement);
 	template <bool kDrive>
 	void runStereo(q31_t* startSample, q31_t* endSample);
 	template <bool kDrive>
