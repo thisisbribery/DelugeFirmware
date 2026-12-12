@@ -4623,10 +4623,10 @@ void Song::sortOutWhichClipsAreActiveWithoutSendingPGMs(ModelStack* modelStack,
 		if (output->getActiveClip()) {
 			if (output->type == OutputType::SYNTH) {
 				((SoundInstrument*)output)
-				    ->defaultArpSettings.cloneFrom(&((InstrumentClip*)output->getActiveClip())->arpSettings);
+				    ->defaultArpSettings->cloneFrom(&((InstrumentClip*)output->getActiveClip())->arpSettings);
 			}
 			else if (output->type == OutputType::KIT) {
-				((Kit*)output)->defaultArpSettings.cloneFrom(&((InstrumentClip*)output->getActiveClip())->arpSettings);
+				((Kit*)output)->defaultArpSettings->cloneFrom(&((InstrumentClip*)output->getActiveClip())->arpSettings);
 			}
 		}
 

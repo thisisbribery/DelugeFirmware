@@ -2421,10 +2421,10 @@ Error InstrumentClip::setAudioInstrument(Instrument* newInstrument, Song* song, 
 
 	// Arp stuff, so long as not a Kit (but remember, Sound/Synth is the only other option in this function)
 	if (newInstrument->type == OutputType::SYNTH) {
-		arpSettings.cloneFrom(&((SoundInstrument*)newInstrument)->defaultArpSettings);
+		arpSettings.cloneFrom(((SoundInstrument*)newInstrument)->defaultArpSettings.get());
 	}
 	else if (newInstrument->type == OutputType::KIT) {
-		arpSettings.cloneFrom(&((Kit*)newInstrument)->defaultArpSettings);
+		arpSettings.cloneFrom(((Kit*)newInstrument)->defaultArpSettings.get());
 	}
 
 	if (shouldSetupPatching) {
@@ -2847,10 +2847,10 @@ someError:
 						}
 						outputTypeWhileLoading = output->type;
 						if (outputTypeWhileLoading == OutputType::SYNTH) {
-							arpSettings.cloneFrom(&((SoundInstrument*)output)->defaultArpSettings);
+							arpSettings.cloneFrom(((SoundInstrument*)output)->defaultArpSettings.get());
 						}
 						else if (outputTypeWhileLoading == OutputType::KIT) {
-							arpSettings.cloneFrom(&((Kit*)output)->defaultArpSettings);
+							arpSettings.cloneFrom(((Kit*)output)->defaultArpSettings.get());
 						}
 					}
 					reader.exitTag("referToTrackId");
@@ -2884,10 +2884,10 @@ loadInstrument:
 				}
 
 				if (outputTypeWhileLoading == OutputType::SYNTH) {
-					arpSettings.cloneFrom(&((SoundInstrument*)output)->defaultArpSettings);
+					arpSettings.cloneFrom(((SoundInstrument*)output)->defaultArpSettings.get());
 				}
 				else if (outputTypeWhileLoading == OutputType::KIT) {
-					arpSettings.cloneFrom(&((Kit*)output)->defaultArpSettings);
+					arpSettings.cloneFrom(((Kit*)output)->defaultArpSettings.get());
 				}
 
 				// Add the Instrument to the Song

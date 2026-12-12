@@ -19,6 +19,7 @@
 
 #include "definitions_cxx.hpp"
 #include "io/debug/log.h"
+#include "memory/slow_block.h"
 #include "memory/stealable.h"
 #include "processing/engines/audio_engine.h"
 
@@ -106,6 +107,10 @@ void GeneralMemoryAllocator::checkStack(char const* caller) {
 uint32_t totalMallocTime = 0;
 int32_t numMallocTimes = 0;
 #endif
+namespace deluge::memory {
+PLACE_SDRAM_BSS alignas(8) uint8_t slowBlockSpare[kSlowBlockSpareSize];
+} // namespace deluge::memory
+
 extern "C" void* delugeAlloc(unsigned int requiredSize, bool mayUseOnChipRam) {
 	return GeneralMemoryAllocator::get().alloc(requiredSize, mayUseOnChipRam, false, nullptr);
 }

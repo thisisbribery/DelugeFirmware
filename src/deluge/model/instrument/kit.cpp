@@ -58,7 +58,7 @@ static_assert(sizeof(Kit) <= 2040, "Kit must fit a 2 KB allocation: see memory/l
 namespace params = deluge::modulation::params;
 
 Kit::Kit() : Instrument(OutputType::KIT), drumsWithRenderingActive(sizeof(Drum*)), arpeggiator(), defaultArpSettings() {
-	defaultArpSettings.numOctaves = 1;
+	defaultArpSettings->numOctaves = 1;
 	firstDrum = nullptr;
 	selectedDrum = nullptr;
 	drumsWithRenderingActive.emptyingShouldFreeMemory = false;
@@ -346,8 +346,8 @@ doReadDrum:
 			reader.exitTag();
 		}
 		else {
-			Error result = GlobalEffectableForClip::readTagFromFile(reader, tagName, &paramManager,
-			                                                        readAutomationUpToPos, &defaultArpSettings, song);
+			Error result = GlobalEffectableForClip::readTagFromFile(
+			    reader, tagName, &paramManager, readAutomationUpToPos, defaultArpSettings.get(), song);
 			if (result == Error::NONE) {}
 			else if (result != Error::RESULT_TAG_UNUSED) {
 				return result;
@@ -891,7 +891,7 @@ void Kit::renderNonAudioArpPostOutput(std::span<StereoSample> output) {
 
 void Kit::beenEdited(bool shouldMoveToEmptySlot) {
 	if (activeClip) {
-		defaultArpSettings.cloneFrom(&((InstrumentClip*)activeClip)->arpSettings);
+		defaultArpSettings->cloneFrom(&((InstrumentClip*)activeClip)->arpSettings);
 	}
 	Instrument::beenEdited(shouldMoveToEmptySlot);
 }

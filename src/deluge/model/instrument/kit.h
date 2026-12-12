@@ -19,6 +19,7 @@
 
 #include "definitions_cxx.hpp"
 #include "dsp/stereo_sample.h"
+#include "memory/slow_block.h"
 #include "model/global_effectable/global_effectable_for_clip.h"
 #include "model/instrument/instrument.h"
 #include "modulation/arpeggiator.h"
@@ -36,7 +37,8 @@ public:
 	Kit();
 
 	ArpeggiatorForKit arpeggiator;
-	ArpeggiatorSettings defaultArpSettings;
+	/// Only loading, saving and new clips use this, so it lives in SDRAM (Bribes fast-RAM trim).
+	deluge::memory::SlowBlock<ArpeggiatorSettings> defaultArpSettings;
 	/// On a preset kit (LXR, Cycles): the preset last kept from its Kit presets list, the file name without .XML, or
 	/// "*" for Default. Empty if none was. Saved with the kit.
 	String presetName;
