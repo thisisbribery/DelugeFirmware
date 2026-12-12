@@ -709,6 +709,9 @@ char const* oscTypeToString(OscType oscType) {
 	case OscType::BRIBERSAW:
 		return "briberSaw";
 
+	case OscType::CHIP:
+		return "bribeChip";
+
 	case OscType::INPUT_L:
 		return "inLeft";
 
@@ -754,6 +757,9 @@ OscType stringToOscType(char const* string) {
 	}
 	else if (!strcmp(string, "briberSaw")) {
 		return OscType::BRIBERSAW;
+	}
+	else if (!strcmp(string, "bribeChip")) {
+		return OscType::CHIP;
 	}
 	else if (!strcmp(string, "inLeft")) {
 		return OscType::INPUT_L;

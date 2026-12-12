@@ -109,6 +109,8 @@ size_t typeOf(SoundInstrument* synth) {
 	const bool bribersaw =
 	    synth->getSynthMode() == SynthMode::SUBTRACTIVE
 	    && (synth->sources[0].oscType == OscType::BRIBERSAW || synth->sources[1].oscType == OscType::BRIBERSAW);
+	const bool chip = synth->getSynthMode() == SynthMode::SUBTRACTIVE
+	                  && (synth->sources[0].oscType == OscType::CHIP || synth->sources[1].oscType == OscType::CHIP);
 	const bool wavetable =
 	    synth->getSynthMode() == SynthMode::SUBTRACTIVE
 	    && (synth->sources[0].oscType == OscType::WAVETABLE || synth->sources[1].oscType == OscType::WAVETABLE);
@@ -122,9 +124,10 @@ size_t typeOf(SoundInstrument* synth) {
 		    : bruno106  ? type.bruno106
 		    : broog     ? type.broog
 		    : bribersaw ? type.bribersaw
+		    : chip      ? type.chip
 		    : dx        ? type.dx
 		                : (!type.dx && !type.rings && !type.brophet && !type.bruno106 && !type.broog && !type.bribersaw
-                    && type.mode == synth->getSynthMode() && type.wavetable == wavetable)) {
+                    && !type.chip && type.mode == synth->getSynthMode() && type.wavetable == wavetable)) {
 			return i;
 		}
 	}
@@ -207,6 +210,9 @@ bool previewSynthInit(size_t type) {
 	}
 	if (synthType.bribersaw && synth->sources[0].oscType != OscType::BRIBERSAW) {
 		synth->sources[0].setOscType(OscType::BRIBERSAW);
+	}
+	if (synthType.chip && synth->sources[0].oscType != OscType::CHIP) {
+		synth->sources[0].setOscType(OscType::CHIP);
 	}
 	if (synthType.mode == SynthMode::TB303) {
 		synth->setSynthMode(SynthMode::TB303, currentSong);

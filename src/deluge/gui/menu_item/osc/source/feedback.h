@@ -32,18 +32,29 @@ public:
 		       && soundEditor.currentSound->sources[source_id_].oscType == OscType::BRIBERSAW;
 	}
 
+	/// On a CHIP osc it's SYNC: a hidden osc, 1x (off) to 8x the pitch, hard synced to the note's
+	[[nodiscard]] bool isChip() const {
+		return soundEditor.currentSound != nullptr && soundEditor.currentSound->getSynthMode() != SynthMode::FM
+		       && soundEditor.currentSound->sources[source_id_].oscType == OscType::CHIP;
+	}
+
 	[[nodiscard]] std::string_view getTitle() const override {
-		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHIFT) : FormattedTitle::title();
+		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHIFT)
+		       : isChip()    ? l10n::getView(l10n::String::STRING_FOR_CHIP_SYNC)
+		                     : FormattedTitle::title();
 	}
 	[[nodiscard]] std::string_view getName() const override {
-		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHIFT) : PatchedParam::getName();
+		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHIFT)
+		       : isChip()    ? l10n::getView(l10n::String::STRING_FOR_CHIP_SYNC)
+		                     : PatchedParam::getName();
 	}
 	[[nodiscard]] RenderingStyle getRenderingStyle() const override { return BAR; }
 
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		Sound* sound = static_cast<Sound*>(modControllable);
 		return (sound->getSynthMode() == SynthMode::FM || sound->sources[source_id_].oscType == OscType::DX7
-		        || sound->sources[source_id_].oscType == OscType::BRIBERSAW);
+		        || sound->sources[source_id_].oscType == OscType::BRIBERSAW
+		        || sound->sources[source_id_].oscType == OscType::CHIP);
 	}
 };
 

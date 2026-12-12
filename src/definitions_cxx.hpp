@@ -365,6 +365,8 @@ enum class OscType : uint8_t {
 	WAVETABLE,
 	/// BRIBERSAW: a stack of up to 9 detuned saws in one osc (dsp/oscillators/bribersaw.h)
 	BRIBERSAW,
+	/// CHIP: the voices of the old sound chips, with tracker macros (dsp/oscillators/chip.h)
+	CHIP,
 	SAMPLE,
 	DX7,
 	DRUM_SYNTH,
@@ -373,7 +375,7 @@ enum class OscType : uint8_t {
 	INPUT_STEREO,
 };
 
-constexpr OscType kLastRingmoddableOscType = OscType::BRIBERSAW;
+constexpr OscType kLastRingmoddableOscType = OscType::CHIP;
 constexpr int32_t kNumOscTypesRingModdable = util::to_underlying(kLastRingmoddableOscType) + 1;
 constexpr int32_t kNumOscTypes = util::to_underlying(OscType::INPUT_STEREO) + 1;
 

@@ -33,11 +33,21 @@ public:
 		       && soundEditor.currentSound->sources[source_id_].oscType == OscType::BRIBERSAW;
 	}
 
+	/// On a CHIP osc it's the pulse's DUTY
+	[[nodiscard]] bool isChip() const {
+		return soundEditor.currentSound != nullptr
+		       && soundEditor.currentSound->sources[source_id_].oscType == OscType::CHIP;
+	}
+
 	[[nodiscard]] std::string_view getTitle() const override {
-		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHAPE) : FormattedTitle::title();
+		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHAPE)
+		       : isChip()    ? l10n::getView(l10n::String::STRING_FOR_CHIP_DUTY)
+		                     : FormattedTitle::title();
 	}
 	[[nodiscard]] std::string_view getName() const override {
-		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHAPE) : PatchedParam::getName();
+		return isBribersaw() ? l10n::getView(l10n::String::STRING_FOR_BRIBERSAW_SHAPE)
+		       : isChip()    ? l10n::getView(l10n::String::STRING_FOR_CHIP_DUTY)
+		                     : PatchedParam::getName();
 	}
 
 	int32_t getFinalValue() override { return computeFinalValueForHalfPrecisionMenuItem(this->getValue()); }

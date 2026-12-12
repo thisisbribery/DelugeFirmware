@@ -2102,7 +2102,8 @@ bool padGuidesPad(const Sound* sound, const PadGuidesGlowState& state, int32_t x
 
 /// Pad Guides: while SHIFT is held on a drum synth (the synth, or the kit's selected row), the pads of its layout glow
 /// and pulse: soft pink on a drum engine, purple on a synth engine (RINGS, BROPHET, BRUNO106), on a 303, whose
-/// Shikaka Piranha pads glow Bribery pink, and on a BRIBERSAW osc, whose own settings glow Bribery pink. The pulse is
+/// Shikaka Piranha pads glow Bribery pink, on a BRIBERSAW osc, whose own settings glow Bribery pink, and on a CHIP
+/// osc, all purple. The pulse is
 /// the one a synth track's section pad has in song view (see beatPulseBrightness), and tells these pads from the stock
 /// shortcut colours when the SHIFT shortcut overlay is on: there the glow is drawn over the overlay (overOverlay) and
 /// left out of its greyout (see isPadGuidesGlowPad). With no overlay it is blended over the clip.
@@ -2219,8 +2220,10 @@ void InstrumentClipView::animatePadGuidesGlow() {
 	if (sound != state.sound || sound->sources[0].drumPatch().engine() != state.engine) {
 		return;
 	}
-	// The layouts sit in columns 2 to 5: two column messages. A 303's pads reach four column pairs.
-	if (uartGetTxBufferSpace(UART_ITEM_PIC_PADS) <= kNumBytesInColUpdateMessage * (state.tb303 ? 5 : 3)) {
+	// The layouts sit in columns 2 to 5: two column messages. A 303's pads reach four column pairs, a CHIP's three
+	// (its filter's pads too)
+	if (uartGetTxBufferSpace(UART_ITEM_PIC_PADS)
+	    <= kNumBytesInColUpdateMessage * ((state.tb303 || state.bribersaw) ? 5 : 3)) {
 		return;
 	}
 	lastTime = AudioEngine::audioSampleTimer;

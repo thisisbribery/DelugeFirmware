@@ -560,6 +560,26 @@ Pick it with **SYNTH MODE > BROOG**, or **SHIFT + SYNTH > BROOG** for its preset
 
 **CPU.** Three oscillators and the ladder cost about a fifth more per voice than BRUNO106 (measured on a computer, not yet on the Deluge). As a monosynth it usually plays one voice.
 
+## CHIP
+
+**CHIP** (new in v1.66) is a chiptune synth: an oscillator type and a synth type with 32 presets. Pick **OSC TYPE > CHIP** on either oscillator, or **SHIFT + SYNTH > CHIP** for its presets (BASS, LEAD, ARP, DRUM, MISC). Its five models are after five families of sound chips, built from their published behaviour (no code or ROM from any chip):
+
+- **COMBO**, a SID-style chip: triangle, saw, pulse and noise, their combined waves, ring mod and hard sync.
+- **STEP**, an NES-style APU: the 32-step triangle, three pulse duties and the long and short noises.
+- **WAVE**, 4-bit 32-step wavetable chips.
+- **POLY**, a POKEY-style chip: a square gated by polynomial counters, whose timbre jumps with the pitch.
+- **BUZZ**, an AY-style chip, with its envelope run at audio rate.
+
+WAVE INDEX is its **WAVE**, PULSE WIDTH its **DUTY** and FEEDBACK its **SYNC**. Its own settings sit in the oscillator menu: **MODEL**, **MACRO** (frame-rate arps OCT, 5TH, POW, MAJ, MIN, SUS, MAJ7, MIN7, DIM and drum macros KICK, SNAR, ZAP, as a tracker plays them), **SPEED** (the frame rate, 6 to 400 Hz; slow is an arp, fast a buzzing chord) and **VOL STEPS** (the level moves once a frame in 1.5 dB steps).
+
+**CHIP filter.** LPF MODE **CHIP** is a 12 dB state-variable filter after the SID's: **MORPH** sweeps its mode from low pass to band pass, high pass, then low + high (a notch), each fading into the next. Resonance runs from flat to a squeal, the cutoff stops near 12 kHz, and loud input or a hot ring goes gritty as its op-amps saturate. It works on any synth, not only CHIP.
+
+**Pad Guides.** Hold SHIFT in a CHIP synth clip: its oscillator columns, its MODEL, MACRO, SPEED and VOL STEPS pads and the filter pads light in synth purple.
+
+**Glass.** The CHIP panel lays it out as a circuit board with a pixel screen of its wave, with SPEED in Hz and the filter MODE.
+
+**CPU.** A CHIP voice costs about 870 ns a sample (BRIBERSAW 970, the stock subtractive 600); 16 notes with the CHIP filter read 81% on the bench song, with no notes lost. MACRO and VOL STEPS add about 1%, the CHIP filter about a fifth.
+
 ## CPU load
 
 **SHIFT + SELECT > CPU load** shows the audio engine's load while you play:
@@ -602,6 +622,8 @@ The Cyc engines (cyc.cpp) are original code, GPL-3.0-or-later.
 ULTRAKIK (ultrakik.cpp) is original code, GPL-3.0-or-later. Not affiliated with or endorsed by Noise Engineering, Ohm Force, Roland or Mutable Instruments.
 
 BROOG (broog.cpp, filter/broog.cpp) is derived from the laws of CA-72 by Idle Foundry Ltd. (GPL-3.0-or-later), its light voice's fitted model of the Minimoog Model D. Not affiliated with or endorsed by Idle Foundry or Moog Music; Minimoog is a trademark of Moog Music.
+
+CHIP (oscillators/chip.cpp, filter/chip_filter.cpp) is written from the chips' published behaviour and reSID's notes on the SID filter; no code or ROM is taken from any chip or emulator. Not affiliated with any chip's maker or with the reSID authors.
 
 TRIBE (tribe.cpp, tribe_kits.cpp) is original code, GPL-3.0-or-later, written from published descriptions of the TR-808 and TR-909 circuits. No samples are used. TR-808 and TR-909 are trademarks of Roland; TRIBE is not affiliated with or endorsed by Roland.
 

@@ -19,6 +19,7 @@
 #include "dsp/dx/dx7note.h"
 #include "dsp/dx/engine.h"
 #include "dsp/oscillators/bribersaw.h"
+#include "dsp/oscillators/chip.h"
 #include "memory/general_memory_allocator.h"
 #include "model/sample/sample_cache.h"
 #include "model/song/song.h"
@@ -38,6 +39,9 @@ using DrumVoicePool =
 /// BRIBERSAW's saw phases (36 B each): one per BRIBERSAW source per unison part sounding. Start with enough for 16 and
 /// keep the peak
 using BribersawPool = deluge::memory::ObjectPool<deluge::dsp::Bribersaw, deluge::memory::fast_allocator, 16, true>;
+
+/// CHIP's state (32 B each): one per CHIP source per unison part sounding. Start with enough for 16 and keep the peak
+using ChipPool = deluge::memory::ObjectPool<deluge::dsp::Chip, deluge::memory::fast_allocator, 16, true>;
 
 namespace {
 /// RINGS' resonators. Each holds its strings' delay lines, tens of KB, so they live in SDRAM and only voices playing
@@ -77,16 +81,49 @@ private:
 };
 } // namespace
 
+void VoiceUnisonPartSource::releaseOwnOsc() {
+	if (ownOsc == nullptr) {
+		return;
+	}
+	if (ownOscKind == kOwnOscChip) {
+		ChipPool::recycle(static_cast<deluge::dsp::Chip*>(ownOsc));
+	}
+	else {
+		BribersawPool::recycle(static_cast<deluge::dsp::Bribersaw*>(ownOsc));
+	}
+	ownOsc = nullptr;
+}
+
 deluge::dsp::Bribersaw* VoiceUnisonPartSource::getBribersaw() {
-	if (bribersaw == nullptr) {
+	if (ownOsc == nullptr || ownOscKind != kOwnOscBribersaw) {
+		releaseOwnOsc();
+		deluge::dsp::Bribersaw* bribersaw;
 		try {
 			bribersaw = BribersawPool::get().acquire().release();
 		} catch (deluge::exception e) {
 			return nullptr;
 		}
 		bribersaw->start(0xFFFFFFFF);
+		ownOsc = bribersaw;
+		ownOscKind = kOwnOscBribersaw;
 	}
-	return bribersaw;
+	return static_cast<deluge::dsp::Bribersaw*>(ownOsc);
+}
+
+deluge::dsp::Chip* VoiceUnisonPartSource::getChip() {
+	if (ownOsc == nullptr || ownOscKind != kOwnOscChip) {
+		releaseOwnOsc();
+		deluge::dsp::Chip* chip;
+		try {
+			chip = ChipPool::get().acquire().release();
+		} catch (deluge::exception e) {
+			return nullptr;
+		}
+		chip->start(0xFFFFFFFF);
+		ownOsc = chip;
+		ownOscKind = kOwnOscChip;
+	}
+	return static_cast<deluge::dsp::Chip*>(ownOsc);
 }
 
 VoiceUnisonPartSource::~VoiceUnisonPartSource() {
@@ -178,14 +215,19 @@ bool VoiceUnisonPartSource::noteOn(Voice* voice, Source* source, VoiceSamplePlay
 		drumVoice->trigger(source->drumPatch());
 	}
 	else if (synthMode != SynthMode::FM && source->oscType == OscType::BRIBERSAW) {
-		if (bribersaw == nullptr) { // We might already have one, and just be restarting this voice
-			try {
-				bribersaw = BribersawPool::get().acquire().release();
-			} catch (deluge::exception e) {
-				return false;
-			}
+		// We might already have one, and just be restarting this voice
+		deluge::dsp::Bribersaw* bribersaw = getBribersaw();
+		if (bribersaw == nullptr) {
+			return false;
 		}
 		bribersaw->start(oscRetriggerPhase);
+	}
+	else if (synthMode != SynthMode::FM && source->oscType == OscType::CHIP) {
+		deluge::dsp::Chip* chip = getChip();
+		if (chip == nullptr) {
+			return false;
+		}
+		chip->start(oscRetriggerPhase);
 	}
 	else {
 		if (oscRetriggerPhase != 0xFFFFFFFF) {
@@ -223,10 +265,7 @@ void VoiceUnisonPartSource::unassign(bool deletingSong) {
 		ringsVoice = nullptr;
 	}
 
-	if (bribersaw != nullptr) {
-		BribersawPool::recycle(bribersaw);
-		bribersaw = nullptr;
-	}
+	releaseOwnOsc();
 
 	if (livePitchShifter != nullptr) {
 		livePitchShifter->~LivePitchShifter();

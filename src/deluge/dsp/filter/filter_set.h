@@ -21,6 +21,7 @@
 #include "dsp/filter/broog.h"
 #include "dsp/filter/brophet.h"
 #include "dsp/filter/bruno106.h"
+#include "dsp/filter/chip_filter.h"
 #include "dsp/filter/hpladder.h"
 #include "dsp/filter/lpladder.h"
 #include "dsp/filter/svf.h"
@@ -38,6 +39,7 @@ union LowPass {
 	BrophetFilter brophet;
 	Bruno106Filter bruno106;
 	BroogFilter broog;
+	ChipFilter chip;
 	LowPass() {}
 };
 

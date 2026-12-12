@@ -2,6 +2,7 @@
 #include "drivers/usb/usb_audio.h"
 #include "dsp/drum_synth/drum_synth.h"
 #include "dsp/oscillators/bribersaw.h"
+#include "dsp/oscillators/chip.h"
 #include "extern.h"
 #include "gui/colour/rgb.h"
 #include "gui/context_menu/context_menu.h"
@@ -2375,11 +2376,11 @@ enum class DKind : uint8_t {
 	MOD_TRANSPOSE, ///< An FM modulator's transpose (param: which), -48 to +48
 	OSC_TYPE,      ///< An oscillator's type (param: which): sine to analog saw can be picked; wavetable, sample shown
 	SYNC,          ///< Oscillator sync, 0 / 1
-	LPF_MODE,      ///< As the LPF mode menu: 12 dB, 24 dB, drive, BROPHET, BRUNO106, BROOG, SVF band, SVF notch, off
-	HPF_MODE,      ///< As the HPF mode menu: SVF band, SVF notch, ladder, off
-	LFO_TYPE,      ///< An LFO's wave (param: LFO1_ID or LFO2_ID)
-	MODFX_TYPE,    ///< ModFXType
-	UNISON_NUM,    ///< Unison voices, 1 to 8 (sent 0 to 7)
+	LPF_MODE,   ///< As the LPF mode menu: 12 dB, 24 dB, drive, BROPHET, BRUNO106, BROOG, CHIP, SVF band, SVF notch, off
+	HPF_MODE,   ///< As the HPF mode menu: SVF band, SVF notch, ladder, off
+	LFO_TYPE,   ///< An LFO's wave (param: LFO1_ID or LFO2_ID)
+	MODFX_TYPE, ///< ModFXType
+	UNISON_NUM, ///< Unison voices, 1 to 8 (sent 0 to 7)
 	UNISON_DETUNE, ///< 0 to 50
 	MOD2_DEST,     ///< FM: modulator 2 into the carriers (0) or modulator 1 (1)
 	TB_FILTER,     ///< 303: its filter (tb303::FilterMode)
@@ -2429,6 +2430,9 @@ enum class DKind : uint8_t {
 	                   ///< 3 ping pong, 4 reversed ping pong
 	COMP_MODE,         ///< The compressor's mode (dsp::CompMode)
 	COMP_VALUE, ///< A compressor setting (param: 0 ratio, 1 attack, 2 release, 3 blend, 4 HPF), as its menu's 0 to 128
+	// CHIP
+	CHIP_SETTING, ///< A CHIP osc's own setting (param: osc * 4 + 0 MODEL, 1 MACRO, 2 SPEED, 3 VOL STEPS), as its option
+	CHIP_OSC2,    ///< Osc 2 a CHIP (1) or a plain square (0)
 };
 struct DrumPanelControl {
 	DKind kind;
@@ -2451,6 +2455,7 @@ constexpr int32_t kNumFmPanel = 32;
 constexpr int32_t kNumRingmodPanel = 33;
 constexpr int32_t kNumBroogPanel = 40;
 constexpr int32_t kNumBribersawPanel = 39;
+constexpr int32_t kNumChipPanel = 39;
 constexpr int32_t kMaxDrumPanel = 40;
 constexpr int32_t kDrumTranspose = 48;
 using PC = DrumPanelControl;
@@ -2695,7 +2700,7 @@ constexpr DrumPanelControl kSubtractivePanel[kNumSubtractivePanel] = {
     {DKind::STANDARD, P::LOCAL_LPF_FREQ},
     {DKind::STANDARD, P::LOCAL_LPF_RESONANCE},
     {DKind::STANDARD, P::LOCAL_LPF_MORPH},
-    {DKind::LPF_MODE, 0, 8},
+    {DKind::LPF_MODE, 0, 9},
     {DKind::STANDARD, P::LOCAL_HPF_FREQ},
     {DKind::STANDARD, P::LOCAL_HPF_RESONANCE},
     {DKind::HPF_MODE, 0, 3},
@@ -2757,7 +2762,7 @@ constexpr DrumPanelControl kRingmodPanel[kNumRingmodPanel] = {
     {DKind::STANDARD, P::LOCAL_LPF_FREQ},
     {DKind::STANDARD, P::LOCAL_LPF_RESONANCE},
     {DKind::STANDARD, P::LOCAL_LPF_MORPH},
-    {DKind::LPF_MODE, 0, 8},
+    {DKind::LPF_MODE, 0, 9},
     {DKind::STANDARD, P::LOCAL_HPF_FREQ},
     {DKind::STANDARD, P::LOCAL_HPF_RESONANCE},
     DELUGE_ENVELOPES(0),
@@ -2856,6 +2861,42 @@ constexpr DrumPanelControl kBribersawPanel[kNumBribersawPanel] = {
     {DKind::UNPATCHED, P::UNPATCHED_PORTAMENTO},                                     // 37 glide
     {DKind::POLY, 0, 3},                                                             // 38 voice
 };
+// CHIP: the chip osc (osc 1, then osc 2), noise, the filter and its envelope, the amp, the motion, the FX and the voice
+constexpr DrumPanelControl kChipPanel[kNumChipPanel] = {
+    {DKind::STANDARD, P::LOCAL_OSC_A_WAVE_INDEX},                                     // 0 wave
+    {DKind::BS_HALF, P::LOCAL_OSC_A_PHASE_WIDTH},                                     // 1 duty
+    {DKind::STANDARD, P::LOCAL_CARRIER_0_FEEDBACK},                                   // 2 sync
+    {DKind::CHIP_SETTING, 0, dsp::Chip::kNumModels - 1},                              // 3 model
+    {DKind::CHIP_SETTING, 1, dsp::Chip::kNumMacros - 1},                              // 4 macro
+    {DKind::CHIP_SETTING, 2, dsp::Chip::kMaxSpeed},                                   // 5 speed
+    {DKind::CHIP_SETTING, 3, 1},                                                      // 6 vol steps
+    {DKind::TRANSPOSE, 0},                                                            // 7 tune
+    {DKind::STANDARD, P::LOCAL_OSC_A_VOLUME},                                         // 8 level
+    {DKind::CHIP_OSC2, 0, 1},                                                         // 9 osc 2 on
+    {DKind::STANDARD, P::LOCAL_OSC_B_WAVE_INDEX},                                     // 10 wave
+    {DKind::BS_HALF, P::LOCAL_OSC_B_PHASE_WIDTH},                                     // 11 duty
+    {DKind::STANDARD, P::LOCAL_CARRIER_1_FEEDBACK},                                   // 12 sync
+    {DKind::CHIP_SETTING, 4, dsp::Chip::kNumModels - 1},                              // 13 model
+    {DKind::TRANSPOSE, 1},                                                            // 14 tune
+    {DKind::STANDARD, P::LOCAL_OSC_B_VOLUME},                                         // 15 level
+    {DKind::STANDARD, P::LOCAL_NOISE_VOLUME},                                         // 16 noise
+    {DKind::STANDARD, P::LOCAL_LPF_FREQ},                                             // 17 cutoff
+    {DKind::STANDARD, P::LOCAL_LPF_RESONANCE},                                        // 18 resonance
+    {DKind::CABLE, P::LOCAL_LPF_FREQ, 0, PatchSource::ENVELOPE_1, kBroogEnvMax},      // 19 env amount
+    {DKind::STANDARD, P::LOCAL_HPF_FREQ},                                             // 20 HPF
+    DELUGE_ENVELOPES(0),                                                              // 21 to 24 amp
+    DELUGE_ENVELOPES(1),                                                              // 25 to 28 filter env
+    {DKind::STANDARD, P::LOCAL_LFO_LOCAL_FREQ_1},                                     // 29 LFO 2 rate
+    {DKind::CABLE, P::LOCAL_OSC_A_PHASE_WIDTH, 0, PatchSource::LFO_LOCAL_1, 1 << 29}, // 30 LFO 2 to duty
+    {DKind::CABLE, P::LOCAL_CARRIER_0_FEEDBACK, 0, PatchSource::ENVELOPE_1, 1 << 29}, // 31 env 2 to sync
+    {DKind::STANDARD, P::GLOBAL_DELAY_FEEDBACK},                                      // 32 delay
+    {DKind::STANDARD, P::GLOBAL_DELAY_RATE},                                          // 33 delay rate
+    {DKind::STANDARD, P::GLOBAL_REVERB_AMOUNT},                                       // 34 reverb
+    {DKind::STANDARD, P::GLOBAL_VOLUME_POST_FX},                                      // 35 level
+    {DKind::UNPATCHED, P::UNPATCHED_PORTAMENTO},                                      // 36 glide
+    {DKind::POLY, 0, 3},                                                              // 37 voice
+    {DKind::STANDARD, P::LOCAL_LPF_MORPH},                                            // 38 filter mode (CHIP filter)
+};
 /// KEYBOARD CONTROL's switches as tracking (CA-72's KEYBOARD_CONTROL: 1, 2, both), and back
 constexpr float kBroogKbdShares[4] = {0.f, 0.3276f, 0.6486f, 0.9555f};
 #undef DELUGE_ENVELOPES
@@ -2918,11 +2959,15 @@ uint8_t drumPanelKind(Sound* sound) {
 		return 0; // The WAVE panel
 	}
 	// A sample or audio input (a kit's sample rows) has its own views
-	if (source.oscType > OscType::ANALOG_SAW_2 && source.oscType != OscType::BRIBERSAW) {
+	if (source.oscType > OscType::ANALOG_SAW_2 && source.oscType != OscType::BRIBERSAW
+	    && source.oscType != OscType::CHIP) {
 		return 0;
 	}
 	if (mode == SynthMode::SUBTRACTIVE && source.oscType == OscType::BRIBERSAW) {
 		return 17;
+	}
+	if (mode == SynthMode::SUBTRACTIVE && source.oscType == OscType::CHIP) {
+		return 18;
 	}
 	return mode == SynthMode::RINGMOD ? 15 : 13;
 }
@@ -2957,6 +3002,8 @@ int32_t drumPanelCount(uint8_t kind) {
 		return kNumBroogPanel;
 	case 17:
 		return kNumBribersawPanel;
+	case 18:
+		return kNumChipPanel;
 	default:
 		return 0;
 	}
@@ -3022,6 +3069,8 @@ DrumPanelControl drumPanelControl(Sound* sound, uint8_t kind, int32_t id) {
 		return kBroogPanel[id];
 	case 17:
 		return kBribersawPanel[id];
+	case 18:
+		return kChipPanel[id];
 	default:
 		return kRingmodPanel[id];
 	}
@@ -3314,6 +3363,27 @@ int32_t readControl(Sound* sound, ParamManagerForTimeline* params, const DrumPan
 		case DKind::BS_OSC2:
 			pos = sound->sources[1].oscType == OscType::BRIBERSAW ? 1 : 0;
 			break;
+		case DKind::CHIP_SETTING: {
+			const Source& source = sound->sources[c.param >> 2];
+			switch (c.param & 3) {
+			case 0:
+				pos = source.chipModel;
+				break;
+			case 1:
+				pos = source.chipMacro;
+				break;
+			case 2:
+				pos = source.chipSpeed;
+				break;
+			default:
+				pos = source.chipVolSteps;
+				break;
+			}
+			break;
+		}
+		case DKind::CHIP_OSC2:
+			pos = sound->sources[1].oscType == OscType::CHIP ? 1 : 0;
+			break;
 		}
 		return pos;
 	}
@@ -3488,8 +3558,9 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 		break;
 	}
 	case DKind::OSC_TYPE: {
-		// Only the plain waves and BRIBERSAW: a wavetable or a sample needs a file, picked on the Deluge
-		if (pos > util::to_underlying(OscType::ANALOG_SAW_2) && pos != util::to_underlying(OscType::BRIBERSAW)) {
+		// Only the plain waves, BRIBERSAW and CHIP: a wavetable or a sample needs a file, picked on the Deluge
+		if (pos > util::to_underlying(OscType::ANALOG_SAW_2) && pos != util::to_underlying(OscType::BRIBERSAW)
+		    && pos != util::to_underlying(OscType::CHIP)) {
 			break;
 		}
 		Source& source = sound->sources[c.param];
@@ -3499,7 +3570,7 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 			break;
 		}
 		// As the osc type menu: voices go before leaving a sample, wavetable or other engine
-		if (from > OscType::ANALOG_SAW_2 && from != OscType::BRIBERSAW) {
+		if (from > OscType::ANALOG_SAW_2 && from != OscType::BRIBERSAW && from != OscType::CHIP) {
 			sound->killAllVoices();
 		}
 		source.setOscType(to);
@@ -3838,6 +3909,41 @@ void applyControl(ModelStackWithThreeMainThings* modelStack, Sound* sound, Param
 		}
 		const OscType from = source.oscType;
 		if (from > OscType::ANALOG_SAW_2 && from != OscType::BRIBERSAW) {
+			sound->killAllVoices();
+		}
+		source.setOscType(to);
+		if (from == OscType::SQUARE || to == OscType::SQUARE) {
+			sound->setupPatchingForAllParamManagers(currentSong);
+		}
+		break;
+	}
+	case DKind::CHIP_SETTING: {
+		Source& source = sound->sources[c.param >> 2];
+		switch (c.param & 3) {
+		case 0:
+			source.chipModel = std::clamp<int32_t>(pos, 0, deluge::dsp::Chip::kNumModels - 1);
+			break;
+		case 1:
+			source.chipMacro = std::clamp<int32_t>(pos, 0, deluge::dsp::Chip::kNumMacros - 1);
+			break;
+		case 2:
+			source.chipSpeed = std::clamp<int32_t>(pos, 0, deluge::dsp::Chip::kMaxSpeed);
+			break;
+		default:
+			source.chipVolSteps = pos != 0;
+			break;
+		}
+		break;
+	}
+	case DKind::CHIP_OSC2: {
+		// As the osc type menu: the CHIP, or back to the Deluge's own square
+		Source& source = sound->sources[1];
+		const OscType to = pos != 0 ? OscType::CHIP : OscType::SQUARE;
+		if (source.oscType == to) {
+			break;
+		}
+		const OscType from = source.oscType;
+		if (from > OscType::ANALOG_SAW_2 && from != OscType::BRIBERSAW && from != OscType::CHIP) {
 			sound->killAllVoices();
 		}
 		source.setOscType(to);
@@ -4306,7 +4412,7 @@ PLACE_SDRAM_RODATA constexpr SoundControl kSoundTable[] = {
     {{DKind::STANDARD, P::LOCAL_MODULATOR_1_FEEDBACK}, S_FMMOD},
     {{DKind::MOD2_DEST, 0, 1}, S_FMMOD},
     // 21 LPF, 25 HPF, 29 route
-    {{DKind::LPF_MODE, 0, 8}, S_LPF},
+    {{DKind::LPF_MODE, 0, 9}, S_LPF},
     {{DKind::STANDARD, P::LOCAL_LPF_FREQ}, S_LPF},
     {{DKind::STANDARD, P::LOCAL_LPF_RESONANCE}, S_LPF},
     {{DKind::STANDARD, P::LOCAL_LPF_MORPH}, S_LPF},
@@ -4444,12 +4550,13 @@ bool soundShows(Sound* sound, const SoundControl& s) {
 		}
 		const OscType type = sound->sources[s.sec == S_OSC1 ? 0 : 1].oscType;
 		switch (s.osc) {
-		case 1: // PULSE WIDTH, BRIBERSAW's SHAPE
-			return !fm && type != OscType::SINE && (type <= OscType::ANALOG_SAW_2 || type == OscType::BRIBERSAW);
-		case 2: // WAVE INDEX, BRIBERSAW's DETUNE
-			return !fm && (type == OscType::WAVETABLE || type == OscType::BRIBERSAW);
-		case 3: // FEEDBACK, BRIBERSAW's SHIFT
-			return fm || type == OscType::BRIBERSAW;
+		case 1: // PULSE WIDTH, BRIBERSAW's SHAPE, CHIP's DUTY
+			return !fm && type != OscType::SINE
+			       && (type <= OscType::ANALOG_SAW_2 || type == OscType::BRIBERSAW || type == OscType::CHIP);
+		case 2: // WAVE INDEX, BRIBERSAW's DETUNE, CHIP's WAVE
+			return !fm && (type == OscType::WAVETABLE || type == OscType::BRIBERSAW || type == OscType::CHIP);
+		case 3: // FEEDBACK, BRIBERSAW's SHIFT, CHIP's SYNC
+			return fm || type == OscType::BRIBERSAW || type == OscType::CHIP;
 		case 4:
 			return !fm;
 		default:
@@ -6700,6 +6807,12 @@ int32_t panelControlParam(Sound* sound, uint8_t kind, int32_t id, int32_t& slot)
 	case DKind::BS_SETTING: {
 		// Its pad: osc 1's in column 4, osc 2's in column 5 (see bribersawShortcuts): SUB, SUB SHAPE, DENSITY, WIDTH
 		constexpr int8_t kRow[4] = {2, 3, 0, 1};
+		slot = (c.param >> 2) * kDisplayHeight + kRow[c.param & 3];
+		return -1;
+	}
+	case DKind::CHIP_SETTING: {
+		// The same pads (see chipShortcuts): MACRO, SPEED, MODEL, VOL STEPS
+		constexpr int8_t kRow[4] = {2, 0, 1, 3};
 		slot = (c.param >> 2) * kDisplayHeight + kRow[c.param & 3];
 		return -1;
 	}

@@ -155,6 +155,7 @@
 #include "gui/menu_item/note_row/probability.h"
 #include "gui/menu_item/osc/audio_recorder.h"
 #include "gui/menu_item/osc/bribersaw.h"
+#include "gui/menu_item/osc/chip.h"
 #include "gui/menu_item/osc/pulse_width.h"
 #include "gui/menu_item/osc/retrigger_phase.h"
 #include "gui/menu_item/osc/source/feedback.h"
@@ -256,6 +257,7 @@
 #include "modulation/params/param.h"
 #include "playback/playback_handler.h"
 #include "storage/flash_storage.h"
+#include <span>
 
 using enum l10n::String;
 using namespace deluge::modulation;
@@ -2625,12 +2627,19 @@ PLACE_SDRAM_DATA BribersawShortcut bribersawShortcuts[] = {
     {4, 3, &osc0BribersawWidthMenu},   {5, 0, &osc1BribersawSubMenu},      {5, 1, &osc1BribersawSubShapeMenu},
     {5, 2, &osc1BribersawDensityMenu}, {5, 3, &osc1BribersawWidthMenu},
 };
+// CHIP's, on the same pads: MACRO by LEVEL, SPEED by TRANSPOSE, MODEL by TYPE, VOL STEPS by PULSE WIDTH. Its WAVE, DUTY
+// and SYNC are the osc's own WAVE INDEX, PULSE WIDTH and FEEDBACK pads
+PLACE_SDRAM_DATA BribersawShortcut chipShortcuts[] = {
+    {4, 0, &osc0ChipMacroMenu}, {4, 1, &osc0ChipSpeedMenu}, {4, 2, &osc0ChipModelMenu}, {4, 3, &osc0ChipVolStepsMenu},
+    {5, 0, &osc1ChipMacroMenu}, {5, 1, &osc1ChipSpeedMenu}, {5, 2, &osc1ChipModelMenu}, {5, 3, &osc1ChipVolStepsMenu},
+};
 
 namespace {
+/// A BRIBERSAW or CHIP osc: one with its own settings on the FM modulators' pads
 bool bribersawSource(const Sound* sound, int32_t s) {
 	return sound != nullptr
 	       && (sound->getSynthMode() == SynthMode::SUBTRACTIVE || sound->getSynthMode() == SynthMode::RINGMOD)
-	       && sound->sources[s].oscType == OscType::BRIBERSAW;
+	       && (sound->sources[s].oscType == OscType::BRIBERSAW || sound->sources[s].oscType == OscType::CHIP);
 }
 } // namespace
 
@@ -2645,7 +2654,8 @@ MenuItem* bribersawShortcutAt(const Sound* sound, int32_t x, int32_t y) {
 	if (!bribersawSource(sound, x - 4)) {
 		return nullptr;
 	}
-	for (BribersawShortcut& shortcut : bribersawShortcuts) {
+	const bool chip = sound->sources[x - 4].oscType == OscType::CHIP;
+	for (BribersawShortcut& shortcut : chip ? std::span{chipShortcuts} : std::span{bribersawShortcuts}) {
 		if (shortcut.x == x && shortcut.y == y) {
 			return shortcut.item;
 		}
@@ -2653,8 +2663,31 @@ MenuItem* bribersawShortcutAt(const Sound* sound, int32_t x, int32_t y) {
 	return nullptr;
 }
 
+namespace {
+/// A CHIP osc (see bribersawSource)
+bool chipSource(const Sound* sound, int32_t s) {
+	return bribersawSource(sound, s) && sound->sources[s].oscType == OscType::CHIP;
+}
+bool isChipSound(const Sound* sound) {
+	return chipSource(sound, 0) || chipSource(sound, 1);
+}
+constexpr int32_t kPadLpf = 8;
+} // namespace
+
 bool bribersawGuidePad(const Sound* sound, int32_t x, int32_t y, bool* own) {
 	*own = false;
+	// A CHIP sound lights all it plays with, in the one colour: its osc's whole column (level, transpose, type, DUTY,
+	// retrigger phase, SYNC, WAVE, then noise or osc sync), its own settings, and the filter (morph, mode, resonance,
+	// frequency), where its CHIP filter is
+	if ((x == 2 || x == 3) && chipSource(sound, x - 2)) {
+		return true;
+	}
+	if ((x == 4 || x == 5) && chipSource(sound, x - 4)) {
+		return bribersawShortcutAt(sound, x, y) != nullptr;
+	}
+	if (x == kPadLpf) {
+		return isChipSound(sound) && y >= 4;
+	}
 	if (x == 2 || x == 3) {
 		return bribersawSource(sound, x - 2) && (y == 3 || y == 5 || y == 6);
 	}
@@ -2663,7 +2696,7 @@ bool bribersawGuidePad(const Sound* sound, int32_t x, int32_t y, bool* own) {
 }
 
 bool bribersawGuideColumn(const Sound* sound, int32_t x) {
-	return x >= 2 && x <= 5 && bribersawSource(sound, x & 1);
+	return (x >= 2 && x <= 5 && bribersawSource(sound, x & 1)) || (x == kPadLpf && isChipSound(sound));
 }
 PLACE_SDRAM_BSS bend_range::PerFinger drumBendRangeMenu{STRING_FOR_BEND_RANGE}; // The single option available for Drums
 PLACE_SDRAM_BSS patched_param::Integer volumeMenu{STRING_FOR_VOLUME_LEVEL, STRING_FOR_MASTER_LEVEL,

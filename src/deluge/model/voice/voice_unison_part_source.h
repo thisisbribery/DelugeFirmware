@@ -31,7 +31,8 @@ class LivePitchShifter;
 class DxVoice;
 namespace deluge::dsp {
 class Bribersaw;
-}
+class Chip;
+} // namespace deluge::dsp
 
 class VoiceUnisonPartSource {
 public:
@@ -45,6 +46,13 @@ public:
 	/// This part's BRIBERSAW, got now (saws at random phases) if the source became one while the note was going.
 	/// nullptr if there's no memory
 	deluge::dsp::Bribersaw* getBribersaw();
+	/// This part's CHIP, got now (at a random phase) if the source became one while the note was going. nullptr if
+	/// there's no memory
+	deluge::dsp::Chip* getChip();
+	/// This part's CHIP if it has one, else nullptr
+	[[nodiscard]] const deluge::dsp::Chip* chipIfAny() const {
+		return ownOscKind == kOwnOscChip ? static_cast<const deluge::dsp::Chip*>(ownOsc) : nullptr;
+	}
 	uint32_t getSpeedParamForNoSyncing(Source* source, int32_t phaseIncrement, int32_t pitchAdjustNeutralValue);
 
 	uint32_t oscPos; // FKA phase. No longer used for Sample playback / rate conversion position. Only waves, including
@@ -52,6 +60,10 @@ public:
 	uint32_t phaseIncrementStoredValue;
 	int32_t carrierFeedback;
 	bool active;
+	/// Which osc's state ownOsc holds: kOwnOscBribersaw or kOwnOscChip (here, in padding)
+	uint8_t ownOscKind = 0;
+	static constexpr uint8_t kOwnOscBribersaw = 0;
+	static constexpr uint8_t kOwnOscChip = 1;
 	VoiceSample* voiceSample = nullptr;
 	LivePitchShifter* livePitchShifter = nullptr;
 	gsl::owner<DxVoice*> dxVoice = nullptr;
@@ -59,6 +71,10 @@ public:
 	gsl::owner<deluge::dsp::drum_synth::Voice*> drumVoice = nullptr;
 	// RINGS' resonators, only on a drum synth source playing RINGS: tens of KB in SDRAM, from their own pool
 	deluge::dsp::drum_synth::rings::Voice* ringsVoice = nullptr;
-	// BRIBERSAW's saw phases, only on a BRIBERSAW source, from a pool
-	gsl::owner<deluge::dsp::Bribersaw*> bribersaw = nullptr;
+	// A BRIBERSAW's saw phases or a CHIP's state (ownOscKind says which), only on such a source, from a pool. One
+	// pointer for both, so voices stay the size they were
+	void* ownOsc = nullptr;
+
+private:
+	void releaseOwnOsc();
 };

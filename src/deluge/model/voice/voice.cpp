@@ -49,6 +49,7 @@
 
 #include "dsp/oscillators/basic_waves.h"
 #include "dsp/oscillators/bribersaw.h"
+#include "dsp/oscillators/chip.h"
 #include "dsp/oscillators/oscillator.h"
 #include "util/misc.h"
 #include <algorithm>
@@ -1289,6 +1290,22 @@ skipAutoRelease: {}
 		if (!doneFirstRender && paramFinalValues[params::LOCAL_ENV_0_ATTACK] > 245632) {
 			overallOscAmplitudeLastTime = overallOscAmplitude;
 		}
+		// CHIP's VOL STEPS: the level, envelope and all, moves once a frame in 1.5 dB steps, as a tracker sets it. A
+		// rise (an attack) is followed at once, so notes still start on time
+		for (int32_t s = 0; s < kNumSources; s++) {
+			if (sound.sources[s].oscType != OscType::CHIP || !sound.sources[s].chipVolSteps) {
+				continue;
+			}
+			const deluge::dsp::Chip* chip = unisonParts[0].sources[s].chipIfAny();
+			if (chip != nullptr) {
+				const int32_t stepped = deluge::dsp::Chip::stepLevel(overallOscAmplitude);
+				overallOscAmplitude =
+				    (!doneFirstRender || stepped > overallOscAmplitudeLastTime || chip->frameEndsWithin(numSamples))
+				        ? stepped
+				        : overallOscAmplitudeLastTime;
+			}
+			break;
+		}
 		overallOscillatorAmplitudeIncrement = (int32_t)(overallOscAmplitude - overallOscAmplitudeLastTime) / numSamples;
 
 		for (int32_t s = 0; s < kNumSources; s++) {
@@ -1564,6 +1581,27 @@ cantBeDoingOscSyncForFirstOsc:
 						};
 						bribersaw->render(spareRenderingBuffer[s + 2], nullptr, numSamples, settings, 0, 0, false);
 						// Written at about 2^29 for a full saw: up to a stock saw's ring mod level
+						amplitudeForRingMod <<= 2;
+						continue;
+					}
+					if (oscType == OscType::CHIP) {
+						deluge::dsp::Chip* chip = unisonParts[u].sources[s].getChip();
+						if (chip == nullptr) {
+							goto skipUnisonPart;
+						}
+						unisonParts[u].sources[s].oscPos += phaseIncrements[s] * static_cast<uint32_t>(numSamples);
+						const Source& source = sound.sources[s];
+						const deluge::dsp::Chip::Settings settings{
+						    .phaseIncrement = phaseIncrements[s],
+						    .waveIndex = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s],
+						    .pulseWidth = (uint32_t)pulseWidth,
+						    .sync = paramFinalValues[params::LOCAL_CARRIER_0_FEEDBACK + s],
+						    .model = static_cast<deluge::dsp::Chip::Model>(source.chipModel),
+						    .macro = static_cast<deluge::dsp::Chip::Macro>(source.chipMacro),
+						    .speed = source.chipSpeed,
+						};
+						chip->render(spareRenderingBuffer[s + 2], numSamples, settings, 0, 0, false);
+						// Written at about 2^29 for a full wave, as BRIBERSAW
 						amplitudeForRingMod <<= 2;
 						continue;
 					}
@@ -2974,6 +3012,42 @@ dontUseCache: {}
 				for (int32_t i = 0; i < numSamples; i++) {
 					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderL[i], amplitudeL) << 2;
 					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderR[i], amplitudeR) << 2;
+				}
+			}
+
+			// Or CHIP
+		}
+		else if (sound.sources[s].oscType == OscType::CHIP) {
+			// Stock osc sync doesn't apply to it (it has its own SYNC). Its phase still moves on, for an osc synced to
+			// it
+			unisonParts[u].sources[s].oscPos += phaseIncrement * static_cast<uint32_t>(numSamples);
+			deluge::dsp::Chip* chip = unisonParts[u].sources[s].getChip();
+			if (chip == nullptr) {
+				continue;
+			}
+
+			const Source& source = sound.sources[s];
+			const deluge::dsp::Chip::Settings settings{
+			    .phaseIncrement = phaseIncrement,
+			    .waveIndex = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s],
+			    .pulseWidth = (uint32_t)lshiftAndSaturate<1>(paramFinalValues[params::LOCAL_OSC_A_PHASE_WIDTH + s]),
+			    .sync = paramFinalValues[params::LOCAL_CARRIER_0_FEEDBACK + s],
+			    .model = static_cast<deluge::dsp::Chip::Model>(source.chipModel),
+			    .macro = static_cast<deluge::dsp::Chip::Macro>(source.chipMacro),
+			    .speed = source.chipSpeed,
+			};
+
+			if (!stereoBuffer) {
+				chip->render(oscBuffer, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
+			}
+			else {
+				// Mono, panned like the other oscs
+				int32_t* render = spareRenderingBuffer[2];
+				memset(render, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+				chip->render(render, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
+				for (int32_t i = 0; i < numSamples; i++) {
+					oscBuffer[(i << 1)] += multiply_32x32_rshift32(render[i], amplitudeL) << 2;
+					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(render[i], amplitudeR) << 2;
 				}
 			}
 

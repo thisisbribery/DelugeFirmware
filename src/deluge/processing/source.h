@@ -42,6 +42,12 @@ public:
 	// These are not valid for Samples
 	int16_t transpose;
 	int8_t cents;
+	/// CHIP's settings, here in padding (a kit row's Sound has no room to spare): MODEL (a Chip::Model), VOL STEPS,
+	/// MACRO (a Chip::Macro) and SPEED (the frame rate, 0 to Chip::kMaxSpeed, see Chip::speedHz)
+	uint8_t chipModel : 3 {0};
+	uint8_t chipVolSteps : 1 {0};
+	uint8_t chipMacro : 4 {0};
+	uint8_t chipSpeed{25};
 	PhaseIncrementFineTuner fineTuner;
 
 	MultiRangeArray ranges;

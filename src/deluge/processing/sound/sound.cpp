@@ -18,6 +18,7 @@
 #include "processing/sound/sound.h"
 #include "definitions_cxx.hpp"
 #include "dsp/dx/engine.h"
+#include "dsp/oscillators/chip.h"
 #include "gui/l10n/l10n.h"
 #include "gui/ui/root_ui.h"
 #include "gui/ui/sound_editor.h"
@@ -1915,8 +1916,9 @@ PatchCableAcceptance Sound::maySourcePatchToParam(PatchSource s, uint8_t p, Para
 		                                                                      : PatchCableAcceptance::EDITABLE;
 
 	case params::LOCAL_CARRIER_0_FEEDBACK:
-		// Outside FM, only a BRIBERSAW osc uses it (as SHIFT)
-		if (synthMode != SynthMode::FM && sources[0].oscType != OscType::BRIBERSAW) {
+		// Outside FM, only a BRIBERSAW osc (as SHIFT) and a CHIP osc (as SYNC) use it
+		if (synthMode != SynthMode::FM && sources[0].oscType != OscType::BRIBERSAW
+		    && sources[0].oscType != OscType::CHIP) {
 			return PatchCableAcceptance::DISALLOWED;
 		}
 		return (isSourceActiveEver(0, paramManager)
@@ -1940,8 +1942,9 @@ PatchCableAcceptance Sound::maySourcePatchToParam(PatchSource s, uint8_t p, Para
 		                                                                      : PatchCableAcceptance::EDITABLE;
 
 	case params::LOCAL_CARRIER_1_FEEDBACK:
-		// Outside FM, only a BRIBERSAW osc uses it (as SHIFT)
-		if (synthMode != SynthMode::FM && sources[1].oscType != OscType::BRIBERSAW) {
+		// Outside FM, only a BRIBERSAW osc (as SHIFT) and a CHIP osc (as SYNC) use it
+		if (synthMode != SynthMode::FM && sources[1].oscType != OscType::BRIBERSAW
+		    && sources[1].oscType != OscType::CHIP) {
 			return PatchCableAcceptance::DISALLOWED;
 		}
 		return (isSourceActiveEver(1, paramManager)
@@ -4366,6 +4369,25 @@ Error Sound::readSourceFromFile(Deserializer& reader, int32_t s, ParamManagerFor
 			source->bsSubSquare = reader.readTagOrAttributeValueInt() != 0;
 			reader.exitTag("bsSubSquare");
 		}
+		else if (!strcmp(tagName, "chipModel")) {
+			source->chipModel =
+			    std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, deluge::dsp::Chip::kNumModels - 1);
+			reader.exitTag("chipModel");
+		}
+		else if (!strcmp(tagName, "chipMacro")) {
+			source->chipMacro =
+			    std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, deluge::dsp::Chip::kNumMacros - 1);
+			reader.exitTag("chipMacro");
+		}
+		else if (!strcmp(tagName, "chipSpeed")) {
+			source->chipSpeed =
+			    std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, deluge::dsp::Chip::kMaxSpeed);
+			reader.exitTag("chipSpeed");
+		}
+		else if (!strcmp(tagName, "chipVolSteps")) {
+			source->chipVolSteps = reader.readTagOrAttributeValueInt() != 0;
+			reader.exitTag("chipVolSteps");
+		}
 		else if (!strcmp(tagName, "linearInterpolation")) {
 			if (reader.readTagOrAttributeValueInt()) {
 				source->sampleControls.interpolationMode = InterpolationMode::LINEAR;
@@ -4577,6 +4599,21 @@ void Sound::writeSourceToFile(Serializer& writer, int32_t s, char const* tagName
 			}
 			if (source->bsSubSquare) {
 				writer.writeAttribute("bsSubSquare", 1);
+			}
+		}
+		else if (source->oscType == OscType::CHIP) {
+			// Only what's not the default
+			if (source->chipModel != 0) {
+				writer.writeAttribute("chipModel", source->chipModel);
+			}
+			if (source->chipMacro != 0) {
+				writer.writeAttribute("chipMacro", source->chipMacro);
+			}
+			if (source->chipSpeed != deluge::dsp::Chip::kDefaultSpeed) {
+				writer.writeAttribute("chipSpeed", source->chipSpeed);
+			}
+			if (source->chipVolSteps) {
+				writer.writeAttribute("chipVolSteps", 1);
 			}
 		}
 	}

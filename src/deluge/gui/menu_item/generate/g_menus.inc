@@ -70,6 +70,10 @@ osc::BribersawDensity osc0BribersawDensityMenu{STRING_FOR_DENSITY, 0};
 osc::BribersawWidth osc0BribersawWidthMenu{STRING_FOR_BRIBERSAW_WIDTH, 0};
 osc::BribersawSub osc0BribersawSubMenu{STRING_FOR_BRIBERSAW_SUB, 0};
 osc::BribersawSubShape osc0BribersawSubShapeMenu{STRING_FOR_BRIBERSAW_SUB_SHAPE, 0};
+osc::ChipModel osc0ChipModelMenu{STRING_FOR_CHIP_MODEL, 0};
+osc::ChipMacro osc0ChipMacroMenu{STRING_FOR_CHIP_MACRO, 0};
+osc::ChipSpeed osc0ChipSpeedMenu{STRING_FOR_CHIP_SPEED, 0};
+osc::ChipVolSteps osc0ChipVolStepsMenu{STRING_FOR_CHIP_VOL_STEPS, 0};
 osc::source::Feedback source0FeedbackMenu{STRING_FOR_FEEDBACK, STRING_FOR_CARRIER_FEED_MENU_TITLE, params::LOCAL_CARRIER_0_FEEDBACK, 0};
 osc::RetriggerPhase osc0PhaseMenu{STRING_FOR_RETRIGGER_PHASE, STRING_FOR_OSC_R_PHASE_MENU_TITLE, 0, false};
 sample::Reverse sample0ReverseMenu{STRING_FOR_REVERSE, STRING_FOR_SAMP_REVERSE_MENU_TITLE, 0};
@@ -81,7 +85,7 @@ sample::Start sample0StartMenu{STRING_FOR_START_POINT, 0};
 sample::End sample0EndMenu{STRING_FOR_END_POINT, 0};
 sample::StartOffset sample0StartOffsetMenu{STRING_FOR_START_OFFSET, 0};
 sample::OffsetWrap sample0OffsetWrapMenu{STRING_FOR_OFFSET_WRAP, 0};
-std::array<MenuItem*, 20> child6 = {
+std::array<MenuItem*, 24> child6 = {
     &osc0TypeMenu,
     &deluge::gui::menu_item::file0SelectorMenu,
     &source0TransposeMenu,
@@ -91,6 +95,10 @@ std::array<MenuItem*, 20> child6 = {
     &osc0BribersawWidthMenu,
     &osc0BribersawSubMenu,
     &osc0BribersawSubShapeMenu,
+    &osc0ChipModelMenu,
+    &osc0ChipMacroMenu,
+    &osc0ChipSpeedMenu,
+    &osc0ChipVolStepsMenu,
     &source0FeedbackMenu,
     &osc0PhaseMenu,
     &sample0ReverseMenu,
@@ -113,6 +121,10 @@ osc::BribersawDensity osc1BribersawDensityMenu{STRING_FOR_DENSITY, 1};
 osc::BribersawWidth osc1BribersawWidthMenu{STRING_FOR_BRIBERSAW_WIDTH, 1};
 osc::BribersawSub osc1BribersawSubMenu{STRING_FOR_BRIBERSAW_SUB, 1};
 osc::BribersawSubShape osc1BribersawSubShapeMenu{STRING_FOR_BRIBERSAW_SUB_SHAPE, 1};
+osc::ChipModel osc1ChipModelMenu{STRING_FOR_CHIP_MODEL, 1};
+osc::ChipMacro osc1ChipMacroMenu{STRING_FOR_CHIP_MACRO, 1};
+osc::ChipSpeed osc1ChipSpeedMenu{STRING_FOR_CHIP_SPEED, 1};
+osc::ChipVolSteps osc1ChipVolStepsMenu{STRING_FOR_CHIP_VOL_STEPS, 1};
 osc::source::Feedback source1FeedbackMenu{STRING_FOR_FEEDBACK, STRING_FOR_CARRIER_FEED_MENU_TITLE, params::LOCAL_CARRIER_0_FEEDBACK, 1};
 osc::RetriggerPhase osc1PhaseMenu{STRING_FOR_RETRIGGER_PHASE, STRING_FOR_OSC_R_PHASE_MENU_TITLE, 1, false};
 sample::Reverse sample1ReverseMenu{STRING_FOR_REVERSE, STRING_FOR_SAMP_REVERSE_MENU_TITLE, 1};
@@ -124,7 +136,7 @@ sample::Start sample1StartMenu{STRING_FOR_START_POINT, 1};
 sample::End sample1EndMenu{STRING_FOR_END_POINT, 1};
 sample::StartOffset sample1StartOffsetMenu{STRING_FOR_START_OFFSET, 1};
 sample::OffsetWrap sample1OffsetWrapMenu{STRING_FOR_OFFSET_WRAP, 1};
-std::array<MenuItem*, 20> child7 = {
+std::array<MenuItem*, 24> child7 = {
     &osc1TypeMenu,
     &deluge::gui::menu_item::file1SelectorMenu,
     &source1TransposeMenu,
@@ -134,6 +146,10 @@ std::array<MenuItem*, 20> child7 = {
     &osc1BribersawWidthMenu,
     &osc1BribersawSubMenu,
     &osc1BribersawSubShapeMenu,
+    &osc1ChipModelMenu,
+    &osc1ChipMacroMenu,
+    &osc1ChipSpeedMenu,
+    &osc1ChipVolStepsMenu,
     &source1FeedbackMenu,
     &osc1PhaseMenu,
     &sample1ReverseMenu,
