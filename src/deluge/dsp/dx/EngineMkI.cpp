@@ -31,8 +31,6 @@
 using std::max;
 using std::min;
 
-const int32_t __attribute__((aligned(16))) zeros[DX_MAX_N] = {0};
-
 static const uint16_t NEGATIVE_BIT = 0x8000;
 static const uint16_t ENV_BITDEPTH = 14;
 
@@ -104,13 +102,13 @@ inline int32_t mkiSin(int32_t phase, uint16_t env) {
 		return result << 13;
 }
 
-// The kernels render() uses. Same output as mkiSin() and the member computes below, bit for bit, made cheaper for the
+// The kernels render() uses. Same output as mkiSin() and v1.63's member computes, bit for bit, made cheaper for the
 // A9 (about 12 instructions a sine instead of about 25, and no branches):
 // - the sine is read from a half wave table, not a quarter wave picked by a switch (FM moves the quadrant every few
 //   samples, so the compare chain kept mispredicting); the exp table is stored reversed with its 4096 added; the sign
 //   is an XOR, as (-result - 1) is ~result
 // - frequencies stay in registers (the output store made the compiler reload them every sample)
-// - no read of the zeros table when not adding
+// - no zeros table: not adding skips the read
 namespace {
 
 using Tables = EngineMkI::Tables;
@@ -272,151 +270,8 @@ void mkiComputeFb3Fast(const Tables& tables, int32_t* output, int n, FmOpParams*
 
 } // namespace
 
-void EngineMkI::compute(int32_t* output, int n, const int32_t* input, int32_t phase0, int32_t freq, int32_t gain1,
-                        int32_t gain2, int32_t dgain, bool add) {
-	int32_t gain = gain1;
-	int32_t phase = phase0;
-	const int32_t* adder = add ? output : zeros;
-
-	for (int i = 0; i < n; i++) {
-		gain += dgain;
-		int32_t y = mkiSin((phase + input[i]), gain);
-		output[i] = y + adder[i];
-		phase += freq;
-	}
-}
-
-void EngineMkI::compute_pure(int32_t* output, int n, int32_t phase0, int32_t freq, int32_t gain1, int32_t gain2,
-                             int32_t dgain, bool add) {
-	int32_t gain = gain1;
-	int32_t phase = phase0;
-	const int32_t* adder = add ? output : zeros;
-
-	for (int i = 0; i < n; i++) {
-		gain += dgain;
-		int32_t y = mkiSin(phase, gain);
-		output[i] = y + adder[i];
-		phase += freq;
-	}
-}
-
-void EngineMkI::compute_fb(int32_t* output, int n, int32_t phase0, int32_t freq, int32_t gain1, int32_t gain2,
-                           int32_t dgain, int32_t* fb_buf, int fb_shift, bool add) {
-	int32_t gain = gain1;
-	int32_t phase = phase0;
-	const int32_t* adder = add ? output : zeros;
-	int32_t y0 = fb_buf[0];
-	int32_t y = fb_buf[1];
-
-	for (int i = 0; i < n; i++) {
-		gain += dgain;
-		int32_t scaled_fb = (y0 + y) >> (fb_shift + 1);
-		y0 = y;
-		y = mkiSin((phase + scaled_fb), gain);
-		output[i] = y + adder[i];
-		phase += freq;
-	}
-
-	fb_buf[0] = y0;
-	fb_buf[1] = y;
-}
-
-// exclusively used for ALGO 6 with feedback
-void EngineMkI::compute_fb2(int32_t* output, int n, FmOpParams* parms, int32_t gain01, int32_t gain02, int32_t dgain0,
-                            int32_t* fb_buf, int fb_shift) {
-	int32_t dgain[2];
-	int32_t gain[2];
-	int32_t phase[2];
-	int32_t y0 = fb_buf[0];
-	int32_t y = fb_buf[1];
-
-	phase[0] = parms[0].phase;
-	phase[1] = parms[1].phase;
-
-	parms[1].gain_out = (ENV_MAX - (parms[1].level_in >> (28 - ENV_BITDEPTH)));
-
-	gain[0] = gain01;
-	gain[1] = parms[1].gain_out == 0 ? (ENV_MAX - 1) : parms[1].gain_out;
-
-	dgain[0] = dgain0;
-	dgain[1] = (parms[1].gain_out - (parms[1].gain_out == 0 ? (ENV_MAX - 1) : parms[1].gain_out));
-
-	for (int i = 0; i < n; i++) {
-		int32_t scaled_fb = (y0 + y) >> (fb_shift + 1);
-
-		// op 0
-		gain[0] += dgain[0];
-		y0 = y;
-		y = mkiSin(phase[0] + scaled_fb, gain[0]);
-		phase[0] += parms[0].freq;
-
-		// op 1
-		gain[1] += dgain[1];
-		y = mkiSin(phase[1] + y, gain[1]);
-		phase[1] += parms[1].freq;
-
-		output[i] = y;
-	}
-	fb_buf[0] = y0;
-	fb_buf[1] = y;
-}
-
-// exclusively used for ALGO 4 with feedback
-void EngineMkI::compute_fb3(int32_t* output, int n, FmOpParams* parms, int32_t gain01, int32_t gain02, int32_t dgain0,
-                            int32_t* fb_buf, int fb_shift) {
-	int32_t dgain[3];
-	int32_t gain[3];
-	int32_t phase[3];
-	int32_t y0 = fb_buf[0];
-	int32_t y = fb_buf[1];
-
-	phase[0] = parms[0].phase;
-	phase[1] = parms[1].phase;
-	phase[2] = parms[2].phase;
-
-	parms[1].gain_out = (ENV_MAX - (parms[1].level_in >> (28 - ENV_BITDEPTH)));
-	parms[2].gain_out = (ENV_MAX - (parms[2].level_in >> (28 - ENV_BITDEPTH)));
-
-	gain[0] = gain01;
-	gain[1] = parms[1].gain_out == 0 ? (ENV_MAX - 1) : parms[1].gain_out;
-	gain[2] = parms[2].gain_out == 0 ? (ENV_MAX - 1) : parms[2].gain_out;
-
-	dgain[0] = dgain0;
-	dgain[1] = (parms[1].gain_out - (parms[1].gain_out == 0 ? (ENV_MAX - 1) : parms[1].gain_out));
-	dgain[2] = (parms[2].gain_out - (parms[2].gain_out == 0 ? (ENV_MAX - 1) : parms[2].gain_out));
-
-	for (int i = 0; i < n; i++) {
-		int32_t scaled_fb = (y0 + y) >> (fb_shift + 1);
-
-		// op 0
-		gain[0] += dgain[0];
-		y0 = y;
-		y = mkiSin(phase[0] + scaled_fb, gain[0]);
-		phase[0] += parms[0].freq;
-
-		// op 1
-		gain[1] += dgain[1];
-		y = mkiSin(phase[1] + y, gain[1]);
-		phase[1] += parms[1].freq;
-
-		// op 2
-		gain[2] += dgain[2];
-		y = mkiSin(phase[2] + y, gain[2]);
-		phase[2] += parms[2].freq;
-
-		output[i] = y;
-	}
-	fb_buf[0] = y0;
-	fb_buf[1] = y;
-}
-
 void EngineMkI::render(int32_t* output, int n, FmOpParams* params, int algorithm, int32_t* fb_buf,
                        int32_t feedback_shift) {
-	if (mkiV163ForBench) { // TEST ONLY: removed at release
-		renderV163(output, n, params, algorithm, fb_buf, feedback_shift);
-		return;
-	}
-
 	const int kLevelThresh = ENV_MAX - 100;
 	FmAlgorithm alg = algorithms[algorithm];
 	bool has_contents[3] = {true, false, false};
@@ -495,88 +350,6 @@ void EngineMkI::render(int32_t* output, int n, FmOpParams* params, int algorithm
 			}
 			else {
 				mkiComputeFast<false>(tables_, outptr, n, buf_[inbus - 1].get(), param.phase, param.freq, gain1, dgain);
-			}
-
-			has_contents[outbus] = true;
-		}
-		else if (!add) {
-			has_contents[outbus] = false;
-		}
-		param.phase += param.freq * n;
-	}
-}
-
-// TEST ONLY: removed at release (with the member computes above and zeros[], which only it uses)
-void EngineMkI::renderV163(int32_t* output, int n, FmOpParams* params, int algorithm, int32_t* fb_buf,
-                           int32_t feedback_shift) {
-	const int kLevelThresh = ENV_MAX - 100;
-	FmAlgorithm alg = algorithms[algorithm];
-	bool has_contents[3] = {true, false, false};
-	bool fb_on = feedback_shift < 16;
-	const int inv_n = (1 << 30) / n;
-
-	switch (algorithm) {
-	case 3:
-	case 5:
-		if (fb_on)
-			alg.ops[0] = 0xc4;
-	}
-
-	for (int op = 0; op < 6; op++) {
-		int flags = alg.ops[op];
-		bool add = (flags & OUT_BUS_ADD) != 0;
-		FmOpParams& param = params[op];
-		int inbus = (flags >> 4) & 3;
-		int outbus = flags & 3;
-		int32_t* outptr = (outbus == 0) ? output : buf_[outbus - 1].get();
-		int32_t gain1 = param.gain_out == 0 ? (ENV_MAX - 1) : param.gain_out;
-		int32_t gain2 = ENV_MAX - (param.level_in >> (28 - ENV_BITDEPTH));
-		param.gain_out = gain2;
-		int32_t dgain = div_n(gain2 - gain1 + (n >> 1), inv_n);
-
-		if (gain1 <= kLevelThresh || gain2 <= kLevelThresh) {
-
-			if (!has_contents[outbus]) {
-				add = false;
-			}
-
-			if (inbus == 0 || !has_contents[inbus]) {
-				// PG: this is my 'dirty' implementation of FB for 2 and 3 operators...
-				if ((flags & 0xc0) == 0xc0 && fb_on) {
-					switch (algorithm) {
-					// three operator feedback, process exception for ALGO 4
-					case 3:
-						compute_fb3(outptr, n, params, gain1, gain2, dgain, fb_buf,
-						            min((feedback_shift + 2), (int32_t)16));
-						params[1].phase += params[1].freq * n; // hack, we already processed op-5 - op-4
-						params[2].phase += params[2].freq * n; // yuk yuk
-						op += 2;                               // ignore the 2 other operators
-						break;
-					// two operator feedback, process exception for ALGO 6
-					case 5:
-						compute_fb2(outptr, n, params, gain1, gain2, dgain, fb_buf,
-						            min((feedback_shift + 2), (int32_t)16));
-						params[1].phase += params[1].freq * n; // yuk, hack, we already processed op-5
-						op++;                                  // ignore next operator;
-						break;
-					case 31:
-						// one operator feedback, process exception for ALGO 32
-						compute_fb(outptr, n, param.phase, param.freq, gain1, gain2, dgain, fb_buf,
-						           min((feedback_shift + 2), (int32_t)16), add);
-						break;
-					default:
-						// one operator feedback, normal process
-						compute_fb(outptr, n, param.phase, param.freq, gain1, gain2, dgain, fb_buf, feedback_shift,
-						           add);
-						break;
-					}
-				}
-				else {
-					compute_pure(outptr, n, param.phase, param.freq, gain1, gain2, dgain, add);
-				}
-			}
-			else {
-				compute(outptr, n, buf_[inbus - 1].get(), param.phase, param.freq, gain1, gain2, dgain, add);
 			}
 
 			has_contents[outbus] = true;

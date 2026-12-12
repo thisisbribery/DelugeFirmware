@@ -12,7 +12,6 @@
 
 #include "dsp/filter/broog.h"
 #include "dsp/drum_synth/broog.h"
-#include "processing/engines/cpu_meter.h" // TEST ONLY: removed at release (the bench's code-path switch)
 #include "util/functions.h"
 #include <algorithm>
 #include <arm_neon.h>
@@ -22,23 +21,6 @@
 namespace deluge::dsp::filter {
 
 namespace {
-
-// TEST ONLY: removed at release. The bench's four BROOG states, cpu_meter::kVarBroogA / kVarBroogB (see cpu_meter.h):
-//   neither  scalar ladder (batched coefficients, input and output as NEON passes) + shared setConfig answer
-//   B        v1.63 ladder + shared setConfig answer
-//   A        round 3 NEON ladder (plainMono, ec60bb8cf) + shared setConfig answer
-//   A + B    v1.63 everything
-enum class Ladder { kScalar, kV163, kNeon };
-[[gnu::always_inline]] inline uint32_t broogBits() {
-	return cpu_meter::variant & (cpu_meter::kVarBroogA | cpu_meter::kVarBroogB);
-}
-[[gnu::always_inline]] inline Ladder ladderPath() {
-	const uint32_t v = broogBits();
-	return (v == 0) ? Ladder::kScalar : (v == cpu_meter::kVarBroogA) ? Ladder::kNeon : Ladder::kV163;
-}
-[[gnu::always_inline]] inline bool shareConfig() {
-	return broogBits() != (cpu_meter::kVarBroogA | cpu_meter::kVarBroogB);
-}
 
 constexpr float kUnit = 134217728.f; // 2^27: a full sawtooth at VOLUME 10
 constexpr float kRate = 44100.f;
@@ -226,33 +208,6 @@ q31_t BroogFilter::setConfig(q31_t frequency, q31_t resonance, FilterMode mode, 
 	lastResonance_ = resonance;
 	lastMorph_ = morph;
 
-	// The last answer any BROOG ladder worked out, kept once for all of them: a chord's voices, struck together, mostly
-	// share their cutoff, emphasis and drive block by block, so all but the first take it from here.
-	// (TEST ONLY: the variant check removed at release.)
-	struct Shared {
-		q31_t frequency, resonance, morph;
-		bool valid;
-		Coefs to;
-		float w, top, invTop, restBias, inGain, outGain;
-	};
-	static Shared shared{};
-	const bool share = shareConfig();
-	if (share && shared.valid && frequency == shared.frequency && resonance == shared.resonance
-	    && morph == shared.morph) {
-		to_ = shared.to;
-		w_ = shared.w;
-		top_ = shared.top;
-		invTop_ = shared.invTop;
-		restBias_ = shared.restBias;
-		inGain_ = shared.inGain;
-		outGain_ = shared.outGain;
-		if (!primed_) {
-			from_ = to_;
-			primed_ = true;
-		}
-		return filterGain;
-	}
-
 	// The Deluge's cutoff as tan(pi fc / fs), 1 = 2^28, as its ladders take it: where this one rings
 	// (Floors and clamps here by the integers or NEON, not VFP compares: each of those waits for the FPU to drain.)
 	// 2684 / 2^28 is the last tan below the floor of 1e-5
@@ -298,9 +253,6 @@ q31_t BroogFilter::setConfig(q31_t frequency, q31_t resonance, FilterMode mode, 
 	const float slope = 1.f - (b * b); // tanh's slope near its centre, near enough
 	const float pass = exp2f(interp(kPassAt, kPassDb, log2Hz) * (3.3219281f / 20.f));
 	outGain_ = (kUnit / 2147483648.f) * (1.f + slope * k0) / (kPairDrive * slope) * pass * exp2f(-1.4f * drive);
-	if (share) {
-		shared = {frequency, resonance, morph, true, to_, w_, top_, invTop_, restBias_, inGain_, outGain_};
-	}
 	return filterGain;
 }
 
@@ -350,7 +302,7 @@ namespace {
 /// u and the next sample's fed back sum S' = p.s + Q u. So a sample waits only on the pair's tanh (one divide) and two
 /// multiply-adds, not on the four stages one after another. The coefficients step every kRun samples while they ramp.
 constexpr int32_t kRun = 8;
-static_assert(kRun == 8, "plainMono counts runs by a shift");
+static_assert(kRun == 8, "plainScalar counts runs by a shift");
 
 struct Par {
 	float m00, m10, m11, m20, m21, m22, m30, m31, m32, m33; ///< M, lower triangular
@@ -422,48 +374,6 @@ inline Par parFor(float g, float k, float inv, const Pair& pr) {
 	return k + p.tGain * t;
 }
 
-/// A run of m samples of the plain mono ladder in parallel form, as tickPar() one sample at a time gives them, bit for
-/// bit, with its work moved round so the A9 has something to issue while it waits: its VFP issues in order, so a
-/// sample's chain (the pair's tanh and its divide, about 60 cycles) used to hold up the state update and the output
-/// behind it. Here a sample's state update, the next sample's input and fed back sum and the last sample's output all
-/// wait on nothing the chain is working out, so they fill its gaps. xGain / xOff take the input to (x + bias) / top.
-[[gnu::always_inline]] inline void runParMono(q31_t* s, int32_t m, int32_t inc, BroogFilter::State& st, const Par& p,
-                                              float xGain, float xOff, float outGain) {
-	float s0 = st.s[0], s1 = st.s[1], s2 = st.s[2], s3 = st.s[3];
-	// Sample 0: its state is already up to date
-	float pre = preFor(st, p);
-	float u = st.u;
-	float sum = pre + p.q * u; // S for this sample
-	float uN = pairStep((static_cast<float>(*s) * xGain + xOff) - p.kIT * pre, u, p.keep * u + p.tOff, p);
-	// The next sample's fed back sum and input, ready before its chain starts
-	pre = (p.p0 * s0 + p.p1 * s1) + (p.p2 * s2 + p.p3 * s3);
-	q31_t* const end = s + (m - 1) * inc;
-	float c = (static_cast<float>(*std::min(s + inc, end)) * xGain + xOff) - p.kIT * pre;
-	for (q31_t* at = s + inc; at <= end; at += inc) {
-		// uN is this sample's u, c its input less the fed back sum; s0..s3 the last sample's states
-		const float uNext = pairStep(c, uN, p.keep * uN + p.tOff, p);
-		// Off the chain: the last sample's output, its state update with the u it made, this sample's S, and the
-		// next sample's fed back sum and input (this one's again on the last, unused)
-		*s = q31_from_float((sum + p.g4 * uN) * outGain);
-		s = at;
-		sum = pre + p.q * uN;
-		const float n0 = p.m00 * s0 + p.b0 * uN;
-		const float n1 = (p.m10 * s0 + p.m11 * s1) + p.b1 * uN;
-		const float n2 = (p.m20 * s0 + p.m21 * s1) + (p.m22 * s2 + p.b2 * uN);
-		const float n3 = (p.m30 * s0 + p.m31 * s1) + (p.m32 * s2 + p.m33 * s3) + p.b3 * uN;
-		s0 = n0, s1 = n1, s2 = n2, s3 = n3;
-		pre = (p.p0 * s0 + p.p1 * s1) + (p.p2 * s2 + p.p3 * s3);
-		c = (static_cast<float>(*std::min(at + inc, end)) * xGain + xOff) - p.kIT * pre;
-		uN = uNext;
-	}
-	*s = q31_from_float((sum + p.g4 * uN) * outGain);
-	st.s[0] = p.m00 * s0 + p.b0 * uN;
-	st.s[1] = (p.m10 * s0 + p.m11 * s1) + p.b1 * uN;
-	st.s[2] = (p.m20 * s0 + p.m21 * s1) + (p.m22 * s2 + p.b2 * uN);
-	st.s[3] = (p.m30 * s0 + p.m31 * s1) + (p.m32 * s2 + p.m33 * s3) + p.b3 * uN;
-	st.u = uN;
-}
-
 /// The coefficients for a run of m samples, done into the buffer, at the ramp's middle
 [[gnu::always_inline]] inline Par parAt(const BroogFilter::Coefs& c, const BroogFilter::Coefs& d, int32_t done,
                                         int32_t m, const Pair& pr) {
@@ -483,318 +393,11 @@ namespace {
 }
 } // namespace
 
-// TEST ONLY: removed at release. v1.63's mono loop, for the bench's A/B.
-void BroogFilter::doFilterV163(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
-	const int32_t n = static_cast<int32_t>((endSample - startSample + sampleIncrement - 1) / sampleIncrement);
-	if (n <= 0) {
-		return;
-	}
-	Run run = runFor(n);
-	State st = l;
-	Coefs c = run.c;
-	*startSample = add_saturate(*startSample, static_cast<q31_t>(hiss(seed_) / run.inGain));
-	if (run.fm == nullptr) {
-		// The input as (x + bias) / top in one multiply-add
-		const float xGain = run.inGain * run.pair.invTop, xOff = kBias * run.pair.invTop;
-		const int32_t len = moving(run) ? kRun : n;
-		q31_t* s = startSample;
-		for (int32_t done = 0; done < n; done += len) {
-			const int32_t m = std::min(len, n - done);
-			const Par p = parAt(run.c, run.d, done, m, run.pair);
-			runParMono(s, m, sampleIncrement, st, p, xGain, xOff, run.outGain);
-			s += m * sampleIncrement;
-		}
-	}
-	else {
-		const float* fm = run.fm;
-		for (q31_t* s = startSample; s < endSample; s += sampleIncrement) {
-			ramp(c, run.d);
-			const Coefs m = modulated(c, run.w, *fm++);
-			*s = q31_from_float(tick(static_cast<float>(*s) * run.inGain, st, m.g, m.k, m.inv, run.pair) * run.outGain);
-		}
-	}
-	l = st;
-	done();
-}
-
 namespace {
-// TEST ONLY: removed at release (the bench's state A, kept for reference: +30% on the A9, see NOTES). Everything from
-// here to plainMono() inclusive.
-// The plain mono ladder in NEON (v1.64). The parallel form's state update and fed back sums two lanes at a time, the
-// states held as E = (s0, s2) and O = (s1, s3): each lane runs its row's sums in the order tickPar() writes them (a
-// lane with nothing to add adds a 0), so every sample comes out bit for bit as tickPar()'s. u goes in last, so a
-// sample's u reaches the sample after next's fed back sum in as few steps as it can. M is Toeplitz (m_ij hangs on i - j
-// only), so two pairs, (d, e2) and (e1, e3), give every lane of it.
-//
-// The A9's VFP and NEON issue in order, one instruction after another, each waiting for its operands. A sample's
-// chain (the pair's input, its clamp, the tanh's divide, the Newton step: about 58 cycles) holds the next sample up,
-// and everything else (the states, the sums, the input and output) only needs to fit in its gaps. GCC's scheduler
-// can't see that the chain runs on into the next iteration, so it puts the rest first and the chain waits behind it;
-// the loop below is written in the order it should issue, and compiled without the scheduler (kInOrder).
-#if defined(__GNUC__) && !defined(__clang__)
-#define BROOG_IN_ORDER                                                                                                 \
-	gnu::noinline, gnu::optimize("no-schedule-insns", "no-schedule-insns2", "no-tree-ter", "no-associative-math")
-#define BROOG_AS_WRITTEN gnu::optimize("no-associative-math")
-#else
-#define BROOG_IN_ORDER gnu::noinline
-#define BROOG_AS_WRITTEN
-#endif
-
-constexpr int32_t kBatch = 16; ///< Runs whose coefficients are worked out together, four at a time
-
-/// A batch of runs' coefficients, run r's pairs at [2r]: M as (d, e2) and (e1, e3), b as (b0, b2) and (b1, b3), p as
-/// (p0, p2) and (p1, p3), the first sample's sum c.s as (c0, c2) and (c1, h)
-struct Batch {
-	alignas(16) float D0[2 * kBatch], D1[2 * kBatch], bE[2 * kBatch], bO[2 * kBatch];
-	alignas(16) float pE[2 * kBatch], pO[2 * kBatch], cE[2 * kBatch], cO[2 * kBatch];
-	alignas(16) float bU[kBatch], q[kBatch], g4[kBatch], kIT[kBatch], keep[kBatch], tGain[kBatch], tOff[kBatch];
-};
-
-/// a's and b's lanes as pairs: a0, b0, a1, b1, ...
-[[gnu::always_inline]] inline void pairs(float* to, float32x4_t a, float32x4_t b) {
-	float32x4x2_t v;
-	v.val[0] = a;
-	v.val[1] = b;
-	vst2q_f32(to, v);
-}
-
-/// parAt() and parFor() for runs first .. first + num - 1 (runs of len samples from done0, the last cut at n), four
-/// runs at a time in NEON lanes, each value by the same steps in the same order as parFor's
-[[BROOG_AS_WRITTEN]] void batchFor(Batch& b, const BroogFilter::Run& run, int32_t done0, int32_t len, int32_t n,
-                                   int32_t num) {
-	const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f);
-	const int32x4_t step = {0, len, 2 * len, 3 * len};
-	for (int32_t r = 0; r < num; r += 4) {
-		const int32x4_t done = vaddq_s32(vdupq_n_s32(done0 + r * len), step);
-		const int32x4_t m = vminq_s32(vdupq_n_s32(len), vsubq_s32(vdupq_n_s32(n), done));
-		const float32x4_t mid =
-		    vmlaq_f32(vcvtq_f32_s32(done), vdupq_n_f32(0.5f), vcvtq_f32_s32(vaddq_s32(m, vdupq_n_s32(1))));
-		const float32x4_t g = vmlaq_f32(vdupq_n_f32(run.c.g), vdupq_n_f32(run.d.g), mid);
-		const float32x4_t k = vmlaq_f32(vdupq_n_f32(run.c.k), vdupq_n_f32(run.d.k), mid);
-		const float32x4_t inv = vmlaq_f32(vdupq_n_f32(run.c.inv), vdupq_n_f32(run.d.inv), mid);
-		const float32x4_t g2 = vmulq_f32(g, g), g3 = vmulq_f32(g2, g), g4 = vmulq_f32(g2, g2), h = vsubq_f32(one, g);
-		const float32x4_t h2 = vmulq_f32(two, h);
-		const float32x4_t d = vsubq_f32(h2, one), e1 = vmulq_f32(h2, g), e2 = vmulq_f32(h2, g2), e3 = vmulq_f32(h2, g3);
-		const float32x4_t b0 = vmulq_f32(two, g), b1 = vmulq_f32(two, g2), b2 = vmulq_f32(two, g3),
-		                  b3 = vmulq_f32(two, g4);
-		const float32x4_t c0 = vmulq_f32(h, g3), c1 = vmulq_f32(h, g2), c2 = vmulq_f32(h, g);
-		const float32x4_t p0 = vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(c0, d), c1, e1), c2, e2), h, e3);
-		const float32x4_t p1 = vmlaq_f32(vmlaq_f32(vmulq_f32(c1, d), c2, e1), h, e2);
-		const float32x4_t p2 = vmlaq_f32(vmulq_f32(c2, d), h, e1);
-		const float32x4_t p3 = vmulq_f32(h, d);
-		const float32x4_t q = vmlaq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(c0, b0), c1, b1), c2, b2), h, b3);
-		const float32x4_t invTop = vdupq_n_f32(run.pair.invTop);
-		pairs(b.D0 + 2 * r, d, e2);
-		pairs(b.D1 + 2 * r, e1, e3);
-		pairs(b.bE + 2 * r, b0, b2);
-		pairs(b.bO + 2 * r, b1, b3);
-		pairs(b.pE + 2 * r, p0, p2);
-		pairs(b.pO + 2 * r, p1, p3);
-		pairs(b.cE + 2 * r, c0, c2);
-		pairs(b.cO + 2 * r, c1, h);
-		vst1q_f32(b.q + r, q);
-		vst1q_f32(b.g4 + r, g4);
-		vst1q_f32(b.kIT + r, vmulq_f32(k, invTop));
-		vst1q_f32(b.bU + r, vmulq_f32(vmlaq_f32(vmulq_f32(k, q), k, g4), invTop));
-		vst1q_f32(b.keep + r, vsubq_f32(one, inv));
-		vst1q_f32(b.tGain + r, vmulq_f32(inv, vdupq_n_f32(run.pair.top)));
-		vst1q_f32(b.tOff + r, vmulq_f32(vnegq_f32(inv), vdupq_n_f32(run.pair.restBias)));
-	}
-}
-
-/// x * y, kept apart from any add after it. A VFP multiply-add writes over its addend, so when the answer has to land
-/// in a value carried round the loop and the addend is another, the register allocator copies it across after it's
-/// done, and that copy waits for it. Split, the add can write wherever it likes. (The A9's multiply-add rounds the
-/// product before it adds, so the sum is the same either way.)
-[[gnu::always_inline]] inline float apart(float x, float y) {
-	float p = x * y;
-#if defined(__arm__)
-	asm("" : "+t"(p));
-#endif
-	return p;
-}
-
-/// q31_from_float(), always inlined (a function compiled with other options won't take the plain inline one)
-[[gnu::always_inline]] inline q31_t toQ31(float v) {
-#if defined(__arm__)
-	asm("vcvt.s32.f32 %0, %0, #31" : "+t"(v));
-	return std::bit_cast<q31_t>(v);
-#else
-	return q31_from_float(v);
-#endif
-}
-
-/// toQ31() in two steps: the convert, its answer left in the VFP register, then the store. (A store, or a move out to
-/// the core, waits for the convert, and the VFP behind it waits too: so it goes where the convert is long done.)
-[[gnu::always_inline]] inline float toQ31InPlace(float v) {
-#if defined(__arm__)
-	asm("vcvt.s32.f32 %0, %0, #31" : "+t"(v));
-	return v;
-#else
-	return std::bit_cast<float>(q31_from_float(v));
-#endif
-}
-[[gnu::always_inline]] inline void storeQ31(q31_t* to, float q) {
-#if defined(__arm__)
-	asm volatile("vstr %1, [%0]" : : "r"(to), "t"(q) : "memory");
-#else
-	*to = std::bit_cast<q31_t>(q);
-#endif
-}
-
-/// apart() for two lanes
-[[gnu::always_inline]] inline float32x2_t apartN(float32x2_t x, float32x2_t y) {
-	float32x2_t p = vmul_f32(x, y);
-#if defined(__arm__)
-	asm("" : "+w"(p));
-#endif
-	return p;
-}
-
-/// The plain mono ladder for a buffer of n samples (run as BroogFilter::doFilter's v1.63 loop ran it: runs of len
-/// samples, each with its own parFor() and its first sample's sum from its states), bit for bit as tickPar(), the
-/// pipelining as runParMono()'s
-[[BROOG_IN_ORDER]] void plainMono(q31_t* s, int32_t n, int32_t inc, BroogFilter::State& st, const BroogFilter::Run& run,
-                                  bool moving) {
-	const int32_t len = moving ? kRun : n;
-	const float xGain = run.inGain * run.pair.invTop, xOff = kBias * run.pair.invTop; // (x + bias) / top
-	const float outGain = run.outGain;
-	const float32x2_t zero = vdup_n_f32(0.f), lo = vdup_n_f32(-3.f), hi = vdup_n_f32(3.f);
-	q31_t* const last = s + (n - 1) * inc;
-	Batch b;
-
-	int32_t done = 0;
-	// (Runs counted by a shift: the A9 has no divide)
-	int32_t runs = moving ? std::min<int32_t>(kBatch, (n + kRun - 1) >> 3) : 1;
-	int32_t r = 0;
-	batchFor(b, run, 0, len, n, runs);
-	float32x2_t D0 = vld1_f32(b.D0), D1 = vld1_f32(b.D1), bE = vld1_f32(b.bE), bO = vld1_f32(b.bO);
-	float32x2_t pE = vld1_f32(b.pE), pO = vld1_f32(b.pO);
-	float bU = b.bU[0], q = b.q[0], g4 = b.g4[0], kIT = b.kIT[0], keep = b.keep[0], tGain = b.tGain[0],
-	      tOff = b.tOff[0];
-
-	// The states as E = (s0, s2), O = (s1, s3): at a run's start, its first sample's
-	const float32x4x2_t s4 = vld2q_f32(st.s);
-	float32x2_t E = vget_low_f32(s4.val[0]), O = vget_low_f32(s4.val[1]);
-	float u = st.u; // the last sample's u
-	float S, pre, c;
-	float32x2_t pe, ye0, poq; // the partial sums of the states' next update: all but u's share
-
-	for (;;) {
-		const int32_t m = std::min(len, n - done);
-		const float32x2_t Z0 = vext_f32(zero, D0, 1), Z1 = vext_f32(zero, D1, 1); // (0, d), (0, e1)
-		// The run's first sample: its fed back sum from its states, as preFor()
-		{
-			const float32x2_t t = vmla_f32(vmul_f32(vld1_f32(b.cE + 2 * r), E), vld1_f32(b.cO + 2 * r), O);
-			pre = vget_lane_f32(vpadd_f32(t, t), 0) - q * u;
-		}
-		c = (static_cast<float>(*s) * xGain + xOff) - kIT * pre;
-		{
-			const float a = c - bU * u;
-			float32x2_t aD = vdup_n_f32(a);
-			aD = vmin_f32(vmax_f32(aD, lo), hi);
-			const float ac = vget_lane_f32(aD, 0);
-			const float a2 = ac * ac;
-			const float t = ac * (27.f + a2) / (27.f + 9.f * a2);
-			S = pre + apart(q, u);
-			u = (keep * u + tOff) + apart(tGain, t);
-		}
-		// The next sample's fed back sum and input, and the partial sums of the states' next update
-		{
-			const float32x2_t t = vmla_f32(vmul_f32(pE, E), pO, O);
-			pre = vget_lane_f32(vpadd_f32(t, t), 0);
-		}
-		c = (static_cast<float>(*std::min(s + inc, last)) * xGain + xOff) - apart(kIT, pre);
-		pe = vmla_lane_f32(vmul_lane_f32(D0, E, 0), Z1, O, 0);
-		ye0 = vmul_lane_f32(Z0, E, 1);
-		poq = vadd_f32(vmla_lane_f32(vmul_lane_f32(D1, E, 0), D0, O, 0),
-		               vmla_lane_f32(vmul_lane_f32(Z1, E, 1), Z0, O, 1));
-		s += inc;
-		// The run's other samples, written in the order they should issue (see above). On entry u and S are the last
-		// sample's, c and pre this one's, pe, ye0 and poq the last sample's states' partial sums.
-		for (int32_t j = 1; j < m; j++) {
-			// (Comments: the cycle each should issue at, by the A9 model's latencies; the chain marked *)
-			const float a = c - bU * u;                   // 0*
-			const float32x2_t uD = vdup_n_f32(u);         // 1
-			const float kS = keep * u + tOff;             // 2, 3
-			const float gu = apart(g4, u);                // 4
-			const float qu = apart(q, u);                 // 5
-			const int32_t x = *std::min(s + inc, last);   // 6
-			const float32x2_t bu = apartN(bE, uD);        // 7
-			float32x2_t aD = vdup_n_f32(a);               // 8*
-			const float32x2_t On = vmla_f32(poq, bO, uD); // 9
-			const float y = S + gu;                       // 10
-			aD = vmax_f32(aD, lo);                        // 11*
-			S = pre + qu;                                 // 12
-			const float32x2_t ye = vadd_f32(ye0, bu);     // 13
-			const float xf = static_cast<float>(x);       // 14
-			const float yo = y * outGain;                 // 15
-			aD = vmin_f32(aD, hi);                        // 16*
-			const float32x2_t En = vadd_f32(pe, ye);      // 18
-			const float cx = xf * xGain + xOff;           // 17, 19
-			const float32x2_t t1 = vmul_f32(pO, On);      // 20
-			const float ac = vget_lane_f32(aD, 0);
-			const float a2 = ac * ac;                  // 21*
-			const float yq = toQ31InPlace(yo);         // 22
-			pe = vmul_lane_f32(D0, En, 0);             // 23
-			const float32x2_t pt = apartN(pE, En);     // 24
-			ye0 = vmul_lane_f32(Z0, En, 1);            // 25
-			const float s27 = 27.f + a2;               // 26*
-			const float n9 = apart(9.f, a2);           // 27*
-			float32x2_t po = vmul_lane_f32(D1, En, 0); // 28
-			float32x2_t qo = vmul_lane_f32(Z1, En, 1); // 29
-			const float num = ac * s27;                // 30*
-			const float den = 27.f + n9;               // 31*
-			const float32x2_t t2 = vadd_f32(t1, pt);   // 32
-			pe = vmla_lane_f32(pe, Z1, On, 0);         // 33
-			po = vmla_lane_f32(po, D0, On, 0);         // 34
-			const float t = num / den;                 // 35*
-			qo = vmla_lane_f32(qo, Z0, On, 1);         // 36
-			storeQ31(s - inc, yq);                     // 37
-			pre = vget_lane_f32(vpadd_f32(t2, t2), 0); // 38
-			const float kp = apart(kIT, pre);          // 43
-			poq = vadd_f32(po, qo);                    // 45
-			const float tg = apart(tGain, t);          // 50*
-			c = cx - kp;                               // 51
-			u = kS + tg;                               // 55*: ready at 59, the next sample's 0
-			s += inc;
-		}
-		done += m;
-		if (done >= n) {
-			break;
-		}
-		// The next run: the last sample's output, and its states a sample on with the u it made, by this run's
-		// coefficients; then the next run's
-		const float32x2_t uD = vdup_n_f32(u);
-		s[-inc] = toQ31((S + g4 * u) * outGain);
-		const float32x2_t ye = vmla_f32(ye0, bE, uD);
-		O = vmla_f32(poq, bO, uD);
-		E = vadd_f32(pe, ye);
-		if (++r == runs) {
-			runs = std::min<int32_t>(kBatch, (n - done + kRun - 1) >> 3); // (only moving gets here)
-			r = 0;
-			batchFor(b, run, done, len, n, runs);
-		}
-		D0 = vld1_f32(b.D0 + 2 * r), D1 = vld1_f32(b.D1 + 2 * r), bE = vld1_f32(b.bE + 2 * r);
-		bO = vld1_f32(b.bO + 2 * r), pE = vld1_f32(b.pE + 2 * r), pO = vld1_f32(b.pO + 2 * r);
-		bU = b.bU[r], q = b.q[r], g4 = b.g4[r], kIT = b.kIT[r], keep = b.keep[r], tGain = b.tGain[r];
-		tOff = b.tOff[r];
-	}
-	// The buffer's last sample
-	const float32x2_t uD = vdup_n_f32(u);
-	s[-inc] = toQ31((S + g4 * u) * outGain);
-	const float32x2_t ye = vmla_f32(ye0, bE, uD);
-	float32x2x2_t eo;
-	eo.val[0] = vadd_f32(pe, ye);
-	eo.val[1] = vmla_f32(poq, bO, uD);
-	vst2_f32(st.s, eo);
-	st.u = u;
-}
-
-// The plain mono ladder, scalar (v1.64). On the A9 the VFP and NEON units never run at once: every switch from one to
+// The plain mono ladder, scalar. On the A9 the VFP and NEON units never run at once: every switch from one to
 // the other waits for the first to finish all it has in flight (A9 NEON MPE TRM, 3.4.10). So the per-sample loop is
 // VFP only, as plain C in GCC's own schedule, and the NEON work goes in passes of its own around it: the coefficients
-// of 16 runs at a time, the input to float and the output back to q31 a chunk at a time.
+// of 8 runs at a time, the input to float and the output back to q31 a chunk at a time.
 
 constexpr int32_t kChunk = 64; ///< Samples taken to float and back at a time
 constexpr int32_t kBatchS = 8; ///< Runs whose coefficients are worked out together (a multiple of 4)
@@ -887,8 +490,8 @@ void batchS(BatchS& b, const BroogFilter::Run& run, int32_t done0, int32_t len, 
 	return k + p.tGain * t;
 }
 
-/// m samples of a run, in place: runParMono()'s loop, the same sums in the same order (so bit for bit as tickPar()), on
-/// the input already as (x + bias) / top and leaving the output before outGain. pre carries the fed back sum in
+/// m samples of a run, in place: v1.63's runParMono() loop, the same sums in the same order (bit for bit as tickPar()),
+/// on the input already as (x + bias) / top and leaving the output before outGain. pre carries the fed back sum in
 /// (preFor() at a run's start) and out, so a run can go on in the next chunk.
 [[gnu::always_inline]] inline void runParF(float* x, int32_t m, BroogFilter::State& st, float& preIo, const Par& p) {
 	float s0 = st.s[0], s1 = st.s[1], s2 = st.s[2], s3 = st.s[3];
@@ -1003,11 +606,6 @@ void plainScalar(q31_t* s, int32_t n, int32_t inc, BroogFilter::State& st, const
 } // namespace
 
 void BroogFilter::doFilter(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
-	const Ladder path = ladderPath(); // TEST ONLY: removed at release
-	if (path == Ladder::kV163) {      // TEST ONLY: removed at release
-		doFilterV163(startSample, endSample, sampleIncrement);
-		return;
-	}
 	const int32_t n = static_cast<int32_t>((endSample - startSample + sampleIncrement - 1) / sampleIncrement);
 	if (n <= 0) {
 		return;
@@ -1017,12 +615,7 @@ void BroogFilter::doFilter(q31_t* startSample, q31_t* endSample, int32_t sampleI
 	Coefs c = run.c;
 	*startSample = add_saturate(*startSample, static_cast<q31_t>(hiss(seed_) / run.inGain));
 	if (run.fm == nullptr) {
-		if (path == Ladder::kNeon) { // TEST ONLY: removed at release
-			plainMono(startSample, n, sampleIncrement, st, run, moving(run));
-		}
-		else {
-			plainScalar(startSample, n, sampleIncrement, st, run, moving(run));
-		}
+		plainScalar(startSample, n, sampleIncrement, st, run, moving(run));
 	}
 	else {
 		const float* fm = run.fm;

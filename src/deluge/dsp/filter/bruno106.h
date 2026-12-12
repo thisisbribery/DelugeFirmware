@@ -45,8 +45,6 @@ public:
 	};
 
 private:
-	/// TEST ONLY: removed at release. The v1.63 mono loop, for the bench's A/B (cpu_meter::kVarBrunoA)
-	[[gnu::noinline]] void doFilterOld(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement);
 	[[nodiscard]] Ramp rampFor(int32_t numSamples) const;
 	/// Samples a coefficient set holds for: kParRun while the cutoff moves, else the whole buffer
 	static int32_t runLength(const Ramp& rp, int32_t n);

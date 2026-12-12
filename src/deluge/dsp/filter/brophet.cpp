@@ -7,7 +7,6 @@
  */
 
 #include "dsp/filter/brophet.h"
-#include "processing/engines/cpu_meter.h"
 #include "util/functions.h"
 #include <algorithm>
 #include <cmath>
@@ -213,34 +212,6 @@ void BrophetFilter::runMono(q31_t* startSample, q31_t* endSample, int32_t sample
 	w_ = wTarget_;
 }
 
-// TEST ONLY: removed at release. v1.63's runMono(), unchanged, for the bench's A/B (cpu_meter kVarOldBrophet).
-template <bool kDrive>
-void BrophetFilter::runMonoV163(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
-	const int32_t n = static_cast<int32_t>((endSample - startSample + sampleIncrement - 1) / sampleIncrement);
-	const Coefs from = coefsFor(w_);
-	const Coefs to = coefsFor(wTarget_);
-	const float inv = (n > 0) ? 1.f / static_cast<float>(n) : 0.f;
-	const float stepF = (to.f - from.f) * inv, stepFn = (to.fn - from.fn) * inv;
-	const int32_t len = (stepF != 0.f || stepFn != 0.f) ? kRun : std::max<int32_t>(n, 1);
-	const float d = d_, dn = dn_, inGain = inGain_, outGain = outGain_, ceil = ceil_, invCeil = invCeil_, wet = wet_;
-	State st = l;
-	q31_t* s = startSample;
-	for (int32_t done = 0; done < n; done += len) {
-		const int32_t m = std::min(len, n - done);
-		const Par p = parFor(coefsAt(from, stepF, stepFn, done, m), d, dn);
-		float y0 = y0For(st, p);
-		for (int32_t i = 0; i < m; i++, s += sampleIncrement) {
-			float x = static_cast<float>(*s) * inGain;
-			if constexpr (kDrive) {
-				x = driveIn(x, ceil, invCeil, wet);
-			}
-			*s = toQ31(tickPar(x, st, y0, p) * outGain);
-		}
-	}
-	l = st;
-	w_ = wTarget_;
-}
-
 template <bool kDrive>
 void BrophetFilter::runStereo(q31_t* startSample, q31_t* endSample) {
 	const int32_t n = static_cast<int32_t>((endSample - startSample) >> 1);
@@ -326,15 +297,6 @@ void BrophetFilter::runStereoFeedback(q31_t* startSample, q31_t* endSample, Feed
 }
 
 void BrophetFilter::doFilter(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
-	if (deluge::cpu_meter::variantOn(deluge::cpu_meter::kVarOldBrophet)) { // TEST ONLY: removed at release
-		if (wet_ > 0.f) {
-			runMonoV163<true>(startSample, endSample, sampleIncrement);
-		}
-		else {
-			runMonoV163<false>(startSample, endSample, sampleIncrement);
-		}
-		return;
-	}
 	if (wet_ > 0.f) {
 		runMono<true>(startSample, endSample, sampleIncrement);
 	}

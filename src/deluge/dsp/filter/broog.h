@@ -56,8 +56,6 @@ public:
 private:
 	[[nodiscard]] Run runFor(int32_t numSamples);
 	void done();
-	// TEST ONLY: removed at release. The v1.63 mono loop, for the bench's A/B (cpu_meter::kVarBroogA/B)
-	void doFilterV163(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement);
 
 	State l{};
 	State r{};

@@ -73,9 +73,6 @@ Pitch pitchFor(const Voice& v, const Settings& s, uint32_t baseIncrement);
 /// the poly mod envelope (the Deluge's envelope 2), 0 to 1.
 void render(Voice& v, const Settings& s, Pitch pitch, float env, float* out, int32_t n);
 
-/// TEST ONLY: removed at release. v1.63's render, for the bench's A/B. baseIncrement is the Deluge's pitch for osc A.
-void renderV163(Voice& v, const Settings& s, uint32_t baseIncrement, float env, float* out, int32_t n);
-
 /// The DC the mix carries at these settings: osc A's pulse, and osc B's waves (which sit above zero for poly mod)
 float mixDc(const Settings& s);
 

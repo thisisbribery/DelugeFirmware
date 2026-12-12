@@ -48,9 +48,6 @@ void trigger(Voice& v, float slop, uint32_t seed);
 /// Render n samples into out (overwriting), a full saw being 1. baseIncrement is the Deluge's pitch, a cycle being
 /// 2^32.
 void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int32_t n);
-/// TEST ONLY: removed at release. The v1.63 render, for the bench's A/B (cpu_meter::kVarBrunoB)
-void renderOld(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int32_t n);
-
 /// KR-106's Juno-106 sub and noise sliders (0 to 1) to their levels in the mix
 float subLevel(float slider);
 float noiseLevel(float slider);

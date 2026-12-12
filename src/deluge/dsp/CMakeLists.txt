@@ -37,8 +37,6 @@ set_source_files_properties(
 
 target_include_directories(deluge_dsp PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}/..
-  # TEST ONLY: removed at release. processing/engines/cpu_meter.h (the bench's code-path switch) needs scheduler_api.h
-  ${CMAKE_CURRENT_LIST_DIR}/../../OSLikeStuff
   ${SHARED_INCLUDE}
 )
 

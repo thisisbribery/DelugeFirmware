@@ -25,8 +25,6 @@
  */
 
 #include "dsp/drum_synth/drum_synth.h"
-#include "dsp/drum_synth/bruno106_bench.h" // TEST ONLY: removed at release
-#include "processing/engines/cpu_meter.h"
 #include "util/fixedpoint.h"
 #include <algorithm>
 #include <arm_neon.h>
@@ -2062,17 +2060,10 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
 	std::array<float, kChunk> chunk;
 	int32_t* out = buffer;
 	int32_t remaining = numSamples;
-	// TEST ONLY: removed at release (the bench's A/B: v1.63's oscillators)
-	const bool v163 = deluge::cpu_meter::variantOn(deluge::cpu_meter::kVarOldBrophet);
 	const brophet::Pitch pitch = brophet::pitchFor(xia_.brophet, s, basePhaseIncrement);
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
-		if (v163) { // TEST ONLY: removed at release
-			brophet::renderV163(xia_.brophet, s, basePhaseIncrement, env, chunk.data(), n);
-		}
-		else {
-			brophet::render(xia_.brophet, s, pitch, env, chunk.data(), n);
-		}
+		brophet::render(xia_.brophet, s, pitch, env, chunk.data(), n);
 		// A full saw lands as the LXR engines' full sine does.
 		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
 		out += n;
@@ -2135,12 +2126,9 @@ void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 	std::array<float, kChunk> chunk;
 	int32_t* out = buffer;
 	int32_t remaining = numSamples;
-	// TEST ONLY: removed at release (the bench's A/B: cpu_meter::kVarBrunoB picks v1.63's render)
-	auto* const render =
-	    deluge::cpu_meter::variantOn(deluge::cpu_meter::kVarBrunoB) ? &bruno106::renderOld : &bruno106::render;
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
-		render(xia_.bruno106, s, basePhaseIncrement, chunk.data(), n);
+		bruno106::render(xia_.bruno106, s, basePhaseIncrement, chunk.data(), n);
 		// A full saw lands as BROPHET's does.
 		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
 		out += n;

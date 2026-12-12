@@ -223,9 +223,6 @@ private:
 	/// The parallel form over m samples (x in, the outputs out, in place): runMono()'s loop
 	template <bool kDrive>
 	static void runPar(float* x, int32_t m, State& st, float& y0, const Par& p, float ceil, float invCeil, float wet);
-	/// TEST ONLY: removed at release. v1.63's runMono(), for the bench's A/B (cpu_meter kVarOldBrophet)
-	template <bool kDrive>
-	void runMonoV163(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement);
 	template <bool kDrive>
 	void runStereo(q31_t* startSample, q31_t* endSample);
 	template <bool kDrive>

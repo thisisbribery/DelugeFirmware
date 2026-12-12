@@ -197,44 +197,10 @@ private:
 	float x1 = 0.f, x2 = 0.f, y1 = 0.f, y2 = 0.f;
 };
 
-/// The 2x decimator's lowpass: a 10th order elliptic to the spec of Open303's 4x one (0.1 dB ripple to 19.9 kHz,
-/// 96 dB down from 24 kHz), which is all the half band needs. Split into biquads so it holds up in single precision.
-class AntiAliasFilter {
-public:
-	[[gnu::always_inline]] inline float process(float in) {
-		float x = in;
-#pragma GCC unroll 5
-		for (int32_t s = 0; s < kNumSections; s++) {
-			// Transposed direct form II
-			const float* c = kSections[s];
-			std::array<float, 2>& z = state[s];
-			float y = c[0] * x + z[0];
-			z[0] = c[1] * x + c[3] * y + z[1];
-			z[1] = c[2] * x + c[4] * y;
-			x = y;
-		}
-		return x;
-	}
-	void reset() { state = {}; }
-
-private:
-	static constexpr int32_t kNumSections = 5;
-	// b0, b1, b2, -a1, -a2 for each section, from scipy.signal.ellip(10, 0.1, 96, 19869.255, fs=88200, output="sos")
-	static constexpr float kSections[kNumSections][5] = {
-	    {0.0027827938807907684f, 0.0052355831267349761f, 0.0027827938807907689f, 1.0823603008568117f,
-	     -0.33987110827288941f},
-	    {1.f, 1.235988887664109f, 1.f, 0.83705509050142057f, -0.5034760784124237f},
-	    {1.f, 0.66247475173152548f, 1.f, 0.55470586887303197f, -0.69808653803085274f},
-	    {1.f, 0.34482356832549166f, 1.f, 0.36257905143423175f, -0.84718697139064403f},
-	    {1.f, 0.21300777179850966f, 1.f, 0.27650982059747592f, -0.95341969281014882f},
-	};
-	std::array<std::array<float, 2>, kNumSections> state{};
-};
-
-// TEST ONLY (the bench's kVar303CheapHalfband, off by default): a cheaper 2x decimator for an ear test. A polyphase
-// IIR halfband, two chains of four allpasses, one per oversampled phase (Laurent de Soras' hiir design): flat to
-// 18 kHz, -3 dB at 22.05 kHz, 103 dB down from 26.1 kHz, so whatever lands under 18 kHz is as far down as with the
-// elliptic. Not the same sound: its phase near the top differs, and 18 to 22 kHz rolls off.
+/// The 2x decimator: a polyphase IIR halfband, two chains of four allpasses, one per oversampled phase (Laurent de
+/// Soras' hiir design): flat to 18 kHz, -3 dB at 22.05 kHz, 103 dB down from 26.1 kHz. Replaced a 10th order elliptic
+/// in Bribes CPU pass 3 at about a third of its cost (its phase near the top differs, and 18 to 22 kHz rolls off: not
+/// heard in a blind A/B).
 class HalfbandDecimator {
 public:
 	/// The two oversampled samples, the earlier first, in; one sample out
@@ -463,9 +429,7 @@ public:
 private:
 	/// plain: none of drive, clipper, high resonance, filter FM, soft attack or a saw/square blend, so the sample loop
 	/// has no branches and the compiler can overlap its long chains of float maths. Same maths, same order.
-	/// threePass (TEST ONLY, plain only): the plain loop as three passes over each block, same sound.
-	/// cheapHalfband (TEST ONLY, 2x only): the HalfbandDecimator for the elliptic, or crossfading between them.
-	template <FilterMode mode, int32_t oversampling, bool plain, bool threePass = false, bool cheapHalfband = false>
+	template <FilterMode mode, int32_t oversampling, bool plain>
 	void renderVoice(std::span<int32_t> buffer, float gain);
 	template <int32_t oversampling>
 	void renderAt(std::span<int32_t> buffer, float gain);
@@ -568,25 +532,7 @@ private:
 	Biquad ampDeClicker;
 	OnePole highpass1, highpass2, allpass;
 	Biquad notch;
-	AntiAliasFilter antiAlias;
-
-	// TEST ONLY: the bench's cheaper decimator. On, the halfband replaces the elliptic. A switch runs both: the
-	// incoming one, from clear, warms up unheard for kHalfbandWarmUp samples, so its start-up ringing has died down,
-	// then they crossfade over 64.
-	static constexpr float kHalfbandFadeStep = 1.f / 64.f;
-	static constexpr int32_t kHalfbandWarmUp = 128;
-	HalfbandDecimator halfband;
-	float halfbandMix = 0.f;     // 0 the elliptic, 1 the halfband
-	int32_t halfbandWarm = 0;    // Samples of warm-up left
-	bool halfbandOn = false;     // Where the switch is heading
-	bool halfbandFading = false; // Both running
-	void resetHalfband() {
-		halfband.reset();
-		halfbandMix = 0.f;
-		halfbandWarm = 0;
-		halfbandOn = false;
-		halfbandFading = false;
-	}
+	HalfbandDecimator decimator; ///< 2x only
 };
 
 } // namespace deluge::dsp::tb303
