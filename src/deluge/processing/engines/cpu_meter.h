@@ -54,8 +54,13 @@ enum VariantBit : uint32_t {
 	kVar303ThreePass = 1u << 1,     ///< 303: three-pass plain loop
 	kVarOldBruno = 1u << 2,         ///< BRUNO106: v1.63 path
 	kVarOldBrophet = 1u << 3,       ///< BROPHET: v1.63 path
-	kVarOldBroog = 1u << 4,         ///< BROOG: v1.63 path
-	kVarOldDx7 = 1u << 5,           ///< DX7 / shared voice fix: v1.63 path
+	/// BROOG, four states over two bits:
+	///   neither  scalar ladder (batched coefficients, NEON input/output passes) + shared setConfig answer
+	///   B        v1.63 ladder + shared setConfig answer
+	///   A        round 3 NEON ladder (ec60bb8cf) + shared setConfig answer
+	///   A + B    v1.63 everything (as v1.63 exactly)
+	kVarBroogA = 1u << 4,
+	kVarBroogB = 1u << 5,
 };
 inline uint32_t variant = 0;
 [[gnu::always_inline]] inline bool variantOn(uint32_t bit) {
