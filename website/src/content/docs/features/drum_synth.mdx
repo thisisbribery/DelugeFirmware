@@ -576,6 +576,12 @@ Voice and Drum are only measured while this page is open, so timing them costs n
 
 **Same sound, less CPU (v1.63).** A BROOG voice costs about a fifth less than in v1.62 and a 303 voice about an eighth less (2x, without drive, Clipper or high resonance; SHIK, drive and 1x gain a few percent), measured on the Deluge. Saturation and the crush types run several samples at once on the Deluge's NEON: on a BRIBERSAW chord the whole load fell from 75% to 64%. The output is the same as v1.62: bit for bit on BROOG, the 303 and HARD, VINTAGE, ULAW and JITTER crush, and within -90 dB on the saturation types (a reciprocal estimate stands in for one divide). BROOG's gain comes from the Deluge's processor doing one thing after another: each filter and oscillator step waited on the one before, so the steps are now ordered so the next one starts while the last finishes.
 
+**Less CPU, more room (v1.64).** Measured per voice on the Deluge against v1.63: DX7 patches on the accurate core (algorithms 4 and 6 with feedback) 17 to 26% cheaper and the modern core 6%, BROPHET 17%, BRUNO106 6 to 11%, BROOG 2 to 5%, a 303 at 2x 4 to 10% (1x 2%). With the CPU full, a BROPHET chord that lost 48 notes in the bench song now loses none. The output is the same as v1.63, bit for bit, except the 303's 2x decimator: it is now a polyphase IIR halfband (after Laurent de Soras' hiir design) in place of a 10th order elliptic, at about a third of its cost. Its phase near the top differs and 18 to 22 kHz rolls off a little; it was not heard in a blind A/B. The Deluge's processor runs its NEON and floating point units one at a time, each waiting for the other to finish, so the per-sample filter loops are now plain floating point with the NEON work in passes of their own around them.
+
+Fast memory: a patch cable is 28 bytes (a cable set fits a 1 KB slot instead of 2 KB), clips share one chord table, a note row is 248 bytes and the clips' row lists are trimmed after a song loads, and the default arpeggiator settings and Glass's buffers live in the larger, slower memory. A busy song that left 3 KB of fast memory free in v1.63 leaves 226 KB.
+
+BRIBERSAW reads about 75% again on the same chord, as in v1.61 and v1.62: its code is unchanged, and v1.63's 64% came from where that build happened to place it in memory.
+
 ## Compatibility
 
 Drum synth rows saved by earlier test builds of this drum synth load with their choices intact, but their continuous settings (pitch amount, FM amount and so on) moved onto Deluge parameters: reload a preset or set them again.
