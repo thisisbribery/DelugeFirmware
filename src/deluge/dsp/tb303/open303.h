@@ -231,6 +231,61 @@ private:
 	std::array<std::array<float, 2>, kNumSections> state{};
 };
 
+// TEST ONLY (the bench's kVar303CheapHalfband, off by default): a cheaper 2x decimator for an ear test. A polyphase
+// IIR halfband, two chains of four allpasses, one per oversampled phase (Laurent de Soras' hiir design): flat to
+// 18 kHz, -3 dB at 22.05 kHz, 103 dB down from 26.1 kHz, so whatever lands under 18 kHz is as far down as with the
+// elliptic. Not the same sound: its phase near the top differs, and 18 to 22 kHz rolls off.
+class HalfbandDecimator {
+public:
+	/// The two oversampled samples, the earlier first, in; one sample out
+	[[gnu::always_inline]] inline float process(float x0, float x1) {
+		// Each allpass, (c + z^-1) / (1 + c z^-1) at the output rate, as y = c x + k with k = x - c y kept for the next
+		// sample: one multiply-add on the chain, the other off it. The later sample takes coefficients 0, 2, 4, 6, the
+		// earlier 1, 3, 5, 7, side by side in NEON's two lanes (in d16 to d31, which leaves the scalar maths around it
+		// its registers).
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+		float32x2_t v = vset_lane_f32(x0, vdup_n_f32(x1), 1);
+#pragma GCC unroll 4
+		for (int32_t s = 0; s < kNumStages; s++) {
+			const float32x2_t c = vld1_f32(kCoefs[s]);
+			const float32x2_t y = vmla_f32(state[s], c, v);
+			state[s] = vmls_f32(v, c, y);
+			v = y;
+		}
+		return 0.5f * (vget_lane_f32(v, 0) + vget_lane_f32(v, 1));
+#else
+		float a = x1;
+		float b = x0;
+#pragma GCC unroll 4
+		for (int32_t s = 0; s < kNumStages; s++) {
+			const float ya = kCoefs[s][0] * a + state[s][0];
+			state[s][0] = a - kCoefs[s][0] * ya;
+			a = ya;
+			const float yb = kCoefs[s][1] * b + state[s][1];
+			state[s][1] = b - kCoefs[s][1] * yb;
+			b = yb;
+		}
+		return 0.5f * (a + b);
+#endif
+	}
+	void reset() { state = {}; }
+
+private:
+	static constexpr int32_t kNumStages = 4;
+	// hiir's compute_coefs_spec_order_tbw(8, (26100 - 18000) / 2 / 88200), in pairs: the later sample's, the earlier's
+	static constexpr float kCoefs[kNumStages][2] = {
+	    {0.037626514021033682f, 0.14025808959464806f},
+	    {0.28292026604941256f, 0.43826926324487847f},
+	    {0.58653433161680857f, 0.71885551178769624f},
+	    {0.83581470660382784f, 0.94476504906938996f},
+	};
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+	std::array<float32x2_t, kNumStages> state{};
+#else
+	std::array<std::array<float, 2>, kNumStages> state{};
+#endif
+};
+
 /// Open303's TeeBeeFilter: a ladder with a highpass in its feedback path. Open303 leaves it linear (its saturation is
 /// commented out, as a todo), so DIRT adds one.
 class TeeBeeFilter {
@@ -408,7 +463,9 @@ public:
 private:
 	/// plain: none of drive, clipper, high resonance, filter FM, soft attack or a saw/square blend, so the sample loop
 	/// has no branches and the compiler can overlap its long chains of float maths. Same maths, same order.
-	template <FilterMode mode, int32_t oversampling, bool plain>
+	/// threePass (TEST ONLY, plain only): the plain loop as three passes over each block, same sound.
+	/// cheapHalfband (TEST ONLY, 2x only): the HalfbandDecimator for the elliptic, or crossfading between them.
+	template <FilterMode mode, int32_t oversampling, bool plain, bool threePass = false, bool cheapHalfband = false>
 	void renderVoice(std::span<int32_t> buffer, float gain);
 	template <int32_t oversampling>
 	void renderAt(std::span<int32_t> buffer, float gain);
@@ -512,6 +569,24 @@ private:
 	OnePole highpass1, highpass2, allpass;
 	Biquad notch;
 	AntiAliasFilter antiAlias;
+
+	// TEST ONLY: the bench's cheaper decimator. On, the halfband replaces the elliptic. A switch runs both: the
+	// incoming one, from clear, warms up unheard for kHalfbandWarmUp samples, so its start-up ringing has died down,
+	// then they crossfade over 64.
+	static constexpr float kHalfbandFadeStep = 1.f / 64.f;
+	static constexpr int32_t kHalfbandWarmUp = 128;
+	HalfbandDecimator halfband;
+	float halfbandMix = 0.f;     // 0 the elliptic, 1 the halfband
+	int32_t halfbandWarm = 0;    // Samples of warm-up left
+	bool halfbandOn = false;     // Where the switch is heading
+	bool halfbandFading = false; // Both running
+	void resetHalfband() {
+		halfband.reset();
+		halfbandMix = 0.f;
+		halfbandWarm = 0;
+		halfbandOn = false;
+		halfbandFading = false;
+	}
 };
 
 } // namespace deluge::dsp::tb303

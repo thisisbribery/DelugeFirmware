@@ -3900,29 +3900,67 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 
 	PatchedParamSet* patchedParams = paramManager->getPatchedParamSet();
 	deluge::dsp::tb303::Controls controls;
-	const float cutoffKnob = tb303Knob(patchedParams, params::LOCAL_LPF_FREQ);
-	controls.cutoff = tb303FishRange ? tb303ExpKnob(cutoffKnob, kTb303FishCutoffMin, kTb303FishCutoffMax)
-	                                 : tb303ExpKnob(cutoffKnob, kTb303CutoffMin, kTb303CutoffMax);
+
+	// The knobs with libm in their mapping, worked out again only when their values move: a still knob gives the same
+	// answer it did last time. Kept in the engine state block; without one (no memory), worked out every time.
+	EngineFxState* engineFx = engineFx_.getOrMake();
+	EngineFxState::Tb303Mapping scratch;
+	EngineFxState::Tb303Mapping& map = engineFx ? engineFx->tb303Mapping : scratch;
+	const int32_t cutoffValue = patchedParams->getValue(params::LOCAL_LPF_FREQ);
+	const int32_t decayValue = patchedParams->getValue(kTb303DecayParam);
+	const int32_t accentDecayValue = patchedParams->getValue(kTb303AccentDecayParam);
+	const int32_t slideValue = patchedParams->getValue(kTb303SlideParam);
+	const int32_t ampDecayValue = patchedParams->getValue(kTb303AmpDecayParam);
+	const int32_t softAttackValue = patchedParams->getValue(kTb303SoftAttackParam);
+	const bool remap = !map.valid;
+	if (remap || cutoffValue != map.cutoffKnob || tb303FishRange != map.fishRange) [[unlikely]] {
+		const float cutoffKnob = tb303Knob(patchedParams, params::LOCAL_LPF_FREQ);
+		map.cutoff = tb303FishRange ? tb303ExpKnob(cutoffKnob, kTb303FishCutoffMin, kTb303FishCutoffMax)
+		                            : tb303ExpKnob(cutoffKnob, kTb303CutoffMin, kTb303CutoffMax);
+		map.cutoffKnob = cutoffValue;
+		map.fishRange = tb303FishRange;
+	}
+	if (remap || decayValue != map.decayKnob || accentDecayValue != map.accentDecayKnob) [[unlikely]] {
+		map.decay = tb303Decay(tb303Knob(patchedParams, kTb303DecayParam));
+		// The Devil Fish. Accent decay: the 303's half of Decay at the knob's centre, an eighth of that to 8 times it.
+		map.accentDecay =
+		    std::clamp(0.5f * map.decay * std::exp2(6.f * (tb303Knob(patchedParams, kTb303AccentDecayParam) - 0.5f)),
+		               10.f, 3000.f);
+		map.decayKnob = decayValue;
+		map.accentDecayKnob = accentDecayValue;
+	}
+	if (remap || slideValue != map.slideKnob) [[unlikely]] {
+		map.slideTime = tb303ExpKnob(tb303Knob(patchedParams, kTb303SlideParam), kTb303SlideMin, kTb303SlideMax);
+		map.slideKnob = slideValue;
+	}
+	if (remap || ampDecayValue != map.ampDecayKnob) [[unlikely]] {
+		// Amp decay: 60 ms to Open303's 1230 ms at the centre, on up to holding for as long as the note does at the top
+		const float ampDecay = tb303Knob(patchedParams, kTb303AmpDecayParam);
+		map.ampDecay = kTb303AmpDecayMin * std::pow(kTb303AmpDecayMid / kTb303AmpDecayMin, 2.f * ampDecay);
+		map.ampSustain = (ampDecay >= 0.98f) ? 1.f : 0.f;
+		map.ampDecayKnob = ampDecayValue;
+	}
+	if (remap || softAttackValue != map.softAttackKnob) [[unlikely]] {
+		// Soft attack: none at the bottom, then 0.3 to 30 ms
+		const float softAttack = tb303Knob(patchedParams, kTb303SoftAttackParam);
+		map.softAttack = (softAttack > 0.f) ? 0.3f * std::exp2(6.6438562f * softAttack) : 0.f;
+		map.softAttackKnob = softAttackValue;
+	}
+	map.valid = true;
+
+	controls.cutoff = map.cutoff;
 	controls.resonance = 100.f * tb303Knob(patchedParams, params::LOCAL_LPF_RESONANCE);
 	controls.envMod = 100.f * tb303Knob(patchedParams, kTb303EnvModParam);
-	controls.decay = tb303Decay(tb303Knob(patchedParams, kTb303DecayParam));
+	controls.decay = map.decay;
 	controls.accent = 100.f * tb303Knob(patchedParams, kTb303AccentParam);
 	controls.waveform = tb303Knob(patchedParams, kTb303WaveformParam);
-	controls.slideTime = tb303ExpKnob(tb303Knob(patchedParams, kTb303SlideParam), kTb303SlideMin, kTb303SlideMax);
+	controls.slideTime = map.slideTime;
 	controls.drive = tb303Knob(patchedParams, kTb303DriveParam);
-	// Amp decay: 60 ms to Open303's 1230 ms at the centre, on up to holding for as long as the note does at the top
-	const float ampDecay = tb303Knob(patchedParams, kTb303AmpDecayParam);
-	controls.ampDecay = kTb303AmpDecayMin * std::pow(kTb303AmpDecayMid / kTb303AmpDecayMin, 2.f * ampDecay);
-	controls.ampSustain = (ampDecay >= 0.98f) ? 1.f : 0.f;
+	controls.ampDecay = map.ampDecay;
+	controls.ampSustain = map.ampSustain;
 	controls.filterMode = tb303FilterMode;
-
-	// The Devil Fish. Accent decay: the 303's half of Decay at the knob's centre, an eighth of that to 8 times it.
-	controls.accentDecay =
-	    std::clamp(0.5f * controls.decay * std::exp2(6.f * (tb303Knob(patchedParams, kTb303AccentDecayParam) - 0.5f)),
-	               10.f, 3000.f);
-	// Soft attack: none at the bottom, then 0.3 to 30 ms
-	const float softAttack = tb303Knob(patchedParams, kTb303SoftAttackParam);
-	controls.softAttack = (softAttack > 0.f) ? 0.3f * std::exp2(6.6438562f * softAttack) : 0.f;
+	controls.accentDecay = map.accentDecay;
+	controls.softAttack = map.softAttack;
 	// Tracking and filter FM are off at the centre. Tracking: right up to 150% (over-tracking), left down to -100%.
 	// Filter FM: up to 8 octaves of cutoff per unit of VCA output, each side its own polarity, finer near the centre.
 	const float tracking = 2.f * tb303Knob(patchedParams, kTb303TrackingParam) - 1.f;

@@ -34,9 +34,23 @@
 #pragma GCC optimize("no-unswitch-loops", "no-tree-slp-vectorize")
 #endif
 
+// TEST ONLY: the bench's code path switch, processing/engines/cpu_meter.h's. That header can't be included from the dsp
+// library (its scheduler include isn't on this library's path), so its variable is declared again here: an inline
+// variable, so the linker makes the two one object. The bits must match cpu_meter.h's VariantBit.
+namespace deluge::cpu_meter {
+inline uint32_t variant = 0;
+} // namespace deluge::cpu_meter
+
 namespace deluge::dsp::tb303 {
 
 namespace {
+// TEST ONLY: cpu_meter::kVar303CheapHalfband and kVar303ThreePass
+constexpr uint32_t kVarCheapHalfband = 1u << 0;
+constexpr uint32_t kVarThreePass = 1u << 1;
+[[gnu::always_inline]] inline bool variantOn(uint32_t bit) {
+	return (deluge::cpu_meter::variant & bit) != 0;
+}
+
 constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr float kPiF = 3.14159265358979f;
 
@@ -321,6 +335,7 @@ void Open303::setOversampling(int32_t oversampling) {
 	highpass1.setup(OnePole::HIGHPASS, fishBass ? 12.f : 44.486f, oversampledRate());
 	// The decimator's state belongs to the old rate. The filter's coefficients jump to the new one.
 	antiAlias.reset();
+	resetHalfband(); // TEST ONLY
 	filterJump = true;
 }
 
@@ -452,6 +467,7 @@ void Open303::triggerNote(int32_t note, bool accent) {
 		allpass.reset();
 		notch.reset();
 		antiAlias.reset();
+		halfband.reset(); // TEST ONLY
 		ampDeClicker.reset();
 		driveLowIn = driveLowOut = driveTone = 0.f;
 		mufflerLow = 0.f;
@@ -547,6 +563,7 @@ void Open303::reset() {
 	allpass.reset();
 	notch.reset();
 	antiAlias.reset();
+	resetHalfband(); // TEST ONLY
 	ampDeClicker.reset();
 	driveLowIn = driveLowOut = driveTone = 0.f;
 	mufflerLow = 0.f;
@@ -556,8 +573,10 @@ void Open303::reset() {
 	sweepAmount = 0.f;
 }
 
-template <FilterMode mode, int32_t oversampling, bool plain>
+template <FilterMode mode, int32_t oversampling, bool plain, bool threePass, bool cheapHalfband>
 void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
+	static_assert(!threePass || (plain && !cheapHalfband), "TEST ONLY paths: three passes are for the plain loop only");
+	static_assert(!cheapHalfband || oversampling > 1, "TEST ONLY paths: the halfband is a 2x decimator");
 	// Glide the cutoff across the buffer so turning the knob doesn't zipper
 	const int32_t size = (int32_t)buffer.size();
 	const float cutoffStep = (controls.cutoff - cutoffNow) / (float)size;
@@ -613,6 +632,12 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	TeeBeeFilter ladder = filter;
 	AntiAliasFilter decimator = antiAlias;
 	float amp = lastAmp;
+	// TEST ONLY: the cheaper decimator, and the crossfade to or from it
+	HalfbandDecimator halfbandNow = halfband;
+	float mix = halfbandMix;
+	int32_t warm = halfbandWarm;
+	const bool fading = halfbandFading;
+	const float mixStep = halfbandOn ? kHalfbandFadeStep : -kHalfbandFadeStep;
 
 	// The plain loop's amplitude: the note steady through the buffer, so its decay or release as one sum. A note just
 	// started jumps to 1, held there for its first sample by a coefficient of 0.
@@ -691,7 +716,74 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			}
 		}
 
-		if constexpr (plain) {
+		if constexpr (threePass) {
+			// TEST ONLY (kVar303ThreePass): the plain loop's sums in the same order, in three passes over the block.
+			// The A9 issues float instructions in order, and the ladder is one long chain of dependent maths that
+			// leaves it waiting most of the time when it shares a loop with everything else: on its own it runs at the
+			// speed of that chain, and the passes either side (the oscillator, then the decimator, the output filters
+			// and the VCA) are short chains that overlap each other.
+			std::array<float, kControlInterval * oversampling> stageOut;
+			std::array<float, kControlInterval> amps;
+			for (int32_t i = 0; i < n; i++) {
+				// Amplitude: the note's decay, or the release (the same sum with a target of 0), and on the first
+				// sample of a note a coefficient of 0, which leaves the envelope on the 1 it starts at
+				ampEnv += ampCoeffNow * (ampTarget - ampEnv);
+				ampCoeffNow = ampCoeff;
+				amps[i] = deClicker.process(ampEnv + vcaAmount * envelope[i]);
+
+				pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
+				if (isPositive(pitchSlew) && isBelow(pitchSlew, 20000.f)) {
+					increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * oversampling)));
+				}
+				int32_t octave = (31 - __builtin_clz(increment | 1)) - (32 - wavetables::kLengthMagnitude);
+				int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
+				const float* wave = wavetables::tables[waveOnly][table];
+
+#pragma GCC unroll 2
+				for (int32_t j = 0; j < oversampling; j++) {
+					int32_t index = phaseNow >> fracBits;
+					float frac = (float)(phaseNow & ((1u << fracBits) - 1)) * (1.f / (1u << fracBits));
+					phaseNow += increment;
+					float out = waveLevel * readTable(wave, index, frac);
+					stageOut[i * oversampling + j] = inputHighpass.process(-out);
+				}
+			}
+			for (int32_t i = 0; i < n; i++) {
+				ladder.step();
+#pragma GCC unroll 2
+				for (int32_t j = 0; j < oversampling; j++) {
+					stageOut[i * oversampling + j] = ladder.process<mode, true>(stageOut[i * oversampling + j]);
+				}
+			}
+			auto finishSample = [&](int32_t i) __attribute__((always_inline)) {
+				float out;
+				if constexpr (oversampling > 1) {
+					decimator.process(stageOut[2 * i]);
+					out = decimator.process(stageOut[2 * i + 1]);
+				}
+				else {
+					out = stageOut[i];
+				}
+				out = allpassNow.process(out);
+				out = highpass2Now.process(out);
+				out = notchNow.process(out);
+				out *= amps[i];
+				fmLast = out;
+				out *= gain;
+				*sample++ += toInt32Saturated(out);
+			};
+			// Two at a time, so one's output filters overlap the next one's decimator
+			int32_t i = 0;
+			for (; i + 1 < n; i += 2) {
+				finishSample(i);
+				finishSample(i + 1);
+			}
+			if (i < n) {
+				finishSample(i);
+			}
+			amp = amps[n - 1];
+		}
+		else if constexpr (plain) {
 			// The same sums in the same order as the general loop below, with every switch the plain case leaves off
 			// taken out, so the whole sample is one run of code with no branches for the A9 to schedule across.
 			// Amplitude: the note's decay, or the release (the same sum with a target of 0), and on the first sample of
@@ -711,6 +803,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 
 				ladder.step();
 				float out = 0.f;
+				float x0 = 0.f; // TEST ONLY: the halfband's first sample
 #pragma GCC unroll 2
 				for (int32_t j = 0; j < oversampling; j++) {
 					int32_t index = phaseNow >> fracBits;
@@ -719,7 +812,17 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 					float x = waveLevel * readTable(wave, index, frac);
 					x = inputHighpass.process(-x);
 					x = ladder.process<mode, true>(x);
-					out = (oversampling > 1) ? decimator.process(x) : x;
+					if constexpr (cheapHalfband) { // TEST ONLY
+						if (j == 0) {
+							x0 = x;
+						}
+						else {
+							out = halfbandNow.process(x0, x);
+						}
+					}
+					else {
+						out = (oversampling > 1) ? decimator.process(x) : x;
+					}
 				}
 				out = allpassNow.process(out);
 				out = highpass2Now.process(out);
@@ -774,6 +877,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 				}
 				ladder.step();
 				float out = 0.f;
+				float x0 = 0.f; // TEST ONLY: the halfband's first sample
 				for (int32_t j = 0; j < oversampling; j++) {
 					int32_t index = phaseNow >> fracBits;
 					float frac = (float)(phaseNow & ((1u << fracBits) - 1)) * (1.f / (1u << fracBits));
@@ -808,7 +912,29 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 						high = (muffler == Muffler::HARD) ? muffle<Muffler::HARD>(high) : muffle<Muffler::SOFT>(high);
 						out = mLow + high;
 					}
-					if constexpr (oversampling > 1) {
+					if constexpr (cheapHalfband) { // TEST ONLY
+						if (j == 0) {
+							x0 = out;
+						}
+						else {
+							const float cheap = halfbandNow.process(x0, out);
+							if (fading) {
+								decimator.process(x0);
+								const float elliptic = decimator.process(out);
+								out = elliptic + mix * (cheap - elliptic);
+								if (warm > 0) {
+									warm--;
+								}
+								else {
+									mix = clampTo(mix + mixStep, 0.f, 1.f);
+								}
+							}
+							else {
+								out = cheap;
+							}
+						}
+					}
+					else if constexpr (oversampling > 1) {
 						out = decimator.process(out);
 					}
 				}
@@ -825,6 +951,14 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 		}
 	}
 
+	if constexpr (cheapHalfband) { // TEST ONLY
+		halfband = halfbandNow;
+		halfbandMix = mix;
+		halfbandWarm = warm;
+		if (fading && warm == 0 && floatBits(mix) == floatBits(halfbandOn ? 1.f : 0.f)) {
+			halfbandFading = false;
+		}
+	}
 	if constexpr (plain) {
 		ampDeClicker = deClicker;
 		allpass = allpassNow;
@@ -852,10 +986,50 @@ void Open303::renderAt(std::span<int32_t> buffer, float gain) {
 	const bool plain = oversampling > 1 && !isPositive(controls.drive) && controls.muffler == Muffler::OFF
 	                   && !controls.hiResonance && isZero(controls.filterFm) && !isBelow(attackRamp, 1.f)
 	                   && (isZero(blend) || floatBits(blend) == floatBits(1.f));
+	// TEST ONLY: the bench's switches, read once a buffer. The cheaper decimator takes over from the elliptic (or hands
+	// back) through a crossfade in the general loop, with both running, the incoming one from clear. With it on, the
+	// three-pass loop is off.
+	bool cheap = false;
+	bool threePass = false;
+	if constexpr (oversampling > 1) {
+		const bool wantCheap = variantOn(kVarCheapHalfband);
+		if (wantCheap != halfbandOn) {
+			if (!halfbandFading) {
+				if (wantCheap) {
+					halfband.reset();
+				}
+				else {
+					antiAlias.reset();
+				}
+				halfbandWarm = kHalfbandWarmUp;
+			}
+			else {
+				// Turned back mid-switch: both are warm already
+				halfbandWarm = 0;
+			}
+			halfbandOn = wantCheap;
+			halfbandFading = true;
+		}
+		cheap = halfbandOn || halfbandFading;
+		threePass = variantOn(kVarThreePass);
+	}
 	auto run = [&](auto modeTag) {
 		constexpr FilterMode mode = decltype(modeTag)::value;
 		if constexpr (oversampling > 1) {
+			if (cheap) { // TEST ONLY
+				if (plain && !halfbandFading) {
+					renderVoice<mode, oversampling, true, false, true>(buffer, gain);
+				}
+				else {
+					renderVoice<mode, oversampling, false, false, true>(buffer, gain);
+				}
+				return;
+			}
 			if (plain) {
+				if (threePass) { // TEST ONLY
+					renderVoice<mode, oversampling, true, true>(buffer, gain);
+					return;
+				}
 				renderVoice<mode, oversampling, true>(buffer, gain);
 				return;
 			}
