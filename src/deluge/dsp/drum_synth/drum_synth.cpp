@@ -2126,9 +2126,9 @@ void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 	std::array<float, kChunk> chunk;
 	int32_t* out = buffer;
 	int32_t remaining = numSamples;
-	// TEST ONLY: removed at release (the bench's A/B: cpu_meter::kVarOldBruno picks v1.63's render)
+	// TEST ONLY: removed at release (the bench's A/B: cpu_meter::kVarBrunoB picks v1.63's render)
 	auto* const render =
-	    deluge::cpu_meter::variantOn(deluge::cpu_meter::kVarOldBruno) ? &bruno106::renderOld : &bruno106::render;
+	    deluge::cpu_meter::variantOn(deluge::cpu_meter::kVarBrunoB) ? &bruno106::renderOld : &bruno106::render;
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		render(xia_.bruno106, s, basePhaseIncrement, chunk.data(), n);

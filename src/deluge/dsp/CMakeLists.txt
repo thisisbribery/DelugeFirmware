@@ -38,6 +38,7 @@ set_source_files_properties(
 target_include_directories(deluge_dsp PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}/..
   ${SHARED_INCLUDE}
+  ${SHARED_INCLUDE}/OSLikeStuff
 )
 
 target_include_directories(deluge_dsp PUBLIC

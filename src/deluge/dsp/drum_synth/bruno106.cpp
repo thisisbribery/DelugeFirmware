@@ -194,14 +194,17 @@ void whiteNoise(float* to, int32_t count, uint32_t& seed) {
 		uint32x4_t s1 = vld1q_u32(first);
 		const uint32x4_t a8 = vdupq_n_u32(kA8), c8 = vdupq_n_u32(kC8);
 		const uint32x4_t a = vdupq_n_u32(kA), c = vdupq_n_u32(kC);
+		uint32x4_t last = s1;
 		for (; k + 4 <= count; k += 4) {
 			const uint32x4_t s2 = vmlaq_u32(c, s1, a);
 			const float32x4_t u1 = vcvtq_n_f32_s32(vreinterpretq_s32_u32(s1), 31);
 			const float32x4_t u2 = vcvtq_n_f32_s32(vreinterpretq_s32_u32(s2), 31);
 			vst1q_f32(to + k, vmulq_n_f32(vmulq_n_f32(vaddq_f32(u1, u2), 0.7f), 1.f - kNoiseLpA));
-			seed = vgetq_lane_u32(s2, 3);
+			last = s2;
 			s1 = vmlaq_u32(c8, s1, a8);
 		}
+		// Once a page, after the loop: a NEON to core move makes the core wait for NEON to catch up
+		seed = vgetq_lane_u32(last, 3);
 	}
 	for (; k < count; k++) {
 		const float white = (uniform(seed) + uniform(seed)) * 0.7f;
@@ -378,18 +381,13 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 		bx = kDcIn * xNext;
 		x = xNext;
 		for (int32_t k = 1; k < n - 1; k++) {
-			// In this order: dc's multiply first, as the loop waits on it, and kept a multiply then an add (a vmla
-			// would need its sum moved back to dc's register, on the wait); the last sample's output stored here,
-			// where it's long ready. The compiler's scheduler would put dc's update later.
-			float dm = dc * kDcKeep;
-			asm("" : "+w"(dm));
+			// Plain C, left to the compiler's scheduler: the loop waits only on dc's multiply-add
 			const float t = x - dc;
 			out[k - 1] = y;
 			xNext = out[k + 1];
 			const float bxNext = kDcIn * xNext;
 			y = t * kDcOut;
-			asm volatile("");
-			dc = dm + bx;
+			dc = dc * kDcKeep + bx;
 			bx = bxNext;
 			x = xNext;
 		}
@@ -411,7 +409,7 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 	v.seed = seed;
 }
 
-// TEST ONLY: removed at release. The v1.63 render, for the bench's A/B (cpu_meter::kVarOldBruno)
+// TEST ONLY: removed at release. The v1.63 render, for the bench's A/B (cpu_meter::kVarBrunoB)
 void renderOld(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int32_t n) {
 	if (n <= 0) {
 		return;

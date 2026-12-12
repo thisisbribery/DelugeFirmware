@@ -52,10 +52,15 @@ inline int32_t rendersToTimeVoices = 0;
 enum VariantBit : uint32_t {
 	kVar303CheapHalfband = 1u << 0, ///< 303: cheaper polyphase decimator (changes the sound: ear check)
 	kVar303ThreePass = 1u << 1,     ///< 303: three-pass plain loop
-	kVarOldBruno = 1u << 2,         ///< BRUNO106: v1.63 path
-	kVarOldBrophet = 1u << 3,       ///< BROPHET: v1.63 path
-	kVarOldBroog = 1u << 4,         ///< BROOG: v1.63 path
-	kVarOldDx7 = 1u << 5,           ///< DX7 / shared voice fix: v1.63 path
+	/// BRUNO106 owns bits 2 and 3, four states (B A):
+	///   00 new oscillator + new scalar filter loop (the best guess)
+	///   01 new oscillator + v1.63 filter loop
+	///   10 v1.63 oscillator + new scalar filter loop
+	///   11 v1.63 oscillator + v1.63 filter loop (= v1.63 exactly)
+	kVarBrunoA = 1u << 2,   ///< BRUNO106: v1.63 filter loop (Bruno106Filter::doFilter, mono)
+	kVarBrunoB = 1u << 3,   ///< BRUNO106: v1.63 oscillator (bruno106::render)
+	kVarOldBroog = 1u << 4, ///< BROOG: v1.63 path
+	kVarOldDx7 = 1u << 5,   ///< DX7 / shared voice fix: v1.63 path
 };
 inline uint32_t variant = 0;
 [[gnu::always_inline]] inline bool variantOn(uint32_t bit) {
