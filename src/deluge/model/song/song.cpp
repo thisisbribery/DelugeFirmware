@@ -2480,6 +2480,14 @@ skipInstance:
 	sortOutWhichClipsAreActiveWithoutSendingPGMs(modelStack, playbackWillStartInArrangerAtPos);
 	AudioEngine::logAction("aaa5.2");
 
+	// Bribes fast-RAM trim: loading appends note rows one at a time, which leaves each clip's row vector in a bigger
+	// allocation than it needs (8 kit rows sat in a 4 KB block). Give the spare back now the rows are all in.
+	for (Clip* clip : AllClips::everywhere(this)) {
+		if (clip->type == ClipType::INSTRUMENT) {
+			static_cast<InstrumentClip*>(clip)->noteRows.shrinkAllocationToFit();
+		}
+	}
+
 	AudioEngine::routineWithClusterLoading();
 
 	return Error::NONE;
@@ -4615,10 +4623,10 @@ void Song::sortOutWhichClipsAreActiveWithoutSendingPGMs(ModelStack* modelStack,
 		if (output->getActiveClip()) {
 			if (output->type == OutputType::SYNTH) {
 				((SoundInstrument*)output)
-				    ->defaultArpSettings.cloneFrom(&((InstrumentClip*)output->getActiveClip())->arpSettings);
+				    ->defaultArpSettings->cloneFrom(&((InstrumentClip*)output->getActiveClip())->arpSettings);
 			}
 			else if (output->type == OutputType::KIT) {
-				((Kit*)output)->defaultArpSettings.cloneFrom(&((InstrumentClip*)output->getActiveClip())->arpSettings);
+				((Kit*)output)->defaultArpSettings->cloneFrom(&((InstrumentClip*)output->getActiveClip())->arpSettings);
 			}
 		}
 

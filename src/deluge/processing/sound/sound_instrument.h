@@ -18,6 +18,7 @@
 #pragma once
 
 #include "definitions_cxx.hpp"
+#include "memory/slow_block.h"
 #include "model/instrument/melodic_instrument.h"
 #include "modulation/arpeggiator.h"
 #include "processing/sound/sound.h"
@@ -84,5 +85,7 @@ public:
 	char const* getXMLTag() override { return "sound"; }
 	const char* getName() override { return name.get(); }
 
-	ArpeggiatorSettings defaultArpSettings;
+	/// Only loading, saving and new clips use this, so it lives in SDRAM (Bribes fast-RAM trim: SoundInstrument
+	/// 2272 -> 1960 bytes, a 2 KB allocator slot instead of 4 KB).
+	deluge::memory::SlowBlock<ArpeggiatorSettings> defaultArpSettings;
 };

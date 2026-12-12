@@ -127,9 +127,6 @@ Destination* PatchCableSet::getDestinationForParam(int32_t p) {
 	return nullptr;
 }
 
-const int32_t neutralRangeAdjustmentValue = 536870912;
-extern int32_t rangeFinalValues[];
-
 void PatchCableSet::setupPatching(ModelStackWithParamCollection const* modelStack) {
 
 	// Deallocate any old memory
@@ -184,7 +181,7 @@ goAgainWithoutIncrement:
 		ParamDescriptor* ourDescriptor = &patchCables[c].destinationParamDescriptor;
 
 		// Initialize this other stuff at the same time:
-		patchCables[c].rangeAdjustmentPointer = &neutralRangeAdjustmentValue;
+		patchCables[c].rangeAdjustmentIndex = kNeutralRangeAdjustmentIndex;
 
 		// If range-adjust*ing*...
 		if (!ourDescriptor->isJustAParam()) {
@@ -292,7 +289,7 @@ goAgainWithoutIncrement:
 				int32_t c = getPatchCableIndex(destination->destinationParamDescriptor.getBottomLevelSource(),
 				                               cableDestination);
 				if (c != 255) {
-					patchCables[c].rangeAdjustmentPointer = &rangeFinalValues[i];
+					patchCables[c].rangeAdjustmentIndex = i;
 				}
 
 				// Ensure that any changes to the range/depth (because of sources patched to the range/depth, i.e. the

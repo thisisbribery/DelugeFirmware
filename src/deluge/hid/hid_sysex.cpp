@@ -340,7 +340,7 @@ int32_t pickerKeyOption = -1;
 char const* const* pickerKeyOptions = nullptr;
 size_t pickerKeyCount = 0;
 bool pickerWasOpen = false;
-uint8_t pickerBody[4 + (kPickerNameMax + 1) * (kPickerMaxOptions + 1)];
+PLACE_SDRAM_BSS uint8_t pickerBody[4 + (kPickerNameMax + 1) * (kPickerMaxOptions + 1)];
 int32_t pickerBodyLen = 0;
 int32_t pendingPick = -1; ///< Option the tablet tapped, chosen from the UI timer
 /// Browser action the tablet asked for, run from the UI timer: 0 none, 1 go to item pendingBrowserItem, 2 press SELECT,
@@ -426,7 +426,7 @@ bool updatePicker() {
 }
 
 // Browser (preset, song, pattern and sample browsers): the window of names around the selected item
-uint8_t browserBody[8 + (kBrowserNameMax + 1) + (kBrowserNameMax + 2) * kBrowserWindow];
+PLACE_SDRAM_BSS uint8_t browserBody[8 + (kBrowserNameMax + 1) + (kBrowserNameMax + 2) * kBrowserWindow];
 int32_t browserBodyLen = 0;
 bool browserWasOpen = false;
 uint32_t browserKeyDir = 0;     ///< Hash of the folder path
@@ -610,7 +610,7 @@ constexpr int32_t kMaxFramedBody = 2400;
 /// Send one companion message, whole or not at all: false (nothing sent) if there isn't room in the cable's buffer
 /// for all of it (a sysex cut off when the buffer fills is lost on the tablet) or the body is too big
 bool sendFramed(MIDICable& cable, uint8_t const* header, bool withSeq, uint8_t const* body, int32_t bodyLen) {
-	static uint8_t msg[7 + 1 + kMaxFramedBody + 1];
+	PLACE_SDRAM_BSS static uint8_t msg[7 + 1 + kMaxFramedBody + 1];
 	if (bodyLen > kMaxFramedBody || static_cast<int32_t>(cable.sendBufferSpace()) < bodyLen + 24) {
 		return false;
 	}
@@ -642,11 +642,11 @@ constexpr int32_t kWaveMaxMarkers = 6;
 constexpr int32_t kWaveBodyMax = 8 + 1 + kWaveMaxMarkers * 3 + 1 + kStateNameMax + 2 * kWaveCols;
 constexpr int32_t kWaveNoCol = 0x3FFF;
 
-WaveformRenderData waveChunks[kWaveChunks];
+PLACE_SDRAM_BSS WaveformRenderData waveChunks[kWaveChunks];
 Sample* waveSample = nullptr;
-uint8_t waveBody[kWaveBodyMax];
+PLACE_SDRAM_BSS uint8_t waveBody[kWaveBodyMax];
 int32_t waveBodyLen = 0;
-uint8_t lastWave[kWaveBodyMax];
+PLACE_SDRAM_BSS uint8_t lastWave[kWaveBodyMax];
 int32_t lastWaveLen = 0;
 bool waveWasOpen = false;
 uint32_t waveLastSendTime = 0;
@@ -1088,15 +1088,15 @@ constexpr int32_t kMaxEngineKnobs = 24;
 constexpr int32_t kKnobTextMax = 10;
 constexpr int32_t kParamsBodyMax = 4 + (kNumKnobs + kMaxEngineKnobs) * (8 + kKnobNameMax + kKnobTextMax);
 
-uint8_t paramsBody[kParamsBodyMax];
+PLACE_SDRAM_BSS uint8_t paramsBody[kParamsBodyMax];
 struct EngineName {
 	uint32_t param;
 	char name[kKnobNameMax + 1];
 };
-EngineName engineNames[kMaxEngineKnobs]; ///< The engine controls sent in the last PARAMS, by param
+PLACE_SDRAM_BSS EngineName engineNames[kMaxEngineKnobs]; ///< The engine controls sent in the last PARAMS, by param
 int32_t numEngineNames = 0;
 int32_t paramsBodyLen = 0;
-uint8_t lastParams[kParamsBodyMax];
+PLACE_SDRAM_BSS uint8_t lastParams[kParamsBodyMax];
 int32_t lastParamsLen = 0;
 
 /// The sound being played and its params: the synth, or the kit's selected row. False if neither.
@@ -1435,7 +1435,7 @@ int32_t buildParams(uint8_t* out) {
 // ---- Gold knobs: what each of the 8 mod buttons puts on the two gold knobs ----
 constexpr uint8_t kGoldHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x55};
 constexpr int32_t kGoldBodyMax = 4 + 16 * (6 + kStateNameMax);
-uint8_t lastGold[kGoldBodyMax];
+PLACE_SDRAM_BSS uint8_t lastGold[kGoldBodyMax];
 int32_t lastGoldLen = 0;
 
 /// A gold knob's name as the Deluge's OLED popup gives it, in English. Engine controls take the name of their pad.
@@ -1628,7 +1628,7 @@ uint64_t pendingPanelMask = 0;
 constexpr int32_t kMaxPanelControls = 48; ///< The most any engine's panel has
 constexpr int32_t kPanelRowsMax = 16;     ///< Kit rows a drum panel lists (TRIBE, CYC, LXR, GIN)
 constexpr int32_t kPanelRowNameMax = 10;  ///< Characters of each row's name sent
-uint8_t lastPanel[3 + 2 * kMaxPanelControls + 3 + kPanelRowsMax * (2 + kPanelRowNameMax) + 12];
+PLACE_SDRAM_BSS uint8_t lastPanel[3 + 2 * kMaxPanelControls + 3 + kPanelRowsMax * (2 + kPanelRowNameMax) + 12];
 int32_t lastPanelLen = 0;
 constexpr int32_t kPanelPollMs = 15; ///< How often an open engine panel is checked for knob turns
 // What the panel shows for a setting a zero amount leaves open (the Deluge deletes a cable set to 0): kept per sound
@@ -4086,7 +4086,7 @@ bool waveTableSendChunk() {
 		if (w.table == nullptr && w.frames != 0) {
 			continue; // Can't be, but never read through a null table
 		}
-		static uint8_t body[13 + kWaveNameMax + kWaveChunkFrames * kWavePoints];
+		PLACE_SDRAM_BSS static uint8_t body[13 + kWaveNameMax + kWaveChunkFrames * kWavePoints];
 		const int32_t first = std::max<int32_t>(w.next, 0);
 		const int32_t count = std::min<int32_t>(kWaveChunkFrames, w.frames - first);
 		int32_t i = 0;
@@ -4280,7 +4280,7 @@ struct SoundControl {
 	    {{DKind::STANDARD, P::LOCAL_ENV_##e##_SUSTAIN}, S_ENV}, {                                                      \
 		{DKind::STANDARD, P::LOCAL_ENV_##e##_RELEASE}, S_ENV                                                           \
 	}
-constexpr SoundControl kSoundTable[] = {
+PLACE_SDRAM_RODATA constexpr SoundControl kSoundTable[] = {
     // 0 OSC 1: type, level, transpose, PW, wave position, carrier feedback
     {{DKind::OSC_TYPE, 0, 12}, S_OSC1, 4},
     {{DKind::STANDARD, P::LOCAL_OSC_A_VOLUME}, S_OSC1},
@@ -4421,7 +4421,7 @@ static_assert(kNumSound <= 128);
 constexpr int32_t kSoundMaskBytes = (kNumSound + 6) / 7;
 constexpr int32_t kSoundTextMax = 12;
 constexpr uint8_t kSoundHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x5B};
-uint8_t lastSound[4 + kSoundMaskBytes + 2 * kNumSound + 1 + 8 * (2 + kSoundTextMax)];
+PLACE_SDRAM_BSS uint8_t lastSound[4 + kSoundMaskBytes + 2 * kNumSound + 1 + 8 * (2 + kSoundTextMax)];
 int32_t lastSoundLen = 0;
 uint16_t pendingSound[kNumSound];
 uint64_t pendingSoundMask[2] = {0, 0};
@@ -4599,16 +4599,16 @@ constexpr int32_t kMaxOutputs = 48;
 constexpr int32_t kMaxClips = 64;
 constexpr int32_t kSongNameMax = 12;
 constexpr int32_t kMaxInstances = 64;
-uint8_t songBody[4 + kMaxClips * (12 + kSongNameMax)];
+PLACE_SDRAM_BSS uint8_t songBody[4 + kMaxClips * (12 + kSongNameMax)];
 int32_t songBodyLen = 0;
-uint8_t lastOutputs[4 + kMaxOutputs * (6 + kSongNameMax)];
+PLACE_SDRAM_BSS uint8_t lastOutputs[4 + kMaxOutputs * (6 + kSongNameMax)];
 constexpr uint8_t kUsbHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x5C};
 uint8_t lastUsb[8 + kMaxOutputs * 2];
 int32_t lastUsbLen = 0;
 int32_t lastOutputsLen = 0;
-uint8_t lastClips[sizeof(songBody)];
+PLACE_SDRAM_BSS uint8_t lastClips[sizeof(songBody)];
 int32_t lastClipsLen = 0;
-uint8_t lastArranger[16 + kMaxOutputs + kMaxInstances * 13];
+PLACE_SDRAM_BSS uint8_t lastArranger[16 + kMaxOutputs + kMaxInstances * 13];
 uint8_t lastClipPos[4 + kMaxClips * 2];
 int32_t lastClipPosLen = 0;
 bool refreshPanels = false; ///< Keepalive: resend the picker, and any closed panel, in case one was missed
@@ -4883,7 +4883,7 @@ int32_t beatPhase4() {
 
 constexpr int32_t kMaxKitSampleRows = 32;
 constexpr int32_t kKitFileMax = 20;
-uint8_t lastKitSamples[4 + kMaxKitSampleRows * (4 + kSongNameMax + kKitFileMax)];
+PLACE_SDRAM_BSS uint8_t lastKitSamples[4 + kMaxKitSampleRows * (4 + kSongNameMax + kKitFileMax)];
 int32_t lastKitSamplesLen = 0;
 uint8_t lastKitActive[8];
 int32_t lastKitActiveLen = 0;
@@ -5741,7 +5741,7 @@ int32_t buildRamMap(int32_t region, uint8_t* out) {
 		uint32_t size;
 		uint32_t count;
 	};
-	static Bucket buckets[kRamMapSizes];
+	PLACE_SDRAM_BSS static Bucket buckets[kRamMapSizes];
 	int32_t numBuckets = 0;
 	uint32_t otherBytes = 0;
 	uint32_t otherCount = 0;

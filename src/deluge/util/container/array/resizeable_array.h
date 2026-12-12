@@ -41,6 +41,10 @@ public:
 	void swapElements(int32_t i1, int32_t i2);
 	void repositionElement(int32_t iFrom, int32_t iTo);
 	Error beenCloned();
+	/// Bribes: give back the spare tail of the allocation, for an array that's done growing (a loaded clip's note
+	/// rows). Only the allocator's size class shrinks (to the smallest that holds the elements); later inserts grow it
+	/// again.
+	void shrinkAllocationToFit();
 	void setMemory(void* newMemory, int32_t newMemorySize);
 	void setStaticMemory(void* newMemory, int32_t newMemorySize);
 

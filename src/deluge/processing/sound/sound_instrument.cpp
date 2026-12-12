@@ -82,7 +82,7 @@ Error SoundInstrument::readFromFile(Deserializer& reader, Song* song, Clip* clip
 	ModelStackWithModControllable* modelStack =
 	    setupModelStackWithSong(modelStackMemory, song)->addTimelineCounter(clip)->addModControllableButNoNoteRow(this);
 
-	return Sound::readFromFile(reader, modelStack, readAutomationUpToPos, &defaultArpSettings);
+	return Sound::readFromFile(reader, modelStack, readAutomationUpToPos, defaultArpSettings.get());
 }
 
 void SoundInstrument::cutAllSound() {
@@ -405,7 +405,7 @@ void SoundInstrument::loadCrucialAudioFilesOnly() {
 // Any time it gets edited, we want to grab the default arp settings from the activeClip
 void SoundInstrument::beenEdited(bool shouldMoveToEmptySlot) {
 	if (activeClip) {
-		defaultArpSettings.cloneFrom(&((InstrumentClip*)activeClip)->arpSettings);
+		defaultArpSettings->cloneFrom(&((InstrumentClip*)activeClip)->arpSettings);
 	}
 	Instrument::beenEdited(shouldMoveToEmptySlot);
 }

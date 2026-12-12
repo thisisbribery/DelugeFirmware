@@ -233,6 +233,21 @@ void ResizeableArray::attemptMemoryShorten() {
 	}
 }
 
+// Unlike attemptMemoryShorten(), this also works on on-chip memory, and keeps no spare elements. Only the plain layout
+// (elements from the start of the allocation, no wrap) is shortened; anything else is left as it is.
+void ResizeableArray::shrinkAllocationToFit() {
+	if (staticMemoryAllocationSize || memoryAllocationStart == nullptr || numElements <= 0) {
+		return;
+	}
+	LOCK_ENTRY
+	if (memory == memoryAllocationStart && memoryStart == 0 && numElements <= memorySize) {
+		uint32_t newAllocatedSize =
+		    GeneralMemoryAllocator::get().shortenRight(memoryAllocationStart, numElements * elementSize);
+		memorySize = newAllocatedSize / elementSize;
+	}
+	LOCK_EXIT
+}
+
 void ResizeableArray::deleteAtIndex(int32_t i, int32_t numToDelete, bool mayShortenMemoryAfter) {
 	LOCK_ENTRY
 

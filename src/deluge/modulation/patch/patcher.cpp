@@ -56,8 +56,13 @@ void Patcher::recalculateFinalValueForParamWithNoCables(int32_t p, Sound& sound,
 	param_final_values_[p - config.firstParam] = final_value;
 }
 
-int32_t rangeFinalValues[kMaxNumPatchCables]; // TODO: storing these in permanent memory per voice could save a tiny bit
-                                              // of time... actually so minor though, maybe not worth it.
+// TODO: storing these in permanent memory per voice could save a tiny bit of time... actually so minor though, maybe
+// not worth it. The last entry is never written: it's the neutral value (see patch_cable.h).
+std::array<int32_t, kMaxNumPatchCables + 1> rangeFinalValues = [] {
+	std::array<int32_t, kMaxNumPatchCables + 1> values{};
+	values[kNeutralRangeAdjustmentIndex] = kNeutralRangeAdjustmentValue;
+	return values;
+}();
 
 // You may as well check sourcesChanged before calling this.
 void Patcher::performPatching(uint32_t sourcesChanged, Sound& sound, ParamManagerForTimeline& param_manager) {

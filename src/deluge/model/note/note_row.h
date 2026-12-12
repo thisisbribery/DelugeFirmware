@@ -132,6 +132,10 @@ public:
 	int8_t monoSoundingOctave = 0; // Mono synth or MIDI clips: the octave the row's note started in
 	bool mutedBeforeStemExport;    // Used by stem export to restore previous state
 	bool exportStem;               // Used by stem export to flag if this note row should be exported
+	// Bribes fast-RAM trim: these two bytes sit here, in what was padding, instead of each taking 4 bytes further down.
+	// NoteRow 256 -> 248 bytes, so a clip's row vector holds its first 8 rows in a 2 KB allocator slot, not 4 KB.
+	uint8_t probabilityValue;
+	uint8_t fillValue;
 
 	int32_t loopLengthIfIndependent; // 0 means obeying parent
 	int32_t lastProcessedPosIfIndependent;
@@ -149,9 +153,7 @@ public:
 	DrumName* firstOldDrumName;
 	NoteVector notes;
 	// values for whole row
-	uint8_t probabilityValue;
 	Iterance iteranceValue;
-	uint8_t fillValue;
 	// These are deprecated, and only used during loading for compatibility with old song files
 	LearnedMIDI muteMIDICommand;
 	LearnedMIDI midiInput;
