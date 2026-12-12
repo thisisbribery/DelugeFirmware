@@ -152,7 +152,10 @@ public:
 	void adjustChordRowOffset(int8_t offset);
 	void adjustVoicingOffset(int8_t chordNo, int8_t offset);
 
-	Chord chords[kUniqueChords];
+	/// The chord library itself is the same for every clip, so it's one shared table rather than a 1848-byte copy in
+	/// every InstrumentClip's KeyboardState (Bribes fast-RAM trim: InstrumentClip 3136 -> 1288 bytes, 4 KB -> 2 KB
+	/// slot).
+	static const Chord chords[kUniqueChords];
 	int8_t voicingOffset[kUniqueChords] = {0};
 	uint8_t chordRowOffset = 0;
 
