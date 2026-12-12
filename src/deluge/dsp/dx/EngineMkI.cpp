@@ -75,6 +75,14 @@ EngineMkI::EngineMkI() {
 		float x1 = (pow(2, float(i) / bitReso) - 1) * 4096;
 		sinExpTable[i] = round(x1);
 	}
+
+	for (int i = 0; i < 2048; i++) {
+		const int index = (i & 1024) ? (i & 1023) ^ 1023 : (i & 1023);
+		tables_.sinLogHalf[i] = sinLogTable[index];
+	}
+	for (int i = 0; i < 1024; i++) {
+		tables_.sinExpRev[i] = 4096 + sinExpTable[i ^ 1023];
+	}
 }
 
 inline int32_t mkiSin(int32_t phase, uint16_t env) {
@@ -95,6 +103,174 @@ inline int32_t mkiSin(int32_t phase, uint16_t env) {
 	else
 		return result << 13;
 }
+
+// The kernels render() uses. Same output as mkiSin() and the member computes below, bit for bit, made cheaper for the
+// A9 (about 12 instructions a sine instead of about 25, and no branches):
+// - the sine is read from a half wave table, not a quarter wave picked by a switch (FM moves the quadrant every few
+//   samples, so the compare chain kept mispredicting); the exp table is stored reversed with its 4096 added; the sign
+//   is an XOR, as (-result - 1) is ~result
+// - frequencies stay in registers (the output store made the compiler reload them every sample)
+// - no read of the zeros table when not adding
+namespace {
+
+using Tables = EngineMkI::Tables;
+
+[[gnu::always_inline]] inline uint16_t readTable(const uint16_t* table, uint32_t byteOffset) {
+	return *reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(table) + byteOffset);
+}
+
+struct TablePointers {
+	const uint16_t* log;
+	const uint16_t* exp;
+};
+
+/// The two table addresses, each held in a register for the whole loop: GCC otherwise rebuilds them from `this` plus
+/// a constant at every read (two instructions a read)
+[[gnu::always_inline]] inline TablePointers tablePointers(const Tables& t) {
+	TablePointers p{t.sinLogHalf, t.sinExpRev};
+	asm("" : "+r"(p.log), "+r"(p.exp));
+	return p;
+}
+
+[[gnu::always_inline]] inline int32_t mkiSinFast(TablePointers t, int32_t phase, int32_t env) {
+	// sinLog(): phase bits 12-22 pick the half wave sample, bit 23 is the sign (table values are under 0x8000, so
+	// OR-ing the sign in is adding it). Offsets are in bytes so each read is one ldrh
+	const uint32_t p = static_cast<uint32_t>(phase);
+	const uint32_t logSin = readTable(t.log, (p >> 11) & 0xFFE) + ((p >> 8) & NEGATIVE_BIT);
+	// As the uint16_t sum (env is passed truncated to 16 bits there): only the low 16 bits count
+	const uint32_t expVal = logSin + static_cast<uint32_t>(env);
+	const uint32_t signMask = static_cast<uint32_t>(static_cast<int32_t>(expVal << 16) >> 31);
+	const uint32_t result = readTable(t.exp, (expVal << 1) & 0x7FE) >> ((expVal >> 10) & 31);
+	return static_cast<int32_t>((result ^ signMask) << 13);
+}
+
+template <bool kAdd>
+[[gnu::always_inline]] inline void mkiComputeFast(const Tables& tables, int32_t* output, int n, const int32_t* input,
+                                                  int32_t phase, const int32_t freq, int32_t gain,
+                                                  const int32_t dgain) {
+	const TablePointers t = tablePointers(tables);
+	// input can be output (an op modulating its own bus), so element by element as before
+	for (int i = 0; i < n; i++) {
+		gain += dgain;
+		int32_t y = mkiSinFast(t, phase + input[i], gain);
+		if constexpr (kAdd) {
+			y += output[i];
+		}
+		output[i] = y;
+		phase += freq;
+	}
+}
+
+template <bool kAdd>
+[[gnu::always_inline]] inline void mkiComputePureFast(const Tables& tables, int32_t* output, int n, int32_t phase,
+                                                      const int32_t freq, int32_t gain, const int32_t dgain) {
+	const TablePointers t = tablePointers(tables);
+	for (int i = 0; i < n; i++) {
+		gain += dgain;
+		int32_t y = mkiSinFast(t, phase, gain);
+		if constexpr (kAdd) {
+			y += output[i];
+		}
+		output[i] = y;
+		phase += freq;
+	}
+}
+
+template <bool kAdd>
+[[gnu::always_inline]] inline void mkiComputeFbFast(const Tables& tables, int32_t* output, int n, int32_t phase,
+                                                    const int32_t freq, int32_t gain, const int32_t dgain,
+                                                    int32_t* fb_buf, const int fb_shift) {
+	const TablePointers t = tablePointers(tables);
+	int32_t y0 = fb_buf[0];
+	int32_t y = fb_buf[1];
+	const int shift = fb_shift + 1;
+	for (int i = 0; i < n; i++) {
+		gain += dgain;
+		const int32_t scaled_fb = (y0 + y) >> shift;
+		y0 = y;
+		y = mkiSinFast(t, phase + scaled_fb, gain);
+		output[i] = kAdd ? y + output[i] : y;
+		phase += freq;
+	}
+	fb_buf[0] = y0;
+	fb_buf[1] = y;
+}
+
+// ALGO 6 with feedback: ops 0 and 1, the pair in the loop
+void mkiComputeFb2Fast(const Tables& tables, int32_t* output, int n, FmOpParams* parms, int32_t gain01,
+                       const int32_t dgain0, int32_t* fb_buf, const int fb_shift) {
+	const TablePointers t = tablePointers(tables);
+	int32_t y0 = fb_buf[0];
+	int32_t y = fb_buf[1];
+	int32_t phase0 = parms[0].phase;
+	int32_t phase1 = parms[1].phase;
+	const int32_t freq0 = parms[0].freq;
+	const int32_t freq1 = parms[1].freq;
+
+	parms[1].gain_out = (ENV_MAX - (parms[1].level_in >> (28 - ENV_BITDEPTH)));
+
+	int32_t gain0 = gain01;
+	int32_t gain1 = parms[1].gain_out == 0 ? (ENV_MAX - 1) : parms[1].gain_out;
+	const int32_t dgain1 = (parms[1].gain_out - (parms[1].gain_out == 0 ? (ENV_MAX - 1) : parms[1].gain_out));
+
+	const int shift = fb_shift + 1;
+	for (int i = 0; i < n; i++) {
+		const int32_t scaled_fb = (y0 + y) >> shift;
+		gain0 += dgain0;
+		y0 = y;
+		y = mkiSinFast(t, phase0 + scaled_fb, gain0);
+		phase0 += freq0;
+		gain1 += dgain1;
+		y = mkiSinFast(t, phase1 + y, gain1);
+		phase1 += freq1;
+		output[i] = y;
+	}
+	fb_buf[0] = y0;
+	fb_buf[1] = y;
+}
+
+// ALGO 4 with feedback: ops 0, 1 and 2, the three in the loop
+void mkiComputeFb3Fast(const Tables& tables, int32_t* output, int n, FmOpParams* parms, int32_t gain01,
+                       const int32_t dgain0, int32_t* fb_buf, const int fb_shift) {
+	const TablePointers t = tablePointers(tables);
+	int32_t y0 = fb_buf[0];
+	int32_t y = fb_buf[1];
+	int32_t phase0 = parms[0].phase;
+	int32_t phase1 = parms[1].phase;
+	int32_t phase2 = parms[2].phase;
+	const int32_t freq0 = parms[0].freq;
+	const int32_t freq1 = parms[1].freq;
+	const int32_t freq2 = parms[2].freq;
+
+	parms[1].gain_out = (ENV_MAX - (parms[1].level_in >> (28 - ENV_BITDEPTH)));
+	parms[2].gain_out = (ENV_MAX - (parms[2].level_in >> (28 - ENV_BITDEPTH)));
+
+	int32_t gain0 = gain01;
+	int32_t gain1 = parms[1].gain_out == 0 ? (ENV_MAX - 1) : parms[1].gain_out;
+	int32_t gain2 = parms[2].gain_out == 0 ? (ENV_MAX - 1) : parms[2].gain_out;
+	const int32_t dgain1 = (parms[1].gain_out - (parms[1].gain_out == 0 ? (ENV_MAX - 1) : parms[1].gain_out));
+	const int32_t dgain2 = (parms[2].gain_out - (parms[2].gain_out == 0 ? (ENV_MAX - 1) : parms[2].gain_out));
+
+	const int shift = fb_shift + 1;
+	for (int i = 0; i < n; i++) {
+		const int32_t scaled_fb = (y0 + y) >> shift;
+		gain0 += dgain0;
+		y0 = y;
+		y = mkiSinFast(t, phase0 + scaled_fb, gain0);
+		phase0 += freq0;
+		gain1 += dgain1;
+		y = mkiSinFast(t, phase1 + y, gain1);
+		phase1 += freq1;
+		gain2 += dgain2;
+		y = mkiSinFast(t, phase2 + y, gain2);
+		phase2 += freq2;
+		output[i] = y;
+	}
+	fb_buf[0] = y0;
+	fb_buf[1] = y;
+}
+
+} // namespace
 
 void EngineMkI::compute(int32_t* output, int n, const int32_t* input, int32_t phase0, int32_t freq, int32_t gain1,
                         int32_t gain2, int32_t dgain, bool add) {
@@ -236,6 +412,103 @@ void EngineMkI::compute_fb3(int32_t* output, int n, FmOpParams* parms, int32_t g
 
 void EngineMkI::render(int32_t* output, int n, FmOpParams* params, int algorithm, int32_t* fb_buf,
                        int32_t feedback_shift) {
+	if (mkiV163ForBench) { // TEST ONLY: removed at release
+		renderV163(output, n, params, algorithm, fb_buf, feedback_shift);
+		return;
+	}
+
+	const int kLevelThresh = ENV_MAX - 100;
+	FmAlgorithm alg = algorithms[algorithm];
+	bool has_contents[3] = {true, false, false};
+	bool fb_on = feedback_shift < 16;
+	const int inv_n = (1 << 30) / n;
+
+	switch (algorithm) {
+	case 3:
+	case 5:
+		if (fb_on)
+			alg.ops[0] = 0xc4;
+	}
+
+	for (int op = 0; op < 6; op++) {
+		int flags = alg.ops[op];
+		bool add = (flags & OUT_BUS_ADD) != 0;
+		FmOpParams& param = params[op];
+		int inbus = (flags >> 4) & 3;
+		int outbus = flags & 3;
+		int32_t* outptr = (outbus == 0) ? output : buf_[outbus - 1].get();
+		int32_t gain1 = param.gain_out == 0 ? (ENV_MAX - 1) : param.gain_out;
+		int32_t gain2 = ENV_MAX - (param.level_in >> (28 - ENV_BITDEPTH));
+		param.gain_out = gain2;
+		int32_t dgain = div_n(gain2 - gain1 + (n >> 1), inv_n);
+
+		if (gain1 <= kLevelThresh || gain2 <= kLevelThresh) {
+
+			if (!has_contents[outbus]) {
+				add = false;
+			}
+
+			if (inbus == 0 || !has_contents[inbus]) {
+				// PG: this is my 'dirty' implementation of FB for 2 and 3 operators...
+				if ((flags & 0xc0) == 0xc0 && fb_on) {
+					switch (algorithm) {
+					// three operator feedback, process exception for ALGO 4
+					case 3:
+						mkiComputeFb3Fast(tables_, outptr, n, params, gain1, dgain, fb_buf,
+						                  min((feedback_shift + 2), (int32_t)16));
+						params[1].phase += params[1].freq * n; // hack, we already processed op-5 - op-4
+						params[2].phase += params[2].freq * n; // yuk yuk
+						op += 2;                               // ignore the 2 other operators
+						break;
+					// two operator feedback, process exception for ALGO 6
+					case 5:
+						mkiComputeFb2Fast(tables_, outptr, n, params, gain1, dgain, fb_buf,
+						                  min((feedback_shift + 2), (int32_t)16));
+						params[1].phase += params[1].freq * n; // yuk, hack, we already processed op-5
+						op++;                                  // ignore next operator;
+						break;
+					default: {
+						// one operator feedback: ALGO 32's is two steps gentler
+						const int shift =
+						    (algorithm == 31) ? min((feedback_shift + 2), (int32_t)16) : (int)feedback_shift;
+						if (add) {
+							mkiComputeFbFast<true>(tables_, outptr, n, param.phase, param.freq, gain1, dgain, fb_buf,
+							                       shift);
+						}
+						else {
+							mkiComputeFbFast<false>(tables_, outptr, n, param.phase, param.freq, gain1, dgain, fb_buf,
+							                        shift);
+						}
+						break;
+					}
+					}
+				}
+				else if (add) {
+					mkiComputePureFast<true>(tables_, outptr, n, param.phase, param.freq, gain1, dgain);
+				}
+				else {
+					mkiComputePureFast<false>(tables_, outptr, n, param.phase, param.freq, gain1, dgain);
+				}
+			}
+			else if (add) {
+				mkiComputeFast<true>(tables_, outptr, n, buf_[inbus - 1].get(), param.phase, param.freq, gain1, dgain);
+			}
+			else {
+				mkiComputeFast<false>(tables_, outptr, n, buf_[inbus - 1].get(), param.phase, param.freq, gain1, dgain);
+			}
+
+			has_contents[outbus] = true;
+		}
+		else if (!add) {
+			has_contents[outbus] = false;
+		}
+		param.phase += param.freq * n;
+	}
+}
+
+// TEST ONLY: removed at release (with the member computes above and zeros[], which only it uses)
+void EngineMkI::renderV163(int32_t* output, int n, FmOpParams* params, int algorithm, int32_t* fb_buf,
+                           int32_t feedback_shift) {
 	const int kLevelThresh = ENV_MAX - 100;
 	FmAlgorithm alg = algorithms[algorithm];
 	bool has_contents[3] = {true, false, false};

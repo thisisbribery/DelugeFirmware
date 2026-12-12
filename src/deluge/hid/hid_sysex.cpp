@@ -1,6 +1,7 @@
 #include "hid/hid_sysex.h"
 #include "drivers/usb/usb_audio.h"
 #include "dsp/drum_synth/drum_synth.h"
+#include "dsp/dx/EngineMkI.h"
 #include "dsp/oscillators/bribersaw.h"
 #include "extern.h"
 #include "gui/colour/rgb.h"
@@ -5851,6 +5852,7 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 		// TEST BINS ONLY: 40 <bits> = bench code-path switch (cpu_meter::VariantBit), echoed in the CPU stream flags
 		if (len >= 4) {
 			deluge::cpu_meter::variant = data[3] & 0x3F;
+			mkiV163ForBench = deluge::cpu_meter::variantOn(deluge::cpu_meter::kVarOldDx7);
 		}
 		return;
 	}
