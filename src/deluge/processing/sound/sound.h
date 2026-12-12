@@ -452,6 +452,14 @@ private:
 		// The 303's saturation state, as each voice keeps its own
 		deluge::dsp::Saturator::Channel tb303Saturation{};
 		uint32_t tb303ClassicSaturation = 2147483648u;
+		/// The 303's knob mapping (its powf, logf and exp2f), kept from the last render with the knob values it came
+		/// from, so a buffer with those knobs still skips it
+		struct Tb303Mapping {
+			int32_t cutoffKnob, decayKnob, accentDecayKnob, slideKnob, ampDecayKnob, softAttackKnob;
+			float cutoff, decay, accentDecay, slideTime, ampDecay, ampSustain, softAttack;
+			bool fishRange;
+			bool valid = false;
+		} tb303Mapping;
 	};
 	deluge::memory::LazyBlock<EngineFxState> engineFx_;
 	uint32_t getGlobalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::params::Global param);
