@@ -151,13 +151,16 @@ void addGuardSamples(float* table) {
 }
 
 // Like Open303: table 0 is the waveform as drawn, and each table after it keeps half the harmonics of the one before
-void buildMipMap(float (*mipMap)[kStride]) {
+void buildMipMap(float (*mipMap)[kStride], void (*yield)()) {
 	for (int32_t n = 0; n < kLength; n++) {
 		mipMap[0][n] = (float)prototype[n];
 		spectrum[n] = prototype[n];
 	}
 	addGuardSamples(mipMap[0]);
 	fft(spectrum, false);
+	if (yield != nullptr) {
+		yield();
+	}
 
 	for (int32_t t = 1; t < kNumTables; t++) {
 		int32_t numHarmonics = kLength >> (t + 1);
@@ -171,20 +174,27 @@ void buildMipMap(float (*mipMap)[kStride]) {
 			mipMap[t][n] = (float)(work[n].real() / kLength);
 		}
 		addGuardSamples(mipMap[t]);
+		// One FFT at a time: the audio gets a turn between them
+		if (yield != nullptr) {
+			yield();
+		}
 	}
 }
 } // namespace
 
-void ensureBuilt() {
+void ensureBuilt(void (*yield)()) {
 	if (isBuilt) {
 		return;
 	}
 	sweepCoeffs = {leakyCoeff(3.f, Open303::kSampleRate), leakyCoeff(15.f, Open303::kSampleRate),
 	               leakyCoeff(60.f, Open303::kSampleRate), leakyCoeff(400.f, Open303::kSampleRate)};
 	fillSaw();
-	buildMipMap(tables[SAW]);
+	buildMipMap(tables[SAW], yield);
 	fillSquare();
-	buildMipMap(tables[SQUARE]);
+	if (yield != nullptr) {
+		yield();
+	}
+	buildMipMap(tables[SQUARE], yield);
 	isBuilt = true;
 }
 

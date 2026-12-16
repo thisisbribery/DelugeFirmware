@@ -1099,6 +1099,13 @@ giveUsedError:
 		}
 	}
 
+	// A wavetable preset whose file isn't on the card (the pack not copied to SAMPLES/WAVETABLES, or to another
+	// folder) loads, but its oscillator is silent: say why, rather than leave a preset that makes no sound
+	if (newInstrument->type == OutputType::SYNTH
+	    && static_cast<SoundInstrument*>(newInstrument)->hasMissingWavetable()) {
+		display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_WAVETABLE_FILE_MISSING));
+	}
+
 	return Error::NONE;
 }
 

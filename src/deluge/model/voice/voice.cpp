@@ -1603,7 +1603,7 @@ cantBeDoingOscSyncForFirstOsc:
 					OscType oscType = sound.sources[s].oscType;
 
 					if (oscType == OscType::BRIBERSAW) {
-						deluge::dsp::Bribersaw* bribersaw = unisonParts[u].sources[s].getBribersaw();
+						deluge::dsp::Bribersaw* bribersaw = unisonParts[u].sources[s].getBribersaw(false);
 						if (bribersaw == nullptr) {
 							goto skipUnisonPart;
 						}
@@ -1625,7 +1625,7 @@ cantBeDoingOscSyncForFirstOsc:
 						continue;
 					}
 					if (oscType == OscType::CHIP) {
-						deluge::dsp::Chip* chip = unisonParts[u].sources[s].getChip();
+						deluge::dsp::Chip* chip = unisonParts[u].sources[s].getChip(false);
 						if (chip == nullptr) {
 							goto skipUnisonPart;
 						}
@@ -2485,6 +2485,11 @@ void Voice::renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManage
 	}
 
 	// For each unison part
+	// A drum synth engine's controls with this voice's modulation on them: the same for every unison part (the patch
+	// sources are the voice's), so worked out for the first that needs them, not walked through the cables for each
+	deluge::dsp::drum_synth::DrumControls drumControls;
+	bool haveDrumControls = false;
+
 	for (int32_t u = 0; u < sound.numUnison; u++) {
 
 		VoiceUnisonPartSource* voiceUnisonPartSource = &unisonParts[u].sources[s];
@@ -2990,12 +2995,17 @@ dontUseCache: {}
 			int32_t* renderBuffer = oscBuffer;
 			if (stereoBuffer) {
 				renderBuffer = spareRenderingBuffer[2];
-				memset(renderBuffer, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+				// Only what this render adds into and the pan below reads, not the whole buffer, per unison part
+				memset(renderBuffer, 0, numSamples * sizeof(int32_t));
 			}
 
 			drumVoice->setPolyModEnvelope(sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)]);
-			drumVoice->render(sound.sources[s].drumPatch(), modulatedDrumControls(*paramManager, sourceValues),
-			                  renderBuffer, numSamples, phaseIncrement, sourceAmplitude, amplitudeIncrement);
+			if (!haveDrumControls) {
+				drumControls = modulatedDrumControls(*paramManager, sourceValues);
+				haveDrumControls = true;
+			}
+			drumVoice->render(sound.sources[s].drumPatch(), drumControls, renderBuffer, numSamples, phaseIncrement,
+			                  sourceAmplitude, amplitudeIncrement);
 
 			if (stereoBuffer) {
 				for (int32_t i = 0; i < numSamples; i++) {
@@ -3018,7 +3028,7 @@ dontUseCache: {}
 		else if (sound.sources[s].oscType == OscType::BRIBERSAW) {
 			// Stock osc sync doesn't apply to it. Its phase still moves on, for an osc synced to it
 			unisonParts[u].sources[s].oscPos += phaseIncrement * static_cast<uint32_t>(numSamples);
-			deluge::dsp::Bribersaw* bribersaw = unisonParts[u].sources[s].getBribersaw();
+			deluge::dsp::Bribersaw* bribersaw = unisonParts[u].sources[s].getBribersaw(false);
 			if (bribersaw == nullptr) {
 				continue;
 			}
@@ -3042,9 +3052,9 @@ dontUseCache: {}
 				// WIDTH: its own left and right, else one channel panned like the other oscs
 				int32_t* renderL = spareRenderingBuffer[2];
 				int32_t* renderR = (source.bsWidth != 0) ? spareRenderingBuffer[3] : nullptr;
-				memset(renderL, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+				memset(renderL, 0, numSamples * sizeof(int32_t));
 				if (renderR != nullptr) {
-					memset(renderR, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+					memset(renderR, 0, numSamples * sizeof(int32_t));
 				}
 				bribersaw->render(renderL, renderR, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
 				if (renderR == nullptr) {
@@ -3062,7 +3072,7 @@ dontUseCache: {}
 			// Stock osc sync doesn't apply to it (it has its own SYNC). Its phase still moves on, for an osc synced to
 			// it
 			unisonParts[u].sources[s].oscPos += phaseIncrement * static_cast<uint32_t>(numSamples);
-			deluge::dsp::Chip* chip = unisonParts[u].sources[s].getChip();
+			deluge::dsp::Chip* chip = unisonParts[u].sources[s].getChip(false);
 			if (chip == nullptr) {
 				continue;
 			}
@@ -3084,7 +3094,7 @@ dontUseCache: {}
 			else {
 				// Mono, panned like the other oscs
 				int32_t* render = spareRenderingBuffer[2];
-				memset(render, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+				memset(render, 0, numSamples * sizeof(int32_t));
 				chip->render(render, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
 				for (int32_t i = 0; i < numSamples; i++) {
 					oscBuffer[(i << 1)] += multiply_32x32_rshift32(render[i], amplitudeL) << 2;

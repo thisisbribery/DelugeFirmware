@@ -21,6 +21,7 @@
 #include "dsp/oscillators/bribersaw.h"
 #include "dsp/oscillators/chip.h"
 #include "memory/general_memory_allocator.h"
+#include "memory/make_after_render.h"
 #include "model/sample/sample_cache.h"
 #include "model/song/song.h"
 #include "model/voice/voice.h"
@@ -51,18 +52,14 @@ public:
 	using RingsVoice = deluge::dsp::drum_synth::rings::Voice;
 
 	static RingsVoice* acquire() {
-		if (numFree_ > 0) {
-			return free_[--numFree_];
+		RingsVoice* voice = (numFree_ > 0) ? free_[--numFree_] : allocate();
+		// Note-on is in the audio routine, and one of these is tens of KB from the slow allocator: keep a couple spare,
+		// made straight after the render rather than at the next note-on. Only once RINGS has been played, so nothing
+		// else pays for them.
+		if (numFree_ < kSpare) {
+			deluge::memory::requestMakeAfterRender(&free_, [](void*) { topUp(); });
 		}
-		// Cache line aligned (NEON wants 16), with the allocation's own address just below to free it by
-		const uint32_t size = deluge::dsp::drum_synth::rings::voiceSize();
-		void* raw = GeneralMemoryAllocator::get().allocLowSpeed(size + kAlign + sizeof(void*));
-		if (raw == nullptr) {
-			return nullptr;
-		}
-		const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + sizeof(void*) + kAlign - 1) & ~(kAlign - 1);
-		reinterpret_cast<void**>(aligned)[-1] = raw;
-		return reinterpret_cast<RingsVoice*>(aligned);
+		return voice;
 	}
 
 	static void recycle(RingsVoice* voice) {
@@ -74,8 +71,30 @@ public:
 	}
 
 private:
+	static RingsVoice* allocate() {
+		// Cache line aligned (NEON wants 16), with the allocation's own address just below to free it by
+		const uint32_t size = deluge::dsp::drum_synth::rings::voiceSize();
+		void* raw = GeneralMemoryAllocator::get().allocLowSpeed(size + kAlign + sizeof(void*));
+		if (raw == nullptr) {
+			return nullptr;
+		}
+		const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + sizeof(void*) + kAlign - 1) & ~(kAlign - 1);
+		reinterpret_cast<void**>(aligned)[-1] = raw;
+		return reinterpret_cast<RingsVoice*>(aligned);
+	}
+
+	/// After the render: one more spare, if there are fewer than kSpare (the next acquire asks again)
+	static void topUp() {
+		if (numFree_ < kSpare) {
+			if (RingsVoice* voice = allocate()) {
+				free_[numFree_++] = voice;
+			}
+		}
+	}
+
 	static constexpr uintptr_t kAlign = 32;
 	static constexpr int32_t kKeep = 8;
+	static constexpr int32_t kSpare = 2;
 	static inline std::array<RingsVoice*, kKeep> free_{};
 	static inline int32_t numFree_ = 0;
 };
@@ -94,9 +113,15 @@ void VoiceUnisonPartSource::releaseOwnOsc() {
 	ownOsc = nullptr;
 }
 
-deluge::dsp::Bribersaw* VoiceUnisonPartSource::getBribersaw() {
+deluge::dsp::Bribersaw* VoiceUnisonPartSource::getBribersaw(bool mayAllocate) {
 	if (ownOsc == nullptr || ownOscKind != kOwnOscBribersaw) {
 		releaseOwnOsc();
+		// In the render with nothing spare: one is made straight after it, and this part has it next buffer
+		if (!mayAllocate && BribersawPool::get().empty()) {
+			deluge::memory::requestMakeAfterRender(&BribersawPool::get(),
+			                                       [](void*) { (void)BribersawPool::get().grow(); });
+			return nullptr;
+		}
 		deluge::dsp::Bribersaw* bribersaw;
 		try {
 			bribersaw = BribersawPool::get().acquire().release();
@@ -110,9 +135,13 @@ deluge::dsp::Bribersaw* VoiceUnisonPartSource::getBribersaw() {
 	return static_cast<deluge::dsp::Bribersaw*>(ownOsc);
 }
 
-deluge::dsp::Chip* VoiceUnisonPartSource::getChip() {
+deluge::dsp::Chip* VoiceUnisonPartSource::getChip(bool mayAllocate) {
 	if (ownOsc == nullptr || ownOscKind != kOwnOscChip) {
 		releaseOwnOsc();
+		if (!mayAllocate && ChipPool::get().empty()) {
+			deluge::memory::requestMakeAfterRender(&ChipPool::get(), [](void*) { (void)ChipPool::get().grow(); });
+			return nullptr;
+		}
 		deluge::dsp::Chip* chip;
 		try {
 			chip = ChipPool::get().acquire().release();

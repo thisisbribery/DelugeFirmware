@@ -68,6 +68,9 @@ public:
 	}
 	/// The settings to change, made now if needed (if there's no memory, changes go to a scratch copy and are lost)
 	deluge::dsp::drum_synth::Patch& editDrumPatch();
+	/// Makes the patch if it isn't there yet. False if there's no RAM for it: editDrumPatch() then gives a scratch
+	/// patch nothing keeps, so a loader must stop rather than read into it.
+	[[nodiscard]] bool ensureDrumPatch() { return drumPatch_.getOrMake() != nullptr; }
 	static const deluge::dsp::drum_synth::Patch kDefaultDrumPatch;
 	deluge::memory::LazyBlock<deluge::dsp::drum_synth::Patch> drumPatch_;
 	SampleRepeatMode repeatMode;

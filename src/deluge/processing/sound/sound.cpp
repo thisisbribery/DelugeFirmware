@@ -928,8 +928,11 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 		if (synthMode != SynthMode::RINGMOD) { // Compatibility with old XML files
 			synthMode = stringToSynthMode(contents);
 		}
+		// No RAM for the 303: the load fails and says so. Carrying on as a subtractive synth gave a different sound
+		// made from the 303's params, with no error.
 		if (synthMode == SynthMode::TB303 && !ensureTb303()) {
 			synthMode = SynthMode::SUBTRACTIVE;
+			return Error::INSUFFICIENT_RAM;
 		}
 		// Uart::print("synth mode set to: ");
 		// Uart::println(synthMode);
@@ -2269,6 +2272,21 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 			else {
 				this->checkVoiceExists(voice, "E199");
 				this->freeActiveVoice(voice, modelStack);
+
+				// A fresh voice that couldn't get what it plays with (an engine voice, RINGS' resonators, a sample
+				// voice: no RAM left) used to drop the note without a word. Take the lowest priority voice still
+				// sounding instead, as acquireVoice() does when there's no RAM for the Voice itself: freeing it hands
+				// its engine memory back to the pools, so the new note has it.
+				if (voiceToReuse == nullptr && !voices_.empty()) {
+					const ActiveVoice& stolen = this->stealOneActiveVoice();
+					stolen->spreadPan = voiceSpreadActive() ? nextVoiceSpreadPan(noteCodePostArp) : 0;
+					stolen->randomizeOscPhases(*this);
+					if (!stolen->noteOn(modelStack, noteCodePreArp, noteCodePostArp, velocity, sampleSyncLength,
+					                    ticksLate, samplesLate, true, fromMIDIChannel, mpeValues)) {
+						this->checkVoiceExists(stolen, "E199");
+						this->freeActiveVoice(stolen, modelStack);
+					}
+				}
 			}
 		} catch (deluge::exception e) {
 			// If we can't acquire a voice, we can't play the note
@@ -3886,7 +3904,9 @@ void Sound::setSynthMode(SynthMode value, Song* song) {
 }
 
 bool Sound::ensureTb303() {
-	deluge::dsp::tb303::wavetables::ensureBuilt();
+	// The first 303 builds its wavetables, some 24 double precision FFTs: the audio gets a turn between them, or it
+	// drops out for the length of the build (a no-op if we're inside the audio routine already)
+	deluge::dsp::tb303::wavetables::ensureBuilt([]() { AudioEngine::routineWithClusterLoading(); });
 	if (!tb303_) {
 		try {
 			tb303_ = std::make_unique<deluge::dsp::tb303::Open303>();
@@ -4380,6 +4400,11 @@ Error Sound::readSourceFromFile(Deserializer& reader, int32_t s, ParamManagerFor
 			reader.exitTag("dx7randomdetune");
 		}
 		else if (!strcmp(tagName, "drumSynth")) {
+			// No RAM for the patch: say so, as the DX7 patch does. editDrumPatch() would hand back its scratch patch,
+			// the bytes read into it would be lost, and the preset would play as the default kick with no error.
+			if (!source->ensureDrumPatch()) {
+				return Error::INSUFFICIENT_RAM;
+			}
 			auto& bytes = source->editDrumPatch().bytes();
 			const int32_t length = reader.readTagOrAttributeValueHexBytes(bytes.data(), bytes.size());
 			source->editDrumPatch().clampAll();
@@ -4388,6 +4413,9 @@ Error Sound::readSourceFromFile(Deserializer& reader, int32_t s, ParamManagerFor
 		}
 		else if (!strcmp(tagName, "drumSynthPatch")) {
 			// Saved by the first, kick-and-tom-only test build
+			if (!source->ensureDrumPatch()) {
+				return Error::INSUFFICIENT_RAM;
+			}
 			uint8_t legacy[12];
 			int32_t length = reader.readTagOrAttributeValueHexBytes(legacy, sizeof(legacy));
 			source->editDrumPatch().readLegacyDrumBytes(legacy, length);
@@ -5516,6 +5544,21 @@ Error Sound::loadAllAudioFiles(bool mayActuallyReadFiles) {
 	}
 
 	return Error::NONE;
+}
+
+bool Sound::hasMissingWavetable() {
+	for (int32_t s = 0; s < kNumSources; s++) {
+		if (sources[s].oscType != OscType::WAVETABLE) {
+			continue;
+		}
+		for (int32_t e = 0; e < sources[s].ranges.getNumElements(); e++) {
+			AudioFileHolder* holder = sources[s].ranges.getElement(e)->getAudioFileHolder();
+			if (holder->audioFile == nullptr && !holder->filePath.isEmpty()) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 bool Sound::envelopeHasSustainCurrently(int32_t e, ParamManagerForTimeline* paramManager) {

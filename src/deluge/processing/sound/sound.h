@@ -322,6 +322,9 @@ public:
 	void recalculateAllVoicePhaseIncrements(ModelStackWithSoundFlags* modelStack);
 	void set_cents(int8_t new_cents);
 	Error loadAllAudioFiles(bool mayActuallyReadFiles);
+	/// Whether a wavetable oscillator names a file that didn't load (not on the card, not wavetable data, no RAM): that
+	/// oscillator is silent. Only meaningful after loadAllAudioFiles().
+	[[nodiscard]] bool hasMissingWavetable();
 	bool envelopeHasSustainCurrently(int32_t e, ParamManagerForTimeline* paramManager);
 	bool envelopeHasSustainEver(int32_t e, ParamManagerForTimeline* paramManager);
 	bool renderingOscillatorSyncCurrently(ParamManagerForTimeline* paramManager);

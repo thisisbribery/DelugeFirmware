@@ -26,7 +26,9 @@ constexpr int32_t kFadeSamples = 64;
 constexpr float kHpfIn = 1.f / 2147483648.f;
 } // namespace
 
-float HpfState::run(float x, Hpf position, Channel& c) {
+// Inlined: the build keeps functions out of line unless told (-fno-inline-functions), which made this two calls and
+// two switches a sample
+[[gnu::always_inline]] inline float HpfState::run(float x, Hpf position, Channel& c) {
 	switch (position) {
 	case Hpf::BOOST: {
 		const double y = kB0 * x + c.z1;
@@ -60,6 +62,51 @@ void HpfState::process(std::span<StereoSample> buffer, Hpf position) {
 	}
 
 	Filter cur = cur_;
+
+	// Settled on a position (all but the 64 samples after a move): one loop for it, its state in registers. The same
+	// sums as run(), the boost still in double (its poles sit near 60 Hz).
+	if (fade_ == 0 && cur.position == Hpf::BOOST) {
+		double lz1 = cur.l.z1, lz2 = cur.l.z2, rz1 = cur.r.z1, rz2 = cur.r.z2;
+		for (StereoSample& s : buffer) {
+			const float l = static_cast<float>(s.l) * kHpfIn;
+			const float r = static_cast<float>(s.r) * kHpfIn;
+			const double yl = kB0 * l + lz1;
+			lz1 = kB1 * l - kA1 * yl + lz2;
+			lz2 = kB2 * l - kA2 * yl;
+			const double yr = kB0 * r + rz1;
+			rz1 = kB1 * r - kA1 * yr + rz2;
+			rz2 = kB2 * r - kA2 * yr;
+			s.l = q31_from_float(static_cast<float>(yl));
+			s.r = q31_from_float(static_cast<float>(yr));
+		}
+		cur.l.z1 = lz1;
+		cur.l.z2 = lz2;
+		cur.r.z1 = rz1;
+		cur.r.z2 = rz2;
+		cur_ = cur;
+		return;
+	}
+	if (fade_ == 0 && (cur.position == Hpf::CUT_236 || cur.position == Hpf::CUT_754)) {
+		const float g = (cur.position == Hpf::CUT_236) ? kG236 : kG754;
+		float hpL = cur.l.hp, hpR = cur.r.hp;
+		for (StereoSample& s : buffer) {
+			const float l = static_cast<float>(s.l) * kHpfIn;
+			const float r = static_cast<float>(s.r) * kHpfIn;
+			const float vl = (l - hpL) * g;
+			const float lpL = hpL + vl;
+			hpL = lpL + vl;
+			const float vr = (r - hpR) * g;
+			const float lpR = hpR + vr;
+			hpR = lpR + vr;
+			s.l = q31_from_float(l - lpL);
+			s.r = q31_from_float(r - lpR);
+		}
+		cur.l.hp = hpL;
+		cur.r.hp = hpR;
+		cur_ = cur;
+		return;
+	}
+
 	for (StereoSample& s : buffer) {
 		const float l = static_cast<float>(s.l) * kHpfIn;
 		const float r = static_cast<float>(s.r) * kHpfIn;

@@ -166,9 +166,17 @@ public:
 		if (compressor.getMode() != deluge::dsp::CompMode::BR_OTT) {
 			return nullptr;
 		}
-		FxState* fx = fxState_.getOrMake();
-		return (fx != nullptr) ? &fx->brOtt : nullptr;
+		// Called from the render, so never made here: asked for straight after it (the compressor works without it
+		// for that one buffer, as it does with no memory)
+		FxState* fx = fxState_.get();
+		if (fx == nullptr) {
+			requestFxState();
+			return nullptr;
+		}
+		return &fx->brOtt;
 	}
+	/// Has fxState_ made straight after this render (memory/make_after_render.h): the render never calls the allocator
+	void requestFxState();
 	FilterMode lpfMode;
 	FilterMode hpfMode;
 	FilterRoute filterRoute;

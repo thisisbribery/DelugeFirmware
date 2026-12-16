@@ -3268,6 +3268,14 @@ void InstrumentClipView::editPadAction(bool state, uint8_t yDisplay, uint8_t xDi
 					desiredNoteLength = std::max(desiredNoteLength, squareWidth);
 				}
 
+				// Default note length (Settings > Defaults > Note Length): a note that would fill its square fills
+				// that much of it instead, so zoomed in it stops short of the next square. A note sized to its sample
+				// (above) keeps that length.
+				if (desiredNoteLength == squareWidth && FlashStorage::defaultNoteLength < 100) {
+					desiredNoteLength =
+					    std::max<uint32_t>(((uint64_t)squareWidth * FlashStorage::defaultNoteLength) / 100, 1);
+				}
+
 				uint32_t maxNoteLengthHere = clip->getWrapEditLevel();
 				desiredNoteLength = std::min(desiredNoteLength, maxNoteLengthHere);
 

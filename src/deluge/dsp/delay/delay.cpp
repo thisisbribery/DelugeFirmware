@@ -24,6 +24,7 @@
 #include "model/sync.h"
 #include "processing/engines/audio_engine.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <ranges>
@@ -233,6 +234,25 @@ void Delay::limitFeedback(std::span<StereoSample> samples) {
 	// Lets go over about a quarter of a second, so a held oscillation sits at a steady gain without pumping
 	constexpr float kRelease = 0.99990930f;
 	float env = limitEnv;
+
+	// Nearly every buffer is under the ceiling, with the envelope under it too: then nothing below changes a sample,
+	// so find that out with an integer peak scan (which vectorises) rather than converting every sample to float. The
+	// envelope only acts above the ceiling, where it's set from the peak that took it there, so its exact value down
+	// here doesn't reach the output: leave it at this buffer's peak.
+	if (env <= kCeiling) {
+		constexpr uint32_t kCeilingInt = 268435456;
+		uint32_t peak = 0;
+		for (const StereoSample& sample : samples) {
+			const uint32_t l = (sample.l < 0) ? 0u - static_cast<uint32_t>(sample.l) : static_cast<uint32_t>(sample.l);
+			const uint32_t r = (sample.r < 0) ? 0u - static_cast<uint32_t>(sample.r) : static_cast<uint32_t>(sample.r);
+			peak = std::max(peak, std::max(l, r));
+		}
+		if (peak <= kCeilingInt) {
+			limitEnv = static_cast<float>(peak);
+			return;
+		}
+	}
+
 	for (StereoSample& sample : samples) {
 		const float l = static_cast<float>(sample.l);
 		const float r = static_cast<float>(sample.r);
@@ -252,9 +272,22 @@ void Delay::limitFeedback(std::span<StereoSample> samples) {
 void Delay::applyTone(std::span<StereoSample> samples, int32_t tone) {
 	float amount = std::abs(static_cast<float>(tone)) / 2147483648.f;
 	bool highpass = tone > 0;
-	float cutoff = highpass ? 20.f * std::pow(250.f, amount) : 20000.f * std::pow(0.0075f, amount);
-	float coefficient = 1.f - std::exp(-6.2831853f * cutoff / kSampleRate);
-	int32_t a = static_cast<int32_t>(coefficient * 2147483647.f);
+	// The coefficient is a pow and an exp: looked up by tone, and only worked out when it isn't there. The table is
+	// shared by every delay rather than kept in each (a kit row's Sound has to stay inside its 2 KB allocation); two
+	// tones landing on one slot just work it out again. Tone 0 is flat and never gets here, so 0 marks an empty slot.
+	struct ToneCoefficient {
+		int32_t tone;
+		int32_t coefficient;
+	};
+	static std::array<ToneCoefficient, 16> coefficients{};
+	ToneCoefficient& slot = coefficients[(static_cast<uint32_t>(tone) * 2654435761u) >> 28];
+	if (slot.tone != tone) {
+		float cutoff = highpass ? 20.f * std::pow(250.f, amount) : 20000.f * std::pow(0.0075f, amount);
+		float coefficient = 1.f - std::exp(-6.2831853f * cutoff / kSampleRate);
+		slot.coefficient = static_cast<int32_t>(coefficient * 2147483647.f);
+		slot.tone = tone;
+	}
+	const int32_t a = slot.coefficient;
 
 	for (StereoSample& sample : samples) {
 		// Halved before the difference so it can't overflow
