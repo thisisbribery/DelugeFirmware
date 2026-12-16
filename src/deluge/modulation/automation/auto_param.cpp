@@ -2287,8 +2287,12 @@ void AutoParam::paste(int32_t startPos, int32_t endPos, float scaleFactor, Model
 	// put there
 	if (!overwrittingEntireRegion) {
 		// The copied parameter automation always has a node at t=0, if that doesn't match the existing content we need
-		// to insert a node right before it to preserve the automation before the paste.
-		if (startValue != copiedParamAutomation->nodes[0].value) {
+		// to insert a node right before it to preserve the automation before the paste. Before a clip's start is its
+		// loop's end. The song's automation doesn't loop round: its length (Song::getLoopLength()) is the largest
+		// position, so nothing comes before its start, and a node wrapped round to its end would sit past the longest
+		// arrangement, where inserting time takes it past the largest position.
+		bool song_start = startPos == 0 && modelStack->getTimelineCounterAllowNull() == modelStack->song;
+		if (!song_start && startValue != copiedParamAutomation->nodes[0].value) {
 			int32_t ticksBeforeStart = 1;
 			int32_t resetPos = (ticksBeforeStart > startPos) ? (effectiveLength + startPos) - ticksBeforeStart
 			                                                 : (startPos - ticksBeforeStart);
