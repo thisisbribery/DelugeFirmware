@@ -1150,8 +1150,10 @@ void AutoParam::setValueForRegion(uint32_t pos, uint32_t length, int32_t value,
 		action->recordParamChangeIfNotAlreadySnapshotted(modelStack);
 	}
 
-	// First, special case if our region covers the whole NoteRow / Clip / TimelineCounter
-	if (length == effectiveLength) {
+	// First, special case if our region covers the whole NoteRow / Clip / TimelineCounter. A longer region covers it
+	// too: a note's region runs round its row's loop, which can be longer than the clip's, and homogenizeRegion()
+	// would wrap it onto itself.
+	if (length >= static_cast<uint32_t>(effectiveLength)) {
 		if (isAutomated()) {
 			deleteAutomation(action, modelStack);
 		}
