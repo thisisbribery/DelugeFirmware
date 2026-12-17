@@ -676,10 +676,14 @@ justDontTimeStretch:
 
 	int32_t priorityRating = 1;
 
-	bool clipWillLoopAtEnd = playbackHandler.playbackState && currentPlaybackMode->willClipLoopAtSomePoint(modelStack);
-	// I don't love that this is being called for every AudioClip at every render. This is to determine the "looping"
-	// parameter for the call to VoiceSample::render() below. It'd be better to maybe have that just query the
-	// currentPlaybackMode when it needs to actually use this info, cos it only occasionally needs it
+	// Asked once per render, for both the anti-click fudge and VoiceSample::render()'s looping type: in its Clip's
+	// final loop before a launch event, Session answers by checking every other Clip. In Session, whether the Clip will
+	// loop at some point is the same question.
+	bool clipContinuesAtEnd = currentPlaybackMode->willClipContinuePlayingAtEnd(modelStack);
+	bool clipWillLoopAtEnd =
+	    playbackHandler.playbackState
+	    && (currentPlaybackMode == &session ? clipContinuesAtEnd
+	                                        : currentPlaybackMode->willClipLoopAtSomePoint(modelStack));
 
 	bool stillActive;
 
@@ -756,7 +760,7 @@ justDontTimeStretch:
 	}
 
 	{
-		LoopType loopingType = getLoopingType(modelStack);
+		LoopType loopingType = getLoopingType(clipContinuesAtEnd);
 
 		// CHOP: the clip's time stretcher reads the cycle length from here when it hops
 		bool chopMode = sampleControls.chopStretch && sampleControls.pitchAndSpeedAreIndependent;
@@ -779,13 +783,17 @@ doUnassign:
 
 // Returns the "looping" parameter that gets passed into a lot of functions.
 LoopType AudioClip::getLoopingType(ModelStackWithTimelineCounter const* modelStack) {
+	return getLoopingType(currentPlaybackMode->willClipContinuePlayingAtEnd(modelStack));
+}
+
+LoopType AudioClip::getLoopingType(bool clipContinuesAtEnd) {
 
 	// We won't loop at the low level. We may want to loop at time-stretcher level, in the following case (not if the
 	// end-point is set to beyond the waveform's length).
 
 	bool shouldLoop = (sampleControls.isCurrentlyReversed()
 	                   || sampleHolder.endPos <= ((Sample*)sampleHolder.audioFile)->lengthInSamples)
-	                  && currentPlaybackMode->willClipContinuePlayingAtEnd(modelStack);
+	                  && clipContinuesAtEnd;
 
 	return shouldLoop ? LoopType::TIMESTRETCHER_LEVEL_IF_ACTIVE : LoopType::NONE;
 
