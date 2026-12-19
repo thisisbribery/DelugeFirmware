@@ -290,6 +290,11 @@ bool readButtonsAndPads() {
 			if (takenBySmiley) {
 				// It only stopped the smiley
 			}
+			else if (getCurrentUI() == nullptr) {
+				// During boot, SPI flash and SD waits run routineForSD(), which reads the PIC, before setupBlankSong()
+				// opens the first UI. A pad or button edge then would call through a null UI, so hold it until later.
+				result = ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+			}
 			else if (Pad::isPad(util::to_underlying(value))) {
 				auto p = Pad(util::to_underlying(value));
 				/* while this function takes an int32_t for velocity, 255 indicates to the downstream audition pad
