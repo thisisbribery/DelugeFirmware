@@ -68,6 +68,10 @@ constexpr int32_t kMaxTracks = 64;
 constexpr uint32_t kSatellitePart = 2;
 constexpr uint32_t kSatelliteParts = 3u << kSatellitePart;
 constexpr uint32_t kSatelliteCheckPeriod = kSampleRate / 20;
+/// How often a moving knob's value goes to it, at most: it glides from one to the next
+constexpr uint32_t kSatelliteValuePeriod = 128;
+/// SysEx bytes that may be waiting when one does. A value that waits behind older ones is a knob that lags
+constexpr int32_t kSatelliteBacklog = 48;
 
 enum Message : uint8_t { TRACKS = 1, PRESET = 2, EVENTS = 3, SYNC = 4, SETUP = 5 };
 /// Events, each one's slot in the top bits
@@ -170,6 +174,20 @@ Slot* slotOf(Sound const* sound) {
 		}
 	}
 	return nullptr;
+}
+
+/// Whether to look for moved knobs now. Any that aren't sent yet go with the value they have next time
+bool timeForValues() {
+	static uint32_t sentAt = 0;
+	if (!satellite) {
+		return true;
+	}
+	if (now() - sentAt < kSatelliteValuePeriod || cable == nullptr
+	    || static_cast<int32_t>(cable->sendBufferSpace()) < MIDI_SEND_BUFFER_LEN_RING * 3 - kSatelliteBacklog) {
+		return false;
+	}
+	sentAt = now();
+	return true;
 }
 
 bool isActive(Slot const& slot) {
@@ -396,25 +414,37 @@ PLACE_SDRAM_TEXT void sendSetup(Slot& slot, int32_t length) {
 	}
 }
 
-/// The FM-1: gives it the first track in the song it can play, and any change to that track's settings
+/// Whether a track's playing, or could be any moment
+PLACE_SDRAM_TEXT bool inUse(SoundInstrument& sound) {
+	Clip* clip = sound.getActiveClip();
+	return (clip != nullptr && playbackHandler.isEitherClockActive() && currentSong->isClipActive(clip))
+	       || sound.hasActiveVoices() || soundingSlow(&sound);
+}
+
+/// The FM-1: gives it the first track in the song it can play, and any change to that track's settings. The track keeps
+/// it until it's quiet and another that it can play is in use
 PLACE_SDRAM_TEXT void checkSatellite() {
 	Slot& slot = slots[0];
 	// A SAT track that has one of the parts keeps it
 	const bool partsFree = (deluge::sat::claimedParts() & kSatelliteParts) == 0;
-	int32_t length = 0;
-	SoundInstrument* pick = nullptr;
+	SoundInstrument* owner = nullptr;  // The one that has it, if it's still here and it can still play it
+	SoundInstrument* first = nullptr;  // The first it could play
+	SoundInstrument* wanted = nullptr; // The first of those in use
 	for (Output* output = currentSong->firstOutput; output != nullptr && partsFree; output = output->next) {
-		if (output->type != OutputType::SYNTH
-		    || (slot.owner != nullptr && output != static_cast<Output*>(slot.owner))) {
-			continue; // (it keeps the one it has)
+		if (output->type != OutputType::SYNTH) {
+			continue;
 		}
 		auto* sound = static_cast<SoundInstrument*>(output);
-		length = setupFor(*sound, knobsOf(*sound));
-		if (length > 0) {
-			pick = sound;
-			break;
+		if (setupFor(*sound, knobsOf(*sound)) == 0) {
+			continue;
 		}
+		first = (first == nullptr) ? sound : first;
+		owner = (sound == slot.owner) ? sound : owner;
+		wanted = (wanted == nullptr && inUse(*sound)) ? sound : wanted;
 	}
+	SoundInstrument* pick = (owner != nullptr && (wanted == nullptr || inUse(*owner))) ? owner
+	                        : (wanted != nullptr)                                      ? wanted
+	                                                                                   : first;
 	if (pick != slot.owner) {
 		if (slot.owner != nullptr) {
 			release(slot);
@@ -428,7 +458,7 @@ PLACE_SDRAM_TEXT void checkSatellite() {
 		anyOwned = true;
 	}
 	if (pick != nullptr) {
-		sendSetup(slot, length);
+		sendSetup(slot, setupFor(*pick, knobsOf(*pick))); // (setup has the last one looked at)
 	}
 }
 
@@ -696,7 +726,9 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	if (slot == nullptr || !isActive(*slot)) {
 		return;
 	}
-	syncValues(*slot, paramManager);
+	if (timeForValues()) {
+		syncValues(*slot, paramManager);
+	}
 	flush();
 	if (satellite) {
 		int32_t const* part = bribeSatPart(kSatellitePart, buffer.size());
@@ -796,7 +828,7 @@ PLACE_SDRAM_TEXT void routine() {
 		}
 		if (slot.owner != nullptr && slot.setupLength > 0) {
 			ParamManagerForTimeline* paramManager = knobsOf(*slot.owner);
-			if (paramManager != nullptr && paramManager->containsAnyMainParamCollections()) {
+			if (paramManager != nullptr && paramManager->containsAnyMainParamCollections() && timeForValues()) {
 				syncValues(slot, paramManager);
 			}
 		}

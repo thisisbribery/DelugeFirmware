@@ -780,6 +780,12 @@ bool ConnectedUSBMIDIDevice::consumeSendData() {
 		// 2 messages per transfer, the third gets blocked. For MPE this leads to ignoring note ons as the x and y
 		// resets are sent before the note on
 		max_size = MIDI_SEND_BUFFER_LEN_INNER_HOST;
+
+		// An FM-1 with the Bribe Link firmware takes whole packets
+		const int satellite = bribeSatLinked() ? bribeSatMidiDevice() : -1;
+		if (satellite >= 0 && this == &connectedUSBMIDIDevices[0][satellite]) {
+			max_size = MIDI_SEND_BUFFER_LEN_INNER_SATELLITE;
+		}
 	}
 
 	int32_t to_send = std::min(queued, max_size);

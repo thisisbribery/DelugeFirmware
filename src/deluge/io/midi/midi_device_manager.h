@@ -37,6 +37,8 @@ struct MIDICableUSB;
 // Seems to be the max for a hydrasynth on a usb hub? We should figure out how to find this from the device config but I
 // haven't seen anything below this yet. Widi bud's can do 3, both do fine at 16 without a hub involved
 #define MIDI_SEND_BUFFER_LEN_INNER_HOST 2
+// An FM-1 (drivers/usb/bribe_sat_host.h): 60 bytes, so always a short packet
+#define MIDI_SEND_BUFFER_LEN_INNER_SATELLITE 15
 
 // MUST be an exact power of two
 #define MIDI_SEND_BUFFER_LEN_RING 1024
