@@ -838,8 +838,13 @@ void PatchCableSet::readPatchCablesFromFile(Deserializer& reader, int32_t readAu
 					}
 				}
 				else if (!strcmp(tagName, "destination")) {
-					destinationParamDescriptor.setToHaveParamOnly(params::fileStringToParam(
-					    params::Kind::UNPATCHED_SOUND, reader.readTagOrAttributeValue(), true));
+					const params::ParamType p = params::fileStringToParam(params::Kind::UNPATCHED_SOUND,
+					                                                      reader.readTagOrAttributeValue(), true);
+					// A destination of "none", or one this firmware doesn't know, leaves the cable without one, so
+					// it's dropped: there's no param for it to patch to
+					if (p != params::GLOBAL_NONE) {
+						destinationParamDescriptor.setToHaveParamOnly(p);
+					}
 				}
 				else if (!strcmp(tagName, "amount")) {
 					tempParam.readFromFile(reader, readAutomationUpToPos);
