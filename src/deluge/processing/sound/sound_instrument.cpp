@@ -490,6 +490,9 @@ bool SoundInstrument::noteIsOn(int32_t noteCode, bool resetTimeEntered) {
 	if (isSat()) {
 		return satNoteHeld(noteCode);
 	}
+	if (deluge::share::noteHeld(*this, noteCode)) {
+		return true;
+	}
 
 	if (!hasActiveVoices()) {
 		return false;
