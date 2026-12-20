@@ -37,6 +37,7 @@
 #include "RZA1/usb/r_usb_hmidi/src/inc/r_usb_hmidi.h"
 #include "RZA1/usb/userdef/r_usb_hmidi_config.h"
 #include "definitions.h"
+#include "deluge/drivers/usb/bribe_sat_host.h"
 
 #include "deluge/deluge.h"
 #include "deluge/drivers/uart/uart.h"
@@ -810,6 +811,9 @@ void hmidi_configured(usb_utr_t* ptr, uint16_t devadr, uint16_t data2)
 
     hostedDeviceConfigured(USB_CFG_USE_USBIP, midiDeviceNum);
 
+    // Bribe Link SAT: an audio stream to us next to the MIDI port
+    bribeSatConfigured(ptr, devadr, g_p_usb_hmidi_config_table[ptr->ip], midiDeviceNum);
+
 } /* End of function hid_configured() */
 
 void hostedDeviceDetached(int ip, int midiDeviceNum);
@@ -824,6 +828,8 @@ void hostedDeviceDetached(int ip, int midiDeviceNum);
  ******************************************************************************/
 void hmidi_detach(usb_utr_t* ptr, uint16_t devadr, uint16_t data2)
 {
+    bribeSatDetached(devadr); // Bribe Link SAT
+
     // Have to get the MIDI device num by searching through the info left in the endpoint table
     int d;
     for (d = 0; d < MAX_NUM_USB_MIDI_DEVICES; d++)

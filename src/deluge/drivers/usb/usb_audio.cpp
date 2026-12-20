@@ -19,6 +19,7 @@
 #include "OSLikeStuff/scheduler_api.h"
 #include "OSLikeStuff/timers_interrupts/clock_type.h"
 #include "definitions.h"
+#include "drivers/usb/bribe_sat_host.h"
 #include "drivers/usb/usb_audio_dma.h"
 #include "drivers/usb/usb_audio_pcm.h"
 #include "io/debug/log.h"
@@ -1165,7 +1166,7 @@ std::span<StereoSample> trackBus(uint8_t bus, size_t numSamples) {
 }
 
 bool receivingFromHost() {
-	return fromHostStreaming;
+	return fromHostStreaming || bribeSatStreaming(); // (a hosted synth's audio arrives the same way)
 }
 
 bool sendingToHost() {
@@ -1230,6 +1231,10 @@ void fillInputRing(uint32_t rxPosition, size_t numSamples, size_t txQueued) {
 		if (fromHostStreaming) {
 			readFromHost(output, output2, numThisTime, txQueued);
 			applyHostVolume(output, output2, numThisTime);
+			inputRingSilentFrames = 0;
+		}
+		// Bribe Link SAT: a hosted USB synth, when we're the host (so never multitrack)
+		else if (bribeSatFill(output, numThisTime)) {
 			inputRingSilentFrames = 0;
 		}
 		else if (inputRingSilentFrames < kRingFrames) {

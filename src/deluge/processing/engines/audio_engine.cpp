@@ -20,6 +20,7 @@
 #include "chrono"
 #include "definitions.h"
 #include "definitions_cxx.hpp"
+#include "drivers/usb/bribe_sat_host.h"
 #include "drivers/usb/usb_audio.h"
 #include "dsp/reverb/reverb.hpp"
 #include "dsp/timestretch/time_stretcher.h"
@@ -981,6 +982,7 @@ bool calledFromScheduler = false;
 
 	uint32_t renderStartTicks = getSystemTicks();
 	renderAudio(numSamples);
+	bribeSatEndRender();
 	const uint32_t renderEndTicks = getSystemTicks();
 	// Predict from the render itself (the USB input fill included, as it scales with the render), and the tick apart
 	renderCost.add(numSamples, (float)((renderEndTicks - tickEndTicks) << 8) / kSystemTicksPerSampleQ8);

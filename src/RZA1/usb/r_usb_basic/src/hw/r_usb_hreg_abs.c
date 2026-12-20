@@ -34,6 +34,7 @@
 #include "RZA1/usb/r_usb_basic/src/driver/inc/r_usb_typedef.h"
 #include "RZA1/usb/r_usb_basic/src/hw/inc/r_usb_bitdefine.h"
 #include "RZA1/usb/r_usb_basic/src/hw/inc/r_usb_reg_access.h"
+#include "deluge/drivers/usb/bribe_sat_host.h"
 
 #include "deluge/deluge.h"
 
@@ -103,6 +104,18 @@ int usb_hstd_interrupt_handler(usb_utr_t* ptr)
         // Other pipes
         else
         {
+            // Bribe Link SAT: the iso audio pipe is read right here, every frame (bribe_sat_host.c)
+            if ((bsts & (1u << 2)) && bribeSatIsoOn)
+            {
+                ptr->ipp->BRDYSTS = (uint16_t)(~(1u << 2) & BRDYSTS_MASK);
+                bribeSatIsoBrdy();
+                bsts &= (uint16_t)~(1u << 2);
+                if (!bsts)
+                {
+                    return 1;
+                }
+            }
+
             // brdyOccurred(0); // Records exact time of message receipt
             timeLastBRDY[0] = DMACnNonVolatile(SSI_TX_DMA_CHANNEL).CRSA_n;
 

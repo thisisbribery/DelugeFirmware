@@ -17,6 +17,7 @@
 
 #include "io/midi/midi_engine.h"
 #include "definitions_cxx.hpp"
+#include "drivers/usb/bribe_sat_host.h"
 #include "drivers/usb/usb_audio.h"
 #include "gui/l10n/l10n.h"
 #include "gui/ui/sound_editor.h"
@@ -600,6 +601,13 @@ void MidiEngine::sendUsbMidi(MIDIMessage message, int32_t filter) {
 
 	// formats message per USB midi spec on virtual cable 0
 	uint32_t fullMessage = setupUSBMessage(message);
+	if (filter == kMIDIOutputFilterSatellite) {
+		const int d = bribeSatMidiDevice();
+		if (d >= 0 && d < MAX_NUM_USB_MIDI_DEVICES && connectedUSBMIDIDevices[0][d].cable[0] != nullptr) {
+			connectedUSBMIDIDevices[0][d].bufferMessage(fullMessage);
+		}
+		return;
+	}
 	for (int32_t ip = 0; ip < USB_NUM_USBIP; ip++) {
 		int32_t potentialNumDevices = getPotentialNumConnectedUSBMIDIDevices(ip);
 

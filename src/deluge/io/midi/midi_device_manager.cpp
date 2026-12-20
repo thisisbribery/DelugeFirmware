@@ -17,6 +17,7 @@
 
 #include "io/midi/midi_device_manager.h"
 #include "definitions_cxx.hpp"
+#include "drivers/usb/bribe_sat_host.h"
 #include "gui/l10n/l10n.h"
 #include "gui/menu_item/mpe/zone_num_member_channels.h"
 #include "gui/ui/sound_editor.h"
@@ -28,6 +29,7 @@
 #include "io/midi/midi_engine.h"
 #include "mem_functions.h"
 #include "memory/general_memory_allocator.h"
+#include "processing/sound/sat_link.h"
 #include "storage/storage_manager.h"
 #include "util/container/vector/named_thing_vector.h"
 #include "util/misc.h"
@@ -75,6 +77,8 @@ bool anyChangesToSave = false;
 
 // Gets called within UITimerManager, which may get called during SD card routine.
 void slowRoutine() {
+	bribeSatRoutine();      // Bribe Link SAT: hosted synth audio (bribe_sat_host.c)
+	deluge::sat::routine(); // and the tracks that play it (sat_link.cpp)
 	upstreamUSBMIDICable1.sendMCMsNowIfNeeded();
 	upstreamUSBMIDICable2.sendMCMsNowIfNeeded();
 	// port3 is not used for channel data

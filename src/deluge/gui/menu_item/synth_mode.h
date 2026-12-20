@@ -36,7 +36,7 @@ public:
 	using Selection::Selection;
 
 	struct Entry {
-		enum class Kind : uint8_t { MODE, TB303, DRUM };
+		enum class Kind : uint8_t { MODE, TB303, SAT, DRUM };
 		Kind kind;
 		::SynthMode mode;
 		dsp::drum_synth::Engine engine;
@@ -56,9 +56,9 @@ public:
 			                              || e.variant == source.drumPatch().get(dsp::drum_synth::Patch::XIA_VARIANT))
 			                          && (!dsp::drum_synth::isRings(e.engine)
 			                              || e.variant == source.drumPatch().get(dsp::drum_synth::Patch::RINGS_MODEL)))
-			                   : (sound.synthMode == ::SynthMode::TB303)
-			                       ? e.kind == Entry::Kind::TB303
-			                       : (e.kind == Entry::Kind::MODE && e.mode == sound.synthMode);
+			                   : (sound.synthMode == ::SynthMode::TB303) ? e.kind == Entry::Kind::TB303
+			                   : sound.isSat()                           ? e.kind == Entry::Kind::SAT
+			                                   : (e.kind == Entry::Kind::MODE && e.mode == sound.synthMode);
 			if (match) {
 				this->setValue(static_cast<int32_t>(i));
 				return;
@@ -71,6 +71,9 @@ public:
 		Sound& sound = *soundEditor.currentSound;
 		const auto list = entries();
 		const Entry& e = list[std::clamp<int32_t>(this->getValue(), 0, static_cast<int32_t>(list.size()) - 1)];
+		if (sound.isSat() && e.kind != Entry::Kind::SAT) {
+			sound.restoreSatParams(soundEditor.currentParamManager);
+		}
 		switch (e.kind) {
 		case Entry::Kind::DRUM:
 			drum_synth::setDrumEngine(e.engine, e.variant);
@@ -78,6 +81,10 @@ public:
 		case Entry::Kind::TB303:
 			drum_synth::leaveDrumSynth();
 			setSynthMode(::SynthMode::TB303);
+			break;
+		case Entry::Kind::SAT:
+			drum_synth::leaveDrumSynth();
+			setSynthMode(::SynthMode::SAT);
 			break;
 		case Entry::Kind::MODE: {
 			drum_synth::leaveDrumSynth();
@@ -113,7 +120,7 @@ public:
 	}
 
 	/// The list as it stands for the sound being edited: on a kit row plain subtractive reads as Sample, and there is
-	/// no 303 (it's a mono synth, played from a clip's mono sequencer)
+	/// no 303 (it's a mono synth, played from a clip's mono sequencer) and no SAT (a part is a track's)
 	static deluge::vector<Entry> entries() {
 		using enum l10n::String;
 		using dsp::drum_synth::Engine;
@@ -126,6 +133,7 @@ public:
 		};
 		if (!kitRow) {
 			list.push_back({K::TB303, ::SynthMode::TB303, Engine::DRUM, 0, STRING_FOR_TB303});
+			list.push_back({K::SAT, ::SynthMode::SAT, Engine::DRUM, 0, STRING_FOR_SAT});
 		}
 		// RINGS, one entry per model. Moving between them keeps the knobs, as Rings' model button does.
 		static constexpr std::array<Entry, 5> kRings{{
@@ -215,6 +223,9 @@ private:
 			// back, so a 303 with a soft attack doesn't turn into a noisy patch
 			if (leaving303 && !sound->isTb303()) {
 				Sound::clearTb303FishParams(soundEditor.currentParamManager);
+			}
+			if (current_value == ::SynthMode::SAT && sound->isSat()) {
+				sound->setupSatDefaults(soundEditor.currentParamManager);
 			}
 			// A fresh 303 starts on an acid sound. Its clips play from the mono sequencer while it's a 303.
 			if (becoming303 && sound->isTb303()) {

@@ -76,6 +76,8 @@ public:
 	void checkIncomingUsbSysex(uint8_t const* message, int32_t ip, int32_t d, int32_t cable);
 
 	void sendMidi(MIDISource source, MIDIMessage message, int32_t filter = kMIDIOutputFilterNoMPE, bool sendUSB = true);
+	/// To the hosted FM-1 only (SYNTH MODE SAT), in time with everything else
+	void sendToSatellite(MIDIMessage message) { queueMIDI(message, kMIDIOutputFilterSatellite, true, false, midiDue_); }
 	void sendClock(MIDISource source, bool sendUSB = true, int32_t howMany = 1);
 	void sendStart(MIDISource source);
 	void sendStop(MIDISource source);

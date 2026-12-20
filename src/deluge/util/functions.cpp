@@ -839,6 +839,9 @@ char const* synthModeToString(SynthMode synthMode) {
 	case SynthMode::TB303:
 		return "tb303";
 
+	case SynthMode::SAT:
+		return "sat";
+
 	default:
 		return "subtractive";
 	}
@@ -853,6 +856,9 @@ SynthMode stringToSynthMode(char const* string) {
 	}
 	else if (!strcmp(string, "tb303")) {
 		return SynthMode::TB303;
+	}
+	else if (!strcmp(string, "sat")) {
+		return SynthMode::SAT;
 	}
 	else {
 		return SynthMode::SUBTRACTIVE;
