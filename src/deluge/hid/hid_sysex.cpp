@@ -65,6 +65,7 @@
 #include "processing/engines/cpu_meter.h"
 #include "processing/sound/bribe_schema.h"
 #include "processing/sound/drum_synth_params.h"
+#include "processing/sound/share_link.h"
 #include "processing/sound/sound_drum.h"
 #include "processing/sound/sound_instrument.h"
 #include "storage/audio/audio_file.h"
@@ -6145,6 +6146,11 @@ namespace {} // namespace
 
 void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 	if (len < 3) {
+		return;
+	}
+	if (data[2] == 48) {
+		// 48 <command> ... = Glass CPU share (processing/sound/share_link.h), from the Mac app that plays tracks for us
+		deluge::share::received(cable, &data[3], len - 3);
 		return;
 	}
 	if (data[2] == 19) {

@@ -57,6 +57,7 @@
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/sample_slices.h"
+#include "processing/sound/share_link.h"
 #include "processing/sound/sound_instrument.h"
 #include "storage/audio/audio_file_manager.h"
 #include "storage/flash_storage.h"
@@ -2217,8 +2218,17 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 		}
 	}
 
+	// Glass CPU share: the computer has this track's voices
+	if (deluge::share::active(this)) [[unlikely]] {
+		deluge::share::noteOn(*this, paramManager, noteCodePostArp, velocity, fromMIDIChannel,
+		                      allowNoteTails(modelStack, true));
+		if (sideChainSendLevel != 0) {
+			AudioEngine::registerSideChainHit(sideChainSendLevel);
+		}
+		reassessRenderSkippingStatus(modelStack);
+	}
 	// The 303 is always mono, and slides when notes overlap
-	if (synthMode == SynthMode::TB303) [[unlikely]] {
+	else if (synthMode == SynthMode::TB303) [[unlikely]] {
 		if (tb303_) {
 			tb303_->noteOn(noteCodePostArp, velocity);
 			if (sideChainSendLevel != 0) {
@@ -2453,6 +2463,11 @@ void Sound::noteOffPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t
 		// Besides all the previous specific note offs already sent, send also this special MIDI message,
 		// just in case some other note is still playing and we didn't have track of it
 		midiEngine.sendAllNotesOff(this, outputMidiChannel, kMIDIOutputFilterNoMPE);
+	}
+
+	// Glass CPU share. Then on to the voices here, as some may be left from before the computer took the track
+	if (deluge::share::anyOwned) [[unlikely]] {
+		deluge::share::noteOff(*this, noteCode);
 	}
 
 	if (tb303_ && synthMode == SynthMode::TB303) {
@@ -2785,7 +2800,8 @@ void Sound::reassessRenderSkippingStatus(ModelStackWithSoundFlags* modelStack, b
 	// A note that couldn't get a voice yet is only ever started from render(), so we must keep rendering while one is
 	// pending - otherwise it'd stay pending forever (issue #2262)
 	bool skippingStatusNow =
-	    (voices_.empty() && !tb303Sounding() && (delay.repeatsUntilAbandon == 0u) && !stutterer.isStuttering(this)
+	    (voices_.empty() && !tb303Sounding() && !deluge::share::sounding(this) && (delay.repeatsUntilAbandon == 0u)
+	     && !stutterer.isStuttering(this)
 	     && ((arpSettings == nullptr) || !getArp()->hasAnyInputNotesActive() || arpSettings->mode == ArpMode::OFF)
 	     && !getArp()->hasPendingNotes(arpSettings));
 
@@ -3162,7 +3178,8 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	uint32_t timePerTickInverse = playbackHandler.getTimePerInternalTickInverse(true);
 	// The 303 renders mono, in place of the voices
 	bool renderingTb303 = synthMode == SynthMode::TB303 && tb303Sounding();
-	bool anyVoicesActive = !voices_.empty() || renderingTb303;
+	const bool shared = deluge::share::active(this); // The computer's playing the voices
+	bool anyVoicesActive = !voices_.empty() || renderingTb303 || (shared && deluge::share::sounding(this));
 	delay.setupWorkingState(delayWorkingState, timePerTickInverse, anyVoicesActive);
 	delayWorkingState.analog_saturation = 8;
 
@@ -3273,6 +3290,10 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 			// (data() + size(), not &operator[](size()): indexing one-past-end is UB.)
 			memset(sound_mono.data() + sound_mono.size(), 0, sound_stereo.size_bytes() - sound_mono.size_bytes());
 		}
+	}
+
+	if (shared) [[unlikely]] {
+		deluge::share::render(*this, paramManager, sound_stereo);
 	}
 
 	int32_t postFXVolume = paramFinalValues[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL];
@@ -4179,7 +4200,7 @@ bool Sound::anyNoteIsOn() {
 		return (getArp()->hasAnyInputNotesActive());
 	}
 
-	return !voices_.empty() || tb303Sounding();
+	return !voices_.empty() || tb303Sounding() || deluge::share::sounding(this);
 }
 
 bool Sound::hasFilters() {
@@ -6140,6 +6161,9 @@ void Sound::killAllVoices() {
 	voices_.clear();
 	if (tb303_) {
 		tb303_->reset();
+	}
+	if (deluge::share::anyOwned) [[unlikely]] {
+		deluge::share::silence(*this);
 	}
 }
 

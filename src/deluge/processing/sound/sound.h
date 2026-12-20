@@ -33,6 +33,7 @@
 #include "modulation/patch/patcher.h"
 #include "modulation/sidechain/sidechain.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/sound/share_link.h"
 #include "processing/source.h"
 #include "util/misc.h"
 #include <bitset>
@@ -125,7 +126,10 @@ public:
 	using ActiveVoice = AudioEngine::VoicePool::pointer_type;
 
 	Sound();
-	~Sound() override { std::erase(AudioEngine::sounds, this); }
+	~Sound() override {
+		deluge::share::forget(this);
+		std::erase(AudioEngine::sounds, this);
+	}
 
 	Patcher patcher;
 

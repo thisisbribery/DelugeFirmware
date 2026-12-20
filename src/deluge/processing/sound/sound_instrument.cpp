@@ -487,6 +487,10 @@ bool SoundInstrument::noteIsOn(int32_t noteCode, bool resetTimeEntered) {
 		return (arpNote->inputCharacteristics[util::to_underlying(MIDICharacteristic::NOTE)] == noteCode);
 	}
 
+	if (deluge::share::noteHeld(*this, noteCode)) {
+		return true;
+	}
+
 	if (!hasActiveVoices()) {
 		return false;
 	}

@@ -1,0 +1,69 @@
+/*
+ * Copyright © 2026 thisisbribery
+ *
+ * This file is part of the Bribeluge firmware, built on The Synthstrom Audible Deluge Firmware.
+ *
+ * This is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+ */
+
+#pragma once
+
+#include "dsp/stereo_sample.h"
+#include <cstdint>
+#include <span>
+
+class MIDICable;
+class ParamManagerForTimeline;
+class Sound;
+
+/// Glass CPU share: a synth track's voices rendered by the computer on the USB cable, which runs this same Sound and
+/// Voice code. It gets the track's preset, notes and param moves as SysEx, and its audio comes back as USB audio,
+/// replacing the voices before the sound's effects. While there's no computer, or it isn't ready, the track just
+/// renders here. Nothing is saved: the computer picks the tracks.
+namespace deluge::share {
+
+constexpr int32_t kNumSlots = 2; ///< One per stereo input from the host
+
+extern bool anyOwned; ///< Whether any sound is picked for sharing, so that everything else costs one test
+bool ownedSlow(Sound const* sound);
+bool activeSlow(Sound const* sound);
+bool soundingSlow(Sound const* sound);
+void forgetSlow(Sound const* sound);
+
+/// Whether notes for this sound go to the computer now
+inline bool active(Sound const* sound) {
+	return anyOwned && activeSlow(sound);
+}
+/// Whether the computer has a note of this sound's down, or is still sounding one
+inline bool sounding(Sound const* sound) {
+	return anyOwned && soundingSlow(sound);
+}
+/// The sound is being deleted
+inline void forget(Sound const* sound) {
+	if (anyOwned) [[unlikely]] {
+		forgetSlow(sound);
+	}
+}
+
+// For sounds that are active()
+void noteOn(Sound& sound, ParamManagerForTimeline* params, int32_t note, int32_t velocity, int32_t channel,
+            bool tails); ///< tails: whether there'll be a note off
+
+// For any sound
+void noteOff(Sound& sound, int32_t note); ///< note as noteOffPostArpeggiator() has it, with ALL_NOTES_OFF
+bool noteHeld(Sound const& sound, int32_t note);
+void silence(Sound& sound);
+
+/// Audio routine: sends what's changed on the sound's knobs, and adds the computer's audio for this render
+void render(Sound& sound, ParamManagerForTimeline* params, std::span<StereoSample> buffer);
+
+/// Main loop: looks after the link
+void routine();
+/// A 03 30 message from the computer, data starting at its command. May arrive during an SD card access
+void received(MIDICable& cable, uint8_t const* data, int32_t length);
+
+} // namespace deluge::share
