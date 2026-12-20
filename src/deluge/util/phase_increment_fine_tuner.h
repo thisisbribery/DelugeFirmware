@@ -25,6 +25,7 @@ public:
 	void setup(int32_t detuneScaled);
 	int32_t detune(int32_t phaseIncrement);
 	void setNoDetune();
+	[[nodiscard]] int32_t getMultiplier() const { return multiplier; }
 
 private:
 	int32_t multiplier;

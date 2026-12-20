@@ -18,6 +18,7 @@
 #include "model/instrument/instrument.h"
 #include "model/song/song.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/sound/share_link.h"
 #include "processing/sound/sound_instrument.h"
 #include <algorithm>
 #include <cmath>
@@ -270,6 +271,8 @@ bool State::sounding() const {
 	       || bribeSatPartSounding(part_) != 0;
 }
 
+static uint32_t claimedByTracks = 0;
+
 PLACE_SDRAM_TEXT void routine() {
 	uint32_t claimed = 0;
 	const bool link = linked();
@@ -302,12 +305,17 @@ PLACE_SDRAM_TEXT void routine() {
 			sound.reassessRenderSkippingStatus(nullptr);
 		}
 	});
-	bribeSatSetClaimed(claimed);
+	claimedByTracks = claimed;
+	bribeSatSetClaimed(claimed | deluge::share::satelliteParts());
 
 	if (playedUnlinked && !saidUnlinked && bribeSatMayUseUI()) {
 		saidUnlinked = true;
 		display->displayPopup("NO SAT");
 	}
+}
+
+PLACE_SDRAM_TEXT uint32_t claimedParts() {
+	return claimedByTracks;
 }
 
 PLACE_SDRAM_TEXT void notePlayedUnlinked() {

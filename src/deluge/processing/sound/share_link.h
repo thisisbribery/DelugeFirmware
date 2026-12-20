@@ -24,6 +24,10 @@ class Sound;
 /// Voice code. It gets the track's preset, notes and param moves as SysEx, and its audio comes back as USB audio,
 /// replacing the voices before the sound's effects. While there's no computer, or it isn't ready, the track just
 /// renders here. Nothing is saved: the computer picks the tracks.
+///
+/// Or by an FM-1 with the Bribe Link firmware, on a Deluge that's the USB host ("satellite" below). It has one voice so
+/// far, BRUNO106, and gets a track's settings (share_setup.h) instead of its preset. The first track it can play is
+/// its, with nothing to set: unplug it and the track carries on here.
 namespace deluge::share {
 
 constexpr int32_t kNumSlots = 2; ///< One per stereo input from the host
@@ -60,6 +64,9 @@ void silence(Sound& sound);
 
 /// Audio routine: sends what's changed on the sound's knobs, and adds the computer's audio for this render
 void render(Sound& sound, ParamManagerForTimeline* params, std::span<StereoSample> buffer);
+
+/// A bit for each of the FM-1's audio parts a track's voices come in on
+uint32_t satelliteParts();
 
 /// Main loop: looks after the link
 void routine();

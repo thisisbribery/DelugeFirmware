@@ -108,6 +108,8 @@ private:
 
 /// Main loop: keeps every SAT track's patch loaded on its part before it's needed
 void routine();
+/// A bit for each part a SAT track has
+uint32_t claimedParts();
 /// A SAT track was played with no FM-1 there: says so, once
 void notePlayedUnlinked();
 
