@@ -43,7 +43,9 @@ enum {
 // The stream we found
 static uint16_t satDevAddr;
 static uint8_t satInterface, satAlt, satEndpoint, satWordsPerFrame = 1; // 1: 16-bit stereo, SAT_PARTS: parts
-static uint8_t satChannels; // the stream's: 2, 4 (32-bit parts) or 7 (24-bit parts and a kit)
+static uint8_t satChannels; // the stream's: 2, 4 (32-bit parts), 7 (24-bit parts and a kit) or 11 (16-bit, 4 spare)
+// An 11-channel stream's sample is a q31 >> this, rounded (the FM-1's usb.c UA_S16_SHIFT): -12 dBFS full scale
+#define SAT_S16_SHIFT 14
 static uint8_t satMidiDevice;                                           // which hosted MIDI device it is
 static uint16_t satMaxPacket;
 static volatile uint8_t satState;
@@ -110,7 +112,7 @@ PLACE_SDRAM_TEXT void bribeSatConfigured(struct usb_utr* ptr, uint16_t devadr, c
 			    (d[3] == 0x01
 			     && ((channels == 2 && d[5] == 2 && d[6] == 16)
 			         || (channels == BRIBE_SAT_NUM_PARTS && d[5] == 4 && d[6] == 32)
-			         || (channels == 7 && d[5] == 3 && d[6] == 24)));
+			         || (channels == 7 && d[5] == 3 && d[6] == 24) || (channels == 11 && d[5] == 2 && d[6] == 16)));
 		}
 		else if (inStreaming && formatOk && d[1] == USB_DT_ENDPOINT && d[0] >= 7 && (d[2] & 0x80)
 		         && (d[3] & 0x03) == 0x01) {
@@ -199,9 +201,43 @@ void bribeSatIsoBrdy(void) {
 		}
 		uint32_t w = satWrite;
 		uint32_t words = length >> 2;
-		uint32_t frames = (satChannels == 2) ? words : (satChannels == 7) ? length / 21u : words / 4u; // whole ones
+		uint32_t frames = (satChannels == 2)    ? words
+		                  : (satChannels == 7)  ? length / 21u
+		                  : (satChannels == 11) ? length / 22u
+		                                        : words / 4u; // whole ones
 		uint32_t* to = &satRing[(w * satWordsPerFrame) & SAT_RING_MASK];
 		w += frames;
+		if (satChannels == 11) {
+			// 11 x 16 bits: the packet into words, then the first 7 samples back to q31 (the 4 spares: no use yet)
+			__attribute__((__section__(".sdram_bss"))) static uint32_t staged16[(SAT_MAX_PACKET + 3u) / 4u];
+			for (uint32_t n = 0; n < (length + 3u) >> 2; n++) {
+				staged16[n] = USB200.D1FIFO.UINT32;
+			}
+			const int16_t* s = (const int16_t*)staged16;
+			uint32_t any[7] = {};
+			for (uint32_t n = frames; n; n--, s += 11) {
+				for (uint32_t c = 0; c < 7u; c++) {
+					const uint32_t v = (uint32_t)((int32_t)s[c] << SAT_S16_SHIFT);
+					to[c] = v;
+					any[c] |= v;
+				}
+				to[7] = 0;
+				to += SAT_PARTS;
+				if (to == &satRing[SAT_RING_WORDS]) {
+					to = satRing;
+				}
+			}
+			for (uint32_t p = 0; p < 7u; p++) {
+				if (any[p]) {
+					satLoudAt[p] = w;
+					satEverLoud |= (uint8_t)(1u << p);
+				}
+			}
+			__asm__ volatile("" ::: "memory");
+			satWrite = w;
+			satPackets++;
+			continue;
+		}
 		if (satChannels == 7) {
 			// 7 x 24 bits: the packet into words, then each sample to the top of a q31
 			__attribute__((__section__(".sdram_bss"))) static uint32_t staged[(SAT_MAX_PACKET + 3u) / 4u];
@@ -361,7 +397,7 @@ int bribeSatLinked(void) {
 	return satState == SAT_STREAMING && satWordsPerFrame == SAT_PARTS;
 }
 int bribeSatKitChannels(void) {
-	return bribeSatLinked() && satChannels == 7;
+	return bribeSatLinked() && (satChannels == 7 || satChannels == 11);
 }
 uint32_t bribeSatEpoch(void) {
 	return satEpoch;
@@ -406,7 +442,7 @@ static inline float32x4_t satPartsFrame(uint32_t f, uint32_t half) {
 static void satFillParts(int32_t* in, uint32_t numFrames, uint64_t step) {
 	int32_t* out = &satParts[satPartsFrames * SAT_PARTS];
 	const uint32_t unclaimed = ~satClaimed & ((1u << BRIBE_SAT_NUM_PARTS) - 1u); // (never the kit's channels)
-	const uint32_t halves = (satChannels == 7) ? 2u : 1u;
+	const uint32_t halves = (satChannels == 7 || satChannels == 11) ? 2u : 1u;
 	uint32_t r = satRead, frac = satFrac;
 	for (uint32_t half = 0; half < halves; half++) {
 		r = satRead;
