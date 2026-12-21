@@ -15,6 +15,7 @@
 #include "modulation/params/param_manager.h"
 #include "modulation/params/param_set.h"
 #include "modulation/patch/patch_cable_set.h"
+#include "processing/sound/drum_synth_params.h"
 #include "processing/sound/sound.h"
 #include "util/misc.h"
 #include <algorithm>
@@ -86,14 +87,74 @@ PLACE_SDRAM_TEXT bool canPlay(Sound& sound, ParamManagerForTimeline* paramManage
 	}
 	return true;
 }
+
+// The FM-1's kit rows read TRIBE's twelve knobs from these params, in this order (kDrumParams in bribe_voice.cpp)
+static_assert(dsp::drum_synth::kDrumControlParams[0] == params::LOCAL_MODULATOR_0_VOLUME
+              && dsp::drum_synth::kDrumControlParams[2] == params::LOCAL_MODULATOR_0_FEEDBACK
+              && dsp::drum_synth::kDrumControlParams[4] == params::LOCAL_CARRIER_0_FEEDBACK
+              && dsp::drum_synth::kDrumControlParams[6] == params::LOCAL_MODULATOR_0_PITCH_ADJUST
+              && dsp::drum_synth::kDrumControlParams[8] == params::LOCAL_OSC_A_PHASE_WIDTH
+              && dsp::drum_synth::kDrumControlParams[9] == params::LOCAL_OSC_A_WAVE_INDEX
+              && dsp::drum_synth::kDrumControlParams[10] == params::LOCAL_OSC_B_WAVE_INDEX
+              && dsp::drum_synth::kDrumControlParams[11] == params::LOCAL_OSC_A_START_OFFSET
+              && params::LOCAL_MODULATOR_0_PITCH_ADJUST == 31 && params::LOCAL_OSC_A_PHASE_WIDTH == 20);
+
 } // namespace
 
-PLACE_SDRAM_TEXT int32_t writeSetup(Sound& sound, ParamManagerForTimeline* paramManager, bool arpOn, uint8_t generation,
-                                    uint8_t* out) {
-	using deluge::dsp::drum_synth::Patch;
-	if (!canPlay(sound, paramManager)) {
-		return 0;
+/// Whether the FM-1 can play a kit row: a TRIBE voice with nothing after it the row would do here (its filters open,
+/// no effects of its own), so that its voice, level, pan and reverb send are the whole of it
+PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramManager) {
+	if (sound.synthMode != SynthMode::SUBTRACTIVE || sound.sources[0].oscType != OscType::DRUM_SYNTH
+	    || !deluge::dsp::drum_synth::isTribe(sound.sources[0].drumPatch().engine()) || sound.numUnison != 1
+	    || sound.saturation.drive != 0 || sound.modFXType_ != ModFXType::NONE || sound.hasBassAdjusted(paramManager)
+	    || sound.hasTrebleAdjusted(paramManager) || sound.isBitcrushingEnabled(paramManager)
+	    || sound.isSRREnabled(paramManager)) {
+		return false;
 	}
+	ArpeggiatorSettings const* arp = sound.getArpSettings();
+	if (arp != nullptr && arp->mode != ArpMode::OFF) {
+		return false;
+	}
+	UnpatchedParamSet* unpatched = paramManager->getUnpatchedParamSet();
+	if (unpatched->params[params::UNPATCHED_COMPRESSOR_THRESHOLD].containsSomething(0)) {
+		return false;
+	}
+	PatchedParamSet* patched = paramManager->getPatchedParamSet();
+	for (int32_t p : {int32_t{params::LOCAL_OSC_B_VOLUME}, int32_t{params::LOCAL_NOISE_VOLUME}, int32_t{params::LOCAL_FOLD},
+	                  int32_t{params::LOCAL_VOICE_FEEDBACK}, int32_t{params::LOCAL_HPF_FREQ}, int32_t{params::LOCAL_HPF_MORPH},
+	                  int32_t{params::LOCAL_LPF_MORPH}, int32_t{params::GLOBAL_DELAY_FEEDBACK}}) {
+		if (patched->params[p].containsSomething(kOff)) {
+			return false;
+		}
+	}
+	// The LPF open, as Voice::render() skips it
+	AutoParam& lpf = patched->params[params::LOCAL_LPF_FREQ];
+	AutoParam& res = patched->params[params::LOCAL_LPF_RESONANCE];
+	if (sound.lpfMode != FilterMode::TRANSISTOR_24DB || lpf.isAutomated() || lpf.getCurrentValue() < 0x7FFFFFD2
+	    || res.isAutomated() || res.getCurrentValue() > 0) { // (resonance 25 or less: the open ladder is no filter)
+		return false;
+	}
+	PatchCableSet* cables = paramManager->getPatchCableSet();
+	for (int32_t c = 0; c < cables->numUsablePatchCables; c++) {
+		PatchCable const& cable = cables->patchCables[c];
+		const int32_t to = cable.destinationParamDescriptor.getJustTheParam();
+		if (to == params::GLOBAL_LFO_FREQ_1 || to == params::GLOBAL_LFO_FREQ_2) {
+			return false;
+		}
+		if (to < params::FIRST_GLOBAL
+		    && (cable.from == PatchSource::SIDECHAIN || to == params::LOCAL_HPF_FREQ
+		        || (to == params::LOCAL_LPF_FREQ && cable.from != PatchSource::Y))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+namespace {
+/// The settings: the same for a track and a kit row, but a row's TRIBE voice
+PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramManager, bool arpOn, uint8_t generation,
+                                  uint8_t* out, bool row) {
+	using deluge::dsp::drum_synth::Patch;
 	auto patch = sound.sources[0].drumPatch();
 	uint8_t* const start = out;
 	*out++ = generation;
@@ -121,9 +182,13 @@ PLACE_SDRAM_TEXT int32_t writeSetup(Sound& sound, ParamManagerForTimeline* param
 		const int32_t type = (lfo.syncType == SYNC_TYPE_TRIPLET) ? 1 : (lfo.syncType == SYNC_TYPE_DOTTED) ? 2 : 0;
 		*out++ = (type << 4) | std::clamp<int32_t>(lfo.syncLevel, 0, 15);
 	}
-	while (out < start + kSetupFixed - 1) {
+	while (out < start + kSetupFixed - 4) {
 		*out++ = 0;
 	}
+	// A row's TRIBE voice: which, plus one, its crush and its punch
+	*out++ = row ? static_cast<uint8_t>(util::to_underlying(deluge::dsp::drum_synth::tribeKind(patch.engine())) + 1) : 0;
+	*out++ = row ? std::min<uint8_t>(patch.get(Patch::TR_CRUSH), 127) : 0;
+	*out++ = (row && patch.get(Patch::XIA_PUNCH) != 0) ? 1 : 0;
 	uint8_t* const countAt = out++;
 	int32_t count = 0;
 	PatchCableSet* cables = paramManager->getPatchCableSet();
@@ -138,6 +203,17 @@ PLACE_SDRAM_TEXT int32_t writeSetup(Sound& sound, ParamManagerForTimeline* param
 	}
 	*countAt = count;
 	return out - start;
+}
+} // namespace
+
+PLACE_SDRAM_TEXT int32_t writeSetup(Sound& sound, ParamManagerForTimeline* paramManager, bool arpOn, uint8_t generation,
+                                    uint8_t* out) {
+	return canPlay(sound, paramManager) ? writeAny(sound, paramManager, arpOn, generation, out, false) : 0;
+}
+
+PLACE_SDRAM_TEXT int32_t writeRowSetup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation,
+                                       uint8_t* out) {
+	return canPlayRow(sound, paramManager) ? writeAny(sound, paramManager, false, generation, out, true) : 0;
 }
 
 } // namespace deluge::share

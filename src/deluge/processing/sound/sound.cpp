@@ -2242,7 +2242,7 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 		deluge::share::noteOn(*this, paramManager, noteCodePostArp, velocity, fromMIDIChannel,
 		                      allowNoteTails(modelStack, true));
 		if (sideChainSendLevel != 0) {
-			AudioEngine::registerSideChainHit(sideChainSendLevel);
+			deluge::share::sideChainHit(sideChainSendLevel); // (an FM-1's: when its sound comes back)
 		}
 		reassessRenderSkippingStatus(modelStack);
 	}
@@ -3161,6 +3161,23 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	    << 5;
 
 	ModelStackWithSoundFlags* modelStackWithSoundFlags = modelStack->addSoundFlags();
+
+	// A row of the FM-1's kit (share_link.h): the voice, level, pan and reverb send are there, and the kit adds the
+	// mix. Only its levels are wanted here. (Voices from before it went there finish here first)
+	if (deluge::share::anyOwned && voices_.empty() && isDrum() && deluge::share::active(this)) [[unlikely]] {
+		const int32_t postReverbVolume = paramFinalValues[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL];
+		deluge::share::rowRender(*this, paramManager,
+		                         paramFinalValues[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL],
+		                         postReverbVolume, reverbSendAmount);
+		postReverbVolumeLastTime = postReverbVolume;
+		sourcesChanged = 0;
+		expressionSourcesChangedAtSynthLevel.reset();
+		if (!deluge::share::sounding(this)) {
+			reassessRenderSkippingStatus(modelStackWithSoundFlags);
+		}
+		doParamLPF(output.size(), modelStackWithSoundFlags);
+		return;
+	}
 
 	// Arpeggiator
 
@@ -4243,7 +4260,7 @@ void Sound::renderSat(ParamManagerForTimeline* paramManager, std::span<q31_t> bu
 	if (const int32_t* part = bribeSatPart(sat()->partAsStored(), buffer.size())) {
 		for (q31_t& sample : buffer) {
 			sample = *part >> kShift;
-			part += deluge::sat::kNumParts;
+			part += BRIBE_SAT_STRIDE;
 		}
 		saturateEngine(buffer);
 	}

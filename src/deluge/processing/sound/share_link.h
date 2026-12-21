@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <span>
 
+class Kit;
 class MIDICable;
 class ParamManagerForTimeline;
 class Sound;
@@ -67,6 +68,21 @@ void render(Sound& sound, ParamManagerForTimeline* params, std::span<StereoSampl
 
 /// A bit for each of the FM-1's audio parts a track's voices come in on
 uint32_t satelliteParts();
+
+// The FM-1's kit (an FM-1 with kit channels): the plain TRIBE rows of one kit, played and mixed there
+/// A row of it is choked (SoundDrum::choke())
+void choke(Sound& sound);
+/// Sound::render() for one of its rows: its levels, as it would have used them
+void rowRender(Sound& sound, ParamManagerForTimeline* params, int32_t postFXVolume, int32_t postReverbVolume,
+               int32_t reverbSendAmount);
+/// Whether the kit has rows there now: its other rows render into a buffer of their own for kitRender()
+bool kitHosted(Kit const* kit);
+/// After the kit's rows: adds the FM-1's mix and reverb send, and the other rows (local, if kitHosted()) late to match.
+/// True if anything was added
+bool kitRender(Kit const* kit, std::span<StereoSample> buffer, int32_t* reverbBuffer, int32_t reverbAmountAdjust,
+               StereoSample const* local, int32_t const* localReverb);
+/// A sidechain hit from a note sent to the FM-1: when its sound comes back
+void sideChainHit(int32_t level);
 
 /// Main loop: looks after the link
 void routine();

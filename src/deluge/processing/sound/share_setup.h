@@ -30,5 +30,10 @@ constexpr int32_t kSetupUnison = 4; ///< Its oscillators are shared between the 
 
 /// Writes the settings, all bytes under 128. Returns how many bytes, 0 if the FM-1 can't play this sound
 int32_t writeSetup(Sound& sound, ParamManagerForTimeline* paramManager, bool arpOn, uint8_t generation, uint8_t* out);
+/// A kit row's, for a row on a TRIBE voice with no effects of its own: bytes 37 to 39 are its TRIBE voice (plus one),
+/// crush and punch. 0 if the FM-1 can't play it, and the row plays here
+int32_t writeRowSetup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation, uint8_t* out);
+/// Whether the FM-1 can play a kit row (as writeRowSetup() would give it settings)
+bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramManager);
 
 } // namespace deluge::share

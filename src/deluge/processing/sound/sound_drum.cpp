@@ -28,6 +28,7 @@
 #include "model/song/song.h"
 #include "model/voice/voice.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/sound/share_link.h"
 #include "storage/storage_manager.h"
 #include "util/misc.h"
 #include <new>
@@ -205,6 +206,9 @@ void SoundDrum::choke(ModelStackWithSoundFlags* modelStack) {
 		}
 
 		// Ok, choke it
+		if (deluge::share::anyOwned) [[unlikely]] {
+			deluge::share::choke(*this); // (a row of the FM-1's kit: there)
+		}
 		fastReleaseAllVoices(modelStack); // Accepts NULL
 	}
 }

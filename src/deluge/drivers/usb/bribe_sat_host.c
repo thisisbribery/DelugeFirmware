@@ -23,8 +23,8 @@
 
 #define SAT_PIPE 2u
 #define SAT_PIPE_BIT (1u << SAT_PIPE)
-#define SAT_PARTS BRIBE_SAT_NUM_PARTS
-#define SAT_RING_WORDS 8192u // power of two: 2048 frames of 4 parts (46 ms), 8192 of 16-bit stereo
+#define SAT_PARTS BRIBE_SAT_STRIDE // a ring frame: the 4 parts, the kit's 3 channels and a spare word
+#define SAT_RING_WORDS 16384u        // power of two: 2048 frames of parts (46 ms), 16384 of 16-bit stereo
 #define SAT_RING_MASK (SAT_RING_WORDS - 1u)
 #define SAT_RING_FRAMES (SAT_RING_WORDS / satWordsPerFrame)
 #define SAT_TARGET_FILL 384 // frames in the ring at the start of a render (~8.7 ms)
@@ -42,14 +42,15 @@ enum {
 
 // The stream we found
 static uint16_t satDevAddr;
-static uint8_t satInterface, satAlt, satEndpoint, satWordsPerFrame = 1; // 1: 16-bit stereo, 4: 32-bit parts
+static uint8_t satInterface, satAlt, satEndpoint, satWordsPerFrame = 1; // 1: 16-bit stereo, SAT_PARTS: parts
+static uint8_t satChannels; // the stream's: 2, 4 (32-bit parts) or 7 (24-bit parts and a kit)
 static uint8_t satMidiDevice;                                           // which hosted MIDI device it is
 static uint16_t satMaxPacket;
 static volatile uint8_t satState;
 
 // Interrupt -> audio routine
 volatile uint8_t bribeSatIsoOn;
-// A frame is 1 word, L16 | R16 << 16 (a stereo synth), or 4, one q31 sample of each part (an FM-1 as SAT)
+// A frame is 1 word, L16 | R16 << 16 (a stereo synth), or SAT_PARTS, one q31 sample of each part (an FM-1)
 __attribute__((__section__(".sdram_bss"), aligned(32))) static uint32_t satRing[SAT_RING_WORDS];
 static volatile uint32_t satWrite;             // frames ever written
 static volatile uint32_t satLoudAt[SAT_PARTS]; // satWrite after the last packet with sound in it, per part
@@ -107,7 +108,9 @@ PLACE_SDRAM_TEXT void bribeSatConfigured(struct usb_utr* ptr, uint16_t devadr, c
 			channels = d[4];
 			formatOk =
 			    (d[3] == 0x01
-			     && ((channels == 2 && d[5] == 2 && d[6] == 16) || (channels == SAT_PARTS && d[5] == 4 && d[6] == 32)));
+			     && ((channels == 2 && d[5] == 2 && d[6] == 16)
+			         || (channels == BRIBE_SAT_NUM_PARTS && d[5] == 4 && d[6] == 32)
+			         || (channels == 7 && d[5] == 3 && d[6] == 24)));
 		}
 		else if (inStreaming && formatOk && d[1] == USB_DT_ENDPOINT && d[0] >= 7 && (d[2] & 0x80)
 		         && (d[3] & 0x03) == 0x01) {
@@ -118,7 +121,8 @@ PLACE_SDRAM_TEXT void bribeSatConfigured(struct usb_utr* ptr, uint16_t devadr, c
 				satAlt = alt;
 				satEndpoint = d[2] & 0x0F;
 				satMaxPacket = maxp;
-				satWordsPerFrame = (channels == SAT_PARTS) ? SAT_PARTS : 1;
+				satWordsPerFrame = (channels == 2) ? 1 : SAT_PARTS;
+				satChannels = channels;
 				satMidiDevice = (uint8_t)midiDeviceNum;
 				satState = SAT_FOUND;
 				return;
@@ -195,9 +199,40 @@ void bribeSatIsoBrdy(void) {
 		}
 		uint32_t w = satWrite;
 		uint32_t words = length >> 2;
-		uint32_t frames = words / satWordsPerFrame; // whole frames only, so the ring stays aligned
+		uint32_t frames = (satChannels == 2) ? words : (satChannels == 7) ? length / 21u : words / 4u; // whole ones
 		uint32_t* to = &satRing[(w * satWordsPerFrame) & SAT_RING_MASK];
 		w += frames;
+		if (satChannels == 7) {
+			// 7 x 24 bits: the packet into words, then each sample to the top of a q31
+			__attribute__((__section__(".sdram_bss"))) static uint32_t staged[(SAT_MAX_PACKET + 3u) / 4u];
+			for (uint32_t n = 0; n < (length + 3u) >> 2; n++) {
+				staged[n] = USB200.D1FIFO.UINT32;
+			}
+			const uint8_t* b = (const uint8_t*)staged;
+			uint32_t any[7] = {};
+			for (uint32_t n = frames; n; n--) {
+				for (uint32_t c = 0; c < 7u; c++, b += 3) {
+					const uint32_t v = (uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24;
+					to[c] = v;
+					any[c] |= v;
+				}
+				to[7] = 0;
+				to += SAT_PARTS;
+				if (to == &satRing[SAT_RING_WORDS]) {
+					to = satRing;
+				}
+			}
+			for (uint32_t p = 0; p < 7u; p++) {
+				if (any[p]) {
+					satLoudAt[p] = w;
+					satEverLoud |= (uint8_t)(1u << p);
+				}
+			}
+			__asm__ volatile("" ::: "memory");
+			satWrite = w;
+			satPackets++;
+			continue;
+		}
 		if (satWordsPerFrame == SAT_PARTS) {
 			uint32_t any0 = 0, any1 = 0, any2 = 0, any3 = 0;
 			for (uint32_t n = frames; n; n--) {
@@ -205,13 +240,14 @@ void bribeSatIsoBrdy(void) {
 				any1 |= to[1] = USB200.D1FIFO.UINT32;
 				any2 |= to[2] = USB200.D1FIFO.UINT32;
 				any3 |= to[3] = USB200.D1FIFO.UINT32;
+				to[4] = to[5] = to[6] = to[7] = 0;
 				to += SAT_PARTS;
 				if (to == &satRing[SAT_RING_WORDS]) {
 					to = satRing;
 				}
 			}
-			const uint32_t any[SAT_PARTS] = {any0, any1, any2, any3};
-			for (uint32_t p = 0; p < SAT_PARTS; p++) {
+			const uint32_t any[4] = {any0, any1, any2, any3};
+			for (uint32_t p = 0; p < 4u; p++) {
 				if (any[p]) {
 					satLoudAt[p] = w;
 					satEverLoud |= (uint8_t)(1u << p);
@@ -226,7 +262,7 @@ void bribeSatIsoBrdy(void) {
 				}
 			}
 		}
-		for (uint32_t n = words - frames * satWordsPerFrame + ((length & 3u) ? 1u : 0u); n; n--) {
+		for (uint32_t n = words - frames * (satChannels == 2 ? 1u : 4u) + ((length & 3u) ? 1u : 0u); n; n--) {
 			(void)USB200.D1FIFO.UINT32; // a part frame at the end: dropped
 		}
 		__asm__ volatile("" ::: "memory");
@@ -324,6 +360,9 @@ int bribeSatStreaming(void) {
 int bribeSatLinked(void) {
 	return satState == SAT_STREAMING && satWordsPerFrame == SAT_PARTS;
 }
+int bribeSatKitChannels(void) {
+	return bribeSatLinked() && satChannels == 7;
+}
 uint32_t bribeSatEpoch(void) {
 	return satEpoch;
 }
@@ -358,33 +397,47 @@ static inline void satWeights(float t, float* w) {
 	w[2] = 0.5f * t + 2.0f * t2 - 1.5f * t3;
 	w[3] = 0.5f * (t3 - t2);
 }
-static inline float32x4_t satPartsFrame(uint32_t f) {
-	return vcvtq_f32_s32(vld1q_s32((const int32_t*)&satRing[(f * SAT_PARTS) & SAT_RING_MASK]));
+static inline float32x4_t satPartsFrame(uint32_t f, uint32_t half) {
+	return vcvtq_f32_s32(vld1q_s32((const int32_t*)&satRing[(f * SAT_PARTS + half * 4u) & SAT_RING_MASK]));
 }
 
-// All four parts at once. in: the parts no track claims, summed, for the USB input
+// Every part at once (four lanes, then the kit's four when the stream has them). in: the parts no track claims,
+// summed, for the USB input
 static void satFillParts(int32_t* in, uint32_t numFrames, uint64_t step) {
 	int32_t* out = &satParts[satPartsFrames * SAT_PARTS];
-	const uint32_t unclaimed = ~satClaimed & ((1u << SAT_PARTS) - 1u);
+	const uint32_t unclaimed = ~satClaimed & ((1u << BRIBE_SAT_NUM_PARTS) - 1u); // (never the kit's channels)
+	const uint32_t halves = (satChannels == 7) ? 2u : 1u;
 	uint32_t r = satRead, frac = satFrac;
-	float32x4_t xm1 = satPartsFrame(r - 1), x0 = satPartsFrame(r), x1 = satPartsFrame(r + 1), x2 = satPartsFrame(r + 2);
-	for (uint32_t i = 0; i < numFrames; i++) {
-		float w[4];
-		satWeights((float)frac * (1.0f / 4294967296.0f), w);
-		float32x4_t y = vmulq_n_f32(x0, w[1]);
-		y = vmlaq_n_f32(y, xm1, w[0]);
-		y = vmlaq_n_f32(y, x1, w[2]);
-		y = vmlaq_n_f32(y, x2, w[3]);
-		vst1q_s32(out, vcvtq_s32_f32(y)); // (saturates: Hermite can overshoot)
-		out += SAT_PARTS;
-		const uint64_t next = (uint64_t)frac + step;
-		frac = (uint32_t)next;
-		for (uint32_t n = (uint32_t)(next >> 32); n; n--) {
-			r++;
-			xm1 = x0;
-			x0 = x1;
-			x1 = x2;
-			x2 = satPartsFrame(r + 2);
+	for (uint32_t half = 0; half < halves; half++) {
+		r = satRead;
+		frac = satFrac;
+		out = &satParts[satPartsFrames * SAT_PARTS + half * 4u];
+		float32x4_t xm1 = satPartsFrame(r - 1, half), x0 = satPartsFrame(r, half), x1 = satPartsFrame(r + 1, half),
+		            x2 = satPartsFrame(r + 2, half);
+		for (uint32_t i = 0; i < numFrames; i++) {
+			float w[4];
+			satWeights((float)frac * (1.0f / 4294967296.0f), w);
+			float32x4_t y = vmulq_n_f32(x0, w[1]);
+			y = vmlaq_n_f32(y, xm1, w[0]);
+			y = vmlaq_n_f32(y, x1, w[2]);
+			y = vmlaq_n_f32(y, x2, w[3]);
+			vst1q_s32(out, vcvtq_s32_f32(y)); // (saturates: Hermite can overshoot)
+			out += SAT_PARTS;
+			const uint64_t next = (uint64_t)frac + step;
+			frac = (uint32_t)next;
+			for (uint32_t n = (uint32_t)(next >> 32); n; n--) {
+				r++;
+				xm1 = x0;
+				x0 = x1;
+				x1 = x2;
+				x2 = satPartsFrame(r + 2, half);
+			}
+		}
+		if (halves == 1u) {
+			out = &satParts[satPartsFrames * SAT_PARTS + 4u];
+			for (uint32_t i = 0; i < numFrames; i++, out += SAT_PARTS) {
+				out[0] = out[1] = out[2] = out[3] = 0;
+			}
 		}
 	}
 	satRead = r;
@@ -394,7 +447,7 @@ static void satFillParts(int32_t* in, uint32_t numFrames, uint64_t step) {
 	for (uint32_t i = 0; i < numFrames; i++) {
 		int64_t sum = 0;
 		if (unclaimed) {
-			for (uint32_t p = 0; p < SAT_PARTS; p++) {
+			for (uint32_t p = 0; p < BRIBE_SAT_NUM_PARTS; p++) {
 				sum += ((unclaimed >> p) & 1u) ? out[i * SAT_PARTS + p] : 0;
 			}
 			sum *= 2; // (the parts come with 18 dB of headroom)
