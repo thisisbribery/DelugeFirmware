@@ -768,10 +768,9 @@ PLACE_SDRAM_TEXT void dropRow(Row& row) {
 	if (row.sound == nullptr) {
 		return;
 	}
-	push(row, ALL_OFF, nullptr, 0);
 	flush();
 	if (row.setupLength > 0) {
-		sendRow(row, 0);
+		sendRow(row, 0); // (it lets the row's notes go and keeps their tails: the next hit here takes over without a gap)
 	}
 	const uint8_t index = row.rowIndex;
 	row = {};
@@ -1132,7 +1131,6 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	}
 	flush();
 	if (satellite) {
-		fireSideChains(); // (and the kit's render)
 		int32_t const* part = bribeSatPart(kSatellitePart, buffer.size());
 		if (part != nullptr) {
 			for (StereoSample& sample : buffer) { // At the level the voices have here
@@ -1196,7 +1194,6 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 		return false;
 	}
 	kit.reverbAdjust = reverbAmountAdjust;
-	fireSideChains();
 	if (!kitLinked()) {
 		return false;
 	}
@@ -1233,6 +1230,22 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 		any = any || kitSounding();
 	}
 	return any;
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void beforeRender() {
+	fireSideChains(); // (before the render: the audio engine forgets a hit made in one when it ends)
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT bool rowLate(Sound const& sound) {
+	if (kit.owner == nullptr || !kitHosted(kit.owner)) {
+		return false;
+	}
+	for (Drum* drum = kit.owner->firstDrum; drum != nullptr; drum = drum->next) {
+		if (drum->type == DrumType::SOUND && static_cast<Sound const*>(static_cast<SoundDrum*>(drum)) == &sound) {
+			return true;
+		}
+	}
+	return false;
 }
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT void sideChainHit(int32_t level) {

@@ -83,6 +83,10 @@ bool kitRender(Kit const* kit, std::span<StereoSample> buffer, int32_t* reverbBu
                StereoSample const* local, int32_t const* localReverb);
 /// A sidechain hit from a note sent to the FM-1: when its sound comes back
 void sideChainHit(int32_t level);
+/// The audio engine, before each render: the sidechain hits whose sound is back from the FM-1 now
+void beforeRender();
+/// Whether a row plays here late by kAlign, to line up with the FM-1's rows (so its sidechain hit waits too)
+bool rowLate(Sound const& sound);
 
 /// Main loop: looks after the link
 void routine();

@@ -2299,7 +2299,12 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 			}
 
 			if (sideChainSendLevel != 0) [[unlikely]] {
-				AudioEngine::registerSideChainHit(sideChainSendLevel);
+				if (isDrum() && deluge::share::rowLate(*this)) {
+					deluge::share::sideChainHit(sideChainSendLevel); // (its sound is late, to line up with the FM-1)
+				}
+				else {
+					AudioEngine::registerSideChainHit(sideChainSendLevel);
+				}
 			}
 
 			bool success = voice->noteOn(modelStack, noteCodePreArp, noteCodePostArp, velocity, sampleSyncLength,
