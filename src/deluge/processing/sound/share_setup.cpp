@@ -59,36 +59,50 @@ PLACE_SDRAM_TEXT uint8_t* put14(uint8_t* out, int32_t value) {
 	return out;
 }
 
-/// Whether the FM-1 has everything the sound uses
-PLACE_SDRAM_TEXT bool canPlay(Sound& sound, ParamManagerForTimeline* paramManager) {
-	using deluge::dsp::drum_synth::Engine;
-	if (sound.synthMode != SynthMode::SUBTRACTIVE || sound.sources[0].oscType != OscType::DRUM_SYNTH
-	    || !deluge::dsp::drum_synth::isBruno106(sound.sources[0].drumPatch().engine()) || sound.numUnison > kSetupUnison
-	    || (sound.lpfMode != FilterMode::BRUNO106 && sound.lpfMode != FilterMode::OFF) || sound.saturation.drive != 0) {
-		return false;
-	}
-	PatchedParamSet* patched = paramManager->getPatchedParamSet();
-	for (int32_t p : {params::LOCAL_OSC_B_VOLUME, params::LOCAL_NOISE_VOLUME, params::LOCAL_FOLD,
-	                  params::LOCAL_VOICE_FEEDBACK, params::LOCAL_HPF_FREQ, params::LOCAL_HPF_MORPH}) {
-		if (patched->params[p].containsSomething(kOff)) {
-			return false;
-		}
-	}
+/// The engines it has (tools/sync_engines.sh there)
+PLACE_SDRAM_TEXT bool hasEngine(deluge::dsp::drum_synth::Engine engine) {
+	using namespace deluge::dsp::drum_synth;
+	return isBruno106(engine) || isBrophet(engine) || isBroog(engine) || isBrash101(engine) || isTribe(engine)
+	       || isCyc(engine) || engine == Engine::DRUM || engine == Engine::SNARE || engine == Engine::METAL;
+}
+
+/// Whether it has the cables of a sound it plays
+PLACE_SDRAM_TEXT bool hasCables(ParamManagerForTimeline* paramManager) {
 	PatchCableSet* cables = paramManager->getPatchCableSet();
+	int32_t count = 0;
 	for (int32_t c = 0; c < cables->numUsablePatchCables; c++) {
 		PatchCable const& cable = cables->patchCables[c];
 		const int32_t to = cable.destinationParamDescriptor.getJustTheParam();
 		if (to == params::GLOBAL_LFO_FREQ_1 || to == params::GLOBAL_LFO_FREQ_2) {
 			return false;
 		}
-		if (to < params::FIRST_GLOBAL && (cable.from == PatchSource::SIDECHAIN || to == params::LOCAL_HPF_FREQ)) {
+		if (to < params::FIRST_GLOBAL) {
+			count++;
+			if (cable.from == PatchSource::SIDECHAIN) {
+				return false;
+			}
+		}
+	}
+	return count <= kSetupCables;
+}
+
+/// Whether the FM-1 has everything the sound's voices use
+PLACE_SDRAM_TEXT bool hasVoices(Sound& sound, ParamManagerForTimeline* paramManager) {
+	if (sound.synthMode != SynthMode::SUBTRACTIVE || sound.sources[0].oscType != OscType::DRUM_SYNTH
+	    || !hasEngine(sound.sources[0].drumPatch().engine()) || sound.saturation.drive != 0
+	    || sound.lpfMode == FilterMode::CHIP) {
+		return false;
+	}
+	PatchedParamSet* patched = paramManager->getPatchedParamSet();
+	for (int32_t p : {params::LOCAL_OSC_B_VOLUME, params::LOCAL_NOISE_VOLUME, params::LOCAL_FOLD}) {
+		if (patched->params[p].containsSomething(kOff)) {
 			return false;
 		}
 	}
-	return true;
+	return hasCables(paramManager);
 }
 
-// The FM-1's kit rows read TRIBE's twelve knobs from these params, in this order (kDrumParams in bribe_voice.cpp)
+// The FM-1's engines read their knobs from these params, in this order (kDrumParams in bribe_voice.cpp)
 static_assert(dsp::drum_synth::kDrumControlParams[0] == params::LOCAL_MODULATOR_0_VOLUME
               && dsp::drum_synth::kDrumControlParams[2] == params::LOCAL_MODULATOR_0_FEEDBACK
               && dsp::drum_synth::kDrumControlParams[4] == params::LOCAL_CARRIER_0_FEEDBACK
@@ -97,64 +111,49 @@ static_assert(dsp::drum_synth::kDrumControlParams[0] == params::LOCAL_MODULATOR_
               && dsp::drum_synth::kDrumControlParams[9] == params::LOCAL_OSC_A_WAVE_INDEX
               && dsp::drum_synth::kDrumControlParams[10] == params::LOCAL_OSC_B_WAVE_INDEX
               && dsp::drum_synth::kDrumControlParams[11] == params::LOCAL_OSC_A_START_OFFSET
+              && dsp::drum_synth::kDrumControlParams[12] == params::LOCAL_OSC_B_PHASE_WIDTH
+              && dsp::drum_synth::kDrumControlParams[13] == params::LOCAL_OSC_B_START_OFFSET
               && params::LOCAL_MODULATOR_0_PITCH_ADJUST == 31 && params::LOCAL_OSC_A_PHASE_WIDTH == 20);
 
 } // namespace
 
-/// Whether the FM-1 can play a kit row: a TRIBE voice with nothing after it the row would do here (its filters open,
-/// no effects of its own), so that its voice, level, pan and reverb send are the whole of it
+/// Whether the FM-1 can play a kit row: a drum voice it has, with no effects of its own after its filters, so that its
+/// voice, filters, level, pan and reverb send are the whole of it
 PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramManager) {
-	if (sound.synthMode != SynthMode::SUBTRACTIVE || sound.sources[0].oscType != OscType::DRUM_SYNTH
-	    || !deluge::dsp::drum_synth::isTribe(sound.sources[0].drumPatch().engine()) || sound.numUnison != 1
-	    || sound.saturation.drive != 0 || sound.modFXType_ != ModFXType::NONE || sound.hasBassAdjusted(paramManager)
-	    || sound.hasTrebleAdjusted(paramManager) || sound.isBitcrushingEnabled(paramManager)
-	    || sound.isSRREnabled(paramManager)) {
+	using namespace deluge::dsp::drum_synth;
+	if (!hasVoices(sound, paramManager) || sound.numUnison != 1 || sound.modFXType_ != ModFXType::NONE
+	    || sound.hasBassAdjusted(paramManager) || sound.hasTrebleAdjusted(paramManager)
+	    || sound.isBitcrushingEnabled(paramManager) || sound.isSRREnabled(paramManager)) {
 		return false;
+	}
+	const Engine engine = sound.sources[0].drumPatch().engine();
+	if (isBruno106(engine) || isBrophet(engine) || isBroog(engine) || isBrash101(engine)
+	    || (sound.lpfMode >= FilterMode::BROPHET && sound.lpfMode <= FilterMode::BRASH101)) {
+		return false; // (the synths and their filters are on its other core)
 	}
 	ArpeggiatorSettings const* arp = sound.getArpSettings();
 	if (arp != nullptr && arp->mode != ArpMode::OFF) {
 		return false;
 	}
-	UnpatchedParamSet* unpatched = paramManager->getUnpatchedParamSet();
-	if (unpatched->params[params::UNPATCHED_COMPRESSOR_THRESHOLD].containsSomething(0)) {
+	if (paramManager->getUnpatchedParamSet()->params[params::UNPATCHED_COMPRESSOR_THRESHOLD].containsSomething(0)) {
 		return false;
 	}
 	PatchedParamSet* patched = paramManager->getPatchedParamSet();
-	for (int32_t p : {int32_t{params::LOCAL_OSC_B_VOLUME}, int32_t{params::LOCAL_NOISE_VOLUME}, int32_t{params::LOCAL_FOLD},
-	                  int32_t{params::LOCAL_VOICE_FEEDBACK}, int32_t{params::LOCAL_HPF_FREQ}, int32_t{params::LOCAL_HPF_MORPH},
-	                  int32_t{params::LOCAL_LPF_MORPH}, int32_t{params::GLOBAL_DELAY_FEEDBACK}}) {
-		if (patched->params[p].containsSomething(kOff)) {
-			return false;
-		}
-	}
-	// The LPF open, as Voice::render() skips it
-	AutoParam& lpf = patched->params[params::LOCAL_LPF_FREQ];
-	AutoParam& res = patched->params[params::LOCAL_LPF_RESONANCE];
-	if (sound.lpfMode != FilterMode::TRANSISTOR_24DB || lpf.isAutomated() || lpf.getCurrentValue() < 0x7FFFFFD2
-	    || res.isAutomated() || res.getCurrentValue() > 0) { // (resonance 25 or less: the open ladder is no filter)
-		return false;
-	}
-	PatchCableSet* cables = paramManager->getPatchCableSet();
-	for (int32_t c = 0; c < cables->numUsablePatchCables; c++) {
-		PatchCable const& cable = cables->patchCables[c];
-		const int32_t to = cable.destinationParamDescriptor.getJustTheParam();
-		if (to == params::GLOBAL_LFO_FREQ_1 || to == params::GLOBAL_LFO_FREQ_2) {
-			return false;
-		}
-		if (to < params::FIRST_GLOBAL
-		    && (cable.from == PatchSource::SIDECHAIN || to == params::LOCAL_HPF_FREQ
-		        || (to == params::LOCAL_LPF_FREQ && cable.from != PatchSource::Y))) {
-			return false;
-		}
-	}
-	return true;
+	return !patched->params[params::LOCAL_VOICE_FEEDBACK].containsSomething(kOff)
+	       && !patched->params[params::GLOBAL_DELAY_FEEDBACK].containsSomething(kOff);
+}
+
+PLACE_SDRAM_TEXT bool needsStereo(Sound& sound, ParamManagerForTimeline* paramManager) {
+	return sound.voiceSpreadActive() || (sound.unisonStereoSpread != 0 && sound.numUnison > 1)
+	       || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN);
 }
 
 namespace {
 /// The settings: the same for a track and a kit row, but a row's TRIBE voice
 PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramManager, bool arpOn, uint8_t generation,
-                                  uint8_t* out, bool row) {
+                                  uint8_t* out, bool row, bool any) {
 	using deluge::dsp::drum_synth::Patch;
+	static_assert(Patch::NUM_PARAMS <= kSetupEngine);
 	auto patch = sound.sources[0].drumPatch();
 	uint8_t* const start = out;
 	*out++ = generation;
@@ -182,14 +181,26 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 		const int32_t type = (lfo.syncType == SYNC_TYPE_TRIPLET) ? 1 : (lfo.syncType == SYNC_TYPE_DOTTED) ? 2 : 0;
 		*out++ = (type << 4) | std::clamp<int32_t>(lfo.syncLevel, 0, 15);
 	}
-	while (out < start + kSetupFixed - 4) {
+	while (out < start + kSetupVoiceAt) {
 		*out++ = 0;
 	}
 	// A row's TRIBE voice: which, plus one, its crush and its punch
-	*out++ = row ? static_cast<uint8_t>(util::to_underlying(deluge::dsp::drum_synth::tribeKind(patch.engine())) + 1) : 0;
-	*out++ = row ? std::min<uint8_t>(patch.get(Patch::TR_CRUSH), 127) : 0;
-	*out++ = (row && patch.get(Patch::XIA_PUNCH) != 0) ? 1 : 0;
+	const bool tribeRow = row && deluge::dsp::drum_synth::isTribe(patch.engine());
+	*out++ = any        ? kSetupAnyVoice
+	         : tribeRow ? static_cast<uint8_t>(util::to_underlying(deluge::dsp::drum_synth::tribeKind(patch.engine())) + 1)
+	                    : 0;
+	*out++ = tribeRow ? std::min<uint8_t>(patch.get(Patch::TR_CRUSH), 127) : 0;
+	*out++ = (tribeRow && patch.get(Patch::XIA_PUNCH) != 0) ? 1 : 0;
 	uint8_t* const countAt = out++;
+	*out++ = util::to_underlying(sound.lpfMode);
+	*out++ = util::to_underlying(sound.hpfMode);
+	*out++ = util::to_underlying(sound.filterRoute);
+	*out++ = any ? static_cast<uint8_t>(Patch::NUM_PARAMS) : 0;
+	if (any) {
+		for (uint8_t byte : patch.bytes()) {
+			*out++ = byte & 0x7F;
+		}
+	}
 	int32_t count = 0;
 	PatchCableSet* cables = paramManager->getPatchCableSet();
 	for (int32_t c = 0; c < cables->numUsablePatchCables && count < kSetupCables; c++) {
@@ -207,13 +218,43 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 } // namespace
 
 PLACE_SDRAM_TEXT int32_t writeSetup(Sound& sound, ParamManagerForTimeline* paramManager, bool arpOn, uint8_t generation,
-                                    uint8_t* out) {
-	return canPlay(sound, paramManager) ? writeAny(sound, paramManager, arpOn, generation, out, false) : 0;
+                                    uint8_t* out, bool any) {
+	if (!hasVoices(sound, paramManager) || sound.numUnison > kSetupUnison) {
+		return 0;
+	}
+	PatchedParamSet* patched = paramManager->getPatchedParamSet();
+	any = any || !deluge::dsp::drum_synth::isBruno106(sound.sources[0].drumPatch().engine())
+	      || (sound.lpfMode != FilterMode::BRUNO106 && sound.lpfMode != FilterMode::OFF)
+	      || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ);
+	for (int32_t p : {params::LOCAL_VOICE_FEEDBACK, params::LOCAL_HPF_FREQ, params::LOCAL_HPF_MORPH}) {
+		any = any || patched->params[p].containsSomething(kOff);
+	}
+	return writeAny(sound, paramManager, arpOn, generation, out, false, any);
 }
 
 PLACE_SDRAM_TEXT int32_t writeRowSetup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation,
                                        uint8_t* out) {
-	return canPlayRow(sound, paramManager) ? writeAny(sound, paramManager, false, generation, out, true) : 0;
+	return canPlayRow(sound, paramManager)
+	           ? writeAny(sound, paramManager, false, generation, out, true,
+	                      !deluge::dsp::drum_synth::isTribe(sound.sources[0].drumPatch().engine()))
+	           : 0;
+}
+
+PLACE_SDRAM_TEXT int32_t write303Setup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation,
+                                       uint8_t* out) {
+	if (sound.synthMode != SynthMode::TB303) {
+		return 0;
+	}
+	uint8_t* const start = out;
+	*out++ = generation;
+	*out++ = kSetupVersion;
+	*out++ = util::to_underlying(sound.tb303FilterMode);
+	*out++ = util::to_underlying(sound.tb303Muffler);
+	*out++ = util::to_underlying(sound.tb303Sweep);
+	*out++ = (sound.tb303AccentSweep ? 1 : 0) | (sound.tb303HiReso ? 2 : 0) | (sound.tb303FishRange ? 4 : 0);
+	*out++ = sound.tb303Oversampling;
+	out = put32(out, static_cast<int32_t>(sound.tb303Pitch(paramManager) * 65536.f));
+	return out - start;
 }
 
 } // namespace deluge::share

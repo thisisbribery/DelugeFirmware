@@ -18,20 +18,29 @@ class ParamManagerForTimeline;
 class Sound;
 
 /// What an FM-1 running the Bribe Link firmware needs to play a sound's voices, its knobs aside. It can't read a preset
-/// as the computer does, so it gets the settings its one voice (BRUNO106) uses. fmini-1's bribe_voice.cpp reads this
+/// as the computer does, so it gets the settings its engines use. fmini-1's bribe_voice.cpp reads this
 namespace deluge::share {
 
-constexpr uint8_t kSetupVersion = 1;
-constexpr int32_t kSetupFixed = 41;
+constexpr uint8_t kSetupVersion = 2;
+constexpr int32_t kSetupFixed = 45;
+constexpr int32_t kSetupEngine = 96; ///< More than an engine's settings (drum_synth::Patch::NUM_PARAMS)
+constexpr int32_t kSetupVoiceAt = 37; ///< Which of the FM-1's ways plays it: 0 BRUNO106's own, 1 to 8 a TRIBE row's, 9 any
+constexpr uint8_t kSetupAnyVoice = 9;
 constexpr int32_t kSetupCables = 32;
 constexpr int32_t kSetupCable = 6;
-constexpr int32_t kSetupMost = kSetupFixed + kSetupCables * kSetupCable;
+constexpr int32_t kSetupMost = kSetupFixed + kSetupEngine + kSetupCables * kSetupCable;
 constexpr int32_t kSetupUnison = 4; ///< Its oscillators are shared between the voices
 
 /// Writes the settings, all bytes under 128. Returns how many bytes, 0 if the FM-1 can't play this sound
-int32_t writeSetup(Sound& sound, ParamManagerForTimeline* paramManager, bool arpOn, uint8_t generation, uint8_t* out);
-/// A kit row's, for a row on a TRIBE voice with no effects of its own: bytes 37 to 39 are its TRIBE voice (plus one),
-/// crush and punch. 0 if the FM-1 can't play it, and the row plays here
+/// any: BRUNO106 too on the way every engine has (it has the HPF and FEEDBACK), as a track that's been there stays
+int32_t writeSetup(Sound& sound, ParamManagerForTimeline* paramManager, bool arpOn, uint8_t generation, uint8_t* out,
+                   bool any);
+/// The 303's
+int32_t write303Setup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation, uint8_t* out);
+/// Whether its voices pan themselves, so that it needs two channels
+bool needsStereo(Sound& sound, ParamManagerForTimeline* paramManager);
+/// A kit row's, for a row on a TRIBE, Cyc or LXR voice with no effects of its own: bytes 37 to 39 are its TRIBE voice
+/// (plus one), crush and punch. 0 if the FM-1 can't play it, and the row plays here
 int32_t writeRowSetup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation, uint8_t* out);
 /// Whether the FM-1 can play a kit row (as writeRowSetup() would give it settings)
 bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramManager);

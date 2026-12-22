@@ -68,29 +68,37 @@ constexpr int32_t kChunk = 96;
 constexpr uint32_t kChunkPeriod = kSampleRate / 333;
 constexpr int32_t kValuesAtOnce = 16;
 constexpr int32_t kMaxTracks = 64;
-// An FM-1. Its parts 3 and 4 are the track's left and right
-constexpr uint32_t kSatellitePart = 2;
-constexpr uint32_t kSatelliteParts = 3u << kSatellitePart;
+// An FM-1 has three tracks: a synth in stereo (its parts 3 and 4), a synth with one channel (part 1, for one whose
+// voices don't pan themselves) and a 303 (part 2)
+constexpr int32_t kSatelliteSlots = 3;
+enum SatelliteSlot : int32_t { STEREO_SLOT, MONO_SLOT, ACID_SLOT };
+constexpr std::array<uint8_t, kSatelliteSlots> kSatellitePart{2, 0, 1};
+constexpr std::array<uint32_t, kSatelliteSlots> kSatelliteParts{3u << 2, 1u << 0, 1u << 1};
+/// Each one's number in its events' top bits (1 is a kit row's)
+constexpr std::array<uint8_t, kSatelliteSlots> kSatelliteEvents{0, 2, 3};
 constexpr uint32_t kSatelliteCheckPeriod = kSampleRate / 20;
 /// How often a moving knob's value goes to it, at most: it glides from one to the next
 constexpr uint32_t kSatelliteValuePeriod = 128;
 /// SysEx bytes that may be waiting when one does. A value that waits behind older ones is a knob that lags
 constexpr int32_t kSatelliteBacklog = 48;
 
-enum Message : uint8_t { TRACKS = 1, PRESET = 2, EVENTS = 3, SYNC = 4, SETUP = 5, ROW = 6 };
-/// Events, each one's slot in the top bits (1: a kit row's, its row next)
+enum Message : uint8_t { TRACKS = 1, PRESET = 2, EVENTS = 3, SYNC = 4, SETUP = 5, ROW = 6, SETUP_MONO = 7, SETUP_303 = 8 };
+constexpr std::array<Message, kSatelliteSlots> kSatelliteSetup{SETUP, SETUP_MONO, SETUP_303};
+/// Events, each one's slot in the top bits (kSatelliteEvents. 1: a kit row's, its row next)
 enum Event : uint8_t { TIME, NOTE_ON, NOTE_OFF, ALL_OFF, PATCHED, UNPATCHED, CABLE, EXPRESSION, LFO_PHASE, TEMPO, CHOKE };
 
-// The FM-1's kit: the plain TRIBE rows of one kit (share_setup.h canPlayRow()), each played and mixed there with its
+// The FM-1's kit: the drum voice rows of one kit (share_setup.h canPlayRow()), each played and mixed there with its
 // level, pan and reverb send. They come back as a stereo mix and a reverb send (BRIBE_SAT_KIT_PART), added to the kit
-// before its own effects. The kit's other rows play here, late by kAlign so the kit is tight with itself
+// before its own effects. The kit's other rows play here, late by alignBy() so the kit is tight with itself
 constexpr int32_t kKitRows = 8;
 constexpr uint8_t kAllRows = 127;
 /// Frames from a kit row's note to its sound coming back: the FM-1's margin (BRIBE_MARGIN) and its half, the stream (its
-/// ring and ours, SAT_TARGET_FILL), 584 to 595 for a track in harness/fm1voice's two-ended loop; then the kit's own half,
-/// as the FM-1 makes it a half ahead on its second core (audio.c kit_half_start). Not measured on the hardware yet
-constexpr int32_t kAlign = 588 + 128;
-constexpr int32_t kAlignFrames = 1024; ///< (a power of two, past kAlign)
+/// ring and ours), 584 to 595 less our ring's 384 for a track in harness/fm1voice's two-ended loop; then a half, as the
+/// FM-1 makes everything a half ahead (its audio.c bribe_halves). 13.3 ms at the least fill, 16.2 at the most
+int32_t alignBy() {
+	return 588 - 384 + 128 + static_cast<int32_t>(bribeSatTargetFill());
+}
+constexpr int32_t kAlignFrames = 1024; ///< (a power of two, past the most of it)
 
 /// What the other machine has been sent of a sound's knobs
 struct Values {
@@ -112,7 +120,7 @@ struct Slot : Values {
 	uint32_t hash;
 	uint32_t lastNoteAt;
 	uint32_t heardAt;
-	uint32_t slowSentAt;
+	uint32_t valuesSentAt;
 	uint32_t textSentAt;
 	std::array<uint32_t, 4> held;
 	uint8_t generation; ///< Of the preset the computer should have, 1 to 127
@@ -147,9 +155,9 @@ struct KitLink {
 	Values all;             ///< Events for every row
 };
 
-PLACE_SDRAM_BSS Slot slots[kNumSlots];
+PLACE_SDRAM_BSS Slot slots[kSatelliteSlots]; ///< The computer has the first kNumSlots
 PLACE_SDRAM_BSS KitLink kit;
-/// The kit's other rows, kAlign late (its own buffers: one kit at a time)
+/// The kit's other rows, alignBy() late (its own buffers: one kit at a time)
 PLACE_SDRAM_BSS StereoSample alignRing[kAlignFrames];
 PLACE_SDRAM_BSS int32_t alignReverb[kAlignFrames];
 uint32_t alignAt = 0;
@@ -214,7 +222,7 @@ private:
 TextWriter* writer = nullptr;
 
 int32_t numSlots() {
-	return satellite ? 1 : std::min<int32_t>(deluge::usb_audio::numInputs(), kNumSlots);
+	return satellite ? kSatelliteSlots : std::min<int32_t>(deluge::usb_audio::numInputs(), kNumSlots);
 }
 
 bool linked() {
@@ -233,16 +241,15 @@ Slot* slotOf(Sound const* sound) {
 }
 
 /// Whether to look for moved knobs now. Any that aren't sent yet go with the value they have next time
-bool timeForValues() {
-	static uint32_t sentAt = 0;
+bool timeForValues(Slot& slot) {
 	if (!satellite) {
 		return true;
 	}
-	if (now() - sentAt < kSatelliteValuePeriod || cable == nullptr
+	if (now() - slot.valuesSentAt < kSatelliteValuePeriod || cable == nullptr
 	    || static_cast<int32_t>(cable->sendBufferSpace()) < MIDI_SEND_BUFFER_LEN_RING * 3 - kSatelliteBacklog) {
 		return false;
 	}
-	sentAt = now();
+	slot.valuesSentAt = now();
 	return true;
 }
 
@@ -318,7 +325,8 @@ PLACE_SDRAM_TEXT bool push(Values const& to, Event event, uint8_t const* body, i
 		queue[queued++] = to.rowIndex;
 	}
 	else {
-		queue[queued++] = event | ((static_cast<Slot const*>(&to) - slots) << 4);
+		const int32_t s = static_cast<Slot const*>(&to) - slots;
+		queue[queued++] = event | ((satellite ? kSatelliteEvents[s] : s) << 4);
 	}
 	memcpy(&queue[queued], body, length);
 	queued += length;
@@ -372,7 +380,7 @@ PLACE_SDRAM_TEXT void syncValues(Values& slot, Sound& sound, ParamManagerForTime
 	UnpatchedParamSet* unpatched = paramManager->getUnpatchedParamSet();
 	for (int32_t p = 0; p < params::UNPATCHED_SOUND_MAX_NUM; p++) {
 		if (satellite && p != params::UNPATCHED_PORTAMENTO) {
-			continue; // Its one voice has no use for the others
+			continue; // Its voices have no use for the others
 		}
 		pushValue(slot, UNPATCHED, p, unpatched->getValue(p), slot.unpatched[p]);
 	}
@@ -423,7 +431,7 @@ PLACE_SDRAM_TEXT void release(Slot& slot) {
 	push(slot, ALL_OFF, nullptr, 0);
 	if (satellite) {
 		flush();
-		send(SETUP, nullptr, 0); // Its own parts 3 and 4 come back
+		send(kSatelliteSetup[&slot - slots], nullptr, 0);
 	}
 	slot.owner = nullptr;
 	slot.loaded = 0;
@@ -446,13 +454,17 @@ PLACE_SDRAM_TEXT ParamManagerForTimeline* knobsOf(SoundInstrument& sound) {
 	    currentSong->getBackedUpParamManagerPreferablyWithClip(static_cast<ModControllableAudio*>(&sound), nullptr));
 }
 
-/// The settings the FM-1 plays a sound by, into setup. 0 if it can't
-PLACE_SDRAM_TEXT int32_t setupFor(SoundInstrument& sound, ParamManagerForTimeline* paramManager) {
+/// The settings the FM-1 plays a sound by, into setup. 0 if it can't. slot: the one it has, or null
+PLACE_SDRAM_TEXT int32_t setupFor(SoundInstrument& sound, ParamManagerForTimeline* paramManager, Slot const* slot) {
 	if (paramManager == nullptr || !paramManager->containsAnyMainParamCollections()) {
 		return 0;
 	}
+	if (sound.synthMode == SynthMode::TB303) {
+		return write303Setup(sound, paramManager, 0, setup);
+	}
 	ArpeggiatorSettings const* arp = sound.getArpSettings();
-	return writeSetup(sound, paramManager, arp != nullptr && arp->mode != ArpMode::OFF, 0, setup);
+	const bool any = slot != nullptr && slot->setupLength > kSetupVoiceAt && slot->setup[kSetupVoiceAt] == kSetupAnyVoice;
+	return writeSetup(sound, paramManager, arp != nullptr && arp->mode != ArpMode::OFF, 0, setup, any);
 }
 
 /// Sends what's in setup, if it isn't what the FM-1 has
@@ -464,7 +476,7 @@ PLACE_SDRAM_TEXT void sendSetup(Slot& slot, int32_t length) {
 	}
 	flush(); // What was before it stays before it
 	setup[0] = (slot.generation % 127) + 1;
-	if (queued > 0 || !send(SETUP, setup, length)) {
+	if (queued > 0 || !send(kSatelliteSetup[&slot - slots], setup, length)) {
 		return; // No room: next time
 	}
 	slot.generation = setup[0];
@@ -489,44 +501,95 @@ PLACE_SDRAM_TEXT bool inUse(SoundInstrument& sound) {
 	       || sound.hasActiveVoices() || soundingSlow(&sound);
 }
 
-/// The FM-1: gives it the first track in the song it can play, and any change to that track's settings. The track keeps
-/// it until it's quiet and another that it can play is in use
+/// How much a track wants a place: 0 not in use, 1 its clip's on, 2 playing or could be any moment
+PLACE_SDRAM_TEXT int32_t wantOf(SoundInstrument& sound) {
+	if (inUse(sound)) {
+		return 2;
+	}
+	Clip* clip = sound.getActiveClip();
+	return (clip != nullptr && currentSong->isClipActive(clip)) ? 1 : 0;
+}
+
+/// The FM-1: gives it the song's tracks that it can play, those in use first, and any change to their settings. A track
+/// keeps its place until it's quiet and another in use needs it
 PLACE_SDRAM_TEXT void checkSatellite() {
-	Slot& slot = slots[0];
-	// A SAT track that has one of the parts keeps it
-	const bool partsFree = (deluge::sat::claimedParts() & kSatelliteParts) == 0;
-	SoundInstrument* owner = nullptr;  // The one that has it, if it's still here and it can still play it
-	SoundInstrument* first = nullptr;  // The first it could play
-	SoundInstrument* wanted = nullptr; // The first of those in use
-	for (Output* output = currentSong->firstOutput; output != nullptr && partsFree; output = output->next) {
+	struct Candidate {
+		SoundInstrument* sound;
+		int32_t want;
+		std::array<bool, kSatelliteSlots> fits;
+	};
+	std::array<Candidate, 32> candidates;
+	int32_t count = 0;
+	const uint32_t taken = deluge::sat::claimedParts(); // A SAT track that has one of the parts keeps it
+	std::array<bool, kSatelliteSlots> kept{};
+	std::array<int32_t, kSatelliteSlots> want{};
+	for (Output* output = currentSong->firstOutput;
+	     output != nullptr && count < static_cast<int32_t>(candidates.size()); output = output->next) {
 		if (output->type != OutputType::SYNTH) {
 			continue;
 		}
 		auto* sound = static_cast<SoundInstrument*>(output);
-		if (setupFor(*sound, knobsOf(*sound)) == 0) {
+		ParamManagerForTimeline* knobs = knobsOf(*sound);
+		Slot* slot = slotOf(sound);
+		if (setupFor(*sound, knobs, slot) == 0) {
 			continue;
 		}
-		first = (first == nullptr) ? sound : first;
-		owner = (sound == slot.owner) ? sound : owner;
-		wanted = (wanted == nullptr && inUse(*sound)) ? sound : wanted;
+		const bool acid = sound->synthMode == SynthMode::TB303;
+		Candidate& candidate = candidates[count];
+		candidate = {sound, wantOf(*sound), {!acid, !acid && !needsStereo(*sound, knobs), acid}};
+		for (int32_t s = 0; s < kSatelliteSlots; s++) {
+			candidate.fits[s] = candidate.fits[s] && (taken & kSatelliteParts[s]) == 0;
+		}
+		if (slot == nullptr) {
+			count++;
+		}
+		else if (candidate.fits[slot - slots]) {
+			kept[slot - slots] = true;
+			want[slot - slots] = candidate.want;
+		}
 	}
-	SoundInstrument* pick = (owner != nullptr && (wanted == nullptr || inUse(*owner))) ? owner
-	                        : (wanted != nullptr)                                      ? wanted
-	                                                                                   : first;
-	if (pick != slot.owner) {
-		if (slot.owner != nullptr) {
-			release(slot);
+	for (int32_t s = 0; s < kSatelliteSlots; s++) {
+		if (slots[s].owner != nullptr && !kept[s]) { // It's gone, or changed to something it can't play
+			release(slots[s]);
 			return; // Another may have its place next time
 		}
-		const uint8_t generation = slot.generation;
-		slot = {};
-		slot.generation = generation;
-		slot.owner = pick;
-		slot.filling = slot.resend = true;
-		anyOwned = true;
 	}
-	if (pick != nullptr) {
-		sendSetup(slot, setupFor(*pick, knobsOf(*pick))); // (setup has the last one looked at)
+	for (int32_t level = 2; level >= 0; level--) {
+		for (int32_t c = 0; c < count; c++) {
+			Candidate& candidate = candidates[c];
+			if (candidate.want != level) {
+				continue;
+			}
+			int32_t free = -1, quiet = -1;
+			for (int32_t s : {ACID_SLOT, MONO_SLOT, STEREO_SLOT}) { // (the stereo one last: some fit nowhere else)
+				if (candidate.fits[s]) {
+					free = (free < 0 && slots[s].owner == nullptr) ? s : free;
+					quiet = (quiet < 0 && slots[s].owner != nullptr && want[s] < level) ? s : quiet;
+				}
+			}
+			if (free >= 0) {
+				Slot& slot = slots[free];
+				const uint8_t generation = slot.generation;
+				slot = {};
+				slot.generation = generation;
+				slot.owner = candidate.sound;
+				slot.filling = slot.resend = true;
+				want[free] = level;
+				anyOwned = true;
+			}
+			else if (quiet >= 0) {
+				release(slots[quiet]);
+				return;
+			}
+		}
+	}
+	for (Slot& slot : slots) {
+		if (slot.owner != nullptr) {
+			const int32_t length = setupFor(*slot.owner, knobsOf(*slot.owner), &slot);
+			if (length > 0) {
+				sendSetup(slot, length);
+			}
+		}
 	}
 }
 
@@ -985,8 +1048,12 @@ PLACE_SDRAM_TEXT bool ownedSlow(Sound const* sound) {
 	if (!isActive(*slot)) {
 		return false;
 	}
-	if (satellite && (bribeSatPartSounding(kSatellitePart) != 0 || bribeSatPartSounding(kSatellitePart + 1) != 0)) {
-		return true;
+	if (satellite) {
+		for (uint32_t p = 0, parts = kSatelliteParts[slot - slots]; parts != 0; p++, parts >>= 1) {
+			if ((parts & 1u) != 0 && bribeSatPartSounding(p) != 0) {
+				return true;
+			}
+		}
 	}
 	return anyHeld(*slot) || (slot->played && now() - slot->lastNoteAt < kNoteArrives)
 	       || (slot->heard && now() - slot->heardAt < kTailQuiet);
@@ -1028,7 +1095,7 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	}
 	if (satellite && slot->setupLength > 0) {
 		// A setting that's just been changed counts for this note
-		const int32_t length = setupFor(*slot->owner, paramManager);
+		const int32_t length = setupFor(*slot->owner, paramManager, slot);
 		if (length > 0) {
 			sendSetup(*slot, length);
 		}
@@ -1126,12 +1193,12 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	if (slot == nullptr || !isActive(*slot)) {
 		return;
 	}
-	if (timeForValues()) {
+	if (timeForValues(*slot)) {
 		syncValues(*slot, *slot->owner, paramManager);
 	}
 	flush();
 	if (satellite) {
-		int32_t const* part = bribeSatPart(kSatellitePart, buffer.size());
+		int32_t const* part = bribeSatPart(kSatellitePart[STEREO_SLOT], buffer.size());
 		if (part != nullptr) {
 			for (StereoSample& sample : buffer) { // At the level the voices have here
 				sample.l = add_saturate(sample.l, part[0]);
@@ -1163,6 +1230,29 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	if (any != 0) {
 		slot->heard = true;
 		slot->heardAt = now();
+	}
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT bool mono(Sound const* sound) {
+	Slot const* slot = satellite ? slotOf(sound) : nullptr;
+	return slot != nullptr && slot != &slots[STEREO_SLOT];
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void renderMono(Sound& sound, ParamManagerForTimeline* paramManager,
+                                                   std::span<q31_t> buffer) {
+	Slot* slot = slotOf(&sound);
+	if (slot == nullptr || !isActive(*slot)) {
+		return;
+	}
+	if (timeForValues(*slot)) {
+		syncValues(*slot, *slot->owner, paramManager);
+	}
+	flush();
+	if (int32_t const* part = bribeSatPart(kSatellitePart[slot - slots], buffer.size())) {
+		for (q31_t& sample : buffer) { // At the level the voices have here
+			sample = add_saturate(sample, *part);
+			part += BRIBE_SAT_STRIDE;
+		}
 	}
 }
 
@@ -1199,11 +1289,12 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	}
 	syncKit();
 	bool any = false;
-	// The other rows, late by kAlign (local is null while no row is the FM-1's)
+	// The other rows, late by alignBy() (local is null while no row is the FM-1's)
 	if (local != nullptr) {
+		const int32_t align = alignBy();
 		for (size_t i = 0; i < buffer.size(); i++) {
 			const uint32_t in = alignAt & (kAlignFrames - 1);
-			const uint32_t out = (alignAt - kAlign) & (kAlignFrames - 1);
+			const uint32_t out = (alignAt - align) & (kAlignFrames - 1);
 			const StereoSample late = alignRing[out];
 			const int32_t lateReverb = alignReverb[out];
 			alignRing[in] = local[i];
@@ -1252,7 +1343,7 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	if (satellite && linked()) {
 		for (SideChainHit& hit : sideChainHits) {
 			if (hit.level == 0) {
-				hit = {now() + kAlign, level};
+				hit = {now() + alignBy(), level};
 				return;
 			}
 		}
@@ -1261,7 +1352,11 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 }
 
 PLACE_SDRAM_TEXT uint32_t satelliteParts() {
-	return (satellite && slots[0].owner != nullptr && slots[0].loaded != 0) ? kSatelliteParts : 0;
+	uint32_t parts = 0;
+	for (int32_t s = 0; s < kSatelliteSlots && satellite; s++) {
+		parts |= (slots[s].owner != nullptr && slots[s].loaded != 0) ? kSatelliteParts[s] : 0;
+	}
+	return parts;
 }
 
 PLACE_SDRAM_TEXT void routine() {
@@ -1317,17 +1412,20 @@ PLACE_SDRAM_TEXT void routine() {
 		return;
 	}
 	if (satellite) {
-		Slot& slot = slots[0];
-		slot.played = slot.played && now() - slot.lastNoteAt < kNoteArrives; // (before the sample timer wraps round)
+		for (Slot& slot : slots) {
+			slot.played = slot.played && now() - slot.lastNoteAt < kNoteArrives; // (before the sample timer wraps round)
+		}
 		if (now() - checkedAt >= kSatelliteCheckPeriod) {
 			checkedAt = now();
 			checkSatellite();
 			checkKit();
 		}
-		if (slot.owner != nullptr && slot.setupLength > 0) {
-			ParamManagerForTimeline* paramManager = knobsOf(*slot.owner);
-			if (paramManager != nullptr && paramManager->containsAnyMainParamCollections() && timeForValues()) {
-				syncValues(slot, *slot.owner, paramManager);
+		for (Slot& slot : slots) {
+			if (slot.owner != nullptr && slot.setupLength > 0) {
+				ParamManagerForTimeline* paramManager = knobsOf(*slot.owner);
+				if (paramManager != nullptr && paramManager->containsAnyMainParamCollections() && timeForValues(slot)) {
+					syncValues(slot, *slot.owner, paramManager);
+				}
 			}
 		}
 		flush();
@@ -1390,7 +1488,7 @@ PLACE_SDRAM_TEXT void received(MIDICable& from, uint8_t const* data, int32_t len
 		if (length < 1 + kNumSlots) {
 			return;
 		}
-		if (satellite && (&from != cable || length < 4 || data[3] != kSetupVersion)) {
+		if (satellite && (&from != cable || length < 8 || data[3] != kSetupVersion)) {
 			return; // Not it, or firmware that reads the settings another way
 		}
 		if (!pinged || cable != &from) {
@@ -1403,12 +1501,14 @@ PLACE_SDRAM_TEXT void received(MIDICable& from, uint8_t const* data, int32_t len
 		if (satellite) {
 			kitHeard(data[2]); // (its second byte: the kit's settings)
 		}
-		for (int32_t s = 0; s < (satellite ? 1 : kNumSlots); s++) {
+		for (int32_t s = 0; s < (satellite ? kSatelliteSlots : kNumSlots); s++) {
 			Slot& slot = slots[s];
-			if (data[1 + s] == 0) {
+			// (the FM-1's: the stereo track, the kit, the version, its load, its voices, the mono track, the 303)
+			const uint8_t has = data[satellite && s > 0 ? 5 + s : 1 + s];
+			if (has == 0) {
 				slot.loaded = 0;
 			}
-			else if (data[1 + s] == slot.generation && slot.loaded != slot.generation && slot.owner != nullptr
+			else if (has == slot.generation && slot.loaded != slot.generation && slot.owner != nullptr
 			         && slot.textSentAt != 0) {
 				slot.loaded = slot.generation;
 				slot.resend = slot.resend || !satellite; // (the FM-1 gets them with its settings)

@@ -407,6 +407,8 @@ public:
 	[[nodiscard]] bool tb303NoteHeld(int32_t noteCode) const { return tb303_ && tb303_->isNoteHeld(noteCode); }
 	/// Makes the 303 voice and its wavetables. Call from outside the audio routine. False if out of memory.
 	bool ensureTb303();
+	/// Its transpose and any scene's tuning, in semitones
+	[[nodiscard]] float tb303Pitch(ParamManagerForTimeline* paramManager);
 	/// Sets this sound's 303 knobs, and the gold knobs, to a starting acid sound
 	void setupTb303Defaults(ParamManager* paramManager);
 	// The TB-303 ladder model, Open303's plain 18 dB lowpass, or the ladder with dirt. Every 303 starts on DIRT,

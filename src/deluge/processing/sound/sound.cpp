@@ -3253,8 +3253,9 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	delayWorkingState.analog_saturation = 8;
 
 	// Render each voice into a local buffer here
+	const bool sharedMono = shared && deluge::share::mono(this); // (an FM-1's, on one channel: panned here)
 	bool voice_rendered_in_stereo =
-	    !renderingTb303 && !renderingSat && renderingVoicesInStereo(modelStackWithSoundFlags);
+	    !renderingTb303 && !renderingSat && !sharedMono && renderingVoicesInStereo(modelStackWithSoundFlags);
 
 	// FIXME(@stellar-aria): if we have simulataneous sounds rendering, they'll overwrite
 	// each other in this buffer. It probably should be object or thread-local
@@ -3323,6 +3324,13 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		}
 		std::erase_if(voices_, [](const ActiveVoice& voice) { return voice->shouldBeDeleted(); });
 
+		if (sharedMono) [[unlikely]] {
+			deluge::share::renderMono(*this, paramManager, sound_mono);
+			if (synthMode == SynthMode::TB303) {
+				saturateEngine(sound_mono);
+			}
+		}
+
 		// We know that nothing's patched to pan, so can read it in this very basic way.
 		int32_t pan = paramManager->getPatchedParamSet()->getValue(params::LOCAL_PAN) >> 1;
 		int32_t amplitudeL, amplitudeR;
@@ -3366,7 +3374,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		}
 	}
 
-	if (shared) [[unlikely]] {
+	if (shared && !sharedMono) [[unlikely]] {
 		deluge::share::render(*this, paramManager, sound_stereo);
 	}
 
@@ -4148,12 +4156,17 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 	tb303_->setControls(controls);
 	// Scenes: a lock on the pitch setting (which is how a scene holds tuning) moves the 303's pitch by as much. The
 	// pitch setting's own value does nothing on a 303, as ever
-	const float scenePitch = (float)deluge::scenes::scenes.shiftOn(&patchedParams->params[params::LOCAL_PITCH_ADJUST])
-	                         * (12.f / 536870912.f);
-	tb303_->setPitchOffset((float)transpose + (float)cents * 0.01f + scenePitch);
+	tb303_->setPitchOffset(tb303Pitch(paramManager));
 	tb303_->render(buffer, kOutputGain);
 
 	saturateEngine(buffer);
+}
+
+float Sound::tb303Pitch(ParamManagerForTimeline* paramManager) {
+	const float scenePitch =
+	    (float)deluge::scenes::scenes.shiftOn(&paramManager->getPatchedParamSet()->params[params::LOCAL_PITCH_ADJUST])
+	    * (12.f / 536870912.f);
+	return (float)transpose + (float)cents * 0.01f + scenePitch;
 }
 
 // At the same point and level the voices get it

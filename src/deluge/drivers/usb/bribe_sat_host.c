@@ -27,7 +27,10 @@
 #define SAT_RING_WORDS 16384u        // power of two: 2048 frames of parts (46 ms), 16384 of 16-bit stereo
 #define SAT_RING_MASK (SAT_RING_WORDS - 1u)
 #define SAT_RING_FRAMES (SAT_RING_WORDS / satWordsPerFrame)
-#define SAT_TARGET_FILL 384 // frames in the ring at the start of a render (~8.7 ms)
+// Frames in the ring at the start of a render: 5.8 ms, and 1.5 ms more each time it runs dry, up to 8.7 ms
+#define SAT_TARGET_LEAST 256
+#define SAT_TARGET_STEP 64
+#define SAT_TARGET_MOST 384
 #define SAT_MAX_PPM 1000.0f
 #define SAT_MAX_PACKET 1023u
 
@@ -64,6 +67,8 @@ static uint8_t satPrimed;
 static uint32_t satRead, satFrac, satPrimeFrom, satSamplesWaiting;
 static float satFillAverage;
 static uint32_t satResyncs;
+static uint32_t satTargetFill = SAT_TARGET_LEAST;
+static uint32_t satPrimedFrames; // played since it was last primed
 // The parts for the render under way, resampled to our clock: frame by frame, a q31 sample of each
 __attribute__((__section__(".sdram_bss"), aligned(32))) static int32_t satParts[SSI_TX_BUFFER_NUM_SAMPLES * SAT_PARTS];
 static uint32_t satPartsFrames;
@@ -513,6 +518,10 @@ PLACE_SDRAM_TEXT static void satFillStereo(int32_t* in, uint32_t numFrames, uint
 	satFrac = frac;
 }
 
+uint32_t bribeSatTargetFill(void) {
+	return satTargetFill;
+}
+
 int bribeSatFill(int32_t* in, uint32_t numFrames) {
 	uint8_t state = satState;
 	if (state != SAT_STREAMING && state != SAT_STARTING) {
@@ -523,25 +532,31 @@ int bribeSatFill(int32_t* in, uint32_t numFrames) {
 
 	if (!satPrimed) {
 		satSamplesWaiting += numFrames;
-		if ((int32_t)(w - satPrimeFrom) < SAT_TARGET_FILL + 64) {
+		if ((int32_t)(w - satPrimeFrom) < (int32_t)satTargetFill + 64) {
 			return 0;
 		}
-		satRead = w - SAT_TARGET_FILL;
+		satRead = w - satTargetFill;
 		satFrac = 0;
-		satFillAverage = (float)SAT_TARGET_FILL;
+		satFillAverage = (float)satTargetFill;
 		satPrimed = 1;
+		satPrimedFrames = 0;
 	}
 
 	int32_t fill = (int32_t)(w - satRead);
 	if (fill < (int32_t)numFrames + 4 || fill > (int32_t)SAT_RING_FRAMES - 256) {
 		satResyncs++; // ran dry or overflowed: start again from the latest audio
+		// (not in its first second: a stream starts unevenly)
+		if (fill < (int32_t)numFrames + 4 && satPrimedFrames > 44100 && satTargetFill < SAT_TARGET_MOST) {
+			satTargetFill += SAT_TARGET_STEP;
+		}
 		satPrimed = 0;
 		satPrimeFrom = w;
 		return 0;
 	}
 
+	satPrimedFrames += numFrames;
 	satFillAverage += 0.02f * ((float)fill - satFillAverage);
-	float ppm = satFillAverage - (float)SAT_TARGET_FILL; // 1 ppm per frame off target
+	float ppm = satFillAverage - (float)satTargetFill; // 1 ppm per frame off target
 	if (ppm > SAT_MAX_PPM) {
 		ppm = SAT_MAX_PPM;
 	}

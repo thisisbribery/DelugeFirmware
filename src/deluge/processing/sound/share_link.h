@@ -67,6 +67,10 @@ void silence(Sound& sound);
 void render(Sound& sound, ParamManagerForTimeline* params, std::span<StereoSample> buffer);
 
 /// A bit for each of the FM-1's audio parts a track's voices come in on
+/// Whether it comes back from an FM-1 on one channel, before its pan. Then renderMono(), not render()
+bool mono(Sound const* sound);
+void renderMono(Sound& sound, ParamManagerForTimeline* params, std::span<q31_t> buffer);
+
 uint32_t satelliteParts();
 
 // The FM-1's kit (an FM-1 with kit channels): the plain TRIBE rows of one kit, played and mixed there

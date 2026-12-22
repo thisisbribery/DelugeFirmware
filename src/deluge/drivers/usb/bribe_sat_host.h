@@ -64,6 +64,8 @@ int bribeSatMidiDevice(void);
 // Audio routine (usb_audio fillInputRing): fills the next numFrames of USB input 1, interleaved L/R q31 like the SSI
 // RX buffer, and of the parts. Returns 0 if it wrote nothing, and the caller fills silence
 int bribeSatFill(int32_t* in, uint32_t numFrames);
+// How many frames of it are held back, for the USB's unevenness: part of the delay from a note to its sound
+uint32_t bribeSatTargetFill(void);
 // A part's numFrames q31 samples for the render under way, BRIBE_SAT_STRIDE apart. NULL: no audio this render
 const int32_t* bribeSatPart(uint32_t part, uint32_t numFrames);
 // After the render: the parts have been played (so an offline render never gets them)
