@@ -35,6 +35,7 @@ public:
 		l = {};
 		r = {};
 		primed_ = false;
+		cached_ = false;
 	}
 
 	/// One channel's state. All zeros is a valid start.
@@ -243,6 +244,9 @@ private:
 	float outGain_; ///< Back to q31 (as q31_from_float takes it, 1 = full scale), less the drive, and the passband at
 	                ///< no resonance brought back to unity
 	bool primed_;   ///< w_ holds a cutoff (false after a reset: the first buffer starts at its target)
+	/// setConfig()'s inputs last time: unchanged, its exp2s, arctangent and divide are skipped (as BroogFilter does)
+	bool cached_ = false;
+	q31_t lastFrequency_ = 0, lastResonance_ = 0, lastMorph_ = 0;
 };
 
 } // namespace deluge::dsp::filter

@@ -291,6 +291,7 @@ OutputType defaultNewClipType = OutputType::SYNTH;
 bool defaultUseLastClipType = true;
 uint8_t defaultKitInstrument = 0;
 uint8_t defaultSynthInstrument = 0;
+uint8_t defaultNoteLength = 100;
 
 ThresholdRecordingMode defaultThresholdRecordingMode = ThresholdRecordingMode::OFF;
 
@@ -405,6 +406,7 @@ void resetSettings() {
 	defaultUseLastClipType = true;
 	defaultKitInstrument = 0;
 	defaultSynthInstrument = 0;
+	defaultNoteLength = 100;
 
 	defaultThresholdRecordingMode = ThresholdRecordingMode::OFF;
 
@@ -1174,6 +1176,7 @@ void writeSettings() {
 	buffer[200] = util::to_underlying(usbAudioMode);
 	buffer[201] = usb_audio::directMonitoring ? 0 : 1;
 	buffer[202] = util::to_underlying(usb_audio::outputSource);
+	buffer[204] = defaultNoteLength;
 
 	R_SFLASH_EraseSector(0x80000 - 0x1000, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, 1, SPIBSC_OUTPUT_ADDR_24);
 	R_SFLASH_ByteProgram(0x80000 - 0x1000, buffer.data(), 256, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, SPIBSC_1BIT,

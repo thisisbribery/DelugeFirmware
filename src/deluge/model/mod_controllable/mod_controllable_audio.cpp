@@ -33,6 +33,7 @@
 #include "io/midi/midi_engine.h"
 #include "io/midi/midi_takeover.h"
 #include "mem_functions.h"
+#include "memory/make_after_render.h"
 #include "model/clip/audio_clip.h"
 #include "model/clip/instrument_clip.h"
 #include "model/note/note_row.h"
@@ -316,10 +317,17 @@ void ModControllableAudio::resolveLoadedCrushType(ParamManager* paramManager) {
 	crushTypeInFile = true;
 }
 
+void ModControllableAudio::requestFxState() {
+	deluge::memory::requestMakeAfterRender(
+	    this, [](void* owner) { (void)static_cast<ModControllableAudio*>(owner)->fxState_.getOrMake(); });
+}
+
 const deluge::dsp::Saturator& ModControllableAudio::configureSaturator(float unit) {
-	FxState* fx = fxState_.getOrMake();
+	FxState* fx = fxState_.get();
 	if (fx == nullptr) [[unlikely]] {
-		// No memory for it: work it out each time instead
+		// Not made yet (it will be, straight after this render: no allocator in the render), or no memory for it:
+		// work it out each time instead
+		requestFxState();
 		static deluge::dsp::Saturator scratch;
 		scratch.configure(saturation, unit);
 		return scratch;
@@ -354,9 +362,13 @@ void ModControllableAudio::processSRRAndBitcrushing(std::span<StereoSample> buff
 		                       ^ 0x80000000u)
 		    * (1.f / 4294967295.f);
 		auto config = deluge::dsp::Crusher::configure(crushType, crushEnabled, crushKnob, srrEnabled, rateKnob, unit);
-		if (FxState* fx = fxState_.getOrMake()) {
+		// Its state is made straight after the render that first needs it: that one buffer goes through uncrushed
+		if (FxState* fx = fxState_.get()) {
 			deluge::dsp::Crusher::process(config, reinterpret_cast<int32_t*>(buffer.data()), buffer.size(),
 			                              fx->crusher);
+		}
+		else {
+			requestFxState();
 		}
 		return;
 	}

@@ -85,6 +85,8 @@ extern bool defaultUseLastClipType;
 extern uint8_t defaultKitInstrument;
 /// The instrument a new synth track starts as: 1 + its place in synth_instruments::kSynthInstruments, or 0 for stock
 extern uint8_t defaultSynthInstrument;
+/// How much of its grid square a note entered on a pad fills, in percent (1-100). 100 is stock.
+extern uint8_t defaultNoteLength;
 /// What the screensaver shows, or OFF to disable it entirely.
 extern ScreensaverMode screensaverMode;
 /// Minutes without physical input before the screensaver appears, kMinScreensaverTimeoutMinutes to

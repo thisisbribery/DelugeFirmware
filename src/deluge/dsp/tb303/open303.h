@@ -120,7 +120,9 @@ constexpr int32_t kLength = 1 << kLengthMagnitude;
 constexpr int32_t kNumTables = 12;
 enum Wave : uint8_t { SAW, SQUARE };
 /// Builds the tables the first time (takes a few milliseconds). Call it from outside the audio routine.
-void ensureBuilt();
+/// yield, if given, is called between the build's FFTs (about 24 of them, in double precision), so whoever calls from
+/// outside the audio routine can let it run rather than hold it up for the whole build.
+void ensureBuilt(void (*yield)() = nullptr);
 bool built();
 const float* get(Wave wave, int32_t table);
 } // namespace wavetables

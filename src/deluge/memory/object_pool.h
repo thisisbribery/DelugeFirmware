@@ -114,6 +114,26 @@ public:
 		return {new (obj) T(std::forward<Args>(args)...), &recycle};
 	}
 
+	/// @brief Makes one more object for the pool to hand out, without anyone acquiring it
+	/// @note For the audio render, which mustn't call the allocator: it finds the pool empty(), goes without for that
+	/// buffer and has this called after the render (memory/make_after_render.h)
+	/// @returns false if memory allocation fails
+	bool grow() {
+		try {
+			T* obj = alloc_.allocate(1);
+			if constexpr (kKeepPeak) {
+				capacity_++; // Kept when it comes back, as one acquire() makes is
+			}
+			else if (objects_.size() >= capacity_) {
+				capacity_ = objects_.size() + 1; // or a recycle() could free the one the render is about to acquire
+			}
+			objects_.push(obj);
+		} catch (...) {
+			return false;
+		}
+		return true;
+	}
+
 	/// @brief Clears the pool
 	void clear() {
 		while (!objects_.empty()) {

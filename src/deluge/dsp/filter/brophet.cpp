@@ -30,6 +30,16 @@ float fastAtan(float x) {
 
 q31_t BrophetFilter::setConfig(q31_t frequency, q31_t resonance, FilterMode mode, q31_t morph, q31_t filterGain) {
 	(void)mode;
+	// Called per voice per block: nothing to work out again while the knobs and their modulation are still. w_ is
+	// already at wTarget_ (ramp() leaves it there), so the block runs at a held cutoff.
+	if (cached_ && frequency == lastFrequency_ && resonance == lastResonance_ && morph == lastMorph_) {
+		return filterGain;
+	}
+	cached_ = true;
+	lastFrequency_ = frequency;
+	lastResonance_ = resonance;
+	lastMorph_ = morph;
+
 	// The Deluge's cutoff as tan(pi fc / fs), 1 = 2^28, as its ladders take it. Pro-54 works in 2 pi fc / fs.
 	const float g = static_cast<float>(instantTan(lshiftAndSaturate<5>(frequency))) * (1.f / 268435456.f);
 	float w = 2.f * fastAtan(std::max(g, 0.f));

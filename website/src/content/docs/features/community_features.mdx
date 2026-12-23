@@ -1051,6 +1051,15 @@ For a detailed description of this feature, please refer to the feature document
 
 - (#3352) <Badge text="c1.3" variant="tip" /> Added ability to save / load Pattern-Files to Files. A Pattern represents all Notes of the actual Deluge Screen including Velocity, Probability, Lift, Iterance and Fill. The Patterns can be either of Type melodic Instrument (Synth, Midi, CV) or rhythmic Instrument (Kit, Drum). It's also possible to convert Midi-Files to patterns, which can then be used on the Deluge. See documentation at [Save / Load Patterns feature](/features/save_load_patterns) for more info.
 
+### 4.3.15 - Default Note Length
+
+- Added a new default setting for the length of a note entered by tapping a single pad, as a percentage of the step.
+  - Set it via `SETTINGS > DEFAULTS > NOTE LENGTH` (`LENG`), from `1` to `100`.
+  - The default is `100`: a tapped note fills its whole step, as before.
+  - At `50`, a 16th note entered at 16th zoom is half a step long: zoomed in to 128th notes it shows as 4 lit pads followed by 4 unlit pads.
+  - A note is never shorter than one tick.
+  - Notes entered by holding one pad and pressing another to set the length are not affected.
+
 ## 4.4 - Instrument Clip View - Synth/MIDI/CV Clip Features
 
 ### 4.4.1 - Keyboard View

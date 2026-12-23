@@ -44,11 +44,12 @@ public:
 	bool getPitchAndSpeedParams(Source* source, VoiceSamplePlaybackGuide* voiceSource, uint32_t* phaseIncrement,
 	                            uint32_t* timeStretchRatio, uint32_t* noteLengthInSamples);
 	/// This part's BRIBERSAW, got now (saws at random phases) if the source became one while the note was going.
-	/// nullptr if there's no memory
-	deluge::dsp::Bribersaw* getBribersaw();
+	/// nullptr if there's no memory. From the render, mayAllocate is false: an empty pool gives nullptr for this
+	/// buffer and is topped up straight after the render, never from inside it.
+	deluge::dsp::Bribersaw* getBribersaw(bool mayAllocate = true);
 	/// This part's CHIP, got now (at a random phase) if the source became one while the note was going. nullptr if
-	/// there's no memory
-	deluge::dsp::Chip* getChip();
+	/// there's no memory. mayAllocate as getBribersaw()
+	deluge::dsp::Chip* getChip(bool mayAllocate = true);
 	/// This part's CHIP if it has one, else nullptr
 	[[nodiscard]] const deluge::dsp::Chip* chipIfAny() const {
 		return ownOscKind == kOwnOscChip ? static_cast<const deluge::dsp::Chip*>(ownOsc) : nullptr;

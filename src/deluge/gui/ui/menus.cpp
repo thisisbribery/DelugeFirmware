@@ -49,6 +49,7 @@
 #include "gui/menu_item/defaults/favourites_layout.h"
 #include "gui/menu_item/defaults/grid_default_active_mode.h"
 #include "gui/menu_item/defaults/hold_time.h"
+#include "gui/menu_item/defaults/note_length.h"
 #include "gui/menu_item/defaults/keyboard_layout.h"
 #include "gui/menu_item/defaults/magnitude.h"
 #include "gui/menu_item/defaults/metronome_volume.h"
@@ -1573,6 +1574,8 @@ PLACE_SDRAM_BSS ToggleBool defaultHighCPUUsageIndicatorMode{STRING_FOR_DEFAULT_H
                                                             STRING_FOR_DEFAULT_HIGH_CPU_USAGE_INDICATOR,
                                                             FlashStorage::highCPUUsageIndicator};
 PLACE_SDRAM_BSS defaults::HoldTime defaultHoldTimeMenu{STRING_FOR_HOLD_TIME, STRING_FOR_HOLD_TIME};
+PLACE_SDRAM_BSS defaults::NoteLength defaultNoteLengthMenu{STRING_FOR_DEFAULT_NOTE_LENGTH,
+                                                           STRING_FOR_DEFAULT_NOTE_LENGTH};
 
 PLACE_SDRAM_BSS ActiveScaleMenu defaultActiveScaleMenu{STRING_FOR_ACTIVE_SCALES, ActiveScaleMenu::DEFAULT};
 
@@ -1605,6 +1608,7 @@ PLACE_SDRAM_BSS Submenu defaultsSubmenu{
         &defaultKeyMenu,
         &defaultScalesSubmenu,
         &defaultVelocityMenu,
+        &defaultNoteLengthMenu,
         &defaultMagnitudeMenu,
         &defaultBendRangeMenu,
         &defaultMetronomeVolumeMenu,

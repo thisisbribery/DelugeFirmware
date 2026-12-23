@@ -24,6 +24,7 @@
 #include "hid/buttons.h"
 #include "hid/led/indicator_leds.h"
 #include "memory/general_memory_allocator.h"
+#include "memory/make_after_render.h"
 #include "model/action/action_logger.h"
 #include "model/mod_controllable/ModFXProcessor.h"
 #include "model/settings/runtime_feature_settings.h"
@@ -1209,7 +1210,11 @@ void GlobalEffectable::processFXForGlobalEffectable(std::span<StereoSample> buff
 	// SHIFT keeps its block for as long as it's the chosen type, so depth crossing zero doesn't free and allocate it
 	// again in the render. Resting at zero depth, it starts fresh when it comes back.
 	if (modFXType_ == ModFXType::SHIFT) {
-		modfx.setupShift();
+		// Its block is made straight after the render that first needs it, not in it: that one buffer is dry
+		if (modfx.freqShift == nullptr) {
+			deluge::memory::requestMakeAfterRender(
+			    &modfx, [](void* owner) { static_cast<ModFXProcessor*>(owner)->setupShift(); });
+		}
 		if (modFXTypeNow != ModFXType::SHIFT && modfx.freqShift != nullptr) {
 			modfx.freqShift->started = false;
 		}
