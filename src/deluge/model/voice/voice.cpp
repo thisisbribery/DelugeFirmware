@@ -1659,11 +1659,11 @@ skipAutoRelease: {}
 					                           ? static_cast<WaveTable*>(guides[s].audioFileHolder->audioFile)
 					                           : nullptr;
 
-					dsp::Oscillator::renderOsc(
-					    oscType, 0, sourceBuffer, sourceBuffer + numSamples, numSamples, phaseIncrements[s], pulseWidth,
-					    &unisonParts[u].sources[s].oscPos, false, 0, doingOscSyncThisOscillator, oscSyncPos[u],
-					    phaseIncrements[0], sound.oscRetriggerPhase[s], sourceWaveIndexIncrements[s],
-					    sourceWaveIndexesLastTime[s], waveTable);
+					dsp::Oscillator::renderOsc(oscType, 0, sourceBuffer, sourceBuffer + numSamples, numSamples,
+					                           phaseIncrements[s], pulseWidth, &unisonParts[u].sources[s].oscPos, false,
+					                           0, doingOscSyncThisOscillator, oscSyncPos[u], phaseIncrements[0],
+					                           sound.oscRetriggerPhase[s], sourceWaveIndexIncrements[s],
+					                           sourceWaveIndexesLastTime[s], waveTable);
 
 					// Sine and triangle waves come out bigger in fixed-amplitude rendering (for arbitrary reasons), so
 					// we need to compensate

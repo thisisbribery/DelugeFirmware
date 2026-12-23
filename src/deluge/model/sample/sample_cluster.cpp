@@ -148,10 +148,7 @@ justEnqueue:
 				// clip or prefetch may have got this Cluster meanwhile (adding its own reason). Then it mustn't be
 				// destroyed: queue it for loading for them and just give back our reason.
 				if (cluster->numReasonsToBeLoaded > 1) {
-					{
-						CriticalSectionGuard guard;
-						audioFileManager.loadingQueue.enqueueCluster(*cluster, priorityRating, guard);
-					}
+					audioFileManager.loadingQueue.enqueueCluster(*cluster, priorityRating);
 					audioFileManager.removeReasonFromCluster(*cluster, "E462");
 					if (error != nullptr) {
 						*error = Error::UNSPECIFIED;

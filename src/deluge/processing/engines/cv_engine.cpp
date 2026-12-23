@@ -257,7 +257,6 @@ void CVEngine::sendNoteVoltage(uint8_t channel, int16_t note, int32_t voltage) {
 		return;
 	}
 	if (channel < NUM_PHYSICAL_CV_CHANNELS) {
-		cvOutPending = true;
 		sendVoltageOut(channel, std::clamp<int32_t>(voltage, 0, 65535));
 		switchGateOn(channel); // won't switch before the cv has been updated
 		cvChannels[channel].noteCurrentlyPlaying = note;

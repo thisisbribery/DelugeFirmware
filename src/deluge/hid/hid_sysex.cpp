@@ -5586,8 +5586,7 @@ void runPendingGold() {
 		view.modEncoderAction(which, offset);
 		// A turn stops at the middle on its way across. Glass sends where to go rather than clicks, so carry on past it
 		const int32_t reached = view.companionModKnobPos(which);
-		const bool between =
-		    (now < reached && reached < pendingGold[k]) || (pendingGold[k] < reached && reached < now);
+		const bool between = (now < reached && reached < pendingGold[k]) || (pendingGold[k] < reached && reached < now);
 		if (between && (reached == 0 || reached == -kKnobPosOffset)) { // (a patch cable's middle is -64)
 			view.modEncoderAction(which, pendingGold[k] - reached);
 			deluge::hid::encoders::modEncoderAt(which).clearCenterHold();
