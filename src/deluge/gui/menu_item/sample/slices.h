@@ -45,8 +45,7 @@ public:
 	// The pick waits for SELECT. On OLED the horizontal menu re-reads every item each time it draws, so the reading
 	// keeps an unconfirmed pick (on this sound, while SLICES has the focus) or the redraw would put it back to OFF
 	void readCurrentValue() override {
-		if (pending_ && pendingSound_ == soundEditor.currentSound
-		    && (parent == nullptr || parent->getCurrentItem() == this)) {
+		if (pending_ && pendingSound_ == soundEditor.currentSound && (parent == nullptr || focusedOnPage())) {
 			return;
 		}
 		pending_ = false;
@@ -54,10 +53,11 @@ public:
 	}
 
 	// Opening or focusing SLICES starts from what the row has: a pick left without SELECT is dropped. A horizontal
-	// menu also refocuses the item straight after each turn (HorizontalMenu::selectEncoderAction): that one keeps it
+	// menu also refocuses the item straight after each turn (HorizontalMenu::selectEncoderAction) and as it redraws:
+	// those keep it
 	MenuPermission checkPermissionToBeginSession(ModControllableAudio* modControllable, int32_t whichThing,
 	                                             ::MultiRange** currentRange) override {
-		if (!justTurned_) {
+		if (!justTurned_ && !focusedOnPage()) {
 			pending_ = false;
 		}
 		justTurned_ = false;
@@ -103,6 +103,16 @@ public:
 	}
 
 private:
+	/// On an OLED page, whether SLICES has the focus. The osc pages are grouped into one long menu, and then only the
+	/// outermost one knows which item that is: the page's own is left where it was
+	[[nodiscard]] bool focusedOnPage() const {
+		HorizontalMenu const* menu = parent;
+		while (menu != nullptr && menu->parent != nullptr) {
+			menu = menu->parent;
+		}
+		return menu != nullptr && menu->getCurrentItem() == this;
+	}
+
 	void apply() {
 		Sound* sound = soundEditor.currentSound;
 		bool wasSliced = sound->sources[source_id_].isSliced();
