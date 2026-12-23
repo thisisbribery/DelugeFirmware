@@ -71,6 +71,7 @@
 #include "processing/metronome/metronome.h"
 #include "processing/sound/sound_drum.h"
 #include "processing/sound/sound_instrument.h"
+#include "processing/sound/share_link.h"
 #include "processing/stem_export/stem_export.h"
 #include "storage/audio/audio_file_manager.h"
 #include "storage/flash_storage.h"
@@ -445,6 +446,12 @@ void PlaybackHandler::setupPlaybackUsingInternalClock(int32_t buttonPressLatency
 		ticksLeftInCountIn = 0;
 	}
 
+	if (!playbackState && !doingTempolessRecord && !ticksLeftInCountIn) {
+		// As setupPlayback() will have it
+		const bool shifts = currentPlaybackMode == &arrangement && rootUIIsClipMinderScreen();
+		deluge::share::waitToStart(newPos + (shifts ? currentSong->lastClipInstanceEnteredStartPos : 0));
+	}
+
 	// Remember that the "next" tick (the one we're gonna do right now) is to happen at now-time
 
 	numOutputClocksWaitingToBeSent = 0;
@@ -479,6 +486,7 @@ void PlaybackHandler::setupPlaybackUsingInternalClock(int32_t buttonPressLatency
 
 	swungTicksTilNextEvent = 0; // Need to ensure this, here, otherwise, it'll be set to some weird thing by some
 	                            // recent call to expectEvent()
+	deluge::share::started();
 }
 
 bool PlaybackHandler::currentlySendingMIDIOutputClocks() {

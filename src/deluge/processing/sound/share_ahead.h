@@ -27,7 +27,17 @@ namespace deluge::share::ahead {
 
 /// Whether anything can be foreseen now: playing, on our own clock, past the count-in
 bool possible();
-/// When a tick of the song will come, as AudioEngine::audioSampleTimer. For possible() only
+/// PLAY has been pressed, and the song starts when its first notes can sound on the FM-1 too (share_link.h waitToStart())
+struct Start {
+	bool waiting = false;
+	uint32_t at = 0; ///< As AudioEngine::audioSampleTimer
+	int32_t pos = 0; ///< In the song
+};
+extern Start start;
+/// Whether the song is about to start: that wait, or a count-in. Then ticks are counted from its start, as they will be
+/// once it has
+bool starting();
+/// When a tick of the song will come, as AudioEngine::audioSampleTimer. For possible() and starting() only
 uint32_t timeOf(int64_t swungTick);
 
 /// The most ticks a track goes without being looked at (a note put in since then goes late, once)

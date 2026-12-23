@@ -88,6 +88,11 @@ void sideChainHit(int32_t level);
 void beforeRender(int32_t numSamples);
 /// Samples from an event to its sound coming back from the FM-1
 int32_t delay();
+/// PLAY, before anything starts: if the FM-1 plays any of the song's tracks, sends it their first notes and waits (about
+/// 11 ms) until they can sound, so that everything starts together. pos: where the song starts
+void waitToStart(int32_t pos);
+/// Once it has started
+void started();
 
 /// Main loop: looks after the link
 void routine();

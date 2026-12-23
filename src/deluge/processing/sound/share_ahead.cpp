@@ -37,6 +37,17 @@ PLACE_SDRAM_TEXT bool possible() {
 	       && playbackHandler.nextTimerTickScheduled > playbackHandler.lastTimerTickActioned;
 }
 
+Start start;
+
+PLACE_SDRAM_TEXT bool starting() {
+	if (start.waiting) {
+		return currentSong != nullptr && preLoadedSong == nullptr;
+	}
+	return currentSong != nullptr && preLoadedSong == nullptr && playbackHandler.isInternalClockActive()
+	       && !playbackHandler.firstSwungTickPending && playbackHandler.ticksLeftInCountIn > 0
+	       && playbackHandler.nextTimerTickScheduled > playbackHandler.lastTimerTickActioned;
+}
+
 /// As PlaybackHandler::scheduleSwungTickFromInternalClock() has it, for this swing block and those after
 PLACE_SDRAM_TEXT uint32_t timeOf(int64_t swungTick) {
 	Song& song = *currentSong;
@@ -45,6 +56,15 @@ PLACE_SDRAM_TEXT uint32_t timeOf(int64_t swungTick) {
 	int64_t blockEnd = playbackHandler.nextTimerTickScheduled;
 	uint64_t startTime = playbackHandler.timeLastTimerTickBig;
 	uint64_t endTime = playbackHandler.timeNextTimerTickBig;
+	if (start.waiting) {
+		blockStart = 0;
+		blockEnd = song.getSwingBlockLength();
+		startTime = static_cast<uint64_t>(start.at) << 32;
+		endTime = startTime + perTick * blockEnd;
+	}
+	else if (playbackHandler.ticksLeftInCountIn > 0) {
+		swungTick += playbackHandler.lastSwungTickActioned + playbackHandler.ticksLeftInCountIn;
+	}
 	while (swungTick >= blockEnd) {
 		const uint32_t block = song.getSwingBlockLength();
 		blockStart = blockEnd;
@@ -95,12 +115,19 @@ PLACE_SDRAM_TEXT Place placeIn(Clip* clip, int64_t ticksIn, bool incoming) {
 	return place;
 }
 
+PLACE_SDRAM_TEXT int32_t startPos() {
+	return start.waiting ? start.pos : playbackHandler.posToNextContinuePlaybackFrom;
+}
+
 PLACE_SDRAM_TEXT Place sessionPlace(Output& output, int64_t swungTick) {
 	Clip* active = output.getActiveClip();
 	if (active != nullptr && !currentSong->isClipActive(active)) {
 		active = nullptr;
 	}
 	const int64_t launchAt = session.launchEventAtSwungTickCount;
+	if (starting()) { // As Session::resetPlayPos() will put it
+		return (launchAt == 0) ? placeIn(active, startPos() + swungTick, false) : Place{};
+	}
 	const bool launching = launchAt != 0 && session.numRepeatsTilLaunch <= 1;
 	if (launching && swungTick >= launchAt) {
 		Clip* incoming = nullptr;
@@ -147,7 +174,9 @@ PLACE_SDRAM_TEXT Place sessionPlace(Output& output, int64_t swungTick) {
 }
 
 PLACE_SDRAM_TEXT Place arrangementPlace(Output& output, int64_t swungTick) {
-	const int64_t at = arrangement.lastProcessedPos + (swungTick - playbackHandler.lastSwungTickActioned);
+	const bool isStarting = starting();
+	const int32_t from = isStarting ? startPos() : arrangement.lastProcessedPos;
+	const int64_t at = from + (isStarting ? swungTick : swungTick - playbackHandler.lastSwungTickActioned);
 	const int32_t i = output.clipInstances.search(static_cast<int32_t>(at) + 1, LESS);
 	int32_t left = kMostQuiet;
 	if (i + 1 < output.clipInstances.getNumElements()) {
@@ -163,7 +192,7 @@ PLACE_SDRAM_TEXT Place arrangementPlace(Output& output, int64_t swungTick) {
 	place.left = left;
 	if (place.clip != nullptr) {
 		place.incoming = output.getActiveClip() != instance->clip || !currentSong->isClipActive(instance->clip)
-		                 || instance->pos > arrangement.lastProcessedPos;
+		                 || instance->pos > from;
 		place.ending = instance->pos + instance->length - at <= place.clip->loopLength - place.pos;
 	}
 	return place;

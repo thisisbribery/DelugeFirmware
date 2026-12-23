@@ -1629,8 +1629,13 @@ PLACE_SDRAM_TEXT void lookAheadKit(int64_t tick, uint32_t due) {
 
 /// Sends the FM-1 what its tracks will play, so it sounds when the song gets there
 PLACE_SDRAM_TEXT void lookAhead(int32_t numSamples) {
-	const bool going = ahead::possible() && linked();
+	const bool starting = ahead::starting();
+	const bool going = (starting || ahead::possible()) && linked();
 	if (!going) {
+		if (aheadRunning && linked() && playbackHandler.isInternalClockActive()
+		    && playbackHandler.firstSwungTickPending) {
+			return; // It has started, and its first tick is about to come
+		}
 		if (aheadRunning) {
 			cutUnplayed(true);
 			for (Slot& slot : slots) {
@@ -1644,7 +1649,7 @@ PLACE_SDRAM_TEXT void lookAhead(int32_t numSamples) {
 		return;
 	}
 	cutUnplayed(false);
-	const int64_t done = playbackHandler.lastSwungTickActioned;
+	const int64_t done = starting ? -1 : playbackHandler.lastSwungTickActioned;
 	if (!aheadRunning || aheadTick < done || aheadTick > done + 1000) {
 		aheadTick = done;
 		aheadRunning = true;
@@ -1681,6 +1686,27 @@ PLACE_SDRAM_TEXT void lookAhead(int32_t numSamples) {
 
 PLACE_SDRAM_TEXT int32_t delay() {
 	return alignBy();
+}
+
+/// What the last render before the start adds to the wait, about
+constexpr int32_t kStartSlack = 4;
+
+PLACE_SDRAM_TEXT void waitToStart(int32_t pos) {
+	if (!anyOwned || !satellite || !linked() || stemExport.processStarted || AudioEngine::audioRoutineLocked
+	    || !(kitLinked() || std::ranges::any_of(slots, [](Slot const& slot) { return isActive(slot); }))) {
+		return;
+	}
+	cutUnplayed(true);
+	aheadRunning = false;
+	ahead::start = {true, now() + alignBy() + kStartSlack, pos};
+	const double giveUpAt = getSystemTime() + 3.0 * alignBy() / kSampleRate;
+	while (static_cast<int32_t>(ahead::start.at - now()) > kStartSlack && getSystemTime() < giveUpAt) {
+		AudioEngine::routineWithClusterLoading(); // Each render looks ahead (beforeRender())
+	}
+}
+
+PLACE_SDRAM_TEXT void started() {
+	ahead::start.waiting = false;
 }
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT void beforeRender(int32_t numSamples) {
