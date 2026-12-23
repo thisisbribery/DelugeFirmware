@@ -87,15 +87,28 @@ PLACE_SDRAM_TEXT bool hasCables(ParamManagerForTimeline* paramManager) {
 	return count <= kSetupCables;
 }
 
+/// Osc 1 is a BRIBERSAW. Osc 2 may be another
+PLACE_SDRAM_TEXT bool isBribersaw(Sound const& sound) {
+	return sound.synthMode == SynthMode::SUBTRACTIVE && sound.sources[0].oscType == OscType::BRIBERSAW;
+}
+
 /// Whether the FM-1 has everything the sound's voices use
 PLACE_SDRAM_TEXT bool hasVoices(Sound& sound, ParamManagerForTimeline* paramManager) {
-	if (sound.synthMode != SynthMode::SUBTRACTIVE || sound.sources[0].oscType != OscType::DRUM_SYNTH
-	    || !hasEngine(sound.sources[0].drumPatch().engine()) || sound.saturation.drive != 0
-	    || sound.lpfMode == FilterMode::CHIP) {
+	const bool saws = isBribersaw(sound);
+	if (!saws
+	    && (sound.synthMode != SynthMode::SUBTRACTIVE || sound.sources[0].oscType != OscType::DRUM_SYNTH
+	        || !hasEngine(sound.sources[0].drumPatch().engine()))) {
+		return false;
+	}
+	if (sound.saturation.drive != 0 || sound.lpfMode == FilterMode::CHIP) {
 		return false;
 	}
 	PatchedParamSet* patched = paramManager->getPatchedParamSet();
-	for (int32_t p : {params::LOCAL_OSC_B_VOLUME, params::LOCAL_NOISE_VOLUME, params::LOCAL_FOLD}) {
+	if (!(saws && sound.sources[1].oscType == OscType::BRIBERSAW)
+	    && patched->params[params::LOCAL_OSC_B_VOLUME].containsSomething(kOff)) {
+		return false;
+	}
+	for (int32_t p : {params::LOCAL_NOISE_VOLUME, params::LOCAL_FOLD}) {
 		if (patched->params[p].containsSomething(kOff)) {
 			return false;
 		}
@@ -122,7 +135,7 @@ static_assert(dsp::drum_synth::kDrumControlParams[0] == params::LOCAL_MODULATOR_
 /// voice, filters, level, pan and reverb send are the whole of it
 PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramManager) {
 	using namespace deluge::dsp::drum_synth;
-	if (!hasVoices(sound, paramManager) || sound.numUnison != 1 || sound.modFXType_ != ModFXType::NONE
+	if (isBribersaw(sound) || !hasVoices(sound, paramManager) || sound.numUnison != 1 || sound.modFXType_ != ModFXType::NONE
 	    || sound.hasBassAdjusted(paramManager) || sound.hasTrebleAdjusted(paramManager)
 	    || sound.isBitcrushingEnabled(paramManager) || sound.isSRREnabled(paramManager)) {
 		return false;
@@ -145,6 +158,12 @@ PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramMan
 }
 
 PLACE_SDRAM_TEXT bool needsStereo(Sound& sound, ParamManagerForTimeline* paramManager) {
+	if (isBribersaw(sound)
+	    && (sound.sources[0].bsWidth != 0
+	        || (sound.sources[1].oscType == OscType::BRIBERSAW && sound.sources[1].bsWidth != 0
+	            && paramManager->getPatchedParamSet()->params[params::LOCAL_OSC_B_VOLUME].containsSomething(kOff)))) {
+		return true;
+	}
 	return sound.voiceSpreadActive() || (sound.unisonStereoSpread != 0 && sound.numUnison > 1)
 	       || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN);
 }
@@ -155,12 +174,14 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
                                   uint8_t* out, bool row, bool any) {
 	using deluge::dsp::drum_synth::Patch;
 	static_assert(Patch::NUM_PARAMS <= kSetupEngine);
+	static_assert(kSetupSaws <= kSetupEngine);
+	const bool saws = isBribersaw(sound);
 	auto patch = sound.sources[0].drumPatch();
 	uint8_t* const start = out;
 	*out++ = generation;
 	*out++ = kSetupVersion;
 	*out++ = ((patch.get(Patch::BRUNO_SAW) != 0) ? 1 : 0) | ((patch.get(Patch::BRUNO_PULSE) != 0) ? 2 : 0)
-	         | ((patch.get(Patch::SNAPPY_DECAY) != 0) ? 4 : 0) | ((sound.lpfMode == FilterMode::BRUNO106) ? 8 : 0)
+	         | ((!saws && patch.get(Patch::SNAPPY_DECAY) != 0) ? 4 : 0) | ((sound.lpfMode == FilterMode::BRUNO106) ? 8 : 0)
 	         | (sound.hasFilters() ? 16 : 0) | ((arpOn || sound.envelopeHasSustainEver(0, paramManager)) ? 32 : 0)
 	         | (arpOn ? 64 : 0);
 	*out++ = sound.numUnison;
@@ -187,7 +208,8 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 	}
 	// A row's TRIBE voice: which, plus one, its crush and its punch
 	const bool tribeRow = row && deluge::dsp::drum_synth::isTribe(patch.engine());
-	*out++ = any        ? kSetupAnyVoice
+	*out++ = saws       ? kSetupBribersaw
+	         : any      ? kSetupAnyVoice
 	         : tribeRow ? static_cast<uint8_t>(util::to_underlying(deluge::dsp::drum_synth::tribeKind(patch.engine())) + 1)
 	                    : 0;
 	*out++ = tribeRow ? std::min<uint8_t>(patch.get(Patch::TR_CRUSH), 127) : 0;
@@ -196,8 +218,20 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 	*out++ = util::to_underlying(sound.lpfMode);
 	*out++ = util::to_underlying(sound.hpfMode);
 	*out++ = util::to_underlying(sound.filterRoute);
-	*out++ = any ? static_cast<uint8_t>(Patch::NUM_PARAMS) : 0;
-	if (any) {
+	*out++ = saws ? kSetupSaws : any ? static_cast<uint8_t>(Patch::NUM_PARAMS) : 0;
+	if (saws) {
+		for (int32_t s = 0; s < kNumSources; s++) {
+			Source const& source = sound.sources[s];
+			*out++ = (source.oscType == OscType::BRIBERSAW) ? std::clamp<int32_t>(source.bsDensity, 1, 9) : 0;
+			*out++ = std::min<uint8_t>(source.bsWidth, 127);
+			*out++ = std::min<uint8_t>(source.bsSub, 127);
+			*out++ = source.bsSubSquare;
+			out = put32(out, sound.oscRetriggerPhase[s]);
+		}
+		out = put14(out, sound.sources[1].transpose);
+		out = put32(out, sound.sources[1].fineTuner.getMultiplier());
+	}
+	else if (any) {
 		for (uint8_t byte : patch.bytes()) {
 			*out++ = byte & 0x7F;
 		}
@@ -224,7 +258,7 @@ PLACE_SDRAM_TEXT int32_t writeSetup(Sound& sound, ParamManagerForTimeline* param
 		return 0;
 	}
 	PatchedParamSet* patched = paramManager->getPatchedParamSet();
-	any = any || !deluge::dsp::drum_synth::isBruno106(sound.sources[0].drumPatch().engine())
+	any = any || isBribersaw(sound) || !deluge::dsp::drum_synth::isBruno106(sound.sources[0].drumPatch().engine())
 	      || (sound.lpfMode != FilterMode::BRUNO106 && sound.lpfMode != FilterMode::OFF)
 	      || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ);
 	for (int32_t p : {params::LOCAL_VOICE_FEEDBACK, params::LOCAL_HPF_FREQ, params::LOCAL_HPF_MORPH}) {
