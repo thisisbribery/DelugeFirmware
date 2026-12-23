@@ -575,18 +575,6 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
                                         bool shouldLimitDelayFeedback, bool isClipActive, int32_t pitchAdjust,
                                         int32_t amplitudeAtStart, int32_t amplitudeAtEnd) {
 	bool rendered = false;
-	// The FM-1's kit (share_link.h): its rows come back late, so the others render into a buffer of their own to come
-	// out late by as much
-	const bool hosted = deluge::share::anyOwned && deluge::share::kitHosted(this);
-	PLACE_SDRAM_BSS alignas(CACHE_LINE_SIZE) static StereoSample localRows[SSI_TX_BUFFER_NUM_SAMPLES];
-	PLACE_SDRAM_BSS static int32_t localReverb[SSI_TX_BUFFER_NUM_SAMPLES];
-	if (hosted) [[unlikely]] {
-		memset(localRows, 0, globalEffectableBuffer.size_bytes());
-		memset(localReverb, 0, globalEffectableBuffer.size() * sizeof(int32_t));
-	}
-	std::span<StereoSample> rowsBuffer =
-	    hosted ? std::span<StereoSample>{localRows, globalEffectableBuffer.size()} : globalEffectableBuffer;
-	int32_t* rowsReverb = hosted ? localReverb : reverbBuffer;
 	// Render Drums. Traverse backwards, in case one stops rendering (removing itself from the list) as we render it
 	std::optional<deluge::cpu_meter::Scope> rowsTimer;
 	rowsTimer.emplace(deluge::cpu_meter::sections[deluge::cpu_meter::kSecKitRows], globalEffectableBuffer.size());
@@ -631,14 +619,13 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
 		ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
 		    modelStack->addNoteRow(noteRowIndex, thisNoteRow)->addOtherTwoThings(soundDrum, drumParamManager);
 
-		soundDrum->render(modelStackWithThreeMainThings, rowsBuffer, rowsReverb, sideChainHitPending,
+		soundDrum->render(modelStackWithThreeMainThings, globalEffectableBuffer, reverbBuffer, sideChainHitPending,
 		                  reverbAmountAdjust, shouldLimitDelayFeedback, pitchAdjust,
 		                  nullptr); // According to our volume, we tell Drums to send less reverb
 		rendered = true;
 	}
 	if (deluge::share::anyOwned) [[unlikely]] {
-		rendered = deluge::share::kitRender(this, globalEffectableBuffer, reverbBuffer, reverbAmountAdjust,
-		                                    hosted ? localRows : nullptr, hosted ? localReverb : nullptr)
+		rendered = deluge::share::kitRender(this, globalEffectableBuffer, reverbBuffer, reverbAmountAdjust)
 		           || rendered;
 	}
 

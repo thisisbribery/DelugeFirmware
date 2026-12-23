@@ -28,6 +28,8 @@
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/sound/sat_link.h"
+#include "playback/autofill.h"
+#include "processing/sound/share_ahead.h"
 #include "processing/sound/share_setup.h"
 #include "processing/sound/sound_drum.h"
 #include "processing/sound/sound_instrument.h"
@@ -85,20 +87,24 @@ constexpr int32_t kSatelliteBacklog = 48;
 enum Message : uint8_t { TRACKS = 1, PRESET = 2, EVENTS = 3, SYNC = 4, SETUP = 5, ROW = 6, SETUP_MONO = 7, SETUP_303 = 8 };
 constexpr std::array<Message, kSatelliteSlots> kSatelliteSetup{SETUP, SETUP_MONO, SETUP_303};
 /// Events, each one's slot in the top bits (kSatelliteEvents. 1: a kit row's, its row next)
-enum Event : uint8_t { TIME, NOTE_ON, NOTE_OFF, ALL_OFF, PATCHED, UNPATCHED, CABLE, EXPRESSION, LFO_PHASE, TEMPO, CHOKE };
+enum Event : uint8_t { TIME, NOTE_ON, NOTE_OFF, ALL_OFF, PATCHED, UNPATCHED, CABLE, EXPRESSION, LFO_PHASE, TEMPO, CHOKE, MARK };
+constexpr uint8_t kTimeAhead = 0x40; ///< In a TIME's first byte: what follows was sent before its time
 
 // The FM-1's kit: the drum voice rows of one kit (share_setup.h canPlayRow()), each played and mixed there with its
 // level, pan and reverb send. They come back as a stereo mix and a reverb send (BRIBE_SAT_KIT_PART), added to the kit
-// before its own effects. The kit's other rows play here, late by alignBy() so the kit is tight with itself
+// before its own effects. The kit's other rows play here, like everything the Deluge plays: never late for the FM-1
 constexpr int32_t kKitRows = 8;
 constexpr uint8_t kAllRows = 127;
-/// Frames from a kit row's note to its sound coming back: the FM-1's margin (BRIBE_MARGIN) and its half, the stream (its
-/// ring and ours), 584 to 595 less our ring's 384 for a track in harness/fm1voice's two-ended loop; then a half, as the
-/// FM-1 makes everything a half ahead (its audio.c bribe_halves). 13.3 ms at the least fill, 16.2 at the most
+/// Frames from an event to its sound coming back. The FM-1 marks the frame a MARK plays at, so this is measured, twice a
+/// second. Until then: its margin (BRIBE_MARGIN), its half made ahead, and the stream (its ring and ours)
+constexpr int32_t kAlignGuess = 232;
+constexpr uint32_t kMarkPeriod = kSampleRate / 2;
+int32_t alignMeasured = 0;
+uint32_t markSentAt = 0;
+bool markOut = false;
 int32_t alignBy() {
-	return 588 - 384 + 128 + static_cast<int32_t>(bribeSatTargetFill());
+	return (alignMeasured != 0) ? alignMeasured : kAlignGuess + static_cast<int32_t>(bribeSatTargetFill());
 }
-constexpr int32_t kAlignFrames = 1024; ///< (a power of two, past the most of it)
 
 /// What the other machine has been sent of a sound's knobs
 struct Values {
@@ -113,7 +119,23 @@ struct Values {
 	std::array<int32_t, kNumExpressionDimensions + 2> expression; ///< Then the two bend ranges
 	std::array<uint32_t, 2> lfoPhase;
 	uint64_t tempo;
+	/// Where the song will be when what's sent now sounds, in the row or clip, for the knobs' automation
+	int32_t aheadPos, aheadLength; ///< (length 0: as it is now)
+	uint32_t holdUntil;            ///< Its next clip's knobs are there already: till then this one's don't count. 0 no
 };
+
+/// A note sent before its time, until the sequencer gets to it
+struct Early {
+	uint8_t event;  ///< NOTE_ON, NOTE_OFF or CHOKE
+	uint8_t target; ///< The slot, or kEarlyRow + the kit's row
+	uint8_t note;
+	bool tails;
+	uint32_t due;
+};
+constexpr uint8_t kEarlyRow = 8;
+constexpr int32_t kMostEarly = 96;
+constexpr int32_t kEarlySlack = 256;   ///< A note due this much later is another one
+constexpr int32_t kEarlyOverdue = 128; ///< Past due by this, the sequencer isn't going to play it
 
 struct Slot : Values {
 	SoundInstrument* owner;
@@ -157,10 +179,14 @@ struct KitLink {
 
 PLACE_SDRAM_BSS Slot slots[kSatelliteSlots]; ///< The computer has the first kNumSlots
 PLACE_SDRAM_BSS KitLink kit;
-/// The kit's other rows, alignBy() late (its own buffers: one kit at a time)
-PLACE_SDRAM_BSS StereoSample alignRing[kAlignFrames];
-PLACE_SDRAM_BSS int32_t alignReverb[kAlignFrames];
-uint32_t alignAt = 0;
+PLACE_SDRAM_BSS std::array<Early, kMostEarly> early; ///< In the order they were sent
+int32_t numEarly = 0;
+int64_t aheadTick = 0;       ///< The last one looked at
+bool aheadRunning = false;
+std::array<uint8_t, kSatelliteSlots + 1> aheadQuiet; ///< Per slot, then the kit: ticks until its next note
+bool stamped = false;        ///< What's pushed now is for stampAt, not now
+uint32_t stampAt = 0;
+bool wasEarly = false;       ///< Whether the last note on had been sent already: its sound is here now
 /// Sidechain hits from notes sent to it, until their sound comes back
 struct SideChainHit {
 	uint32_t at;
@@ -176,6 +202,7 @@ uint32_t listHash = 0;
 int32_t textSlot = -1;
 int32_t queued = 0;
 uint32_t queueTime = 0;
+uint32_t queueStamp = 0; ///< The time the queue's last events are for
 
 MIDICable* cable = nullptr;
 uint32_t pingAt = 0;
@@ -311,7 +338,7 @@ PLACE_SDRAM_TEXT void flush() {
 
 /// Queues an event. room: how much of the queue to leave. False if there isn't that
 PLACE_SDRAM_TEXT bool push(Values const& to, Event event, uint8_t const* body, int32_t length, int32_t room = 0) {
-	if (queued + length + 8 + room > static_cast<int32_t>(sizeof(queue))) {
+	if (queued + length + 14 + room > static_cast<int32_t>(sizeof(queue))) {
 		return false;
 	}
 	if (queued == 0 || queueTime != now()) {
@@ -319,6 +346,15 @@ PLACE_SDRAM_TEXT bool push(Values const& to, Event event, uint8_t const* body, i
 		queue[queued++] = TIME;
 		put32(&queue[queued], queueTime);
 		queued += 5;
+		queueStamp = queueTime;
+	}
+	const uint32_t at = stamped ? stampAt : now();
+	if (queueStamp != at) { // (after one of now's own, which the FM-1 sets its clock by)
+		queue[queued++] = TIME;
+		put32(&queue[queued], at);
+		queue[queued] |= (at != queueTime) ? kTimeAhead : 0;
+		queued += 5;
+		queueStamp = at;
 	}
 	if (to.isRow) {
 		queue[queued++] = event | (1 << 4);
@@ -368,27 +404,41 @@ PLACE_SDRAM_TEXT void syncValues(Values& slot, Sound& sound, ParamManagerForTime
 	if (fresh) {
 		valuesLeft = kValuesAtOnce;
 	}
+	if (slot.holdUntil != 0 && !stamped && static_cast<int32_t>(slot.holdUntil - now()) > 0) {
+		return;
+	}
+	PatchedParamSet* patched = paramManager->getPatchedParamSet();
+	auto patchedValue = [&](int32_t p) {
+		return (slot.aheadLength != 0 && patched->params[p].isAutomated())
+		           ? ahead::valueAt(patched->params[p], slot.aheadPos, slot.aheadLength)
+		           : sound.getSmoothedPatchedParamValue(p, *paramManager);
+	};
 	for (int32_t p = 0; p < params::FIRST_GLOBAL; p++) {
-		pushValue(slot, PATCHED, p, sound.getSmoothedPatchedParamValue(p, *paramManager), slot.patched[p]);
+		pushValue(slot, PATCHED, p, patchedValue(p), slot.patched[p]);
 	}
 	for (int32_t i = 0; levels != nullptr && i < 3; i++) {
 		pushValue(slot, PATCHED, params::FIRST_GLOBAL + i, levels[i], slot.patched[params::FIRST_GLOBAL + i]);
 	}
 	for (int32_t p : {params::GLOBAL_LFO_FREQ_1, params::GLOBAL_LFO_FREQ_2}) {
-		pushValue(slot, PATCHED, p, sound.getSmoothedPatchedParamValue(p, *paramManager), slot.patched[p]);
+		pushValue(slot, PATCHED, p, patchedValue(p), slot.patched[p]);
 	}
 	UnpatchedParamSet* unpatched = paramManager->getUnpatchedParamSet();
 	for (int32_t p = 0; p < params::UNPATCHED_SOUND_MAX_NUM; p++) {
 		if (satellite && p != params::UNPATCHED_PORTAMENTO) {
 			continue; // Its voices have no use for the others
 		}
-		pushValue(slot, UNPATCHED, p, unpatched->getValue(p), slot.unpatched[p]);
+		pushValue(slot, UNPATCHED, p,
+		          (slot.aheadLength != 0) ? ahead::valueAt(unpatched->params[p], slot.aheadPos, slot.aheadLength)
+		                                  : unpatched->getValue(p),
+		          slot.unpatched[p]);
 	}
 	PatchCableSet* cables = paramManager->getPatchCableSet();
 	for (int32_t c = 0; c < cables->numPatchCables; c++) {
 		PatchCable& cable = cables->patchCables[c];
 		pushValue(slot, CABLE, PatchCableSet::getParamId(cable.destinationParamDescriptor, cable.from),
-		          cable.param.getCurrentValue(), slot.cables[c]);
+		          (slot.aheadLength != 0) ? ahead::valueAt(cable.param, slot.aheadPos, slot.aheadLength)
+		                                  : cable.param.getCurrentValue(),
+		          slot.cables[c]);
 	}
 	for (int32_t i = 0; i < kNumExpressionDimensions; i++) {
 		pushValue(slot, EXPRESSION, i, sound.monophonicExpressionValues[i], slot.expression[i]);
@@ -424,10 +474,30 @@ PLACE_SDRAM_TEXT void syncValues(Values& slot, Sound& sound, ParamManagerForTime
 	}
 }
 
+/// Whether the sequencer's event has been sent already
+PLACE_SDRAM_TEXT bool takeEarly(uint8_t target, uint8_t event, int32_t note) {
+	for (int32_t i = 0; i < numEarly; i++) {
+		Early const& one = early[i];
+		if (one.target == target && one.event == event && one.note == note
+		    && static_cast<int32_t>(one.due - now()) < kEarlySlack) {
+			std::copy(early.begin() + i + 1, early.begin() + numEarly, early.begin() + i);
+			numEarly--;
+			return true;
+		}
+	}
+	return false;
+}
+PLACE_SDRAM_TEXT void forgetEarly(uint8_t target) {
+	auto end = std::remove_if(early.begin(), early.begin() + numEarly,
+	                          [&](Early const& one) { return one.target == target; });
+	numEarly = end - early.begin();
+}
+
 PLACE_SDRAM_TEXT void release(Slot& slot) {
 	if (slot.owner == nullptr) {
 		return;
 	}
+	forgetEarly(&slot - slots);
 	push(slot, ALL_OFF, nullptr, 0);
 	if (satellite) {
 		flush();
@@ -831,6 +901,7 @@ PLACE_SDRAM_TEXT void dropRow(Row& row) {
 	if (row.sound == nullptr) {
 		return;
 	}
+	forgetEarly(kEarlyRow + row.rowIndex);
 	flush();
 	if (row.setupLength > 0) {
 		sendRow(row, 0); // (it lets the row's notes go and keeps their tails: the next hit here takes over without a gap)
@@ -850,12 +921,12 @@ PLACE_SDRAM_TEXT void releaseKit() {
 	uint8_t all = kAllRows;
 	send(ROW, &all, 1);
 	const uint32_t count = kit.setupCount;
+	for (int32_t r = 0; r < kKitRows; r++) {
+		forgetEarly(kEarlyRow + r);
+	}
 	kit = {};
 	kit.setupCount = count;
 	kit.reverbAdjust = 134217728;
-	alignAt = 0;
-	memset(alignRing, 0, sizeof(alignRing));
-	memset(alignReverb, 0, sizeof(alignReverb));
 	anyOwned = std::ranges::any_of(slots, [](Slot const& slot) { return slot.owner != nullptr; });
 }
 
@@ -1071,12 +1142,22 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 [[gnu::noinline]] PLACE_SDRAM_TEXT void noteOn(Sound& sound, ParamManagerForTimeline* paramManager, int32_t note,
                                                int32_t velocity, int32_t channel, bool tails) {
 	Slot* slot = slotOf(&sound);
+	wasEarly = false;
 	if (note < 0 || note > 127) {
 		return;
 	}
 	if (slot == nullptr) {
 		Row* row = rowOf(&sound);
 		if (row == nullptr) {
+			return;
+		}
+		if (takeEarly(kEarlyRow + row->rowIndex, NOTE_ON, note)) {
+			wasEarly = true;
+			if (tails) {
+				row->held[note >> 5] |= 1u << (note & 31);
+			}
+			kit.lastNoteAt = now();
+			kit.played = true;
 			return;
 		}
 		// Its knobs first: it may not have been rendering
@@ -1091,6 +1172,15 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 		kit.lastNoteAt = now();
 		kit.played = true;
 		flush();
+		return;
+	}
+	if (takeEarly(slot - slots, NOTE_ON, note)) {
+		wasEarly = true;
+		if (tails) {
+			slot->held[note >> 5] |= 1u << (note & 31);
+		}
+		slot->lastNoteAt = now();
+		slot->played = true;
 		return;
 	}
 	if (satellite && slot->setupLength > 0) {
@@ -1120,7 +1210,9 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 		}
 		for (uint8_t n = 0; n < 128; n++) {
 			if ((note == ALL_NOTES_OFF || note == n) && ((row->held[n >> 5] >> (n & 31)) & 1u) != 0) {
-				push(*row, NOTE_OFF, &n, 1);
+				if (!takeEarly(kEarlyRow + row->rowIndex, NOTE_OFF, n)) {
+					push(*row, NOTE_OFF, &n, 1);
+				}
 				row->held[n >> 5] &= ~(1u << (n & 31));
 			}
 		}
@@ -1130,7 +1222,7 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	}
 	if (note == ALL_NOTES_OFF) {
 		for (uint8_t n = 0; n < 128; n++) { // (ALL_OFF would cut their tails)
-			if (noteHeld(sound, n)) {
+			if (noteHeld(sound, n) && !takeEarly(slot - slots, NOTE_OFF, n)) {
 				push(*slot, NOTE_OFF, &n, 1);
 			}
 		}
@@ -1143,6 +1235,11 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 		return;
 	}
 	const auto body = static_cast<uint8_t>(note);
+	if (takeEarly(slot - slots, NOTE_OFF, note)) {
+		slot->held[note >> 5] &= ~(1u << (note & 31));
+		slot->lastNoteAt = now();
+		return;
+	}
 	if (!push(*slot, NOTE_OFF, &body, 1)) {
 		queued = 0;               // The computer's stopped listening: better everything off than a note stuck
 		for (Slot& any : slots) { // Both, as there may have been either's note offs in there
@@ -1258,6 +1355,9 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT void choke(Sound& sound) {
 	if (Row* row = rowOf(&sound)) {
+		if (takeEarly(kEarlyRow + row->rowIndex, CHOKE, 0)) {
+			return;
+		}
 		push(*row, CHOKE, nullptr, 0);
 		flush();
 	}
@@ -1272,14 +1372,8 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	}
 }
 
-[[gnu::noinline]] PLACE_SDRAM_TEXT bool kitHosted(Kit const* owner) {
-	return owner == kit.owner && kitLinked()
-	       && std::ranges::any_of(kit.rows, [](Row const& row) { return row.live; });
-}
-
 [[gnu::noinline]] PLACE_SDRAM_TEXT bool kitRender(Kit const* owner, std::span<StereoSample> buffer,
-                                                  int32_t* reverbBuffer, int32_t reverbAmountAdjust,
-                                                  StereoSample const* local, int32_t const* localReverb) {
+                                                  int32_t* reverbBuffer, int32_t reverbAmountAdjust) {
 	if (owner != kit.owner || kit.owner == nullptr) {
 		return false;
 	}
@@ -1289,25 +1383,6 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	}
 	syncKit();
 	bool any = false;
-	// The other rows, late by alignBy() (local is null while no row is the FM-1's)
-	if (local != nullptr) {
-		const int32_t align = alignBy();
-		for (size_t i = 0; i < buffer.size(); i++) {
-			const uint32_t in = alignAt & (kAlignFrames - 1);
-			const uint32_t out = (alignAt - align) & (kAlignFrames - 1);
-			const StereoSample late = alignRing[out];
-			const int32_t lateReverb = alignReverb[out];
-			alignRing[in] = local[i];
-			alignReverb[in] = (localReverb != nullptr) ? localReverb[i] : 0;
-			alignAt++;
-			buffer[i].l += late.l;
-			buffer[i].r += late.r;
-			if (reverbBuffer != nullptr) {
-				reverbBuffer[i] += lateReverb;
-			}
-			any = any || (late.l | late.r) != 0;
-		}
-	}
 	// The FM-1's rows, mixed, with their reverb send
 	if (int32_t const* part = bribeSatPart(BRIBE_SAT_KIT_PART, buffer.size())) {
 		for (size_t i = 0; i < buffer.size(); i++) {
@@ -1323,24 +1398,301 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	return any;
 }
 
-[[gnu::noinline]] PLACE_SDRAM_TEXT void beforeRender() {
-	fireSideChains(); // (before the render: the audio engine forgets a hit made in one when it ends)
-}
-
-[[gnu::noinline]] PLACE_SDRAM_TEXT bool rowLate(Sound const& sound) {
-	if (kit.owner == nullptr || !kitHosted(kit.owner)) {
-		return false;
+namespace {
+/// The delay from a note to its sound, from the mark that's come back
+PLACE_SDRAM_TEXT void timeMark() {
+	int32_t inFrames = 0;
+	if (bribeSatMark(&inFrames) != 0 && markOut) {
+		const int32_t late = static_cast<int32_t>(now() - markSentAt) + inFrames;
+		if (late > 64 && late < 1500) {
+			const int32_t off = late - alignMeasured;
+			alignMeasured = (alignMeasured == 0 || off > 32 || off < -32) ? late : alignMeasured + off / 4;
+		}
+		markOut = false;
 	}
-	for (Drum* drum = kit.owner->firstDrum; drum != nullptr; drum = drum->next) {
-		if (drum->type == DrumType::SOUND && static_cast<Sound const*>(static_cast<SoundDrum*>(drum)) == &sound) {
-			return true;
+	if (now() - markSentAt >= kMarkPeriod && linked()) {
+		if (push(slots[STEREO_SLOT], MARK, nullptr, 0, 100)) {
+			markSentAt = now();
+			markOut = true;
+			flush();
 		}
 	}
-	return false;
+}
+
+/// Notes that were sent and aren't played after all: a mute, a stop or an edit since
+PLACE_SDRAM_TEXT void cutUnplayed(bool all) {
+	for (int32_t i = 0; i < numEarly;) {
+		const Early one = early[i];
+		if (!all && static_cast<int32_t>(now() - one.due) <= kEarlyOverdue) {
+			i++;
+			continue;
+		}
+		std::copy(early.begin() + i + 1, early.begin() + numEarly, early.begin() + i);
+		numEarly--;
+		if (one.event != NOTE_ON) {
+			continue;
+		}
+		if (one.target >= kEarlyRow) {
+			push(kit.rows[one.target - kEarlyRow], CHOKE, nullptr, 0);
+		}
+		else if (!noteHeld(*slots[one.target].owner, one.note)) { // (or it's down by hand)
+			push(slots[one.target], NOTE_OFF, &one.note, 1);
+		}
+	}
+	flush();
+}
+
+bool addEarly(uint8_t event, uint8_t target, uint8_t note, bool tails, uint32_t due) {
+	if (numEarly >= kMostEarly) {
+		return false;
+	}
+	early[numEarly++] = {event, target, note, tails, due};
+	return true;
+}
+/// Whether the note will be down by then
+PLACE_SDRAM_TEXT bool downByThen(uint8_t target, uint8_t note, std::array<uint32_t, 4> const& held) {
+	bool down = ((held[note >> 5] >> (note & 31)) & 1u) != 0;
+	for (int32_t i = 0; i < numEarly; i++) {
+		if (early[i].target == target && early[i].note == note) {
+			down = (early[i].event == NOTE_ON) ? early[i].tails : (early[i].event == NOTE_OFF) ? false : down;
+		}
+	}
+	return down;
+}
+
+/// An arpeggiator that leaves every note as it is
+bool plain(ArpeggiatorSettings const* arp) {
+	return arp == nullptr || (arp->mode == ArpMode::OFF && arp->noteProbability == 0xFFFFFFFFu && arp->spreadVelocity == 0);
+}
+
+/// Its automation, where the song will be
+void setPlace(Values& values, ahead::RowPlace const& at) {
+	values.aheadPos = at.pos;
+	values.aheadLength = at.length;
+}
+
+/// Between notes, only the knobs move on. False if it's time to look at the notes
+PLACE_SDRAM_TEXT bool justMoveOn(uint8_t& quiet, std::span<Values*> all) {
+	if (quiet <= 1) {
+		return false;
+	}
+	quiet--;
+	for (Values* values : all) {
+		if (values->aheadLength != 0 && ++values->aheadPos >= values->aheadLength) {
+			values->aheadPos = 0;
+		}
+	}
+	return true;
+}
+PLACE_SDRAM_TEXT void lookAheadSlot(Slot& slot, int64_t tick, uint32_t due) {
+	SoundInstrument& sound = *slot.owner;
+	uint8_t& quiet = aheadQuiet[&slot - slots];
+	const ahead::Place place = ahead::placeAt(sound, tick);
+	quiet = place.left;
+	if (place.clip == nullptr || !plain(&place.clip->arpSettings)) {
+		slot.aheadLength = 0;
+		return;
+	}
+	ParamManagerForTimeline* knobs = &place.clip->paramManager;
+	if (place.incoming) { // Its next clip. Only one that the FM-1 can play with the settings it has
+		const int32_t length = setupFor(sound, knobs, &slot);
+		if (length != slot.setupLength || memcmp(&setup[1], &slot.setup[1], length - 1) != 0) {
+			return;
+		}
+	}
+	setPlace(slot, {place.pos, place.clip->loopLength, 0});
+	std::array<ahead::Note, ahead::kMostNotes> notes;
+	int32_t quietTicks;
+	const int32_t count = ahead::notesAt(place, notes, quietTicks);
+	quiet = quietTicks;
+	if (count == 0) {
+		return;
+	}
+	const uint8_t target = &slot - slots;
+	char memory[MODEL_STACK_MAX_SIZE];
+	const bool tails = sound.allowNoteTails(setupModelStackWithSong(memory, currentSong)
+	                                            ->addTimelineCounter(place.clip)
+	                                            ->addOtherTwoThingsButNoNoteRow(&sound, knobs)
+	                                            ->addSoundFlags(),
+	                                        true);
+	syncValues(slot, sound, knobs);
+	slot.holdUntil = place.incoming ? (due + kEarlyOverdue) | 1u : 0;
+	for (int32_t n = 0; n < count; n++) {
+		if (notes[n].code < 0 || notes[n].code > 127) {
+			continue;
+		}
+		const auto code = static_cast<uint8_t>(notes[n].code);
+		if (!notes[n].on) {
+			if (downByThen(target, code, slot.held) && addEarly(NOTE_OFF, target, code, false, due)
+			    && !push(slot, NOTE_OFF, &code, 1)) {
+				numEarly--;
+			}
+			continue;
+		}
+		const uint8_t body[3] = {code, notes[n].velocity, MIDI_CHANNEL_NONE & 127};
+		if (addEarly(NOTE_ON, target, code, tails, due) && !push(slot, NOTE_ON, body, 3)) {
+			numEarly--;
+		}
+	}
+}
+
+PLACE_SDRAM_TEXT void lookAheadKit(int64_t tick, uint32_t due) {
+	const ahead::Place place = ahead::placeAt(*kit.owner, tick);
+	aheadQuiet[kSatelliteSlots] = place.left;
+	const bool can = place.clip != nullptr && plain(&place.clip->arpSettings) && !deluge::autofill::autofill.isPlayingFill();
+	for (Row& row : kit.rows) {
+		row.aheadLength = 0;
+	}
+	if (!can) {
+		return;
+	}
+	// A row whose level is automated waits for its notes: the level comes from the render, which isn't ahead
+	auto levelMoves = [](ParamManagerForTimeline& knobs) {
+		PatchedParamSet* set = knobs.getPatchedParamSet();
+		return set->params[params::GLOBAL_VOLUME_POST_FX].isAutomated()
+		       || set->params[params::GLOBAL_VOLUME_POST_REVERB_SEND].isAutomated()
+		       || set->params[params::GLOBAL_REVERB_AMOUNT].isAutomated();
+	};
+	auto rowFor = [&](NoteRow& noteRow) -> Row* {
+		if (noteRow.drum == nullptr || noteRow.drum->type != DrumType::SOUND
+		    || !noteRow.paramManager.containsAnyMainParamCollections()) {
+			return nullptr;
+		}
+		auto* sound = static_cast<SoundDrum*>(noteRow.drum);
+		Row* row = rowOf(sound);
+		return (row != nullptr && rowActive(*row) && plain(&sound->arpSettings) && !levelMoves(noteRow.paramManager))
+		           ? row
+		           : nullptr;
+	};
+	if (!place.incoming) {
+		for (int32_t i = 0; i < place.clip->noteRows.getNumElements(); i++) {
+			NoteRow& noteRow = *place.clip->noteRows.getElement(i);
+			ahead::RowPlace at;
+			if (Row* row = rowFor(noteRow); row != nullptr && ahead::rowPlaceAt(place, noteRow, at)) {
+				setPlace(*row, at);
+			}
+		}
+	}
+	std::array<ahead::Note, ahead::kMostNotes> notes;
+	int32_t quietTicks;
+	const int32_t count = ahead::notesAt(place, notes, quietTicks);
+	aheadQuiet[kSatelliteSlots] = quietTicks;
+	constexpr auto code = static_cast<uint8_t>(kNoteForDrum);
+	for (int32_t n = 0; n < count; n++) {
+		Row* row = rowFor(*notes[n].row);
+		if (row == nullptr) {
+			continue;
+		}
+		SoundDrum& sound = *row->sound;
+		const uint8_t target = kEarlyRow + row->rowIndex;
+		if (!notes[n].on) {
+			if (downByThen(target, code, row->held) && addEarly(NOTE_OFF, target, code, false, due)
+			    && !push(*row, NOTE_OFF, &code, 1)) {
+				numEarly--;
+			}
+			continue;
+		}
+		ParamManagerForTimeline* knobs = &notes[n].row->paramManager;
+		if (place.incoming) {
+			const int32_t length = writeRowSetup(sound, knobs, 0, setup);
+			ahead::RowPlace at;
+			if (length != row->setupLength || memcmp(&setup[1], &row->setup[1], length - 1) != 0
+			    || !ahead::rowPlaceAt(place, *notes[n].row, at)) {
+				continue;
+			}
+			setPlace(*row, at);
+		}
+		if (sound.polyphonic == PolyphonyMode::CHOKE) { // As Kit::choke() will
+			for (Row& other : kit.rows) {
+				if (other.sound != nullptr && rowActive(other) && other.sound->polyphonic == PolyphonyMode::CHOKE
+				    && !other.sound->auditioned && addEarly(CHOKE, kEarlyRow + other.rowIndex, 0, false, due)
+				    && !push(other, CHOKE, nullptr, 0)) {
+					numEarly--;
+				}
+			}
+		}
+		levelsOf(*row);
+		syncValues(*row, sound, knobs, row->levels.data());
+		row->holdUntil = place.incoming ? (due + kEarlyOverdue) | 1u : 0;
+		char memory[MODEL_STACK_MAX_SIZE];
+		const bool tails = sound.allowNoteTails(setupModelStackWithSong(memory, currentSong)
+		                                            ->addTimelineCounter(place.clip)
+		                                            ->addOtherTwoThingsButNoNoteRow(&sound, knobs)
+		                                            ->addSoundFlags(),
+		                                        true);
+		const uint8_t body[3] = {code, notes[n].velocity, MIDI_CHANNEL_NONE & 127};
+		if (addEarly(NOTE_ON, target, code, tails, due) && !push(*row, NOTE_ON, body, 3)) {
+			numEarly--;
+		}
+	}
+}
+
+/// Sends the FM-1 what its tracks will play, so it sounds when the song gets there
+PLACE_SDRAM_TEXT void lookAhead(int32_t numSamples) {
+	const bool going = ahead::possible() && linked();
+	if (!going) {
+		if (aheadRunning) {
+			cutUnplayed(true);
+			for (Slot& slot : slots) {
+				slot.aheadLength = 0, slot.holdUntil = 0;
+			}
+			for (Row& row : kit.rows) {
+				row.aheadLength = 0, row.holdUntil = 0;
+			}
+		}
+		aheadRunning = false;
+		return;
+	}
+	cutUnplayed(false);
+	const int64_t done = playbackHandler.lastSwungTickActioned;
+	if (!aheadRunning || aheadTick < done || aheadTick > done + 1000) {
+		aheadTick = done;
+		aheadRunning = true;
+		aheadQuiet.fill(0);
+	}
+	const uint32_t align = alignBy();
+	const uint32_t until = now() + align + numSamples;
+	for (int32_t most = 32; most > 0; most--) {
+		const uint32_t due = ahead::timeOf(aheadTick + 1);
+		if (static_cast<int32_t>(due - until) >= 0) {
+			break;
+		}
+		aheadTick++;
+		stamped = true;
+		stampAt = std::max<int32_t>(due - align - now(), 0) + now();
+		for (Slot& slot : slots) {
+			Values* values = &slot;
+			if (isActive(slot) && !justMoveOn(aheadQuiet[&slot - slots], {&values, 1})) {
+				lookAheadSlot(slot, aheadTick, due);
+			}
+		}
+		if (kit.owner != nullptr && kitLinked()) {
+			std::array<Values*, kKitRows> rows;
+			std::ranges::transform(kit.rows, rows.begin(), [](Row& row) { return &row; });
+			if (!justMoveOn(aheadQuiet[kSatelliteSlots], rows)) {
+				lookAheadKit(aheadTick, due);
+			}
+		}
+		stamped = false;
+		flush();
+	}
+}
+} // namespace
+
+PLACE_SDRAM_TEXT int32_t delay() {
+	return alignBy();
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void beforeRender(int32_t numSamples) {
+	fireSideChains(); // (before the render: the audio engine forgets a hit made in one when it ends)
+	if (anyOwned && satellite) {
+		timeMark();
+		lookAhead(numSamples);
+	}
 }
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT void sideChainHit(int32_t level) {
-	if (satellite && linked()) {
+	if (satellite && linked() && !wasEarly) {
 		for (SideChainHit& hit : sideChainHits) {
 			if (hit.level == 0) {
 				hit = {now() + alignBy(), level};
@@ -1376,6 +1728,9 @@ PLACE_SDRAM_TEXT void routine() {
 		pinged = false;
 		releaseKit();
 		queued = 0;
+		numEarly = 0;
+		alignMeasured = 0;
+		markOut = false;
 		satelliteEpoch = epoch;
 		satellite = epoch != 0;
 	}

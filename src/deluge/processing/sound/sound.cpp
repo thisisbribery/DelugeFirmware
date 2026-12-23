@@ -2135,7 +2135,8 @@ void Sound::noteOn(ModelStackWithThreeMainThings* modelStack, ArpeggiatorBase* a
 			}
 			atLeastOneNoteOn = true;
 
-			if (AudioEngine::allowedToStartVoice()) {
+			// (one of the FM-1's costs nothing here, and is there already)
+			if (AudioEngine::allowedToStartVoice() || deluge::share::active(this)) {
 
 				invertReversed = instruction.invertReversed;
 				noteOnPostArpeggiator(modelStackWithSoundFlags, noteCodePreArp,
@@ -2299,12 +2300,7 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 			}
 
 			if (sideChainSendLevel != 0) [[unlikely]] {
-				if (isDrum() && deluge::share::rowLate(*this)) {
-					deluge::share::sideChainHit(sideChainSendLevel); // (its sound is late, to line up with the FM-1)
-				}
-				else {
-					AudioEngine::registerSideChainHit(sideChainSendLevel);
-				}
+				AudioEngine::registerSideChainHit(sideChainSendLevel);
 			}
 
 			bool success = voice->noteOn(modelStack, noteCodePreArp, noteCodePostArp, velocity, sampleSyncLength,

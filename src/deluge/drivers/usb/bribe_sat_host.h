@@ -66,6 +66,8 @@ int bribeSatMidiDevice(void);
 int bribeSatFill(int32_t* in, uint32_t numFrames);
 // How many frames of it are held back, for the USB's unevenness: part of the delay from a note to its sound
 uint32_t bribeSatTargetFill(void);
+// Whether the FM-1 has marked a frame since last asked, and how many after the start of the render under way it plays
+int bribeSatMark(int32_t* inFrames);
 // A part's numFrames q31 samples for the render under way, BRIBE_SAT_STRIDE apart. NULL: no audio this render
 const int32_t* bribeSatPart(uint32_t part, uint32_t numFrames);
 // After the render: the parts have been played (so an offline render never gets them)

@@ -27,8 +27,9 @@
 #define SAT_RING_WORDS 16384u        // power of two: 2048 frames of parts (46 ms), 16384 of 16-bit stereo
 #define SAT_RING_MASK (SAT_RING_WORDS - 1u)
 #define SAT_RING_FRAMES (SAT_RING_WORDS / satWordsPerFrame)
-// Frames in the ring at the start of a render: 5.8 ms, and 1.5 ms more each time it runs dry, up to 8.7 ms
-#define SAT_TARGET_LEAST 256
+// Frames in the ring at the start of a render: 4.4 ms, and 1.5 ms more each time it runs dry, up to 8.7 ms. (A render
+// takes up to 128, a packet brings 44)
+#define SAT_TARGET_LEAST 192
 #define SAT_TARGET_STEP 64
 #define SAT_TARGET_MOST 384
 #define SAT_MAX_PPM 1000.0f
@@ -59,6 +60,10 @@ volatile uint8_t bribeSatIsoOn;
 __attribute__((__section__(".sdram_bss"), aligned(32))) static uint32_t satRing[SAT_RING_WORDS];
 static volatile uint32_t satWrite;             // frames ever written
 static volatile uint32_t satLoudAt[SAT_PARTS]; // satWrite after the last packet with sound in it, per part
+// The lowest of the last channel's 24 bits: the FM-1 sets it in the frame a MARK plays at (its usb.c UA_MARK)
+#define SAT_MARK 0x100u
+static volatile uint32_t satMarkAt, satMarks; // the frame, and how many so far
+static uint32_t satMarksSeen, satRenderFrom; // satRead as this render began
 static volatile uint8_t satEverLoud;           // a bit per part: satLoudAt means something
 static volatile uint32_t satPackets, satNotReady, satZeroLength;
 
@@ -258,11 +263,17 @@ void bribeSatIsoBrdy(void) {
 					any[c] |= v;
 				}
 				to[7] = 0;
+				if (to[6] & SAT_MARK) {
+					to[6] &= ~SAT_MARK;
+					satMarkAt = w - n;
+					satMarks++;
+				}
 				to += SAT_PARTS;
 				if (to == &satRing[SAT_RING_WORDS]) {
 					to = satRing;
 				}
 			}
+			any[6] &= ~SAT_MARK;
 			for (uint32_t p = 0; p < 7u; p++) {
 				if (any[p]) {
 					satLoudAt[p] = w;
@@ -518,6 +529,15 @@ PLACE_SDRAM_TEXT static void satFillStereo(int32_t* in, uint32_t numFrames, uint
 	satFrac = frac;
 }
 
+int bribeSatMark(int32_t* inFrames) {
+	const uint32_t marks = satMarks;
+	if (marks == satMarksSeen) {
+		return 0;
+	}
+	satMarksSeen = marks;
+	*inFrames = (int32_t)(satMarkAt - satRenderFrom);
+	return satPrimed;
+}
 uint32_t bribeSatTargetFill(void) {
 	return satTargetFill;
 }
@@ -555,6 +575,9 @@ int bribeSatFill(int32_t* in, uint32_t numFrames) {
 	}
 
 	satPrimedFrames += numFrames;
+	if (satPartsFrames == 0) { // (it comes in two where the input ring wraps)
+		satRenderFrom = satRead;
+	}
 	satFillAverage += 0.02f * ((float)fill - satFillAverage);
 	float ppm = satFillAverage - (float)satTargetFill; // 1 ppm per frame off target
 	if (ppm > SAT_MAX_PPM) {

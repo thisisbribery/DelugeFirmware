@@ -79,18 +79,15 @@ void choke(Sound& sound);
 /// Sound::render() for one of its rows: its levels, as it would have used them
 void rowRender(Sound& sound, ParamManagerForTimeline* params, int32_t postFXVolume, int32_t postReverbVolume,
                int32_t reverbSendAmount);
-/// Whether the kit has rows there now: its other rows render into a buffer of their own for kitRender()
-bool kitHosted(Kit const* kit);
-/// After the kit's rows: adds the FM-1's mix and reverb send, and the other rows (local, if kitHosted()) late to match.
-/// True if anything was added
-bool kitRender(Kit const* kit, std::span<StereoSample> buffer, int32_t* reverbBuffer, int32_t reverbAmountAdjust,
-               StereoSample const* local, int32_t const* localReverb);
+/// After the kit's rows: adds the FM-1's mix and reverb send. True if anything was added
+bool kitRender(Kit const* kit, std::span<StereoSample> buffer, int32_t* reverbBuffer, int32_t reverbAmountAdjust);
 /// A sidechain hit from a note sent to the FM-1: when its sound comes back
 void sideChainHit(int32_t level);
-/// The audio engine, before each render: the sidechain hits whose sound is back from the FM-1 now
-void beforeRender();
-/// Whether a row plays here late by kAlign, to line up with the FM-1's rows (so its sidechain hit waits too)
-bool rowLate(Sound const& sound);
+/// The audio engine, before each render: the sidechain hits whose sound is back from the FM-1 now, and the notes to send
+/// it ahead (share_ahead.h)
+void beforeRender(int32_t numSamples);
+/// Samples from an event to its sound coming back from the FM-1
+int32_t delay();
 
 /// Main loop: looks after the link
 void routine();

@@ -1050,7 +1050,7 @@ void renderAudio(size_t numSamples) {
 	memset(&renderingMemory, 0, renderingBuffer.size_bytes());
 	memset(&reverbMemory, 0, reverbBuffer.size_bytes());
 
-	deluge::share::beforeRender(); // (the FM-1's sidechain hits, as its sound comes back)
+	deluge::share::beforeRender(numSamples); // (the FM-1's: sidechain hits, and its next notes)
 	if (sideChainHitPending != 0) {
 		timeLastSideChainHit = audioSampleTimer;
 		sizeLastSideChainHit = sideChainHitPending;
