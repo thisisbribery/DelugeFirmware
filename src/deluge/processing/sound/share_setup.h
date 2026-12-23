@@ -21,7 +21,7 @@ class Sound;
 /// as the computer does, so it gets the settings its engines use. fmini-1's bribe_voice.cpp reads this
 namespace deluge::share {
 
-constexpr uint8_t kSetupVersion = 2;
+constexpr uint8_t kSetupVersion = 3; ///< 3: GIN, ULTRAKIK, DXIA and DIIA too
 constexpr int32_t kSetupFixed = 45;
 constexpr int32_t kSetupEngine = 96; ///< More than an engine's settings (drum_synth::Patch::NUM_PARAMS)
 constexpr int32_t kSetupVoiceAt = 37; ///< Which of the FM-1's ways plays it: 0 BRUNO106's own, 1 to 8 a TRIBE row's, 9 any
@@ -39,7 +39,7 @@ int32_t writeSetup(Sound& sound, ParamManagerForTimeline* paramManager, bool arp
 int32_t write303Setup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation, uint8_t* out);
 /// Whether its voices pan themselves, so that it needs two channels
 bool needsStereo(Sound& sound, ParamManagerForTimeline* paramManager);
-/// A kit row's, for a row on a TRIBE, Cyc or LXR voice with no effects of its own: bytes 37 to 39 are its TRIBE voice
+/// A kit row's, for a row on a drum engine it has, with no effects of its own: bytes 37 to 39 are its TRIBE voice
 /// (plus one), crush and punch. 0 if the FM-1 can't play it, and the row plays here
 int32_t writeRowSetup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation, uint8_t* out);
 /// Whether the FM-1 can play a kit row (as writeRowSetup() would give it settings)

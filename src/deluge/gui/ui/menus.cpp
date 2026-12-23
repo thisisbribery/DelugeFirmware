@@ -212,6 +212,7 @@
 #include "gui/menu_item/sample/time_stretch.h"
 #include "gui/menu_item/sample/transpose.h"
 #include "gui/menu_item/sat/settings.h"
+#include "gui/menu_item/satellite.h"
 #include "gui/menu_item/sequence/direction.h"
 #include "gui/menu_item/shortcuts/version.h"
 #include "gui/menu_item/sidechain/attack.h"
@@ -1819,6 +1820,7 @@ PLACE_SDRAM_BSS deluge::gui::menu_item::bribe::Osc2Same osc2SameMenu{STRING_FOR_
 PLACE_SDRAM_BSS drum_synth::BroogDecaySwitch broogDecaySwMenu{STRING_FOR_BROOG_DECAY_SW};
 PLACE_SDRAM_BSS KitGateOut kitGateOutMenu{STRING_FOR_KIT_GATE_OUT};
 PLACE_SDRAM_BSS LinkClips linkClipsMenu{STRING_FOR_LINK_CLIPS};
+PLACE_SDRAM_BSS Satellite satelliteMenu{STRING_FOR_SATELLITE};
 PLACE_SDRAM_BSS LinkClipsRow linkClipsRowMenu{STRING_FOR_LINK_CLIPS};
 PLACE_SDRAM_BSS KitRowGate kitRowGateMenu{STRING_FOR_ROW_GATE};
 // Items the current engine doesn't use hide themselves
@@ -2918,6 +2920,7 @@ PLACE_SDRAM_BSS Submenu soundEditorRootMenu{
         &soundMasterMenu,
         &tb303Menu,
         &satMenu,
+        &satelliteMenu,
         &arpMenu,
         &randomizerMenu,
         &audioCompMenu,
@@ -2959,6 +2962,7 @@ PLACE_SDRAM_BSS Submenu soundEditorRootMenuDrum{
         &drumSnappyDecayMenu,         // Only shown on drum synth sounds
         &soundEditorRootDrumActionsMenu,
         &soundMasterMenu,
+        &satelliteMenu, // The whole kit's
         &arpMenu,
         &randomizerMenu,
         &audioCompMenu,
@@ -3305,6 +3309,7 @@ PLACE_SDRAM_BSS menu_item::Submenu soundEditorRootMenuKitGlobalFX{
     STRING_FOR_KIT_GLOBAL_FX,
     {
         &kitGateOutMenu,
+        &satelliteMenu,
         &kitGlobalFXActionsMenu,
         &kitClipMasterMenu,
         &kitArpMenu,

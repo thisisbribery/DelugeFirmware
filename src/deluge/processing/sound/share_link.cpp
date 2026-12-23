@@ -17,6 +17,7 @@
 #include "io/midi/midi_device.h"
 #include "io/midi/midi_device_manager.h"
 #include "memory/general_memory_allocator.h"
+#include "hid/display/display.h"
 #include "model/clip/instrument_clip.h"
 #include "model/instrument/instrument.h"
 #include "model/instrument/kit.h"
@@ -208,6 +209,13 @@ MIDICable* cable = nullptr;
 uint32_t pingAt = 0;
 bool pinged = false;
 bool satellite = false;     ///< The other machine is an FM-1 that we're the host of
+bool noPlaceSynth = false, noPlaceKit = false; ///< A SATELLITE track is playing here, as the FM-1 has no place left
+uint32_t noPlaceSince = 0;
+bool saidNoPlace = false;
+uint8_t cutNotes = 0, cutNotesSeen = 0; ///< The FM-1's count of notes it let go early to keep up (0 to 127, round again)
+bool cutNotesKnown = false;
+uint32_t cutNotesFrom = 0, cutNotesAt = 0;
+bool saidCutNotes = false;
 uint8_t satelliteEpoch = 0; ///< The link it's on (bribe_sat_host.h), 0 none
 uint32_t checkedAt = 0, syncedAt = 0, listedAt = 0;
 /// From the computer, until the main loop gets to it: the track for each slot plus one, 0 none
@@ -564,38 +572,26 @@ PLACE_SDRAM_TEXT void sendSetup(Slot& slot, int32_t length) {
 	}
 }
 
-/// Whether a track's playing, or could be any moment
-PLACE_SDRAM_TEXT bool inUse(SoundInstrument& sound) {
-	Clip* clip = sound.getActiveClip();
-	return (clip != nullptr && playbackHandler.isEitherClockActive() && currentSong->isClipActive(clip))
-	       || sound.hasActiveVoices() || soundingSlow(&sound);
+/// The FM-1 has more to play than it can, or no place for a track that's SATELLITE. Not again until it's been fine a while
+PLACE_SDRAM_TEXT void sayFull() {
+	display->displayPopup(display->haveOLED() ? "Satellite full" : "FULL");
 }
 
-/// How much a track wants a place: 0 not in use, 1 its clip's on, 2 playing or could be any moment
-PLACE_SDRAM_TEXT int32_t wantOf(SoundInstrument& sound) {
-	if (inUse(sound)) {
-		return 2;
-	}
-	Clip* clip = sound.getActiveClip();
-	return (clip != nullptr && currentSong->isClipActive(clip)) ? 1 : 0;
-}
-
-/// The FM-1: gives it the song's tracks that it can play, those in use first, and any change to their settings. A track
-/// keeps its place until it's quiet and another in use needs it
+/// The FM-1: gives it the song's SATELLITE tracks, in the song's order, and any change to their settings. A track keeps
+/// its place, quiet or not, until its SATELLITE is off or its sound is one the FM-1 can't play
 PLACE_SDRAM_TEXT void checkSatellite() {
 	struct Candidate {
 		SoundInstrument* sound;
-		int32_t want;
 		std::array<bool, kSatelliteSlots> fits;
 	};
 	std::array<Candidate, 32> candidates;
 	int32_t count = 0;
 	const uint32_t taken = deluge::sat::claimedParts(); // A SAT track that has one of the parts keeps it
 	std::array<bool, kSatelliteSlots> kept{};
-	std::array<int32_t, kSatelliteSlots> want{};
+	bool ownerNeedsStereo = false;
 	for (Output* output = currentSong->firstOutput;
 	     output != nullptr && count < static_cast<int32_t>(candidates.size()); output = output->next) {
-		if (output->type != OutputType::SYNTH) {
+		if (output->type != OutputType::SYNTH || !output->satellite) {
 			continue;
 		}
 		auto* sound = static_cast<SoundInstrument*>(output);
@@ -605,8 +601,9 @@ PLACE_SDRAM_TEXT void checkSatellite() {
 			continue;
 		}
 		const bool acid = sound->synthMode == SynthMode::TB303;
+		const bool stereo = !acid && needsStereo(*sound, knobs);
 		Candidate& candidate = candidates[count];
-		candidate = {sound, wantOf(*sound), {!acid, !acid && !needsStereo(*sound, knobs), acid}};
+		candidate = {sound, {!acid, !acid && !stereo, acid}};
 		for (int32_t s = 0; s < kSatelliteSlots; s++) {
 			candidate.fits[s] = candidate.fits[s] && (taken & kSatelliteParts[s]) == 0;
 		}
@@ -615,7 +612,7 @@ PLACE_SDRAM_TEXT void checkSatellite() {
 		}
 		else if (candidate.fits[slot - slots]) {
 			kept[slot - slots] = true;
-			want[slot - slots] = candidate.want;
+			ownerNeedsStereo = ownerNeedsStereo || (slot == &slots[STEREO_SLOT] && stereo);
 		}
 	}
 	for (int32_t s = 0; s < kSatelliteSlots; s++) {
@@ -624,35 +621,33 @@ PLACE_SDRAM_TEXT void checkSatellite() {
 			return; // Another may have its place next time
 		}
 	}
-	for (int32_t level = 2; level >= 0; level--) {
-		for (int32_t c = 0; c < count; c++) {
-			Candidate& candidate = candidates[c];
-			if (candidate.want != level) {
-				continue;
-			}
-			int32_t free = -1, quiet = -1;
-			for (int32_t s : {ACID_SLOT, MONO_SLOT, STEREO_SLOT}) { // (the stereo one last: some fit nowhere else)
-				if (candidate.fits[s]) {
-					free = (free < 0 && slots[s].owner == nullptr) ? s : free;
-					quiet = (quiet < 0 && slots[s].owner != nullptr && want[s] < level) ? s : quiet;
-				}
-			}
-			if (free >= 0) {
-				Slot& slot = slots[free];
-				const uint8_t generation = slot.generation;
-				slot = {};
-				slot.generation = generation;
-				slot.owner = candidate.sound;
-				slot.filling = slot.resend = true;
-				want[free] = level;
-				anyOwned = true;
-			}
-			else if (quiet >= 0) {
-				release(slots[quiet]);
-				return;
+	bool none = false;
+	for (int32_t c = 0; c < count; c++) {
+		Candidate& candidate = candidates[c];
+		int32_t free = -1;
+		for (int32_t s : {ACID_SLOT, MONO_SLOT, STEREO_SLOT}) { // (the stereo one last: some fit nowhere else)
+			if (candidate.fits[s] && free < 0 && slots[s].owner == nullptr) {
+				free = s;
 			}
 		}
+		if (free < 0) {
+			if (candidate.fits[STEREO_SLOT] && !candidate.fits[MONO_SLOT] && (taken & kSatelliteParts[MONO_SLOT]) == 0
+			    && slots[MONO_SLOT].owner == nullptr && !ownerNeedsStereo) {
+				release(slots[STEREO_SLOT]); // The one there can have the mono place
+				return;
+			}
+			none = true;
+			continue;
+		}
+		Slot& slot = slots[free];
+		const uint8_t generation = slot.generation;
+		slot = {};
+		slot.generation = generation;
+		slot.owner = candidate.sound;
+		slot.filling = slot.resend = true;
+		anyOwned = true;
 	}
+	noPlaceSynth = none;
 	for (Slot& slot : slots) {
 		if (slot.owner != nullptr) {
 			const int32_t length = setupFor(*slot.owner, knobsOf(*slot.owner), &slot);
@@ -945,19 +940,6 @@ PLACE_SDRAM_TEXT bool kitPlayable(Kit& owner) {
 	return false;
 }
 
-PLACE_SDRAM_TEXT bool kitInUse(Kit& owner) {
-	Clip* clip = owner.getActiveClip();
-	if (clip != nullptr && playbackHandler.isEitherClockActive() && currentSong->isClipActive(clip)) {
-		return true;
-	}
-	for (Drum* drum = owner.firstDrum; drum != nullptr; drum = drum->next) {
-		if (drum->type == DrumType::SOUND && static_cast<SoundDrum*>(drum)->hasActiveVoices()) {
-			return true;
-		}
-	}
-	return &owner == kit.owner && kitSounding();
-}
-
 /// Its rows: new ones get a row there, changed ones their new settings, ones it can't play any more go
 PLACE_SDRAM_TEXT void updateRows(Kit& owner) {
 	std::array<bool, kKitRows> seen{};
@@ -1011,7 +993,7 @@ PLACE_SDRAM_TEXT void updateRows(Kit& owner) {
 	}
 }
 
-/// Gives the FM-1 the first kit in the song with a row it can play, as checkSatellite() does a track
+/// Gives the FM-1 the first SATELLITE kit in the song with a row it can play. It keeps its place as a track does
 PLACE_SDRAM_TEXT void checkKit() {
 	if (bribeSatKitChannels() == 0) {
 		releaseKit();
@@ -1019,9 +1001,9 @@ PLACE_SDRAM_TEXT void checkKit() {
 	}
 	Kit* owner = nullptr;
 	Kit* first = nullptr;
-	Kit* wanted = nullptr;
+	int32_t numKits = 0;
 	for (Output* output = currentSong->firstOutput; output != nullptr; output = output->next) {
-		if (output->type != OutputType::KIT) {
+		if (output->type != OutputType::KIT || !output->satellite) {
 			continue;
 		}
 		auto* candidate = static_cast<Kit*>(output);
@@ -1030,11 +1012,10 @@ PLACE_SDRAM_TEXT void checkKit() {
 		}
 		first = (first == nullptr) ? candidate : first;
 		owner = (candidate == kit.owner) ? candidate : owner;
-		wanted = (wanted == nullptr && kitInUse(*candidate)) ? candidate : wanted;
+		numKits++;
 	}
-	Kit* pick = (owner != nullptr && (wanted == nullptr || kitInUse(*owner))) ? owner
-	            : (wanted != nullptr)                                         ? wanted
-	                                                                          : first;
+	noPlaceKit = numKits > 1;
+	Kit* pick = (owner != nullptr) ? owner : first;
 	if (pick != kit.owner) {
 		if (kit.owner != nullptr) {
 			releaseKit();
@@ -1737,6 +1718,103 @@ PLACE_SDRAM_TEXT uint32_t satelliteParts() {
 	return parts;
 }
 
+/// Says so when a SATELLITE track has no place there, or the FM-1's letting notes go to keep up: once each time
+PLACE_SDRAM_TEXT void checkFull() {
+	constexpr uint32_t kSettle = kSampleRate, kFineAgain = kSampleRate * 30;
+	if (!noPlaceSynth && !noPlaceKit) {
+		noPlaceSince = now();
+		saidNoPlace = false;
+	}
+	else if (!saidNoPlace && now() - noPlaceSince >= kSettle) { // (not while one's making way for another)
+		saidNoPlace = true;
+		sayFull();
+	}
+	// It lets a drum's tail go now and then with nothing to hear, less than one a second in a full set. Too much to play
+	// is several a second
+	constexpr uint32_t kWindow = kSampleRate * 3;
+	constexpr uint8_t kTooMany = 12;
+	const uint8_t cut = cutNotes;
+	if (!cutNotesKnown || now() - cutNotesFrom >= kWindow) {
+		cutNotesFrom = now();
+		cutNotesSeen = cut;
+	}
+	if (((cut - cutNotesSeen) & 127) >= kTooMany) {
+		cutNotesAt = now();
+		if (!saidCutNotes) {
+			saidCutNotes = true;
+			sayFull();
+		}
+	}
+	else if (saidCutNotes && now() - cutNotesAt >= kFineAgain) {
+		saidCutNotes = false;
+	}
+}
+
+/// Whether the FM-1 could play it, places aside. stereo, acid: which places would do
+PLACE_SDRAM_TEXT bool couldPlay(Output& output, bool* stereo, bool* acid) {
+	*stereo = *acid = false;
+	if (output.type == OutputType::KIT) {
+		return kitPlayable(static_cast<Kit&>(output));
+	}
+	if (output.type != OutputType::SYNTH) {
+		return false;
+	}
+	auto& sound = static_cast<SoundInstrument&>(output);
+	ParamManagerForTimeline* knobs = knobsOf(sound);
+	if (setupFor(sound, knobs, slotOf(&sound)) == 0) {
+		return false;
+	}
+	*acid = sound.synthMode == SynthMode::TB303;
+	*stereo = !*acid && needsStereo(sound, knobs);
+	return true;
+}
+
+PLACE_SDRAM_TEXT bool satelliteOffered(Output* output) {
+	if (output == nullptr || currentSong == nullptr) {
+		return false;
+	}
+	if (output->satellite) {
+		return true; // So that it can be turned off with the FM-1 away
+	}
+	bool stereo, acid;
+	return satellite && linked() && couldPlay(*output, &stereo, &acid);
+}
+
+PLACE_SDRAM_TEXT bool setSatellite(Output* output, bool on) {
+	if (output == nullptr || output->satellite == on) {
+		return true;
+	}
+	if (on) {
+		bool stereo, acid;
+		if (!couldPlay(*output, &stereo, &acid)) {
+			return false;
+		}
+		int32_t kits = 0, acids = 0, synths = 0, stereos = stereo ? 1 : 0;
+		for (Output* other = currentSong->firstOutput; other != nullptr; other = other->next) {
+			bool otherStereo, otherAcid;
+			if (other == output || !other->satellite || !couldPlay(*other, &otherStereo, &otherAcid)) {
+				continue;
+			}
+			if (other->type == OutputType::KIT) {
+				kits++;
+			}
+			else if (otherAcid) {
+				acids++;
+			}
+			else {
+				synths++;
+				stereos += otherStereo ? 1 : 0;
+			}
+		}
+		if ((output->type == OutputType::KIT) ? kits > 0 : acid ? acids > 0 : (synths > 1 || stereos > 1)) {
+			sayFull();
+			return false;
+		}
+	}
+	output->satellite = on;
+	return true;
+}
+
 PLACE_SDRAM_TEXT void routine() {
 	static uint32_t ranAt = 0;
 	if (currentSong == nullptr || currentlyAccessingCard != 0) {
@@ -1759,6 +1837,8 @@ PLACE_SDRAM_TEXT void routine() {
 		markOut = false;
 		satelliteEpoch = epoch;
 		satellite = epoch != 0;
+		cutNotesKnown = saidCutNotes = saidNoPlace = false;
+		noPlaceSynth = noPlaceKit = false;
 	}
 	if (satellite && cable == nullptr) {
 		const int d = bribeSatMidiDevice();
@@ -1800,6 +1880,7 @@ PLACE_SDRAM_TEXT void routine() {
 			checkedAt = now();
 			checkSatellite();
 			checkKit();
+			checkFull();
 		}
 		for (Slot& slot : slots) {
 			if (slot.owner != nullptr && slot.setupLength > 0) {
@@ -1881,6 +1962,10 @@ PLACE_SDRAM_TEXT void received(MIDICable& from, uint8_t const* data, int32_t len
 		pingAt = now();
 		if (satellite) {
 			kitHeard(data[2]); // (its second byte: the kit's settings)
+			if (length >= 10) { // (from fm1-sat7: its second core's load, then the notes it's let go early)
+				cutNotes = data[9];
+				cutNotesKnown = true;
+			}
 		}
 		for (int32_t s = 0; s < (satellite ? kSatelliteSlots : kNumSlots); s++) {
 			Slot& slot = slots[s];

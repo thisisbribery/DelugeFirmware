@@ -18,6 +18,7 @@
 
 class Kit;
 class MIDICable;
+class Output;
 class ParamManagerForTimeline;
 class Sound;
 
@@ -26,9 +27,9 @@ class Sound;
 /// replacing the voices before the sound's effects. While there's no computer, or it isn't ready, the track just
 /// renders here. Nothing is saved: the computer picks the tracks.
 ///
-/// Or by an FM-1 with the Bribe Link firmware, on a Deluge that's the USB host ("satellite" below). It has one voice so
-/// far, BRUNO106, and gets a track's settings (share_setup.h) instead of its preset. The first track it can play is
-/// its, with nothing to set: unplug it and the track carries on here.
+/// Or by an FM-1 with the Bribe Link firmware, on a Deluge that's the USB host ("satellite" below). It gets a track's
+/// settings (share_setup.h, which also says which engines it has) instead of its preset. It plays the tracks whose
+/// SATELLITE is on (Output::satellite): one kit, one 303 and two synths. Unplug it and they carry on here.
 namespace deluge::share {
 
 constexpr int32_t kNumSlots = 2; ///< One per stereo input from the host
@@ -66,11 +67,11 @@ void silence(Sound& sound);
 /// Audio routine: sends what's changed on the sound's knobs, and adds the computer's audio for this render
 void render(Sound& sound, ParamManagerForTimeline* params, std::span<StereoSample> buffer);
 
-/// A bit for each of the FM-1's audio parts a track's voices come in on
 /// Whether it comes back from an FM-1 on one channel, before its pan. Then renderMono(), not render()
 bool mono(Sound const* sound);
 void renderMono(Sound& sound, ParamManagerForTimeline* params, std::span<q31_t> buffer);
 
+/// A bit for each of the FM-1's audio parts a track's voices come in on
 uint32_t satelliteParts();
 
 // The FM-1's kit (an FM-1 with kit channels): the plain TRIBE rows of one kit, played and mixed there
@@ -93,6 +94,11 @@ int32_t delay();
 void waitToStart(int32_t pos);
 /// Once it has started
 void started();
+
+/// SATELLITE, a synth track's or a whole kit's: whether to offer it (an FM-1's here and can play it, or it's on already)
+bool satelliteOffered(Output* output);
+/// Turns it on or off. False, with a popup, if the FM-1 has no place left: then it stays off
+bool setSatellite(Output* output, bool on);
 
 /// Main loop: looks after the link
 void routine();

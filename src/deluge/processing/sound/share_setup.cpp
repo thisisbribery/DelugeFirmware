@@ -63,7 +63,8 @@ PLACE_SDRAM_TEXT uint8_t* put14(uint8_t* out, int32_t value) {
 PLACE_SDRAM_TEXT bool hasEngine(deluge::dsp::drum_synth::Engine engine) {
 	using namespace deluge::dsp::drum_synth;
 	return isBruno106(engine) || isBrophet(engine) || isBroog(engine) || isBrash101(engine) || isTribe(engine)
-	       || isCyc(engine) || engine == Engine::DRUM || engine == Engine::SNARE || engine == Engine::METAL;
+	       || isCyc(engine) || isXia(engine) || engine == Engine::DRUM || engine == Engine::SNARE
+	       || engine == Engine::METAL || engine == Engine::GIN || engine == Engine::ULTRAKIK;
 }
 
 /// Whether it has the cables of a sound it plays
