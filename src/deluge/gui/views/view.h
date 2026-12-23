@@ -48,6 +48,13 @@ class Kit;
 // (Is that still a good description? This class is a bit of a mishmash of poorly organised code, sorry.)
 
 /// Assorted utilities for manging the user interface.
+/// What navigateThroughPresetsForInstrumentClip() may do with a MIDI clip's routing to transpose (#5356)
+enum class TransposeRouting : uint8_t {
+	KEEP,  ///< SELECT: never route to transpose, and leave a clip that's routed there alone
+	LEAVE, ///< Route the clip back to a MIDI channel, as SELECT turned right would
+	ENTER, ///< Route the clip to transpose, if the same rules as for a channel allow it
+};
+
 class View {
 public:
 	View();
@@ -92,7 +99,10 @@ public:
 	void instrumentChanged(ModelStackWithTimelineCounter* modelStack, Instrument* newInstrument);
 	/// Step through the current instrument's folder, or with fromFolderStart, go to that folder's first preset
 	void navigateThroughPresetsForInstrumentClip(int32_t offset, ModelStackWithTimelineCounter* modelStack,
-	                                             bool doBlink = false, char const* fromFolderStart = nullptr);
+	                                             bool doBlink = false, char const* fromFolderStart = nullptr,
+	                                             TransposeRouting transposeRouting = TransposeRouting::KEEP);
+	/// Routes a MIDI clip to transpose or back to a MIDI channel, for its Actions menu. Returns whether it changed.
+	bool setClipRoutedToTranspose(ModelStackWithTimelineCounter* modelStack, bool on);
 	void navigateThroughAudioOutputsForAudioClip(int32_t offset, AudioClip* clip, bool doBlink = false);
 	bool changeOutputType(OutputType newOutputType, ModelStackWithTimelineCounter* modelStack, bool doBlink = false);
 	void drawOutputNameFromDetails(OutputType outputType, int32_t slot, int32_t subSlot, char const* name,
@@ -167,13 +177,14 @@ public:
 	                       int32_t* clicks);
 	/// While Glass turns Custom 3: every click is 1 ms, however fast they come
 	bool sliceStartOneMsClicks = false;
-	int32_t calculateKnobPosForModEncoderTurn(deluge::modulation::params::Kind kind, int32_t knobPos, int32_t offset);
+	int32_t calculateKnobPosForModEncoderTurn(ModelStackWithAutoParam* modelStackWithParam, int32_t knobPos,
+	                                          int32_t offset);
 
 	/// Companion: where a gold knob sits now, as a turn of it would read it; INT32_MIN if it has no param
 	int32_t companionModKnobPos(int32_t whichModEncoder);
 
 private:
-	void pretendModKnobsUntouchedForAWhile();
+	void clearModEncoderCenterHolds();
 	void instrumentBeenEdited();
 	void clearMelodicInstrumentMonoExpressionIfPossible();
 

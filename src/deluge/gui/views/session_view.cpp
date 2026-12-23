@@ -576,24 +576,25 @@ moveAfterClipInstance:
 				}
 			}
 			else if (currentUIMode == UI_MODE_NONE) {
-				if (session.hasPlaybackActive()) {
-					if (session.launchEventAtSwungTickCount) {
-						session.cancelAllArming();
-						session.cancelAllLaunchScheduling();
-						session.lastSectionArmed = 255;
-						if (display->haveOLED()) {
-							renderUIsForOled();
-						}
-						else {
-							redrawNumericDisplay();
-						}
-						requestRendering(this, 0, 0xFFFFFFFF);
+				if (session.hasPlaybackActive() && session.launchEventAtSwungTickCount) {
+					// Pressing select while launches are pending cancels them. The song menu opens on the next press.
+					session.cancelAllArming();
+					session.cancelAllLaunchScheduling();
+					session.lastSectionArmed = 255;
+					if (display->haveOLED()) {
+						renderUIsForOled();
 					}
+					else {
+						redrawNumericDisplay();
+					}
+					requestRendering(this, 0, 0xFFFFFFFF);
 				}
-				// open Song FX menu
-				display->setNextTransitionDirection(1);
-				soundEditor.setup();
-				openUI(&soundEditor);
+				else {
+					// open Song FX menu
+					display->setNextTransitionDirection(1);
+					soundEditor.setup();
+					openUI(&soundEditor);
+				}
 			}
 		}
 	}
@@ -4801,6 +4802,9 @@ void SessionView::gridTransitionToSessionView() {
 }
 
 void SessionView::gridTransitionToViewForClip(Clip* clip) {
+	// The pad that entered the clip is no longer held as a selection: the save button would otherwise delete the clip
+	// being entered while the zoom plays, and the gold knobs would then turn the deleted clip
+	gridResetPresses();
 	currentUIMode = UI_MODE_EXPLODE_ANIMATION;
 
 	auto clipX = std::clamp<int32_t>(gridXFromTrack(gridTrackIndexFromTrack(getCurrentOutput(), gridTrackCount())), 0,

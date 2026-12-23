@@ -38,6 +38,7 @@
 #include "hid/buttons.h"
 #include "hid/display/oled.h"
 #include "hid/display/seven_segment.h"
+#include "hid/encoders.h"
 #include "io/midi/midi_device.h"
 #include "io/midi/midi_engine.h"
 #include "io/midi/sysex.h"
@@ -4873,7 +4874,9 @@ void runPendingOpenSetting() {
 	if (getCurrentUI() != getRootUI()) {
 		getCurrentUI()->close(); // Leave whatever is open, so the setting opens fresh
 	}
-	if (getCurrentUI() == getRootUI() && soundEditor.setup(getCurrentClip(), item, source)) {
+	// In a kit Glass shows the selected row, whatever AFFECT ENTIRE says
+	if (getCurrentUI() == getRootUI()
+	    && soundEditor.setup(getCurrentClip(), item, source, SoundEditor::KitTarget::DRUM)) {
 		openUI(&soundEditor);
 	}
 }
@@ -5577,8 +5580,17 @@ void runPendingGold() {
 			continue;
 		}
 		const int32_t offset = pendingGold[k] - now;
-		if (offset != 0) {
-			view.modEncoderAction(which, offset);
+		if (offset == 0) {
+			continue;
+		}
+		view.modEncoderAction(which, offset);
+		// A turn stops at the middle on its way across. Glass sends where to go rather than clicks, so carry on past it
+		const int32_t reached = view.companionModKnobPos(which);
+		const bool between =
+		    (now < reached && reached < pendingGold[k]) || (pendingGold[k] < reached && reached < now);
+		if (between && (reached == 0 || reached == -kKnobPosOffset)) { // (a patch cable's middle is -64)
+			view.modEncoderAction(which, pendingGold[k] - reached);
+			deluge::hid::encoders::modEncoderAt(which).clearCenterHold();
 		}
 	}
 	uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 10);

@@ -47,7 +47,6 @@
 #include "hid/buttons.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
-#include "hid/encoder_input.h"
 #include "hid/encoders.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
@@ -946,7 +945,7 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 		            : paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_DELAY_AMOUNT);
 	}
 	int32_t knobPos = modelStackWithParam->paramCollection->paramValueToKnobPos(value, modelStackWithParam);
-	int32_t newKnobPos = calculateKnobPosForModEncoderTurn(kind, knobPos, offset);
+	int32_t new_knob_pos = calculateKnobPosForModEncoderTurn(modelStackWithParam, knobPos, offset);
 
 	// if you had selected a parameter in performance view and the parameter name
 	// and current value is displayed on the screen, don't show pop-up as the display
@@ -956,7 +955,7 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 	bool editingParamInPerformanceView = false;
 	if (getRootUI() == &performanceView) {
 		editingParamInPerformanceView =
-		    performanceView.possiblyRefreshPerformanceViewDisplay(kind, modelStackWithParam->paramId, newKnobPos);
+		    performanceView.possiblyRefreshPerformanceViewDisplay(kind, modelStackWithParam->paramId, new_knob_pos);
 	}
 
 	// let's see if we're editing the same param in the menu, if so, don't show pop-up
@@ -982,16 +981,16 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 				source2 = paramDescriptor.getTopLevelSource();
 			}
 		}
-		displayModEncoderValuePopup(kind, modelStackWithParam->paramId, newKnobPos, source1, source2);
+		displayModEncoderValuePopup(kind, modelStackWithParam->paramId, new_knob_pos, source1, source2);
 	}
 
-	if (newKnobPos == knobPos) {
+	if (new_knob_pos == knobPos) {
 		return;
 	}
 
 	// midi follow and midi feedback enabled
 	// re-send midi cc because learned parameter value has changed
-	sendMidiFollowFeedback(modelStackWithParam, newKnobPos);
+	sendMidiFollowFeedback(modelStackWithParam, new_knob_pos);
 
 	char newModelStackMemory[MODEL_STACK_MAX_SIZE];
 
@@ -1003,10 +1002,10 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 		modelStackWithParam->setTimelineCounter(nullptr);
 	}
 
-	int32_t newValue = modelStackWithParam->paramCollection->knobPosToParamValue(newKnobPos, modelStackWithParam);
+	int32_t new_value = modelStackWithParam->paramCollection->knobPosToParamValue(new_knob_pos, modelStackWithParam);
 
 	// Perform the actual change
-	modelStackWithParam->autoParam->setValuePossiblyForRegion(newValue, modelStackWithParam, modPos, modLength);
+	modelStackWithParam->autoParam->setValuePossiblyForRegion(new_value, modelStackWithParam, modPos, modLength);
 
 	if (activeModControllableModelStack.timelineCounterIsSet()) {
 		bool noteTailsAllowedAfter =
@@ -1019,10 +1018,7 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 		}
 	}
 
-	// if the newKnobPos == 0, and we're dealing with a param that param that should
-	// indicate (blink) middle value
-	// then blink that middle value and make it harder to turn the knob past middle
-	potentiallyMakeItHarderToTurnKnob(whichModEncoder, modelStackWithParam, newKnobPos);
+	potentiallyMakeItHarderToTurnKnob(whichModEncoder, modelStackWithParam, new_knob_pos);
 
 	// if you're updating a param's value while in the sound editor menu
 	// and it's the same param displayed in the automation editor open underneath
@@ -1289,7 +1285,15 @@ PLACE_SDRAM_TEXT bool View::sliceKnobClicksTo(Sound* sound, ParamManager* paramM
 	return true;
 }
 
-int32_t View::calculateKnobPosForModEncoderTurn(params::Kind kind, int32_t knobPos, int32_t offset) {
+// Patch cable amounts encode zero at knob position -64.
+static constexpr int32_t middleKnobPos(deluge::modulation::params::Kind kind) {
+	return kind == params::Kind::PATCH_CABLE ? -kKnobPosOffset : 0;
+}
+
+int32_t View::calculateKnobPosForModEncoderTurn(ModelStackWithAutoParam* modelStackWithParam, int32_t knobPos,
+                                                int32_t offset) {
+	auto* collection = modelStackWithParam->paramCollection;
+	auto kind = collection->getParamKind();
 	int32_t lowerLimit;
 	int32_t upperLimit = 64_i32;
 
@@ -1303,10 +1307,11 @@ int32_t View::calculateKnobPosForModEncoderTurn(params::Kind kind, int32_t knobP
 			upperLimit = 63;
 		}
 	}
-	int32_t newKnobPos = knobPos + offset;
-	newKnobPos = std::clamp(newKnobPos, lowerLimit, upperLimit);
-
-	return newKnobPos;
+	int32_t new_knob_pos = std::clamp(knobPos + offset, lowerLimit, upperLimit);
+	if (collection->shouldParamIndicateMiddleValue(modelStackWithParam)) {
+		return encoders::ContinuousEncoder::stopAtCenter(knobPos, new_knob_pos, middleKnobPos(kind));
+	}
+	return new_knob_pos;
 }
 
 // get's modelStackWithParam for use with Gold Knobs and ModEncoderAction above
@@ -1426,22 +1431,16 @@ void View::potentiallyMakeItHarderToTurnKnob(int32_t whichModEncoder, ModelStack
                                              int32_t newKnobPos) {
 	params::Kind kind = modelStackWithParam->paramCollection->getParamKind();
 
-	// if you're dealing with a patch cable which has a -128 to +128 range
-	// we'll need to convert it to a 0 - 128 range for purpose of rendering on knob indicators
-	if (kind == params::Kind::PATCH_CABLE) {
-		newKnobPos = view.convertPatchCableKnobPosToIndicatorLevel(newKnobPos + kKnobPosOffset) - kKnobPosOffset;
-	}
-
 	bool shouldParamIndicateMiddleValue =
 	    modelStackWithParam->paramCollection->shouldParamIndicateMiddleValue(modelStackWithParam);
 
-	if (newKnobPos == 0 && shouldParamIndicateMiddleValue) {
+	if (newKnobPos == middleKnobPos(kind) && shouldParamIndicateMiddleValue) {
 		bool isBipolar = isParamBipolar(kind, modelStackWithParam->paramId);
 
 		indicator_leds::blinkKnobIndicator(whichModEncoder, isBipolar);
 
 		// Make it harder to turn that knob away from its centred position
-		deluge::hid::encoders::timeModEncoderLastTurned[whichModEncoder] = AudioEngine::audioSampleTimer - kSampleRate;
+		encoders::modEncoderAt(whichModEncoder).holdAtCenter();
 	}
 	else {
 		indicator_leds::stopBlinkingKnobIndicator(whichModEncoder);
@@ -1940,7 +1939,7 @@ void View::modButtonAction(uint8_t whichButton, bool on) {
 		}
 	}
 
-	pretendModKnobsUntouchedForAWhile();
+	clearModEncoderCenterHolds();
 
 	if (activeModControllableModelStack.modControllable) {
 		if (on) {
@@ -2418,7 +2417,7 @@ void View::setActiveModControllableTimelineCounter(TimelineCounter* timelineCoun
 	if (timelineCounter) {
 		timelineCounter = timelineCounter->getTimelineCounterToRecordTo();
 	}
-	pretendModKnobsUntouchedForAWhile();
+	clearModEncoderCenterHolds();
 
 	ModelStackWithTimelineCounter* modelStack =
 	    setupModelStackWithSong(&activeModControllableModelStack, currentSong)->addTimelineCounter(timelineCounter);
@@ -2450,7 +2449,7 @@ void View::setActiveModControllableTimelineCounter(TimelineCounter* timelineCoun
 void View::setActiveModControllableWithoutTimelineCounter(ModControllable* modControllable,
                                                           ParamManager* paramManager) {
 
-	pretendModKnobsUntouchedForAWhile(); // Why again?
+	clearModEncoderCenterHolds();
 
 	setupModelStackWithSong(&activeModControllableModelStack, currentSong)
 	    ->addTimelineCounter(nullptr)
@@ -2476,7 +2475,7 @@ void View::setModRegion(uint32_t pos, uint32_t length, int32_t noteRowId) {
 	modLength = length;
 	modNoteRowId = noteRowId;
 
-	pretendModKnobsUntouchedForAWhile();
+	clearModEncoderCenterHolds();
 
 	// If holding down a note and not playing, permanently grab values from pos
 	if (length && activeModControllableModelStack.timelineCounterIsSet()
@@ -2498,9 +2497,9 @@ void View::setModRegion(uint32_t pos, uint32_t length, int32_t noteRowId) {
 	}
 }
 
-void View::pretendModKnobsUntouchedForAWhile() {
-	encoders::timeModEncoderLastTurned[0] = encoders::timeModEncoderLastTurned[1] =
-	    AudioEngine::audioSampleTimer - kSampleRate;
+void View::clearModEncoderCenterHolds() {
+	encoders::mod0.clearCenterHold();
+	encoders::mod1.clearCenterHold();
 }
 
 void View::cycleThroughReverbPresets() {
@@ -2824,12 +2823,27 @@ void View::navigateThroughAudioOutputsForAudioClip(int32_t offset, AudioClip* cl
 	setActiveModControllableTimelineCounter(clip); // Necessary? Does ParamManager get moved over too?
 }
 
+namespace {
+bool isRoutedToTranspose(const Output* output) {
+	return output->type == OutputType::MIDI_OUT
+	       && static_cast<const NonAudioInstrument*>(output)->getChannel() == MIDI_CHANNEL_TRANSPOSE;
+}
+} // namespace
+
 void View::navigateThroughPresetsForInstrumentClip(int32_t offset, ModelStackWithTimelineCounter* modelStack,
-                                                   bool doBlink, char const* fromFolderStart) {
+                                                   bool doBlink, char const* fromFolderStart,
+                                                   TransposeRouting transposeRouting) {
 
 	AudioEngine::logAction("navigateThroughPresets");
 
 	if (currentUIMode != UI_MODE_NONE && currentUIMode != UI_MODE_CLIP_PRESSED_IN_SONG_VIEW) {
+		return;
+	}
+
+	// A clip routed to transpose stays there until transpose is turned off in its Actions menu (#5356)
+	if (transposeRouting == TransposeRouting::KEEP
+	    && isRoutedToTranspose(static_cast<InstrumentClip*>(modelStack->getTimelineCounter())->output)) {
+		display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_TRANSPOSE));
 		return;
 	}
 
@@ -2915,45 +2929,40 @@ void View::navigateThroughPresetsForInstrumentClip(int32_t offset, ModelStackWit
 			}
 
 			while (true) {
-				// Use ±1 step regardless of encoder acceleration so channel-wrap logic stays correct.
-				int32_t step = (offset > 0) ? 1 : -1;
-				newChannelSuffix += step;
-
-				// Turned left
-				if (offset < 0) {
-					if (newChannelSuffix < -1) {
-						newChannel = (newChannel + step);
-						if (newChannel < 0) {
-							newChannel = IS_A_DEST + NUM_INTERNAL_DESTS;
-						}
-						else if (newChannel > MIDI_CHANNEL_MPE_UPPER_ZONE && newChannel <= IS_A_DEST) {
-							newChannel = MIDI_CHANNEL_MPE_UPPER_ZONE;
-						}
-						newChannelSuffix = modelStack->song->getMaxMIDIChannelSuffix(newChannel);
-					}
+				// Routing to transpose (from the Actions menu) goes straight there, if the rules below allow it
+				if (transposeRouting == TransposeRouting::ENTER) {
+					newChannel = MIDI_CHANNEL_TRANSPOSE;
+					newChannelSuffix = -1;
 				}
-
-				// Turned right
 				else {
+					// Use ±1 step regardless of encoder acceleration so channel-wrap logic stays correct.
+					int32_t step = (offset > 0) ? 1 : -1;
+					newChannelSuffix += step;
 
-					if (newChannelSuffix >= 26
-					    || newChannelSuffix > modelStack->song->getMaxMIDIChannelSuffix(newChannel)) {
-						newChannel = (newChannel + step);
-						if (newChannel > MIDI_CHANNEL_MPE_UPPER_ZONE && newChannel <= IS_A_DEST) {
-							newChannel = IS_A_DEST + 1;
+					// Turned left
+					if (offset < 0) {
+						if (newChannelSuffix < -1) {
+							newChannel = MIDIInstrument::navigateChannels(newChannel, step);
+							newChannelSuffix = modelStack->song->getMaxMIDIChannelSuffix(newChannel);
 						}
-						else if (newChannel > IS_A_DEST + NUM_INTERNAL_DESTS) {
-							newChannel = 0;
-						}
-						newChannelSuffix = -1;
 					}
-				}
 
-				if (newChannel == oldChannel
-				    && newChannelSuffix == ((MIDIInstrument*)oldNonAudioInstrument)->channelSuffix) {
-					oldNonAudioInstrument->setChannel(oldChannel); // Put it back
-					display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_NO_UNUSED_CHANNELS));
-					return;
+					// Turned right
+					else {
+
+						if (newChannelSuffix >= 26
+						    || newChannelSuffix > modelStack->song->getMaxMIDIChannelSuffix(newChannel)) {
+							newChannel = MIDIInstrument::navigateChannels(newChannel, step);
+							newChannelSuffix = -1;
+						}
+					}
+
+					if (newChannel == oldChannel
+					    && newChannelSuffix == ((MIDIInstrument*)oldNonAudioInstrument)->channelSuffix) {
+						oldNonAudioInstrument->setChannel(oldChannel); // Put it back
+						display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_NO_UNUSED_CHANNELS));
+						return;
+					}
 				}
 
 				if (availabilityRequirement == Availability::ANY) {
@@ -2970,6 +2979,13 @@ void View::navigateThroughPresetsForInstrumentClip(int32_t offset, ModelStackWit
 					                                                   nullptr, nullptr, false)) {
 						break;
 					}
+				}
+
+				// The song's transpose track can't take this clip, e.g. while the clip is active in session
+				if (transposeRouting == TransposeRouting::ENTER) {
+					oldNonAudioInstrument->setChannel(oldChannel); // Put it back
+					display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_TRANSPOSE_TRACK_IN_USE));
+					return;
 				}
 			}
 
@@ -3167,6 +3183,17 @@ getOut:
 	    "E058",
 	    "H058"); // I got this during limited-RAM testing. Maybe there wasn't enough RAM to create the ParamManager or
 	             // store its backup?
+}
+
+bool View::setClipRoutedToTranspose(ModelStackWithTimelineCounter* modelStack, bool on) {
+	auto* clip = static_cast<InstrumentClip*>(modelStack->getTimelineCounter());
+	if (clip->output->type != OutputType::MIDI_OUT || isRoutedToTranspose(clip->output) == on) {
+		return false;
+	}
+	navigateThroughPresetsForInstrumentClip(1, modelStack, true, nullptr,
+	                                        on ? TransposeRouting::ENTER : TransposeRouting::LEAVE);
+	// In chromatic mode, clip view takes the clip out of scale mode when it regains focus from the menu
+	return isRoutedToTranspose(clip->output) == on;
 }
 
 // Returns whether success
