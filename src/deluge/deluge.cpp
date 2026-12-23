@@ -1071,6 +1071,7 @@ void deleteOldSongBeforeLoadingNew() {
 	view.activeModControllableModelStack.setTimelineCounter(nullptr);
 	view.activeModControllableModelStack.paramManager = nullptr;
 
+	deluge::share::songGoing();
 	Song* toDelete = currentSong;
 	currentSong = nullptr;
 	void* toDealloc = dynamic_cast<void*>(toDelete);

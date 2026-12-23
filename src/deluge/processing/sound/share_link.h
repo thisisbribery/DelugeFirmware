@@ -48,6 +48,8 @@ inline bool active(Sound const* sound) {
 inline bool sounding(Sound const* sound) {
 	return anyOwned && soundingSlow(sound);
 }
+/// The song's about to stop being the current one: its tracks give up their places, before its clips are deleted
+void songGoing();
 /// The sound is being deleted
 inline void forget(Sound const* sound) {
 	if (anyOwned) [[unlikely]] {

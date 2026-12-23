@@ -1475,6 +1475,10 @@ PLACE_SDRAM_TEXT void lookAheadSlot(Slot& slot, int64_t tick, uint32_t due) {
 		return;
 	}
 	ParamManagerForTimeline* knobs = &place.clip->paramManager;
+	if (!knobs->containsAnyMainParamCollections()) {
+		slot.aheadLength = 0;
+		return;
+	}
 	if (place.incoming) { // Its next clip. Only one that the FM-1 can play with the settings it has
 		const int32_t length = setupFor(sound, knobs, &slot);
 		if (length != slot.setupLength || memcmp(&setup[1], &slot.setup[1], length - 1) != 0) {
@@ -1669,6 +1673,20 @@ PLACE_SDRAM_TEXT int32_t delay() {
 	return alignBy();
 }
 
+PLACE_SDRAM_TEXT void songGoing() {
+	for (Slot& slot : slots) {
+		release(slot);
+	}
+	releaseKit();
+	numEarly = 0;
+	aheadRunning = false;
+	for (SideChainHit& hit : sideChainHits) {
+		hit.level = 0;
+	}
+	noPlaceSynth = noPlaceKit = false;
+	checkedAt = now() - kSatelliteCheckPeriod; // The next song's get their places straight away
+}
+
 /// What the last render before the start adds to the wait, about
 constexpr int32_t kStartSlack = 4;
 
@@ -1734,7 +1752,7 @@ PLACE_SDRAM_TEXT void checkFull() {
 	constexpr uint32_t kWindow = kSampleRate * 3;
 	constexpr uint8_t kTooMany = 12;
 	const uint8_t cut = cutNotes;
-	if (!cutNotesKnown || now() - cutNotesFrom >= kWindow) {
+	if (now() - cutNotesFrom >= kWindow) {
 		cutNotesFrom = now();
 		cutNotesSeen = cut;
 	}
@@ -1964,7 +1982,11 @@ PLACE_SDRAM_TEXT void received(MIDICable& from, uint8_t const* data, int32_t len
 			kitHeard(data[2]); // (its second byte: the kit's settings)
 			if (length >= 10) { // (from fm1-sat7: its second core's load, then the notes it's let go early)
 				cutNotes = data[9];
-				cutNotesKnown = true;
+				if (!cutNotesKnown) { // (it may have been on, and counting, before this Deluge was)
+					cutNotesKnown = true;
+					cutNotesSeen = cutNotes;
+					cutNotesFrom = now();
+				}
 			}
 		}
 		for (int32_t s = 0; s < (satellite ? kSatelliteSlots : kNumSlots); s++) {

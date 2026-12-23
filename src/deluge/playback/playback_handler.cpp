@@ -1559,6 +1559,7 @@ void PlaybackHandler::doSongSwap(bool preservePlayPosition) {
 	// Swap stuff over
 	AudioEngine::killAllVoices(true);
 	midiFollow.clearStoredClips(); // need to clear clip pointers stored for previous song
+	deluge::share::songGoing();
 	currentSong = preLoadedSong;
 	deluge::scenes::scenes.songBecameCurrent(); // Its scenes go on from the UI routine
 	AudioEngine::mustUpdateReverbParamsBeforeNextRender = true;
