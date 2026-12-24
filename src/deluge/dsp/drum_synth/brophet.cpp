@@ -685,10 +685,11 @@ void useSettings(Voice& v, const Settings& s) {
 	v.baseFor = 0;
 }
 
-/// render() when osc B restarts osc A in this buffer and nothing else moves inside it: straight runs from sync to sync
-[[gnu::hot, gnu::noinline]] static void renderSynced(Voice& v, uint32_t incA, uint32_t pwTarget, int32_t dPwA,
-                                                     int32_t* out, int32_t n, int32_t amplitude,
-                                                     int32_t amplitudeIncrement) {
+/// render() when no knob moves and nothing bends osc A inside the buffer, as most of the time: straight runs, from sync
+/// to sync if osc B restarts it
+[[gnu::hot, gnu::noinline]] static void renderStraight(Voice& v, uint32_t incA, uint32_t pwTarget, int32_t dPwA,
+                                                       bool sync, int32_t* out, int32_t n, int32_t amplitude,
+                                                       int32_t amplitudeIncrement) {
 	const Settings& s = v.settings;
 	alignas(16) int32_t mix[kRoom];
 	if (incA != v.recipAFor) {
@@ -710,17 +711,20 @@ void useSettings(Voice& v, const Settings& s) {
 	std::array<Restart, kMaxRampSamples> restarts;
 	int32_t num = 0, at = 0;
 	uint32_t phase = v.phaseA; // the sample before at's
-	forEachWrap(rampsB.phase ^ kHalfCycle, rampsB.inc, v.recipB, n, [&](int32_t k, int32_t x) {
-		const uint32_t before = phase + incA * static_cast<uint32_t>(k - at);
-		const uint32_t now = kHalfCycle + (mulHigh(incA, static_cast<uint32_t>(x)) << 2);
-		restarts[num++] = {k, x, before, now};
-		phase = now - incA;
-		at = k;
-	});
+	if (sync) {
+		forEachWrap(rampsB.phase ^ kHalfCycle, rampsB.inc, v.recipB, n, [&](int32_t k, int32_t x) {
+			const uint32_t before = phase + incA * static_cast<uint32_t>(k - at);
+			const uint32_t now = kHalfCycle + (mulHigh(incA, static_cast<uint32_t>(x)) << 2);
+			restarts[num++] = {k, x, before, now};
+			phase = now - incA;
+			at = k;
+		});
+	}
 	// The waves: each run over the end of the one before
 	const Gains toB{s.sawB + s.pulseB, s.pulseB, s.triB};
 	// One restart is usual: osc B then goes in with osc A's runs
-	const bool both = s.mixB != 0 && num < 2 && (toB.tri == 0 || (toA.pulse != 0 && toB.pulse != 0));
+	const bool heardB = s.mixB != 0 && v.incB != 0;
+	const bool both = heardB && num < 2 && (toB.tri == 0 || (toA.pulse != 0 && toB.pulse != 0));
 	auto run = [&](int32_t k, int32_t end, uint32_t phase) {
 		if (both) {
 			const auto on = static_cast<uint32_t>(k);
@@ -745,7 +749,7 @@ void useSettings(Voice& v, const Settings& s) {
 		v.tailSaw = v.tailPulse = 0;
 	}
 	mix[n] = 0;
-	if (s.mixB != 0) {
+	if (heardB) {
 		if (!both) {
 			fillFor<true>(mix, n, rampsB, toB, {});
 			mix[n] = 0;
@@ -920,10 +924,11 @@ void useSettings(Voice& v, const Settings& s) {
 	if (bends && !sync && v.still && v.pwB == s.pwB && v.incA < s.steadyTo) {
 		return renderBent(v, incA, pwTarget, rest, out, n, amplitude, amplitudeIncrement);
 	}
-	if (sync && !bends && v.still && v.pwB == s.pwB && incA < 0x70000000u) {
+	if (!bends && v.still && v.pwB == s.pwB && incA < 0x70000000u) [[likely]] {
+		// (osc A's width has to move slower than its phase)
 		const int32_t dPwA = (pwTarget != v.pwA) ? rampStep(0, static_cast<int32_t>(pwTarget - v.pwA), n) : 0;
 		if (s.pulseA == 0 || static_cast<uint32_t>(std::abs(dPwA)) <= (incA >> 2)) {
-			return renderSynced(v, incA, pwTarget, dPwA, out, n, amplitude, amplitudeIncrement);
+			return renderStraight(v, incA, pwTarget, dPwA, sync, out, n, amplitude, amplitudeIncrement);
 		}
 	}
 
@@ -968,12 +973,7 @@ void useSettings(Voice& v, const Settings& s) {
 		const Ramps rampsA{v.phaseA, incA, v.phaseA - v.pwA + kHalfCycle, incA - static_cast<uint32_t>(dPwA)};
 		const Gains toA{to[SAW_A] + to[PULSE_A], to[PULSE_A], 0};
 		const Gains toB{to[SAW_B] + to[PULSE_B], to[PULSE_B], to[TRI_B]};
-		// (a triangle with less than two pulses beside it is cheaper on its own)
-		const bool both = heardB && !moving && (toB.tri == 0 || (toA.pulse != 0 && toB.pulse != 0));
-		if (both) {
-			fillBothFor(mix, n, rampsA, toA, rampsB, toB);
-		}
-		else if (moving) {
+		if (moving) {
 			fillFor<false>(mix, n, rampsA, {from[SAW_A] + from[PULSE_A], from[PULSE_A], 0},
 			               {d[SAW_A] + d[PULSE_A], d[PULSE_A], 0});
 		}
@@ -992,7 +992,7 @@ void useSettings(Voice& v, const Settings& s) {
 				fillFor<true>(mix, n, rampsB, {from[SAW_B] + from[PULSE_B], from[PULSE_B], from[TRI_B]},
 				              {d[SAW_B] + d[PULSE_B], d[PULSE_B], d[TRI_B]});
 			}
-			else if (!both) {
+			else {
 				fillFor<true>(mix, n, rampsB, toB, {});
 			}
 			mix[n] = 0;
