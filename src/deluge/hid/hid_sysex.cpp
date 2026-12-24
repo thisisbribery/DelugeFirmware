@@ -6179,7 +6179,7 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 	}
 	if (data[2] == 40) { // TEST ONLY: 40 <bits> = the bench's old / new code paths
 		if (len >= 4) {
-			deluge::cpu_meter::variant = data[3] & 0x7F;
+			deluge::cpu_meter::variant = data[3] & 0x3F;
 		}
 		return;
 	}

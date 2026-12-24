@@ -37,9 +37,9 @@
  * - Delay lines aren't cleared for a new note: what hasn't been written yet reads as silence.
  */
 
+#include "dsp/drum_synth/rings.h"
 #include "definitions.h"
 #include "dsp/drum_synth/drum_synth.h"
-#include "dsp/drum_synth/rings.h"
 #include "dsp/drum_synth/sine_q31.h"
 #include "processing/engines/cpu_probe.h"
 #include "util/fixedpoint.h"
@@ -359,8 +359,8 @@ inline float32x4_t tanAccurate(float32x4_t f) {
 }
 
 /// max(x, 0), without a compare
-/// A float that's never under 0 (nor -0), to compare as a whole number: from memory that leaves the FPU out of it, which
-/// the core otherwise waits for until all it was given is done
+/// A float that's never under 0 (nor -0), to compare as a whole number: from memory that leaves the FPU out of it,
+/// which the core otherwise waits for until all it was given is done
 [[gnu::always_inline]] inline int32_t bitsOf(const float& x) {
 	int32_t bits;
 	std::memcpy(&bits, &x, sizeof(bits));
@@ -911,7 +911,12 @@ public:
 	int32_t holdoff;
 	uint32_t rng;
 	uint32_t wp;
-	int32_t valid; ///< Samples back from wp that hold string data (since the voice was reset), up to a whole line
+	bool half;         ///< It runs at half the sample rate (rings_halves.h),
+	bool halfNew;      ///< since just now,
+	float halfNote;    ///< from this note on
+	int32_t halfWait;  ///< Runs since something moved
+	int32_t halfReady; ///< Strings that are worked out for it
+	int32_t valid;     ///< Samples back from wp that hold string data (since the voice was reset), up to a whole line
 	Model model;
 	bool pendingStrike;
 	bool silent;
@@ -1014,6 +1019,8 @@ RINGS_SELDOM void startModel(Voice& v, Model model) {
 	}
 	v.excNote = -1.f;
 	v.limiterPeak = 1 << 21; // Half
+	v.half = false;
+	v.halfWait = v.halfReady = 0;
 	resetModes(v);
 	resetStrings(v);
 	resetFm(v);
@@ -1045,6 +1052,9 @@ constexpr std::array<float, 2 * kHissStride> kHiss = [] {
 	return hiss;
 }();
 
+/// White noise is as strong in each Hz at half rate
+constexpr float kHalfNoise = 0.70710678f;
+
 /// The bow's noise level, before the excitation filter
 float bowGain(float bow) {
 	return bow * bow * 0.5f;
@@ -1054,12 +1064,21 @@ float bowGain(float bow) {
 struct Entry {
 	float shelf = 0.f, gain = 1.f;
 };
-[[gnu::always_inline]] inline Entry entryOf(const float* taps) {
+/// (at half rate a third of the way up: as at a sixth here, a cosine of kHalfEntry)
+constexpr float kHalfEntry = 0.8660254f;
+[[gnu::always_inline]] inline Entry entryOf(const float* taps, float cosine = 0.5f) {
 	// The FIR's amplitude is middle + 2 outer cos w, on a low pass's 1 + cos w: both together as p + q cos w, the same
 	// at 0 and at a sixth of the sample rate
 	const float outer = 2.f * taps[0], middle = taps[1];
 	const float gain = outer + middle;
-	return {3.f - 3.f * (middle + 0.5f * outer) / gain, gain};
+	return {3.f - 3.f * (middle + cosine * outer) / gain, gain};
+}
+
+/// The excitation filter's g for half rate: as it was at the cutoff, or at 4 kHz if that's lower
+float halfRateG(float cutoff) {
+	const float g = std::min(tanDirty(cutoff), 3.f); // Over 7 kHz it's all the same
+	const float t = std::min(g, 0.2929f);
+	return g * 2.f / (1.f - t * t);
 }
 
 /// Keeps Rings' excitation filter (low pass, q 1.5) on the note and brightness
@@ -1068,16 +1087,23 @@ RINGS_SELDOM void tuneExciter(Voice& v, float f0, float brightness, Entry entry)
 	    && entry.gain == v.excGain) {
 		return;
 	}
+	const bool fresh = v.excNote < 0.f;
 	v.excBrightness = brightness;
 	v.excNote = f0;
 	v.excShelf = entry.shelf;
 	v.excGain = entry.gain;
 	const float cutoff = brightness * (2.f - brightness);
 	v.excCutoff = std::min(f0 * semitonesToRatio((cutoff - 0.5f) * 96.f), 0.499f);
+	const float g = v.half ? halfRateG(v.excCutoff) : tanDirty(v.excCutoff);
 	// Up high the shelf would lift what's near half the sample rate
-	const float g = tanDirty(v.excCutoff);
-	v.entryApart = g > 0.4f && (entry.shelf != 0.f || entry.gain != 1.f);
+	v.entryApart = !v.half && g > 0.4f && (entry.shelf != 0.f || entry.gain != 1.f);
 	v.entryApart ? v.exciter.set(g, 1.f / 1.5f) : v.exciter.set(g, 1.f / 1.5f, entry.shelf, entry.gain);
+	if (fresh) {
+		// From one rate to the other: it goes on from where it was, at rest
+		const float in = v.excState[3] * (1.f - v.exciter.one - v.exciter.two) * reciprocal(2.f + v.exciter.middle);
+		v.excState[0] = v.excState[1] = in;
+		v.excState[2] = v.excState[3];
+	}
 }
 
 /// Slow average of what goes into the strings: taken off it, as Rings' DC blocker does (pole 1 - 10 / sr)
@@ -1103,7 +1129,8 @@ RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
 			in = x;
 		}
 	}
-	else if (pulse == 0.f && (bitsOf(v.excState[0]) | bitsOf(v.excState[1]) | bitsOf(v.excState[2]) | bitsOf(v.excState[3])) == 0) {
+	else if (pulse == 0.f
+	         && (bitsOf(v.excState[0]) | bitsOf(v.excState[1]) | bitsOf(v.excState[2]) | bitsOf(v.excState[3])) == 0) {
 		return false; // At rest
 	}
 	else if (pulse == 0.f && std::fabs(v.excState[2]) + std::fabs(v.excState[3]) < 1e-7f) {
@@ -1145,10 +1172,13 @@ RINGS_SELDOM void shapeModes(Voice& v, float structure, float brightness, float 
 	}
 }
 
+/// The highest mode, in cycles a sample, and at half rate
+constexpr float kModesTop = 0.49f, kHalfTop = 0.2f;
+
 /// The rest of it, into direct form biquads
-void tuneModes(Voice& v, float frequency) {
+void tuneModes(Voice& v, float frequency, float top) {
 	int32_t numModes = kMaxModes;
-	while (numModes > 0 && v.partial[numModes - 1] * frequency >= 0.49f) {
+	while (numModes > 0 && v.partial[numModes - 1] * frequency >= top) {
 		numModes--;
 	}
 	if (numModes != v.numModes) {
@@ -1249,283 +1279,46 @@ template <bool kInput>
 	return vaddq_f32(vaddq_f32(p, y1), vmlsq_f32(y1, e1, y1));
 }
 
-/// A run of four modes, or eight side by side (kPair), added to the per-lane sums or starting them (kFirst). Two
-/// samples a pass, so the states swap roles rather than move. kRamp: the gains move by a step a sample.
-template <bool kPair, bool kLow, bool kInput, bool kRamp, bool kFirst>
-void modePass(Voice& v, int32_t ka, int32_t kb, const float* dx, float* acc, const float* gainStep) {
-	const int32_t oa = 4 * ka, ob = 4 * kb;
+/// A run of four modes, added to the per-lane sums or starting them (kFirst). Two samples a pass, so the states swap
+/// roles rather than move. kRamp: the gains move by a step a sample.
+template <bool kLow, bool kInput, bool kRamp, bool kFirst>
+void modePass(Voice& v, int32_t ka, const float* dx, float* acc, const float* gainStep) {
+	const int32_t oa = 4 * ka;
 	const float32x4_t none = vdupq_n_f32(0.f);
 	float32x4_t ya1 = vld1q_f32(v.y1 + oa);
 	float32x4_t ya2 = vld1q_f32(v.y2 + oa);
-	float32x4_t yb1 = kPair ? vld1q_f32(v.y1 + ob) : none;
-	float32x4_t yb2 = kPair ? vld1q_f32(v.y2 + ob) : none;
 	const float32x4_t ca = kLow ? vld1q_f32(v.e1) : vld1q_f32(v.c1 + oa);
 	const float32x4_t aa = kLow ? vld1q_f32(v.e2) : vld1q_f32(v.a2 + oa);
 	const float32x4_t ba = kInput ? vld1q_f32(v.b0 + oa) : none;
-	const float32x4_t cb = kPair ? vld1q_f32(v.c1 + ob) : none;
-	const float32x4_t ab = kPair ? vld1q_f32(v.a2 + ob) : none;
-	const float32x4_t bb = (kPair && kInput) ? vld1q_f32(v.b0 + ob) : none;
 	float32x4_t ga = vld1q_f32(v.gain + oa);
-	float32x4_t gb = kPair ? vld1q_f32(v.gain + ob) : none;
 	const float32x4_t gsa = kRamp ? vld1q_f32(gainStep + oa) : none;
-	const float32x4_t gsb = (kRamp && kPair) ? vld1q_f32(gainStep + ob) : none;
-	auto step = [&](float32x4_t& a1, float32x4_t& a2, float32x4_t& b1, float32x4_t& b2) __attribute__((always_inline)) {
+	auto step = [&](float32x4_t& a1, float32x4_t& a2) __attribute__((always_inline)) {
 		if constexpr (kLow) {
 			a2 = lowModeStep<kInput>(a1, a2, dx, ca, aa, ba);
 		}
 		else {
 			a2 = modeStep<kInput>(a1, a2, dx, ca, aa, ba);
 		}
-		if constexpr (kPair) {
-			b2 = modeStep<kInput>(b1, b2, dx, cb, ab, bb);
-		}
 		if constexpr (kInput) {
 			dx++;
 		}
 		if constexpr (kRamp) {
 			ga = vaddq_f32(ga, gsa);
-			gb = vaddq_f32(gb, gsb);
 		}
-		float32x4_t sum = kFirst ? vmulq_f32(ga, a2) : vmlaq_f32(vld1q_f32(acc), ga, a2);
-		if constexpr (kPair) {
-			sum = vmlaq_f32(sum, gb, b2);
-		}
-		vst1q_f32(acc, sum);
+		vst1q_f32(acc, kFirst ? vmulq_f32(ga, a2) : vmlaq_f32(vld1q_f32(acc), ga, a2));
 		acc += 4;
 	};
 	for (int32_t i = 0; i < kRun; i += 2) {
-		step(ya1, ya2, yb1, yb2);
-		step(ya2, ya1, yb2, yb1);
+		step(ya1, ya2);
+		step(ya2, ya1);
 	}
-	vst1q_f32(v.y1 + oa, ya1);
-	vst1q_f32(v.y2 + oa, ya2);
-	if constexpr (kPair) {
-		vst1q_f32(v.y1 + ob, yb1);
-		vst1q_f32(v.y2 + ob, yb2);
-	}
-}
-
-/// The same with the gains still and nothing low: eight modes side by side, two samples a pass
-template <bool kFirst, bool kInput>
-RINGS_IN_ORDER void modePair(Voice& v, int32_t ka, int32_t kb, const float* dx, float* acc) {
-	const int32_t oa = 4 * ka, ob = 4 * kb;
-	float32x4_t ya1 = vld1q_f32(v.y1 + oa), ya2 = vld1q_f32(v.y2 + oa);
-	float32x4_t yb1 = vld1q_f32(v.y1 + ob), yb2 = vld1q_f32(v.y2 + ob);
-	const float32x4_t ca = vld1q_f32(v.c1 + oa), cb = vld1q_f32(v.c1 + ob);
-	const float32x4_t na = vnegq_f32(vld1q_f32(v.a2 + oa)), nb = vnegq_f32(vld1q_f32(v.a2 + ob));
-	const float32x4_t ga = vld1q_f32(v.gain + oa), gb = vld1q_f32(v.gain + ob);
-	float32x4_t ba, bb;
-	if constexpr (kInput) {
-		ba = vld1q_f32(v.b0 + oa);
-		bb = vld1q_f32(v.b0 + ob);
-	}
-	const float* const end = acc + 4 * kRun;
-	do {
-		if constexpr (!kFirst && !kInput) {
-			const float32x4_t pa0 = vmulq_f32(na, ya2);
-			ya2 = vmlaq_f32(pa0, ca, ya1);
-			const float32x4_t pb0 = vmulq_f32(nb, yb2);
-			yb2 = vmlaq_f32(pb0, cb, yb1);
-			const float32x4_t pa1 = vmulq_f32(na, ya1);
-			float32x4_t s0 = vld1q_f32(acc);
-			ya1 = vmlaq_f32(pa1, ca, ya2);
-			const float32x4_t pb1 = vmulq_f32(nb, yb1);
-			yb1 = vmlaq_f32(pb1, cb, yb2);
-			s0 = vmlaq_f32(s0, ga, ya2);
-			float32x4_t s1 = vld1q_f32(acc + 4);
-			s1 = vmlaq_f32(s1, ga, ya1);
-			s0 = vmlaq_f32(s0, gb, yb2);
-			s1 = vmlaq_f32(s1, gb, yb1);
-			vst1q_f32(acc, s0);
-			vst1q_f32(acc + 4, s1);
-			acc += 8;
-		}
-		else if constexpr (!kFirst) {
-			float32x2_t d = vld1_f32(dx);
-			float32x4_t s1 = vld1q_f32(acc + 4);
-			float32x4_t pa0 = vmulq_lane_f32(ba, d, 0);
-			pa0 = vmlaq_f32(pa0, na, ya2);
-			float32x4_t pb0 = vmulq_lane_f32(bb, d, 0);
-			float32x4_t pa1 = vmulq_lane_f32(ba, d, 1);
-			ya2 = vmlaq_f32(pa0, ca, ya1);
-			pb0 = vmlaq_f32(pb0, nb, yb2);
-			pa1 = vmlaq_f32(pa1, na, ya1);
-			float32x4_t pb1 = vmulq_lane_f32(bb, d, 1);
-			yb2 = vmlaq_f32(pb0, cb, yb1);
-			ya1 = vmlaq_f32(pa1, ca, ya2);
-			pb1 = vmlaq_f32(pb1, nb, yb1);
-			float32x4_t s0 = vld1q_f32(acc);
-			yb1 = vmlaq_f32(pb1, cb, yb2);
-			dx += 2;
-			s0 = vmlaq_f32(s0, ga, ya2);
-			s1 = vmlaq_f32(s1, ga, ya1);
-			s0 = vmlaq_f32(s0, gb, yb2);
-			s1 = vmlaq_f32(s1, gb, yb1);
-			vst1q_f32(acc, s0);
-			vst1q_f32(acc + 4, s1);
-			acc += 8;
-		}
-		else if constexpr (!kInput) {
-			const float32x4_t pa0 = vmulq_f32(na, ya2);
-			const float32x4_t pb0 = vmulq_f32(nb, yb2);
-			ya2 = vmlaq_f32(pa0, ca, ya1);
-			yb2 = vmlaq_f32(pb0, cb, yb1);
-			const float32x4_t pb1 = vmulq_f32(nb, yb1);
-			const float32x4_t pa1 = vmulq_f32(na, ya1);
-			ya1 = vmlaq_f32(pa1, ca, ya2);
-			yb1 = vmlaq_f32(pb1, cb, yb2);
-			float32x4_t s0 = vmulq_f32(ga, ya2);
-			s0 = vmlaq_f32(s0, gb, yb2);
-			float32x4_t s1 = vmulq_f32(ga, ya1);
-			s1 = vmlaq_f32(s1, gb, yb1);
-			vst1q_f32(acc, s0);
-			vst1q_f32(acc + 4, s1);
-			acc += 8;
-		}
-		else {
-			float32x2_t d = vld1_f32(dx);
-			float32x4_t pa0 = vmulq_lane_f32(ba, d, 0);
-			pa0 = vmlaq_f32(pa0, na, ya2);
-			float32x4_t pb0 = vmulq_lane_f32(bb, d, 0);
-			pb0 = vmlaq_f32(pb0, nb, yb2);
-			float32x4_t pa1 = vmulq_lane_f32(ba, d, 1);
-			float32x4_t pb1 = vmulq_lane_f32(bb, d, 1);
-			ya2 = vmlaq_f32(pa0, ca, ya1);
-			yb2 = vmlaq_f32(pb0, cb, yb1);
-			pa1 = vmlaq_f32(pa1, na, ya1);
-			dx += 2;
-			pb1 = vmlaq_f32(pb1, nb, yb1);
-			ya1 = vmlaq_f32(pa1, ca, ya2);
-			yb1 = vmlaq_f32(pb1, cb, yb2);
-			float32x4_t s0 = vmulq_f32(ga, ya2);
-			s0 = vmlaq_f32(s0, gb, yb2);
-			float32x4_t s1 = vmulq_f32(ga, ya1);
-			s1 = vmlaq_f32(s1, gb, yb1);
-			vst1q_f32(acc, s0);
-			vst1q_f32(acc + 4, s1);
-			acc += 8;
-		}
-	} while (acc != end);
-	vst1q_f32(v.y1 + oa, ya1);
-	vst1q_f32(v.y2 + oa, ya2);
-	vst1q_f32(v.y1 + ob, yb1);
-	vst1q_f32(v.y2 + ob, yb2);
-}
-
-/// and four modes, four samples a pass
-template <bool kFirst, bool kInput>
-RINGS_IN_ORDER void modeSingle(Voice& v, int32_t ka, const float* dx, float* acc) {
-	const int32_t oa = 4 * ka;
-	float32x4_t ya1 = vld1q_f32(v.y1 + oa), ya2 = vld1q_f32(v.y2 + oa);
-	const float32x4_t ca = vld1q_f32(v.c1 + oa), na = vnegq_f32(vld1q_f32(v.a2 + oa)), ga = vld1q_f32(v.gain + oa);
-	float32x4_t ba;
-	if constexpr (kInput) {
-		ba = vld1q_f32(v.b0 + oa);
-	}
-	const float* const end = acc + 4 * kRun;
-	do {
-		if constexpr (!kFirst && !kInput) {
-			const float32x4_t pa0 = vmulq_f32(na, ya2);
-			ya2 = vmlaq_f32(pa0, ca, ya1);
-			float32x4_t s2 = vld1q_f32(acc + 8);
-			float32x4_t s0 = vld1q_f32(acc);
-			const float32x4_t pa1 = vmulq_f32(na, ya1);
-			ya1 = vmlaq_f32(pa1, ca, ya2);
-			const float32x4_t pa2 = vmulq_f32(na, ya2);
-			s0 = vmlaq_f32(s0, ga, ya2);
-			float32x4_t s1 = vld1q_f32(acc + 4);
-			ya2 = vmlaq_f32(pa2, ca, ya1);
-			s1 = vmlaq_f32(s1, ga, ya1);
-			const float32x4_t pa3 = vmulq_f32(na, ya1);
-			float32x4_t s3 = vld1q_f32(acc + 12);
-			ya1 = vmlaq_f32(pa3, ca, ya2);
-			s2 = vmlaq_f32(s2, ga, ya2);
-			s3 = vmlaq_f32(s3, ga, ya1);
-			vst1q_f32(acc + 4, s1);
-			vst1q_f32(acc, s0);
-			vst1q_f32(acc + 8, s2);
-			vst1q_f32(acc + 12, s3);
-			acc += 16;
-		}
-		else if constexpr (!kFirst) {
-			float32x2_t d0 = vld1_f32(dx);
-			float32x2_t d2 = vld1_f32(dx + 2);
-			float32x4_t s1 = vld1q_f32(acc + 4);
-			float32x4_t pa0 = vmulq_lane_f32(ba, d0, 0);
-			pa0 = vmlaq_f32(pa0, na, ya2);
-			dx += 4;
-			float32x4_t s0 = vld1q_f32(acc);
-			ya2 = vmlaq_f32(pa0, ca, ya1);
-			float32x4_t pa1 = vmulq_lane_f32(ba, d0, 1);
-			pa1 = vmlaq_f32(pa1, na, ya1);
-			float32x4_t pa2 = vmulq_lane_f32(ba, d2, 0);
-			ya1 = vmlaq_f32(pa1, ca, ya2);
-			pa2 = vmlaq_f32(pa2, na, ya2);
-			float32x4_t pa3 = vmulq_lane_f32(ba, d2, 1);
-			s0 = vmlaq_f32(s0, ga, ya2);
-			ya2 = vmlaq_f32(pa2, ca, ya1);
-			pa3 = vmlaq_f32(pa3, na, ya1);
-			s1 = vmlaq_f32(s1, ga, ya1);
-			float32x4_t s2 = vld1q_f32(acc + 8);
-			ya1 = vmlaq_f32(pa3, ca, ya2);
-			s2 = vmlaq_f32(s2, ga, ya2);
-			float32x4_t s3 = vld1q_f32(acc + 12);
-			vst1q_f32(acc + 4, s1);
-			s3 = vmlaq_f32(s3, ga, ya1);
-			vst1q_f32(acc, s0);
-			vst1q_f32(acc + 8, s2);
-			vst1q_f32(acc + 12, s3);
-			acc += 16;
-		}
-		else if constexpr (!kInput) {
-			const float32x4_t pa0 = vmulq_f32(na, ya2);
-			ya2 = vmlaq_f32(pa0, ca, ya1);
-			const float32x4_t pa1 = vmulq_f32(na, ya1);
-			ya1 = vmlaq_f32(pa1, ca, ya2);
-			const float32x4_t s0 = vmulq_f32(ga, ya2);
-			const float32x4_t pa2 = vmulq_f32(na, ya2);
-			ya2 = vmlaq_f32(pa2, ca, ya1);
-			const float32x4_t s1 = vmulq_f32(ga, ya1);
-			vst1q_f32(acc, s0);
-			const float32x4_t pa3 = vmulq_f32(na, ya1);
-			ya1 = vmlaq_f32(pa3, ca, ya2);
-			const float32x4_t s2 = vmulq_f32(ga, ya2);
-			vst1q_f32(acc + 4, s1);
-			vst1q_f32(acc + 8, s2);
-			const float32x4_t s3 = vmulq_f32(ga, ya1);
-			vst1q_f32(acc + 12, s3);
-			acc += 16;
-		}
-		else {
-			float32x2_t d0 = vld1_f32(dx);
-			float32x2_t d2 = vld1_f32(dx + 2);
-			float32x4_t pa0 = vmulq_lane_f32(ba, d0, 0);
-			pa0 = vmlaq_f32(pa0, na, ya2);
-			float32x4_t pa3 = vmulq_lane_f32(ba, d2, 1);
-			ya2 = vmlaq_f32(pa0, ca, ya1);
-			float32x4_t pa1 = vmulq_lane_f32(ba, d0, 1);
-			pa1 = vmlaq_f32(pa1, na, ya1);
-			ya1 = vmlaq_f32(pa1, ca, ya2);
-			float32x4_t pa2 = vmulq_lane_f32(ba, d2, 0);
-			pa2 = vmlaq_f32(pa2, na, ya2);
-			const float32x4_t s0 = vmulq_f32(ga, ya2);
-			ya2 = vmlaq_f32(pa2, ca, ya1);
-			vst1q_f32(acc, s0);
-			dx += 4;
-			pa3 = vmlaq_f32(pa3, na, ya1);
-			const float32x4_t s1 = vmulq_f32(ga, ya1);
-			ya1 = vmlaq_f32(pa3, ca, ya2);
-			vst1q_f32(acc + 4, s1);
-			const float32x4_t s2 = vmulq_f32(ga, ya2);
-			const float32x4_t s3 = vmulq_f32(ga, ya1);
-			vst1q_f32(acc + 8, s2);
-			vst1q_f32(acc + 12, s3);
-			acc += 16;
-		}
-	} while (acc != end);
 	vst1q_f32(v.y1 + oa, ya1);
 	vst1q_f32(v.y2 + oa, ya2);
 }
+
+#if defined(__arm__)
+#include "dsp/drum_synth/rings_modes.h"
+#endif
 
 /// Each sample's four lanes into one
 RINGS_IN_ORDER void sumLanes(const float* from, float* out) {
@@ -1566,26 +1359,27 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 	// The lowest four. Above about 130 Hz the plain form is in tune to a fraction of a cent: they join the rest.
 	int32_t i = 0;
 	if (list[0] == 0 && v.modalFrequency < 0.003f) {
-		modePass<false, true, kInput, kRamp, true>(v, 0, 0, dx, acc, gainStep);
+		modePass<true, kInput, kRamp, true>(v, 0, dx, acc, gainStep);
 		i = 1;
 	}
-	else if (count >= 2) {
-		kRamp ? modePass<true, false, kInput, kRamp, true>(v, list[0], list[1], dx, acc, gainStep)
-		      : modePair<true, kInput>(v, list[0], list[1], dx, acc);
-		i = 2;
-	}
-	else {
-		kRamp ? modePass<false, false, kInput, kRamp, true>(v, list[0], 0, dx, acc, gainStep)
-		      : modeSingle<true, kInput>(v, list[0], dx, acc);
-		i = 1;
-	}
-	for (; i + 1 < count; i += 2) {
-		kRamp ? modePass<true, false, kInput, kRamp, false>(v, list[i], list[i + 1], dx, acc, gainStep)
-		      : modePair<false, kInput>(v, list[i], list[i + 1], dx, acc);
-	}
-	if (i < count) {
-		kRamp ? modePass<false, false, kInput, kRamp, false>(v, list[i], 0, dx, acc, gainStep)
-		      : modeSingle<false, kInput>(v, list[i], dx, acc);
+	for (; i < count; i++) {
+#if defined(__arm__)
+		if constexpr (kRamp) {
+			(i == 0) ? modesFourMoving<true, kInput>(v, list[i], dx, acc, gainStep)
+			         : modesFourMoving<false, kInput>(v, list[i], dx, acc, gainStep);
+		}
+		else if (i + 1 < count) {
+			(i == 0) ? modesEight<true, kInput>(v, list[0], list[1], dx, acc)
+			         : modesEight<false, kInput>(v, list[i], list[i + 1], dx, acc);
+			i++;
+		}
+		else {
+			(i == 0) ? modesFour<true, kInput>(v, list[0], dx, acc) : modesFour<false, kInput>(v, list[i], dx, acc);
+		}
+#else
+		(i == 0) ? modePass<false, kInput, kRamp, true>(v, list[0], dx, acc, gainStep)
+		         : modePass<false, kInput, kRamp, false>(v, list[i], dx, acc, gainStep);
+#endif
 	}
 	sumLanes(acc, out);
 }
@@ -1938,12 +1732,17 @@ void ring(Voice& v, float* out) {
 	}
 }
 
+void squareModes(Voice& v);
+
 [[gnu::noinline]] void renderModal(Voice& v, const Settings& s, float f0, bool strike, float* out) {
 	// The modes. A small move (vibrato, a slow LFO on a knob) can wait for the next run but one.
 	const float brightness = s.brightness * s.brightness; // Rings squares it for the resonator
 	const bool shaped =
 	    v.modalValid && s.structure == v.modalKey[0] && brightness == v.modalKey[1] && s.damping == v.modalKey[2];
 	v.modalAge++;
+	if (v.moved) {
+		tuneExciter(v, f0, s.brightness, {});
+	}
 	if (!shaped || f0 != v.modalFrequency) {
 		if (!v.modalValid || strike || v.modalAge * kRun >= 64
 		    || std::fabs(f0 - v.modalFrequency) > 0.002f * v.modalFrequency) {
@@ -1958,18 +1757,18 @@ void ring(Voice& v, float* out) {
 				v.modalKey[2] = s.damping;
 				v.modalValid = true;
 			}
-			tuneModes(v, f0);
+			tuneModes(v, f0, v.half ? kHalfTop : kModesTop);
+			if (v.half) {
+				squareModes(v);
+			}
 		}
 	}
 
 	// The input: the bow, and Rings' internal exciter, a pulse into the excitation filter
 	alignas(16) float x[4 + kRun + 8];
 	alignas(16) float dx[kRun];
-	if (v.moved) {
-		tuneExciter(v, f0, s.brightness, {});
-	}
 	const float pulse = strike ? 0.25f * semitonesToRatio(v.excCutoff * v.excCutoff * 24.f) / v.excCutoff : 0.f;
-	bool hasInput = excite(v, bowGain(s.bow), pulse, x + 4);
+	bool hasInput = excite(v, v.half ? bowGain(s.bow) * kHalfNoise : bowGain(s.bow), pulse, x + 4);
 	if (!hasInput && (v.u1 != 0.f || v.u2 != 0.f)) {
 		std::memset(x + 4, 0, kRun * sizeof(float));
 		hasInput = true;
@@ -1986,8 +1785,9 @@ void ring(Voice& v, float* out) {
 		if (std::fabs(v.u1) + std::fabs(v.u2) < 1e-7f) {
 			v.u1 = v.u2 = 0.f;
 		}
+		const float* const past = x + (v.half ? 3 : 2); // Two samples of the full rate
 		for (int32_t i = 0; i < kRun; i += 4) {
-			vst1q_f32(dx + i, vsubq_f32(vld1q_f32(x + 4 + i), vld1q_f32(x + 2 + i)));
+			vst1q_f32(dx + i, vsubq_f32(vld1q_f32(x + 4 + i), vld1q_f32(past + i)));
 		}
 		v.alive = (1u << v.numGroups) - 1u;
 	}
@@ -2356,13 +2156,14 @@ constexpr int32_t kPlaceBits = 20;
 constexpr int32_t kPlace = 1 << kPlaceBits;
 
 /// Where the strings' pickups are going this run
-[[gnu::always_inline]] inline void movePickups(Voice& v, const Settings& s, int32_t numStrings, int32_t* target) {
+[[gnu::always_inline]] inline void movePickups(Voice& v, const Settings& s, int32_t numStrings, int32_t samples,
+                                               int32_t* target) {
 	float32x4_t position = vdupq_n_f32(s.position);
 	if (numStrings > 1) {
 		// The LFOs (Rings': 0.5, 0.35, 0.211 and 0.171 Hz for a voice's strings) wobble the sympathetic strings'
 		constexpr float kStep = 1.f / kSampleRate;
 		constexpr float32x4_t kSteps = {0.5f * kStep, 0.35f * kStep, 0.211f * kStep, 0.171f * kStep};
-		const float32x4_t increments = vmulq_n_f32(kSteps, static_cast<float>(v.run));
+		const float32x4_t increments = vmulq_n_f32(kSteps, static_cast<float>(samples));
 		float32x4_t phase = vld1q_f32(v.lfoPhase);
 		// (1 + cos(2 pi phase)) / 2 = sin(pi (phase - 1/2))^2
 		const float32x4_t x = vsubq_f32(phase, vdupq_n_f32(0.5f));
@@ -3440,7 +3241,7 @@ void advanceStrings(Voice& v) {
 	alignas(16) float x[kLongRun + 8];
 	const bool hasInput = stringInput(v, s, f0, strike, numStrings, x);
 	alignas(16) int32_t pickup[4];
-	movePickups(v, s, numStrings, pickup);
+	movePickups(v, s, numStrings, v.run, pickup);
 	if (numStrings != v.strung) [[unlikely]] {
 		// Strings that join in while the others sound start from silence
 		for (int32_t l = v.strung; l < numStrings && !v.stringsFresh; l++) {
@@ -3560,7 +3361,7 @@ void advanceStrings(Voice& v) {
 	const bool steady = v.steady && !v.moved;
 	if (bitsOf(s.position) != bitsOf(v.pickedAt) || !steady) {
 		v.pickedAt = s.position;
-		movePickups(v, s, 1, pickup);
+		movePickups(v, s, 1, v.run, pickup);
 	}
 	else {
 		pickup[0] = v.sComb[0];
@@ -3575,6 +3376,8 @@ void advanceStrings(Voice& v) {
 	pickUp<false, true>(v, 0, pickup[0], nullptr, out, peaks);
 	advanceStrings(v);
 }
+
+#include "dsp/drum_synth/rings_halves.h"
 
 // FM -----------------------------------------------------------------------------------------------------------------
 
@@ -3708,8 +3511,7 @@ template <bool kToPitch, bool kPairs, int32_t kSamples>
 }
 
 /// The run as floats, at a level that moves by its step before each sample, and each eight samples' highest
-RINGS_IN_ORDER void fmLevel(const int32_t* y, float* out, float* peaks, int32_t samples, float level,
-                            float levelStep) {
+RINGS_IN_ORDER void fmLevel(const int32_t* y, float* out, float* peaks, int32_t samples, float level, float levelStep) {
 	const float32x4_t half = vdupq_n_f32(4.f * levelStep);
 	float32x4_t gainA = vmlaq_n_f32(vdupq_n_f32(level), float32x4_t{1.f, 2.f, 3.f, 4.f}, levelStep);
 	float32x4_t gainB = vaddq_f32(gainA, half);
@@ -3787,11 +3589,12 @@ template <int32_t kSamples>
 		pairs ? fmRun<false, true, kRun>(v, r, y) : fmRun<false, false, kSamples>(v, r, y);
 	}
 	// Mono: Rings' out minus aux leaves the carrier
-	fmLevel(y, out, peaks, kSamples, gainFrom * (1.f / 2147483648.f), (gainTo - gainFrom) * (1.f / 2147483648.f / kSamples));
+	fmLevel(y, out, peaks, kSamples, gainFrom * (1.f / 2147483648.f),
+	        (gainTo - gainFrom) * (1.f / 2147483648.f / kSamples));
 }
 
 [[gnu::noinline]] void renderFm(Voice& v, const Settings& s, float f0, const float& position, bool strike, float* out,
-                              float* peaks) {
+                                float* peaks) {
 	if (strike) {
 		v.fmAmpEnv = 1.f; // FMVoice::TriggerInternalEnvelope
 		v.fmBrightEnv = 1.f;
@@ -4091,8 +3894,9 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 	return highest;
 }
 
-/// Adds the next count samples of a run to out, or puts them there, at a level that moves evenly. In whole eights: what's
-/// up to seven past the end of out ends up as anything (it's in the buffer still, whose length is a multiple of eight).
+/// Adds the next count samples of a run to out, or puts them there, at a level that moves evenly. In whole eights:
+/// what's up to seven past the end of out ends up as anything (it's in the buffer still, whose length is a multiple of
+/// eight).
 template <bool kAdd>
 [[gnu::always_inline]] inline void mixRun(const float* from, int32_t* out, int32_t count, int32_t amplitude,
                                           int32_t amplitudeIncrement) {
@@ -4201,6 +4005,7 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 		startModel(v, s.model);
 		v.moved = true;
 	}
+	const bool turned = v.moved;
 	const bool strike = v.pendingStrike;
 	v.pendingStrike = false;
 	if (strike) {
@@ -4227,16 +4032,27 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 	// A string or two that hold still can do two runs in one, from an even one on: their lines' ends don't come up in
 	// it. Nor do modes that only ring have anything to look at in between.
 	const bool isStrings = s.model == Model::STRING || s.model == Model::SYMPATHETIC || s.model == Model::CHORD;
+	// The cheaper way: strings that hold still, and modes while the bow's on them, go at half rate
+	const bool cheaper = (variant & kCheaperRings) != 0;
+	if (strike || (isStrings ? v.moved : turned)) {
+		v.halfWait = v.halfReady = 0;
+	}
+	if (v.half && (!cheaper || v.halfWait == 0 || (!isStrings && (!bowed || f0 > 1.06f * v.halfNote)))) [[unlikely]] {
+		toFull(v);
+	}
 	const bool still = !v.moved && !strike;
 	const bool ringing = s.model == Model::MODAL && still && onlyRings(v, s, f0);
 	// The FM voice's runs are the same two at a time, unless the feedback (the position) moves between them
-	const bool steadyFm = s.model == Model::FM && still
-	                      && (bitsOf(s.position) == bitsOf(v.pickedAt) || (variant & kLongFmRuns) != 0)
+	const bool steadyFm = s.model == Model::FM && still && bitsOf(s.position) == bitsOf(v.pickedAt)
 	                      && v.levelValue > 16 * levelOf(kEndLevel); // (Its end is looked for a run at a time)
-	v.run = (ringing || steadyFm || (isStrings && v.steady && still && !v.plActive && (v.wp & kRun) == 0)) ? kLongRun : kRun;
+	v.run = (ringing || steadyFm || (isStrings && v.steady && still && !v.plActive && (v.wp & kRun) == 0)) ? kLongRun
+	                                                                                                       : kRun;
 	alignas(16) float x[kLongRun];
 	alignas(16) float peaks[kLongRun / 8];
-	switch (s.model) {
+	switch (v.half ? Model::NUM_MODELS : s.model) {
+	case Model::NUM_MODELS:
+		renderHalf(v, s, f0, x, peaks);
+		break;
 	case Model::MODAL:
 		ringing ? ring(v, x) : renderModal(v, s, f0, strike, x);
 		findPeaks(x, peaks, v.run);
@@ -4259,9 +4075,7 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 		break;
 	default:
 		if (steadyFm) {
-			// (Under kLongFmRuns the position moves in two steps, as it would have, but both are a run late)
-			const float half = 0.5f * (v.pickedAt + s.position);
-			renderFm(v, s, f0, half, false, x, peaks);
+			renderFm(v, s, f0, s.position, false, x, peaks);
 			renderFm(v, s, f0, s.position, false, x + kRun, peaks + kRun / 8);
 		}
 		else {
@@ -4271,6 +4085,13 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 		break;
 	}
 	v.moved = false;
+	if (cheaper) {
+		halfSince = std::min<int32_t>(halfSince + v.run, 1 << 20);
+	}
+	if (cheaper && !v.half && ++v.halfWait >= kHalfWait
+	    && ((isStrings && v.steady && !v.plActive) || (s.model == Model::MODAL && bowed))) [[unlikely]] {
+		toHalf(v, s, f0, x, v.run);
+	}
 	// What's left of the last goes ahead of it
 	const float* const madeEnd = v.made + Voice::kMadeEnd;
 	for (int32_t i = -((v.madeLeft + 7) & ~7); i < 0; i += 8) {

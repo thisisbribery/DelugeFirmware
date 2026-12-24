@@ -953,11 +953,8 @@ namespace {
 	Sound& sound = *static_cast<Sound*>(modelStack->modControllable);
 
 	// The first unison part's own oscillators come from memory while the envelopes and patching are worked out
-	const bool fetching = (deluge::cpu_meter::variant & deluge::cpu_meter::kNoPrefetch) == 0;
-	if (fetching) {
-		for (const VoiceUnisonPartSource& source : unisonParts[0].sources) {
-			source.fetchAhead();
-		}
+	for (const VoiceUnisonPartSource& source : unisonParts[0].sources) {
+		source.fetchAhead();
 	}
 
 	bool didStereoTempBuffer = false;
@@ -1062,9 +1059,7 @@ namespace {
 		patcher.performPatching(sourcesChanged, sound, *paramManager);
 	}
 
-	if (fetching) {
-		unisonParts[0].sources[0].fetchAheadMore();
-	}
+	unisonParts[0].sources[0].fetchAheadMore();
 
 	// Sort out pitch
 	int32_t overallPitchAdjust = paramFinalValues[params::LOCAL_PITCH_ADJUST];
