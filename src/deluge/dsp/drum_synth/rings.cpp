@@ -589,8 +589,9 @@ public:
 	Controls controls;
 	Settings settings;
 	bool controlsValid;
-	bool moved; ///< The note or a knob other than the position isn't where the last run had it
-	float lastNote;
+	bool moved;        ///< The note or a knob other than the position isn't where the last run had it
+	uint32_t lastNote; ///< Its pitch as it came, and as cycles a sample
+	float note;
 	bool ended; ///< Struck a while ago, not bowed, and died away
 
 	// Modes, four to a vector: state, poles, numerator, output gains (signed: odd minus even)
@@ -636,8 +637,12 @@ public:
 	float laneKey[4];  ///< structure, brightness, damping, strings the lane settings came from
 	float stringsNote; ///< and the note
 	bool laneValid;
-	bool settled;      ///< No string is gliding
-	int32_t strung;    ///< Strings the last run had
+	bool settled;   ///< No string is gliding
+	int32_t strung; ///< Strings the last run had
+	bool steady;    ///< Every string only holds still, until something moves: these are their settings
+	int32_t heldDelay[4], heldAllPass;
+	bool stretchRests; ///< The all pass's line has been left alone
+	float pickedAt;    ///< Where the one string's pickup was set to
 	bool stringsFresh; ///< Nothing played yet: the strings start at their settings rather than gliding to them
 
 	// Excitation
@@ -736,6 +741,9 @@ void resetStrings(Voice& v) {
 	v.valid = 0;
 	v.laneValid = false;
 	v.settled = false;
+	v.steady = false;
+	v.stretchRests = false; // Covered by valid
+	v.pickedAt = -1.f;
 	v.strung = 0;
 	v.stringsFresh = true;
 }
@@ -2372,20 +2380,9 @@ RINGS_IN_ORDER void holdRun(Voice& v, int32_t l, const float* x, float gain, int
 	guardLine(line, w, kRun);
 }
 
-/// A run of a string whose delay (9 or more) holds still. in.x is null for no input, apDelay 0 (or 8 or more) for no
-/// all pass.
-void holdString(Voice& v, int32_t l, StringIn in, float delay, int32_t apDelay) {
-	const auto di = static_cast<int32_t>(delay);
-	if (delay != v.hermiteAt[l]) {
-		v.hermiteAt[l] = delay;
-		// Hermite (stmlib DelayLine::ReadHermite) as four taps, oldest first
-		const float f = delay - static_cast<float>(di);
-		const float32x4_t a = {0.5f, -1.5f, 1.5f, -0.5f}, b = {0.5f, -2.f, 2.5f, -1.f}, c = {0.f, 0.5f, 0.f, -0.5f},
-		                  d = {0.f, 0.f, 1.f, 0.f};
-		float32x4_t k = vsubq_f32(vmulq_n_f32(a, f), b);
-		k = vmlaq_n_f32(c, k, f);
-		vst1q_f32(v.hermite[l], vmlaq_n_f32(d, k, f));
-	}
+/// A run of a string whose delay holds still, its interpolation worked out: di whole samples, 9 or more. in.x is null
+/// for no input, apDelay 0 (or 8 or more) for no all pass.
+[[gnu::always_inline]] inline void holdWhole(Voice& v, int32_t l, StringIn in, int32_t di, int32_t apDelay) {
 	if (di <= kRun || v.valid < di + 4 || (apDelay != 0 && apDelay < kRun && (v.wp & kStretchMask) == 0)) [[unlikely]] {
 		holdPieces(v, l, in, di, apDelay);
 	}
@@ -2408,6 +2405,24 @@ void holdString(Voice& v, int32_t l, StringIn in, float delay, int32_t apDelay) 
 			std::memcpy(v.stretch + kStretchSize, v.stretch, kRun * sizeof(float));
 		}
 	}
+}
+
+/// The first run of one that has come to hold still
+[[gnu::noinline]] void holdString(Voice& v, int32_t l, StringIn in, float delay, int32_t apDelay) {
+	const auto di = static_cast<int32_t>(delay);
+	if (delay != v.hermiteAt[l]) {
+		v.hermiteAt[l] = delay;
+		// Hermite (stmlib DelayLine::ReadHermite) as four taps, oldest first
+		const float f = delay - static_cast<float>(di);
+		const float32x4_t a = {0.5f, -1.5f, 1.5f, -0.5f}, b = {0.5f, -2.f, 2.5f, -1.f}, c = {0.f, 0.5f, 0.f, -0.5f},
+		                  d = {0.f, 0.f, 1.f, 0.f};
+		float32x4_t k = vsubq_f32(vmulq_n_f32(a, f), b);
+		k = vmlaq_n_f32(c, k, f);
+		vst1q_f32(v.hermite[l], vmlaq_n_f32(d, k, f));
+	}
+	v.heldDelay[l] = di;
+	v.heldAllPass = apDelay;
+	holdWhole(v, l, in, di, apDelay);
 }
 
 /// Hermite between four taps of four samples (newest tap first), at a fraction a lane
@@ -2791,36 +2806,37 @@ void advanceStrings(Voice& v) {
 	alignas(16) float struck[4 + kRun];
 	struck[3] = v.sympPrev;
 	StringIn in{hasInput ? x : nullptr, 1.f};
+	const bool steady = v.steady && !v.moved;
+	bool holds = true;
 	for (int32_t l = 0; l < numStrings; l++) {
-		const float start = startDelay(v, l);
-		const float end = v.laneEff[l];
-		if (std::min(start, end) < 9.f) {
-			shortString(v, l, in, end);
-		}
-		else if (start != end) {
-			slideString(v, l, in, start, end, 0.f);
+		if (steady) [[likely]] {
+			holdWhole(v, l, in, v.heldDelay[l], 0);
 		}
 		else {
-			holdString(v, l, in, end, 0);
+			const float start = startDelay(v, l);
+			const float end = v.laneEff[l];
+			holds = holds && start == end && end >= 9.f;
+			if (std::min(start, end) < 9.f) {
+				shortString(v, l, in, end);
+			}
+			else if (start != end) {
+				slideString(v, l, in, start, end, 0.f);
+			}
+			else {
+				holdString(v, l, in, end, 0);
+			}
 		}
 		(l == 0) ? pickUp<true, true>(v, l, pickup[l], out, struck + 4)
 		         : pickUp<false, false>(v, l, pickup[l], out, nullptr);
 		in = {struck + 3, 0.2f / static_cast<float>(numStrings)};
 	}
+	v.steady = holds && v.settled;
 	v.sympPrev = struck[3 + kRun];
 	advanceStrings(v);
 }
 
-/// The inharmonic string: one string with dispersion, as Rings' String::ProcessInternal<true>, on line 0
-[[gnu::noinline]] void renderString(Voice& v, const Settings& s, float f0, bool strike, float* out) {
-	alignas(16) float x[kRun + 8];
-	const bool hasInput = stringInput(v, s, f0, strike, 1, x);
-	if (v.moved || !v.settled) {
-		setupStrings(v, s, f0, 1);
-	}
-	alignas(16) int32_t pickup[4];
-	movePickups(v, s, 1, pickup);
-
+/// A run of the inharmonic string while something about it moves, or won't hold still
+[[gnu::noinline]] void moveString(Voice& v, const Settings& s, StringIn in) {
 	const float structure = s.structure;
 	const float dispersion = (structure < 0.24f)   ? (structure - 0.24f) * 4.166f
 	                         : (structure > 0.26f) ? (structure - 0.26f) * 1.35135f
@@ -2836,14 +2852,13 @@ void advanceStrings(Voice& v) {
 	const float ap = shortest * d.stretchPoint;
 	const float stretchPoint = (ap >= 4.f && shortest - ap >= 5.f) ? d.stretchPoint : 0.f;
 	if (stretchPoint == 0.f) {
-		// The all pass's line rests: silence for when it's back
-		const uint32_t w = v.wp & kStretchMask;
-		std::memset(v.stretch + w, 0, kRun * sizeof(float));
-		if (w == 0) {
-			std::memset(v.stretch + kStretchSize, 0, kRun * sizeof(float));
-		}
+		v.stretchRests = true;
 	}
-	const StringIn in{hasInput ? x : nullptr, 1.f};
+	else if (v.stretchRests) {
+		v.stretchRests = false;
+		std::memset(v.stretch, 0, sizeof(v.stretch)); // It starts again from silence
+	}
+	v.steady = false;
 	if (shortest < 9.f) {
 		shortString(v, 0, in, end);
 	}
@@ -2868,10 +2883,36 @@ void advanceStrings(Voice& v) {
 		}
 		else {
 			holdString(v, 0, in, end - apDelay, static_cast<int32_t>(apDelay));
+			v.steady = v.settled;
 		}
 	}
 	if (!d.curved) {
 		std::memset(v.curvedLast, 0, sizeof(v.curvedLast)); // The bridge rests
+	}
+}
+
+/// The inharmonic string: one string with dispersion, as Rings' String::ProcessInternal<true>, on line 0
+[[gnu::noinline]] void renderString(Voice& v, const Settings& s, float f0, bool strike, float* out) {
+	alignas(16) float x[kRun + 8];
+	alignas(16) int32_t pickup[4];
+	const bool hasInput = stringInput(v, s, f0, strike, 1, x);
+	if (v.moved || !v.settled) {
+		setupStrings(v, s, f0, 1);
+	}
+	const bool steady = v.steady && !v.moved;
+	if (s.position != v.pickedAt || !steady) {
+		v.pickedAt = s.position;
+		movePickups(v, s, 1, pickup);
+	}
+	else {
+		pickup[0] = v.sComb[0];
+	}
+	const StringIn in{hasInput ? x : nullptr, 1.f};
+	if (steady) [[likely]] {
+		holdWhole(v, 0, in, v.heldDelay[0], v.heldAllPass);
+	}
+	else {
+		moveString(v, s, in);
 	}
 	pickUp<true, false>(v, 0, pickup[0], out, nullptr);
 	advanceStrings(v);
@@ -3407,9 +3448,12 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 	}
 	v.silent = false;
 
-	const float f0 = std::clamp(static_cast<float>(basePhaseIncrement) * (1.f / 4294967296.f), 1.f / kLineSize, 0.45f);
-	v.moved = v.moved || f0 != v.lastNote;
-	v.lastNote = f0;
+	if (basePhaseIncrement != v.lastNote) {
+		v.lastNote = basePhaseIncrement;
+		v.note = std::clamp(static_cast<float>(basePhaseIncrement) * (1.f / 4294967296.f), 1.f / kLineSize, 0.45f);
+		v.moved = true;
+	}
+	const float f0 = v.note;
 	alignas(16) float x[kRun];
 	switch (s.model) {
 	case Model::MODAL:
@@ -3454,6 +3498,8 @@ void reset(Voice& v) {
 	gSeed = gSeed * 2891336453u + 0x9E3779B9u;
 	v.madeLeft = 0;
 	v.controlsValid = false;
+	v.lastNote = ~0u;
+	v.note = 0.45f;
 	v.settings = Settings{};
 	v.chord = 0;
 	v.holdoff = 0;
