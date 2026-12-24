@@ -626,9 +626,6 @@ DrumControls controlsFromPatch(const Patch& patch);
 /// ULTRAKIK's settings from its controls and patch
 ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
 
-/// RINGS' settings from its controls and patch
-rings::Settings ringsSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
-
 /// RINGS' starting knobs for a model
 DrumControls ringsControlsFor(rings::Model model);
 
@@ -852,7 +849,6 @@ private:
 	int32_t polyModEnvelope_ = INT32_MIN; ///< BROPHET's poly mod envelope, as the Deluge gives it
 	rings::Voice* rings_ = nullptr;       ///< RINGS' state, given by the Deluge voice
 	bool ringsReady_ = false;             ///< rings_ has been reset since it was given
-	int32_t ringsAge_ = 0;                ///< Samples since RINGS was struck, up to 100 ms
 	float lxrLevel_ = 1.f;                ///< The LXR voices' decay
 	float lxrGain_ = 1.f;                 ///< The LXR voices' drive gain, last render
 	int32_t lxrDecayKnob_ = -1;           ///< The decay knob lxrDecayCoef_ was worked out for

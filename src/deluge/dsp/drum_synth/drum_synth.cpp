@@ -65,8 +65,6 @@ constexpr float kCutoffMax = 16000.f;
 /// A voice is done once its own decay is 60 dB down, and counts as quiet for culling at 40 dB
 constexpr float kEndLevel = 1e-3f;
 constexpr float kQuietLevel = 0.01f;
-/// RINGS is never over before it has had this long to sound (100 ms)
-constexpr int32_t kRingsMinSamples = 4410;
 
 int32_t toQ31(float f) {
 	return static_cast<int32_t>(std::clamp(f, -1.f, 1.f) * 2147483647.f);
@@ -1409,6 +1407,12 @@ void Voice::renderMetal(int32_t* out, int32_t n, int32_t& amplitude, int32_t amp
 
 void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
                    uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
+	// RINGS works 64 samples at a time and only looks at its settings then: what's worked out already just plays
+	if (isRings(settings_.engine) && settingsValid_ && !pendingTrigger_ && ringsReady_ && rings_ != nullptr
+	    && patch.bytes()[Patch::ENGINE] == rawPatch_[Patch::ENGINE]
+	    && rings::renderMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement)) {
+		return;
+	}
 	updateSettings(patch, controls);
 	if (isBrophet(settings_.engine)) {
 		renderBrophet(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
@@ -1623,7 +1627,7 @@ bool Voice::quiet() const {
 		return false;
 	}
 	if (isRings(settings_.engine)) {
-		return rings_ != nullptr && ringsReady_ && ringsAge_ >= kRingsMinSamples && rings::level(*rings_) < kQuietLevel;
+		return rings_ != nullptr && ringsReady_ && rings::level(*rings_) < kQuietLevel;
 	}
 	if (isSynthEngine(settings_.engine)) {
 		return false; // Its oscillators never fade: the Deluge's envelope ends the note
@@ -1935,20 +1939,6 @@ constexpr std::array<std::array<uint8_t, 4>, static_cast<size_t>(rings::Model::N
 }};
 } // namespace
 
-rings::Settings ringsSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
-	rings::Settings s;
-	s.model = static_cast<rings::Model>(
-	    std::min<uint8_t>(p[Patch::RINGS_MODEL], static_cast<uint8_t>(rings::Model::NUM_MODELS) - 1));
-	s.structure = ringsKnob(controls, DrumControls::RINGS_STRUCTURE);
-	s.brightness = ringsKnob(controls, DrumControls::RINGS_BRIGHTNESS);
-	s.damping = ringsKnob(controls, DrumControls::RINGS_DAMPING);
-	s.position = ringsKnob(controls, DrumControls::RINGS_POSITION);
-	s.bow = ringsKnob(controls, DrumControls::RINGS_BOW);
-	s.drive = ringsKnob(controls, DrumControls::RINGS_DRIVE);
-	s.strings = (p[Patch::RINGS_POLY] != 0) ? 4 : 2;
-	return s;
-}
-
 DrumControls ringsControlsFor(rings::Model model) {
 	using S = DrumControls;
 	const auto& d = kRingsDefaults[std::min<size_t>(static_cast<size_t>(model), kRingsDefaults.size() - 1)];
@@ -1983,32 +1973,21 @@ void Voice::renderRings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 	if (!ringsReady_) {
 		rings::reset(*rings_);
 		ringsReady_ = true;
-		ringsAge_ = 0;
 	}
 	if (pendingTrigger_) {
 		pendingTrigger_ = false;
 		rings::trigger(*rings_);
-		ringsAge_ = 0;
 	}
-	const rings::Settings s = ringsSettings(p, controls);
-	constexpr int32_t kChunk = 64;
-	std::array<int32_t, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		rings::render(*rings_, s, basePhaseIncrement, chunk.data(), n);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// Halved like the Cyc engines, which leaves it q30 like the LXR engines'
-			out[i] += multiply_32x32_rshift32(chunk[i] >> 1, amplitude) << 2;
-		}
-		out += n;
-		remaining -= n;
-	}
-	ringsAge_ = std::min(ringsAge_ + numSamples, kRingsMinSamples);
-	// Once the resonator has died away (and nothing is bowing it), so has the voice
-	xiaFinished_ = ringsAge_ >= kRingsMinSamples && s.bow <= 0.f && rings::level(*rings_) < kEndLevel;
+	using S = DrumControls;
+	const rings::Controls now{controls.values[S::RINGS_STRUCTURE],
+	                          controls.values[S::RINGS_BRIGHTNESS],
+	                          controls.values[S::RINGS_DAMPING],
+	                          controls.values[S::RINGS_POSITION],
+	                          controls.values[S::RINGS_BOW],
+	                          controls.values[S::RINGS_DRIVE],
+	                          p[Patch::RINGS_MODEL] * 256 + p[Patch::RINGS_POLY]};
+	// Halved like the Cyc engines, which leaves it q30 like the LXR engines'
+	xiaFinished_ = rings::render(*rings_, now, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
 }
 
 } // namespace deluge::dsp::drum_synth
