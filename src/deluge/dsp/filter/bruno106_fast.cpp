@@ -205,9 +205,9 @@ q31_t Bruno106FastFilter::setConfig(q31_t frequency, q31_t resonance, FilterMode
 	moving_ = primed_;
 	primed_ = true;
 	if (k > 3.8f && std::abs(l.s3) < 256) {
-		// About to sing with nothing going in: something to start from, 80 dB down
-		l.s0 += 1 << 12;
-		r.s0 += 1 << 12;
+		// About to sing with nothing going in: something to start from, 62 dB down as KR-106's hiss is
+		l.s0 += 1 << 15;
+		r.s0 += 1 << 15;
 	}
 	return filterGain;
 }
