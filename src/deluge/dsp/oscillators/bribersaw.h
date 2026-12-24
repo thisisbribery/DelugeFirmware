@@ -18,10 +18,11 @@
 // BRIBERSAW: one osc that plays a stack of up to 9 detuned saws, in the Virus Hypersaw / JP-8000 supersaw family,
 // with Ripsaw-style super sync.
 //
-// Each saw is a DPW (differentiated parabolic waveform) saw: the parabola of its phase is continuous where the saw
-// jumps, so differentiating it gives a saw with far less aliasing than the plain phase ramp. The difference of the
-// parabola at this sample and the last one is worked out from the two phases directly ((x - x') (x + x')), so a saw
-// keeps no state but its phase, and pitch can move every buffer without a click.
+// Each saw is a DPW (differentiated parabolic waveform) saw, which is the plain ramp averaged over a sample: between
+// its wraps it is a straight line, and only the one sample a wrap falls in differs. So the stack is not played saw by
+// saw: all of it is one line (the sum of the ramps) and a step for each wrap, split over the two samples it touches.
+// That costs about the same for 1 saw as for 9. Each buffer starts from the phases again, so nothing drifts, and pitch
+// can move every buffer without a click.
 //
 // It rides on params a plain saw leaves idle, so they are modulatable, automatable and on the pads:
 // - DETUNE is the osc's WAVE INDEX: knob bottom = all saws in unison, middle = a chorus (about half a semitone on the
@@ -34,7 +35,7 @@
 //   so changing it keeps about the same loudness.
 // - WIDTH (0 to 50): the side saws go into two groups that pan apart, keeping the same power on each side.
 // - SUB (0 to 50): a saw or square an octave under the centre saw, not synced.
-// When the CPU is dire, it plays 3 saws at most and no SHIFT.
+// A note that starts while the CPU is dire plays 3 saws at most.
 
 #pragma once
 
@@ -65,11 +66,16 @@ public:
 	/// coming back an eighth of a second later). SHIFT always plays: it's the sound, not a quality setting.
 	void start(uint32_t retriggerPhase, bool cheap);
 
-	/// Render numSamples. With applyAmplitude, adds the saws at the stock SAW's level times the amplitude, which slides
-	/// by amplitudeIncrement each sample. Without (ring mod), writes them at a fixed level: about 2^29 for a full saw.
-	/// With outR (only with applyAmplitude), out gets the left and outR the right, spread by WIDTH
-	void render(int32_t* out, int32_t* outR, int32_t numSamples, const Settings& settings, int32_t amplitude,
-	            int32_t amplitudeIncrement, bool applyAmplitude);
+	/// Add numSamples to a mono buffer, at the stock SAW's level times the amplitude, which slides by
+	/// amplitudeIncrement each sample. WIDTH is left out
+	void renderMono(int32_t* out, int32_t numSamples, const Settings& settings, int32_t amplitude,
+	                int32_t amplitudeIncrement);
+	/// The same into an interleaved stereo buffer, spread by WIDTH, each side then times its own amplitude, as Voice
+	/// pans the stock oscs
+	void renderStereo(int32_t* out, int32_t numSamples, const Settings& settings, int32_t amplitude,
+	                  int32_t amplitudeIncrement, int32_t amplitudeL, int32_t amplitudeR);
+	/// For ring mod: write (not add) them, mono, at a fixed level: about 2^29 for a full saw
+	void renderPlain(int32_t* out, int32_t numSamples, const Settings& settings);
 
 	/// The outer pair's detune in semitones for a WAVE INDEX final value
 	static float detuneSemitones(int32_t waveIndex);
@@ -77,21 +83,36 @@ public:
 	static float shiftRatio(int32_t shift);
 
 private:
-	uint32_t phase_[kMaxSaws];
-	uint32_t subPhase_;
-	bool cheap_ = false; ///< This note started with the CPU dire: 3 saws at most
+	/// The lanes the saws sit in: four for the group WIDTH sends one way, four for the other one, the centre saw, the
+	/// sub and two spare
+	static constexpr int32_t kLanes = 12;
+	static constexpr int32_t kCentre = 8;
+	static constexpr int32_t kSub = 9;
 
-	// What render's setup last worked out, kept while DETUNE, DENSITY, SHIFT and WIDTH stay the same
+	struct Pass;
+	void prepare(const Settings& settings);
+	void rest(uint32_t increment, float* pitch, float* inverse);
+	void syncAll(Pass& pass) const;
+	/// Render up to 64 samples of the line, less its amplitude: pass.steps then holds what each adds to the one before
+	void draw(Pass& pass, const Settings& settings, bool stereo);
+	template <typename Out>
+	void passes(int32_t numSamples, const Settings& settings, bool stereo, Out&& out);
+
+	uint32_t phase_[kLanes]; ///< Signed ramps
+	float pitch_[kCentre];   ///< Each side saw's increment over the centre's, 0 for one DENSITY leaves out
+	float inverse_[kCentre]; ///< and one over it (or a lot)
+
+	// What the above and these were worked out for: kept while DETUNE, DENSITY, SHIFT and WIDTH stay the same
 	int32_t cacheWaveIndex_ = 0;
-	int32_t cacheSaws_ = 0; ///< 0 = nothing kept
 	int32_t cacheShift_ = 0;
-	float cacheRatio_ = 1.f;
-	float weight_ = 1.f; ///< 1 / sqrt(saws)
-	int32_t cacheWidth_ = 0;
-	float gainNear_ = 1.f;
-	float gainFar_ = 1.f;
-	float pitch_[kMaxSaws];    ///< Each saw's increment over the centre's
-	float scaleNum_[kMaxSaws]; ///< weight * 2 / (2^31 * pitch): a saw's DPW scale times the centre's increment
+	float ratio_ = 1.f;
+	float inverseRatio_ = 1.f;
+	int32_t weight_ = 0;   ///< 1 / sqrt(saws), 1 = 2^30
+	int32_t near_ = 0;     ///< That times the gain of the group on a side's own side
+	int32_t far_ = 0;      ///< and of the other one
+	int8_t cacheSaws_ = 0; ///< 0 = nothing kept
+	int8_t cacheWidth_ = -1;
+	bool cheap_ = false; ///< This note started with the CPU dire: 3 saws at most
 };
 
 } // namespace deluge::dsp

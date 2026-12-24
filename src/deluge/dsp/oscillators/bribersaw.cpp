@@ -16,25 +16,36 @@
  */
 
 #include "dsp/oscillators/bribersaw.h"
+#include "util/fixedpoint.h"
 #include <algorithm>
 #include <arm_neon.h>
 #include <bit>
 #include <cmath>
 
+/// The vector code here is written out. Left to itself the compiler also pairs up whole number stores through the NEON
+/// registers, and each trip there and back costs the A9 more than the step it is for.
+#define BRIBERSAW_LOOPS [[gnu::noinline, gnu::hot, gnu::optimize("no-tree-slp-vectorize", "no-tree-loop-vectorize")]]
+/// The same, in the order it is written: moved about, it runs out of registers and goes through the stack
+#define BRIBERSAW_IN_ORDER                                                                                             \
+	[[gnu::noinline, gnu::hot, gnu::optimize("no-tree-slp-vectorize", "no-tree-loop-vectorize", "no-schedule-insns")]]
+
 namespace deluge::dsp {
 
 namespace {
 
-/// The saws in the order DENSITY brings them in: the centre one, then the sides from the inside out. Each is its
-/// detune relative to the outer pair's, asymmetric so the beating never lines up into one obvious period
-constexpr float kOffsets[Bribersaw::kMaxSaws] = {0.f, -0.236f, 0.214f, -0.471f, 0.441f, -0.741f, 0.709f, -1.f, 0.966f};
+/// Which saw is in each lane: DENSITY brings them in as 0 (the centre one), then the sides from the inside out. Each
+/// group (four lanes) gets one saw of each pair, alternating sides, so both have inner and outer saws from both sides
+/// of the pitch
+constexpr int8_t kSawInLane[8] = {1, 4, 5, 8, 2, 3, 6, 7};
+/// Its detune relative to the outer pair's, asymmetric so the beating never lines up into one obvious period
+constexpr float kOffsets[8] = {-0.236f, 0.441f, -0.741f, 0.966f, 0.214f, -0.471f, 0.709f, -1.f};
 
-/// Where each saw goes for WIDTH: 0 the centre, 1 and 2 the groups that pan apart. Each group gets one saw of each
-/// pair, alternating sides, so both have inner and outer saws from both sides of the pitch
-constexpr uint8_t kGroup[Bribersaw::kMaxSaws] = {0, 1, 2, 2, 1, 1, 2, 2, 1};
-
-/// Samples per pass over the saws (the scratch sums live on the stack)
+/// Samples per pass. Times in a pass are in samples with 24 bits below the point, so 64 leaves room to add a period
 constexpr int32_t kChunk = 64;
+constexpr int32_t kTimeBits = 24;
+
+/// One over the pitch of a saw that isn't there: its next wrap never comes
+constexpr float kNever = 1e30f;
 
 constexpr float kTwoTo31 = 2147483648.f;
 
@@ -52,6 +63,9 @@ uint32_t nextRandom() {
 	return x;
 }
 
+/// What pow2() makes of 0: the centre saw takes it too, so it beats with the sides as it always has
+constexpr float kUnity = 0.9998124567f;
+
 /// 2^p (cubic fit, within 0.02%: far under a cent)
 float pow2(float p) {
 	p = std::clamp(p, -126.f, 126.f);
@@ -59,174 +73,117 @@ float pow2(float p) {
 	whole -= (p < static_cast<float>(whole)) ? 1 : 0; // floor
 	const float f = p - static_cast<float>(whole);    // 0 to 1
 	const float scale = std::bit_cast<float>(static_cast<uint32_t>(whole + 127) << 23);
-	return scale * (((0.0790204128f * f + 0.2241283727f) * f + 0.6968362422f) * f + 0.9998124567f);
+	return scale * (((0.0790204128f * f + 0.2241283727f) * f + 0.6968362422f) * f + kUnity);
 }
 
-/// The DPW saw at 4 samples, unscaled: (x^2 - x'^2) / 4, from the phase x (as a signed ramp) and the last sample's x'.
-/// The halving add and subtract work at full width, so the jump where x wraps comes out exact
-inline float32x4_t parabolaStep(int32x4_t x, int32x4_t increment) {
-	const int32x4_t last = vsubq_s32(x, increment);
-	const int32x4_t halfDifference = vhsubq_s32(x, last);
-	const int32x4_t halfSum = vhaddq_s32(x, last);
-	return vmulq_f32(vcvtq_f32_s32(halfDifference), vcvtq_f32_s32(halfSum));
+constexpr uint32_t kTop = 0x80000000u;
+
+/// A gain of 1, 2^30, less a hair: nine squares with a full sub reach the very end of the range
+constexpr int32_t kFull = (1 << 30) - (1 << 14);
+
+[[gnu::always_inline]] inline int32_t mulHigh(int32_t a, int32_t b) {
+	return static_cast<int32_t>((static_cast<int64_t>(a) * b) >> 32);
 }
 
-/// Add a free running saw, with SHAPE (shape = 0 for none, 1 for a square). scale = weight * 2 / (2^31 * increment)
-void addSaw(float* sum, int32_t blocks, uint32_t start, uint32_t increment, float scale, float shape) {
-	const int32x4_t kHalf = vdupq_n_s32(static_cast<int32_t>(0x80000000u));
-	const int32x4_t incrementVector = vdupq_n_s32(static_cast<int32_t>(increment));
-	const int32x4_t step = vdupq_n_s32(static_cast<int32_t>(increment * 4));
-	int32x4_t x = {static_cast<int32_t>(start + increment), static_cast<int32_t>(start + 2 * increment),
-	               static_cast<int32_t>(start + 3 * increment), static_cast<int32_t>(start + 4 * increment)};
-	if (shape > 0.f) {
-		// Minus itself half a cycle on: saw to square
-		const float shapeScale = -shape * scale;
-		for (int32_t b = 0; b < blocks; b++) {
-			float32x4_t acc = vld1q_f32(sum + 4 * b);
-			acc = vmlaq_n_f32(acc, parabolaStep(x, incrementVector), scale);
-			acc = vmlaq_n_f32(acc, parabolaStep(vaddq_s32(x, kHalf), incrementVector), shapeScale);
-			vst1q_f32(sum + 4 * b, acc);
-			x = vaddq_s32(x, step);
-		}
-	}
-	else {
-		for (int32_t b = 0; b < blocks; b++) {
-			const float32x4_t acc = vld1q_f32(sum + 4 * b);
-			vst1q_f32(sum + 4 * b, vmlaq_n_f32(acc, parabolaStep(x, incrementVector), scale));
-			x = vaddq_s32(x, step);
-		}
-	}
+/// Four numbers down to two: the pairs' sums
+[[gnu::always_inline]] inline int32x2_t fold(int32x4_t v) {
+	return vadd_s32(vget_low_s32(v), vget_high_s32(v));
 }
 
-/// Add N free running saws to a sum (or, with overwrite, write it). Their phases stay in registers through the chunk
-/// and each saw gets its own multiply, so the saws' work overlaps instead of each one waiting to load the sum the last
-/// one stored. scale as addSaw's
-template <int32_t N, bool kShape>
-void addSaws(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* increment, const float* scale,
-             float shape, bool overwrite) {
-	const int32x4_t kHalf = vdupq_n_s32(static_cast<int32_t>(0x80000000u));
-	int32x4_t x[N];
-	int32x4_t incrementVector[N];
-	int32x4_t step[N];
-	float shapeScale[N];
-#pragma GCC unroll 3
-	for (int32_t j = 0; j < N; j++) {
-		const uint32_t i = increment[j];
-		const uint32_t p = start[j];
-		incrementVector[j] = vdupq_n_s32(static_cast<int32_t>(i));
-		step[j] = vdupq_n_s32(static_cast<int32_t>(i * 4));
-		x[j] = int32x4_t{static_cast<int32_t>(p + i), static_cast<int32_t>(p + 2 * i), static_cast<int32_t>(p + 3 * i),
-		                 static_cast<int32_t>(p + 4 * i)};
-		shapeScale[j] = -shape * scale[j];
-	}
-	for (int32_t b = 0; b < blocks; b++) {
-		float32x4_t terms[N];
-#pragma GCC unroll 3
-		for (int32_t j = 0; j < N; j++) {
-			float32x4_t v = vmulq_n_f32(parabolaStep(x[j], incrementVector[j]), scale[j]);
-			if constexpr (kShape) {
-				// Minus itself half a cycle on: saw to square
-				v = vmlaq_n_f32(v, parabolaStep(vaddq_s32(x[j], kHalf), incrementVector[j]), shapeScale[j]);
-			}
-			terms[j] = v;
-			x[j] = vaddq_s32(x[j], step[j]);
-		}
-		float32x4_t total = terms[0];
-#pragma GCC unroll 3
-		for (int32_t j = 1; j < N; j++) {
-			total = vaddq_f32(total, terms[j]);
-		}
-		if (!overwrite) {
-			total = vaddq_f32(total, vld1q_f32(sum + 4 * b));
-		}
-		vst1q_f32(sum + 4 * b, total);
+/// How long until ramps at x wrap, given one over their increments: in samples, as kTimeBits. Past the end of the range
+/// it stays there.
+[[gnu::always_inline]] inline uint32x4_t samplesFor(uint32x4_t x, float32x4_t inverse) {
+	const uint32x4_t room = veorq_u32(x, vdupq_n_u32(~kTop));
+	return vcvtq_n_u32_f32(vmulq_f32(vcvtq_f32_u32(room), inverse), kTimeBits);
+}
+/// The same for all the lanes side by side, so that each fills the wait of the ones before
+[[gnu::always_inline]] inline void samplesFor(uint32_t* to, const uint32x4x3_t& x, const float32x4x3_t& inverse) {
+	const uint32x4_t flip = vdupq_n_u32(~kTop);
+	const float32x4_t a = vcvtq_f32_u32(veorq_u32(x.val[0], flip)), b = vcvtq_f32_u32(veorq_u32(x.val[1], flip)),
+	                  c = vcvtq_f32_u32(veorq_u32(x.val[2], flip));
+	const float32x4_t d = vmulq_f32(a, inverse.val[0]), e = vmulq_f32(b, inverse.val[1]),
+	                  f = vmulq_f32(c, inverse.val[2]);
+	const uint32x4_t g = vcvtq_n_u32_f32(d, kTimeBits), h = vcvtq_n_u32_f32(e, kTimeBits),
+	                 i = vcvtq_n_u32_f32(f, kTimeBits);
+	vst1q_u32(to, g);
+	vst1q_u32(to + 4, h);
+	vst1q_u32(to + 8, i);
+}
+/// A whole cycle's, held where a time in the pass plus it still fits
+[[gnu::always_inline]] inline void periodsFor(uint32_t* to, const float32x4x3_t& inverse) {
+	const uint32x4_t most = vdupq_n_u32(0x7FFFFFFFu);
+	const float32x4_t cycle = vdupq_n_f32(4294967296.f);
+	const float32x4_t a = vmulq_f32(inverse.val[0], cycle), b = vmulq_f32(inverse.val[1], cycle),
+	                  c = vmulq_f32(inverse.val[2], cycle);
+	const uint32x4_t d = vcvtq_n_u32_f32(a, kTimeBits), e = vcvtq_n_u32_f32(b, kTimeBits),
+	                 f = vcvtq_n_u32_f32(c, kTimeBits);
+	vst1q_u32(to, vminq_u32(d, most));
+	vst1q_u32(to + 4, vminq_u32(e, most));
+	vst1q_u32(to + 8, vminq_u32(f, most));
+}
+/// Signed ramps, a quarter down
+[[gnu::always_inline]] inline int32x4x3_t quarters(const uint32x4x3_t& x) {
+	return {vshrq_n_s32(vreinterpretq_s32_u32(x.val[0]), 2), vshrq_n_s32(vreinterpretq_s32_u32(x.val[1]), 2),
+	        vshrq_n_s32(vreinterpretq_s32_u32(x.val[2]), 2)};
+}
+/// Four phases or increments summed a quarter down, for the two groups, and the centre's
+[[gnu::always_inline]] inline void sumsOf(int32_t* to, const int32x4x3_t& quarter) {
+	vst1_s32(to, vpadd_s32(fold(quarter.val[0]), fold(quarter.val[1])));
+	vst1_lane_s32(to + 2, vget_low_s32(quarter.val[2]), 0);
+}
+
+/// Steps down by height at a time: the line drops over the sample it falls in, by as much of it as comes after the
+/// step, and the rest on the next
+[[gnu::always_inline]] inline void stepDown(uint32_t* steps, uint32_t time, int32_t height) {
+	uint32_t* at = steps + (time >> kTimeBits);
+	const int32_t late = mulHigh(height, static_cast<int32_t>((time << (32 - kTimeBits)) >> 1)) << 1;
+	at[0] -= height - late;
+	at[1] -= late;
+}
+
+/// All of a free running saw's wraps before end
+[[gnu::always_inline]] inline void wraps(uint32_t* steps, uint32_t time, const uint32_t* period, uint32_t end,
+                                         int32_t height) {
+	while (time < end) [[unlikely]] {
+		stepDown(steps, time, height);
+		time += *period;
 	}
 }
 
-/// count free running saws into a sum, written over it, three at a time, or two with SHAPE (the most whose state
-/// fits in the NEON registers: three shaped saws spill to the stack)
-void addSawList(float* sum, int32_t blocks, const uint32_t* start, const uint32_t* increment, const float* scale,
-                int32_t count, float shape) {
-	bool overwrite = true;
-	const bool shaped = shape > 0.f;
-	for (int32_t j = 0; j < count;) {
-		const int32_t take = std::min<int32_t>(shaped ? 2 : 3, count - j);
-		switch (take * 2 + (shaped ? 1 : 0)) {
-		case 2:
-			addSaws<1, false>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
-			break;
-		case 3:
-			addSaws<1, true>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
-			break;
-		case 4:
-			addSaws<2, false>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
-			break;
-		case 5:
-			addSaws<2, true>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
-			break;
-		case 6:
-			addSaws<3, false>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
-			break;
-		default:
-			addSaws<3, true>(sum, blocks, start + j, increment + j, scale + j, shape, overwrite);
-			break;
+/// Where a saw synced to a master is, for one pass
+struct Synced {
+	uint32_t restart, masterPeriod; ///< When the master next restarts it, and how often
+	uint32_t wrap, period;          ///< Its own next wrap (counted from here), and how often
+	uint32_t firstWrap;             ///< Its first wrap's time after a restart
+	int32_t wrapsDone;              ///< Since the master's last restart
+	int32_t ratio;                  ///< 16.16
+	uint32_t increment;             ///< Its own
+};
+/// Its wraps and restarts before end. A restart is a plain step: the sample it falls in is the ramp's own value, as
+/// against the line's, which runs half an increment behind.
+BRIBERSAW_LOOPS void syncedSteps(uint32_t* steps, const Synced& from, int32_t samples, int32_t height) {
+	const uint32_t end = static_cast<uint32_t>(samples) << kTimeBits;
+	// height is a whole cycle's, 2^32 of phase
+	Synced s = from;
+	const int32_t half = mulHigh(height, static_cast<int32_t>(s.increment >> 1));
+	while (true) {
+		// A wrap that falls in the restart's own sample is never heard
+		const uint32_t stop = std::min(s.restart & ~((1u << kTimeBits) - 1), end);
+		while (s.wrap < stop) {
+			stepDown(steps, s.wrap, height);
+			s.wrapsDone++;
+			s.wrap += s.period;
 		}
-		overwrite = false;
-		j += take;
-	}
-	if (count == 0) {
-		for (int32_t b = 0; b < blocks; b++) {
-			vst1q_f32(sum + 4 * b, vdupq_n_f32(0.f));
+		if (s.restart >= end) {
+			return;
 		}
+		uint32_t* at = steps + (s.restart >> kTimeBits);
+		at[0] += (mulHigh(height, ((s.wrapsDone << 16) - s.ratio) * (1 << 14)) << 2) + half;
+		at[1] -= half;
+		s.wrap = s.restart + s.firstWrap;
+		s.wrapsDone = 0;
+		s.restart += s.masterPeriod;
 	}
-}
-
-/// Add a saw hard synced to a master at start / increment, running ratio (16.16) times as fast. Between restarts
-/// it's a DPW saw; on the sample where the master restarts it, the slave's plain value, so the restart is a step
-void addSyncedSaw(float* sum, int32_t blocks, uint32_t start, uint32_t increment, uint32_t ratio, float weight,
-                  float shape) {
-	const int32x4_t kHalf = vdupq_n_s32(static_cast<int32_t>(0x80000000u));
-	// The master's phase, from where its own saw (start) restarts
-	const uint32_t master = start + 0x80000000u;
-	const uint32_t slaveIncrement =
-	    static_cast<uint32_t>((static_cast<uint64_t>(increment) * static_cast<uint64_t>(ratio)) >> 16);
-	const float dpwScale = weight * 2.f / (kTwoTo31 * static_cast<float>(slaveIncrement));
-	const float plainScale = weight / kTwoTo31;
-
-	const uint32x4_t masterIncrement = vdupq_n_u32(increment);
-	const int32x4_t slaveIncrementVector = vdupq_n_s32(static_cast<int32_t>(slaveIncrement));
-	const uint32x4_t step = vdupq_n_u32(increment * 4);
-	const uint32x2_t ratioVector = vdup_n_u32(ratio);
-	uint32x4_t m = {master + increment, master + 2 * increment, master + 3 * increment, master + 4 * increment};
-
-	for (int32_t b = 0; b < blocks; b++) {
-		// The slave's phase, restarting with the master's, starting from the bottom of its ramp
-		const uint64x2_t low = vmull_u32(vget_low_u32(m), ratioVector);
-		const uint64x2_t high = vmull_u32(vget_high_u32(m), ratioVector);
-		const int32x4_t y =
-		    vaddq_s32(vreinterpretq_s32_u32(vcombine_u32(vshrn_n_u64(low, 16), vshrn_n_u64(high, 16))), kHalf);
-		const uint32x4_t restarted = vcltq_u32(m, masterIncrement);
-
-		float32x4_t v = vbslq_f32(restarted, vmulq_n_f32(vcvtq_f32_s32(y), plainScale),
-		                          vmulq_n_f32(parabolaStep(y, slaveIncrementVector), dpwScale));
-		if (shape > 0.f) {
-			const int32x4_t y2 = vaddq_s32(y, kHalf);
-			const float32x4_t v2 = vbslq_f32(restarted, vmulq_n_f32(vcvtq_f32_s32(y2), plainScale),
-			                                 vmulq_n_f32(parabolaStep(y2, slaveIncrementVector), dpwScale));
-			v = vmlsq_n_f32(v, v2, shape);
-		}
-		vst1q_f32(sum + 4 * b, vaddq_f32(vld1q_f32(sum + 4 * b), v));
-		m = vaddq_u32(m, step);
-	}
-}
-
-/// int32 out, saturating, from a float already in output units
-inline int32_t toInt(float y) {
-	return static_cast<int32_t>(std::clamp(y, -kTwoTo31, 2147483520.f));
-}
-inline int32_t addSaturating(int32_t a, int32_t b) {
-	return static_cast<int32_t>(
-	    std::clamp<int64_t>(static_cast<int64_t>(a) + static_cast<int64_t>(b), INT32_MIN, INT32_MAX));
 }
 
 } // namespace
@@ -248,184 +205,430 @@ float Bribersaw::shiftRatio(int32_t shift) {
 void Bribersaw::start(uint32_t retriggerPhase, bool cheap) {
 	cheap_ = cheap;
 	const bool random = (retriggerPhase == 0xFFFFFFFF);
-	for (uint32_t& phase : phase_) {
-		phase = random ? nextRandom() : retriggerPhase;
+	// Drawn for the centre, then the sides as DENSITY brings them in, then the sub
+	const auto draw = [&] { return random ? nextRandom() : retriggerPhase; };
+	uint32_t saws[kMaxSaws];
+	for (uint32_t& saw : saws) {
+		saw = draw();
 	}
-	subPhase_ = random ? nextRandom() : retriggerPhase;
+	phase_[kCentre] = saws[0];
+	for (int32_t j = 0; j < kCentre; j++) {
+		phase_[j] = saws[kSawInLane[j]];
+	}
+	phase_[kSub] = draw();
+	phase_[kSub + 1] = phase_[kSub + 2] = 0;
+	cacheSaws_ = 0; // So the saws DENSITY leaves out get theirs put to rest
 }
 
-void Bribersaw::render(int32_t* out, int32_t* outR, int32_t numSamples, const Settings& settings, int32_t amplitude,
-                       int32_t amplitudeIncrement, bool applyAmplitude) {
+/// The work that hangs on DETUNE, DENSITY, SHIFT and WIDTH alone, done again only when one of them moves: renders can
+/// be a handful of samples
+void Bribersaw::prepare(const Settings& settings) {
 	const int32_t numSaws = std::clamp<int32_t>(settings.density, 1, cheap_ ? 3 : kMaxSaws);
-
-	// The work that hangs on DETUNE, DENSITY, SHIFT and WIDTH alone is kept from the last render, and only done again
-	// when one of them moves: renders can be a handful of samples, and this was costing about as much as the saws
-	if (cacheSaws_ != numSaws || cacheWaveIndex_ != settings.waveIndex) {
+	const bool sawsMoved = cacheSaws_ != numSaws;
+	if (sawsMoved || cacheWaveIndex_ != settings.waveIndex) {
 		const float semitones = detuneSemitones(settings.waveIndex);
-		const float weight = 1.f / std::sqrt(static_cast<float>(numSaws));
-		for (int32_t k = 0; k < numSaws; k++) {
-			pitch_[k] = pow2(kOffsets[k] * semitones * (1.f / 12.f));
-			scaleNum_[k] = weight * 2.f / (kTwoTo31 * pitch_[k]);
+		for (int32_t j = 0; j < kCentre; j++) {
+			if (kSawInLane[j] < numSaws) {
+				if (cacheSaws_ != 0 && kSawInLane[j] >= cacheSaws_) {
+					phase_[j] = nextRandom(); // Brought in while the note plays
+				}
+				const float octaves = kOffsets[j] * semitones * (1.f / 12.f);
+				pitch_[j] = pow2(octaves);
+				inverse_[j] = 1.f / pitch_[j];
+			}
+			else {
+				// At rest at the middle of its ramp, which is silence
+				phase_[j] = 0;
+				pitch_[j] = 0.f;
+				inverse_[j] = kNever;
+			}
 		}
-		weight_ = weight;
-		cacheSaws_ = numSaws;
 		cacheWaveIndex_ = settings.waveIndex;
 	}
 	if (cacheShift_ != settings.shift) {
-		cacheRatio_ = shiftRatio(settings.shift);
+		ratio_ = static_cast<float>(static_cast<uint32_t>(shiftRatio(settings.shift) * 65536.f)) * (1.f / 65536.f);
+		inverseRatio_ = 1.f / ratio_;
 		cacheShift_ = settings.shift;
 	}
-	if (cacheWidth_ != settings.width) {
+	if (sawsMoved || cacheWidth_ != settings.width) {
 		// WIDTH: each side gets the centre, one group louder and the other quieter, keeping the same power
 		const float w = static_cast<float>(std::clamp<int32_t>(settings.width, 0, kMaxWidth)) / kMaxWidth;
-		gainNear_ = std::sqrt(1.f + w);
-		gainFar_ = std::sqrt(1.f - w);
-		cacheWidth_ = settings.width;
+		const float weight = static_cast<float>(kFull) / std::sqrt(static_cast<float>(numSaws));
+		weight_ = static_cast<int32_t>(weight);
+		near_ = static_cast<int32_t>(weight * std::sqrt(1.f + w));
+		far_ = static_cast<int32_t>(weight * std::sqrt(1.f - w));
+		cacheWidth_ = static_cast<int8_t>(settings.width);
 	}
-	const float gainNear = gainNear_;
-	const float gainFar = gainFar_;
-	// A DPW saw's scale goes as one over its increment: the one division left
-	const float inverseIncrement = 1.f / static_cast<float>(settings.phaseIncrement | 1u);
+	cacheSaws_ = static_cast<int8_t>(numSaws);
+}
 
-	float shape =
-	    std::min(std::abs(static_cast<float>(static_cast<int32_t>(settings.pulseWidth))), kTwoTo31) * (1.f / kTwoTo31);
-	if (shape < (1.f / 1024.f)) {
-		shape = 0.f;
-	}
-	const float ratio = cacheRatio_;
-	const bool shifting = ratio > 1.002f;
-	const bool stereo = (outR != nullptr) && applyAmplitude && settings.width > 0;
+/// One pass of up to kChunk samples. Lines and steps are in 1 = 2^29 for a full saw at weight 1: the loudest stack with
+/// its sub reaches just under 4.
+struct Bribersaw::Pass {
+	int32_t samples;
+	int32_t shape; ///< 1 = 2^31
+	uint32_t increment;
 
-	// Each saw's increment, 0 to leave it out (no pitch, or past Nyquist), its scale, and the slaves' ratio (16.16),
-	// held under Nyquist
-	uint32_t increments[kMaxSaws];
-	uint32_t ratios[kMaxSaws];
-	float scales[kMaxSaws];
-	for (int32_t k = 0; k < numSaws; k++) {
-		const float increment = static_cast<float>(settings.phaseIncrement) * pitch_[k];
-		if (increment < 1.f || increment >= kTwoTo31) {
-			increments[k] = 0;
-			continue;
+	// Lane by lane: where each ramp starts, its increment and one over it, when it wraps next and how often, and when
+	// its SHAPE partner (itself half a cycle on) does
+	alignas(16) uint32_t from[kLanes];
+	alignas(16) float increments[kLanes], inverse[kLanes];
+	alignas(16) uint32_t time[kLanes], time2[kLanes], period[kLanes];
+	// The same for the slaves, with their ratios (16.16)
+	alignas(16) uint32_t slaveTime[kLanes], slavePeriod[kLanes], slaveIncrement[kLanes], ratios[kLanes];
+	// For each group and the centre: the ramps' starts, their partners' and their slopes, summed
+	int32_t start[3], start2[3], slope[3];
+
+	/// What each sample adds to the one before, for the left (or mono) and right, and where they start
+	/// (unsigned, as they may wrap on the way: a line of several saws only comes back in range once all their steps are
+	/// in)
+	alignas(16) uint32_t steps[2][kChunk + 4];
+	uint32_t line[2];
+};
+
+/// No pitch, or a saw may be past Nyquist: put those that are at rest, in copies of the pitches
+[[gnu::noinline]] void Bribersaw::rest(uint32_t increment, float* pitch, float* inverse) {
+	for (int32_t k = 0; k < kLanes; k++) {
+		const float f = static_cast<float>(increment) * pitch[k];
+		if (f < 1.f || f >= kTwoTo31) {
+			pitch[k] = 0.f;
+			inverse[k] = kNever;
+			phase_[k] = 0;
 		}
-		increments[k] = static_cast<uint32_t>(increment);
-		scales[k] = scaleNum_[k] * inverseIncrement;
-		if (shifting) {
-			const float r = std::min(ratio, 0.999f * kTwoTo31 / increment);
-			ratios[k] = static_cast<uint32_t>(r * 65536.f);
+	}
+}
+
+/// The slaves: ratio times as fast as their masters, from the bottom of their ramp each time those wrap
+BRIBERSAW_LOOPS void Bribersaw::syncAll(Pass& p) const {
+	uint32x4x3_t ratio;
+	float32x4x3_t ratioF, inverseSlave;
+	if (static_cast<float>(p.increment) * ratio_ < 0.49f * kTwoTo31) {
+		const float32x4_t r = vdupq_n_f32(ratio_);
+		const float32x4_t inverseR = vdupq_n_f32(inverseRatio_);
+		ratioF = {r, r, r};
+		inverseSlave = {vmulq_f32(vld1q_f32(p.inverse), inverseR), vmulq_f32(vld1q_f32(p.inverse + 4), inverseR),
+		                vmulq_f32(vld1q_f32(p.inverse + 8), inverseR)};
+		const uint32x4_t i = vdupq_n_u32(static_cast<uint32_t>(ratio_ * 65536.f));
+		ratio = {i, i, i};
+	}
+	else {
+		// Held under Nyquist
+		for (int32_t q = 0; q < 3; q++) {
+			const float32x4_t inverse = vld1q_f32(p.inverse + q * 4);
+			ratioF.val[q] = vminq_f32(vdupq_n_f32(ratio_), vmulq_n_f32(inverse, 0.999f * kTwoTo31));
+			inverseSlave.val[q] =
+			    vmaxq_f32(vmulq_n_f32(inverse, inverseRatio_), vdupq_n_f32(1.f / (0.999f * kTwoTo31)));
+			ratio.val[q] = vcvtq_n_u32_f32(ratioF.val[q], 16);
+			ratioF.val[q] = vcvtq_n_f32_u32(ratio.val[q], 16);
 		}
 	}
-	const uint32_t subIncrement = settings.phaseIncrement >> 1;
-	const float subGain = static_cast<float>(std::clamp<int32_t>(settings.subLevel, 0, kMaxSub)) / kMaxSub;
-	const bool sub = subGain > 0.f && subIncrement != 0 && subIncrement < 0x80000000u;
-	const float subScale = sub ? subGain * 4.f / kTwoTo31 * inverseIncrement : 0.f;
+	vst1q_u32(p.ratios, ratio.val[0]);
+	vst1q_u32(p.ratios + 4, ratio.val[1]);
+	vst1q_u32(p.ratios + 8, ratio.val[2]);
 
-	// Free running, each sum's saws in a list (the stereo groups their own), with their scales
-	uint32_t listIncrement[3][kMaxSaws];
-	float listScale[3][kMaxSaws];
-	uint8_t listSaw[3][kMaxSaws];
-	int32_t listCount[3] = {0, 0, 0};
-	if (!shifting) {
-		for (int32_t k = 0; k < numSaws; k++) {
-			if (increments[k] == 0) {
-				continue;
+	// All three quads at each stage, so none waits on itself
+	uint32x4x3_t ramp, partner, slave;
+	float32x4x3_t f = {vld1q_f32(p.increments), vld1q_f32(p.increments + 4), vld1q_f32(p.increments + 8)};
+	const uint32x4x3_t present = {vcgtq_f32(f.val[0], vdupq_n_f32(0.f)), vcgtq_f32(f.val[1], vdupq_n_f32(0.f)),
+	                              vcgtq_f32(f.val[2], vdupq_n_f32(0.f))};
+	f = {vmulq_f32(f.val[0], ratioF.val[0]), vmulq_f32(f.val[1], ratioF.val[1]), vmulq_f32(f.val[2], ratioF.val[2])};
+	slave = {vcvtq_u32_f32(f.val[0]), vcvtq_u32_f32(f.val[1]), vcvtq_u32_f32(f.val[2])};
+	vst1q_u32(p.slaveIncrement, slave.val[0]);
+	vst1q_u32(p.slaveIncrement + 4, slave.val[1]);
+	vst1q_u32(p.slaveIncrement + 8, slave.val[2]);
+	const uint32x4_t top = vdupq_n_u32(kTop);
+	uint64x2_t low[3], high[3];
+#pragma GCC unroll 3
+	for (int32_t q = 0; q < 3; q++) {
+		const uint32x4_t master = vandq_u32(veorq_u32(vld1q_u32(p.from + q * 4), top), present.val[q]);
+		low[q] = vmull_u32(vget_low_u32(master), vget_low_u32(ratio.val[q]));
+		high[q] = vmull_u32(vget_high_u32(master), vget_high_u32(ratio.val[q]));
+	}
+#pragma GCC unroll 3
+	for (int32_t q = 0; q < 3; q++) {
+		partner.val[q] = vcombine_u32(vshrn_n_u64(low[q], 16), vshrn_n_u64(high[q], 16));
+	}
+	ramp = {vandq_u32(veorq_u32(partner.val[0], top), present.val[0]),
+	        vandq_u32(veorq_u32(partner.val[1], top), present.val[1]),
+	        vandq_u32(veorq_u32(partner.val[2], top), present.val[2])};
+	periodsFor(p.slavePeriod, inverseSlave);
+	samplesFor(p.slaveTime, ramp, inverseSlave);
+	sumsOf(p.start, quarters(ramp));
+	sumsOf(p.slope,
+	       {vreinterpretq_s32_u32(vshrq_n_u32(slave.val[0], 2)), vreinterpretq_s32_u32(vshrq_n_u32(slave.val[1], 2)),
+	        vreinterpretq_s32_u32(vshrq_n_u32(slave.val[2], 2))});
+	if (p.shape != 0) {
+		samplesFor(p.time2, partner, inverseSlave);
+		sumsOf(p.start2, quarters(partner));
+	}
+}
+
+BRIBERSAW_IN_ORDER void Bribersaw::draw(Pass& p, const Settings& settings, bool stereo) {
+	alignas(16) static constexpr float kLastPitch[4] = {kUnity, 0.5f, 0.f, 0.f};
+	alignas(16) static constexpr float kLastInverse[4] = {1.f / kUnity, 2.f, kNever, kNever};
+	const uint32_t increment = p.increment;
+	const int32_t shape = p.shape;
+	const int32_t n = p.samples;
+	const uint32_t end = static_cast<uint32_t>(n) << kTimeBits;
+	const bool shifting = ratio_ > 1.002f;
+
+	const float *pitch = pitch_, *inverse = inverse_, *lastPitch = kLastPitch, *lastInverse = kLastInverse;
+	float resting[2][kLanes];
+	if (increment - 1u >= (1u << 30) - 1u) [[unlikely]] {
+		std::copy_n(pitch_, kCentre, resting[0]);
+		std::copy_n(kLastPitch, 4, resting[0] + kCentre);
+		std::copy_n(inverse_, kCentre, resting[1]);
+		std::copy_n(kLastInverse, 4, resting[1] + kCentre);
+		rest(increment, resting[0], resting[1]);
+		pitch = resting[0], lastPitch = pitch + kCentre;
+		inverse = resting[1], lastInverse = inverse + kCentre;
+	}
+
+	// All the lanes at once, so what one waits for the others fill
+	const float32x4_t incrementF = vdupq_n_f32(static_cast<float>(increment));
+	const uint32x4x3_t x = {vld1q_u32(phase_), vld1q_u32(phase_ + 4), vld1q_u32(phase_ + 8)};
+	const float32x4_t f0 = vmulq_f32(incrementF, vld1q_f32(pitch)), f1 = vmulq_f32(incrementF, vld1q_f32(pitch + 4)),
+	                  f2 = vmulq_f32(incrementF, vld1q_f32(lastPitch));
+	const uint32x4x3_t by = {vcvtq_u32_f32(f0), vcvtq_u32_f32(f1), vcvtq_u32_f32(f2)};
+	const uint32x2_t count = vdup_n_u32(static_cast<uint32_t>(n));
+	const uint32x4_t y0 = vmlaq_lane_u32(x.val[0], by.val[0], count, 0),
+	                 y1 = vmlaq_lane_u32(x.val[1], by.val[1], count, 0),
+	                 y2 = vmlaq_lane_u32(x.val[2], by.val[2], count, 0);
+	const float32x4_t inverseF = vdupq_n_f32(1.f / static_cast<float>(increment | 1u));
+	const float32x4x3_t v = {vmulq_f32(inverseF, vld1q_f32(inverse)), vmulq_f32(inverseF, vld1q_f32(inverse + 4)),
+	                         vmulq_f32(inverseF, vld1q_f32(lastInverse))};
+	vst1q_u32(phase_, y0);
+	vst1q_u32(phase_ + 4, y1);
+	vst1q_u32(phase_ + 8, y2);
+	samplesFor(p.time, x, v);
+	if (((static_cast<uint64_t>(increment) * static_cast<uint32_t>(n)) >> 31) != 0) {
+		periodsFor(p.period, v);
+	}
+	else {
+		const uint32x4_t once = vdupq_n_u32(0x7FFFFFFFu); // No saw can wrap twice in this pass
+		vst1q_u32(p.period, once);
+		vst1q_u32(p.period + 4, once);
+		vst1q_u32(p.period + 8, once);
+	}
+	vst1q_u32(p.from + 8, x.val[2]);
+
+	if (shifting) {
+		vst1q_u32(p.from, x.val[0]);
+		vst1q_u32(p.from + 4, x.val[1]);
+		vst1q_f32(p.increments, f0);
+		vst1q_f32(p.increments + 4, f1);
+		vst1q_f32(p.increments + 8, f2);
+		vst1q_f32(p.inverse, v.val[0]);
+		vst1q_f32(p.inverse + 4, v.val[1]);
+		vst1q_f32(p.inverse + 8, v.val[2]);
+		syncAll(p);
+	}
+	else {
+		sumsOf(p.start, quarters(x));
+		sumsOf(p.slope,
+		       {vreinterpretq_s32_u32(vshrq_n_u32(by.val[0], 2)), vreinterpretq_s32_u32(vshrq_n_u32(by.val[1], 2)),
+		        vreinterpretq_s32_u32(vshrq_n_u32(by.val[2], 2))});
+		if (shape != 0) {
+			const auto partner = [](uint32x4_t from, uint32x4_t i) {
+				return vandq_u32(veorq_u32(from, vdupq_n_u32(kTop)), vcgtq_u32(i, vdupq_n_u32(0)));
+			};
+			const uint32x4x3_t half = {partner(x.val[0], by.val[0]), partner(x.val[1], by.val[1]),
+			                           partner(x.val[2], by.val[2])};
+			samplesFor(p.time2, half, v);
+			sumsOf(p.start2, quarters(half));
+		}
+	}
+	if (shape != 0) {
+		// Each saw less SHAPE times its partner: at the top, a square, which is flat between its steps
+		for (int32_t q = 0; q < 3; q++) {
+			p.start2[q] = mulHigh(p.start2[q], shape) << 1; // Kept apart: four squares together would overflow
+			p.slope[q] -= mulHigh(p.slope[q], shape) << 1;
+		}
+	}
+
+	const int32_t sub =
+	    (lastPitch[1] != 0.f) ? std::clamp<int32_t>(settings.subLevel, 0, kMaxSub) * (kFull / kMaxSub) : 0;
+	const auto subStart = static_cast<int32_t>(p.from[kSub]);
+
+	for (int32_t side = 0; side < (stereo ? 2 : 1); side++) {
+		// Its gains for the two groups and the centre. Mono takes them all as they are
+		const int32_t gain[3] = {stereo ? (side ? far_ : near_) : weight_, stereo ? (side ? near_ : far_) : weight_,
+		                         weight_};
+		int64_t from = 0, by = 0;
+#pragma GCC unroll 3
+		for (int32_t q = 0; q < 3; q++) {
+			from += static_cast<int64_t>(p.start[q]) * gain[q];
+			by += static_cast<int64_t>(p.slope[q]) * gain[q];
+		}
+		if (shape != 0) {
+			for (int32_t q = 0; q < 3; q++) {
+				from -= static_cast<int64_t>(p.start2[q]) * gain[q];
 			}
-			const int32_t g = stereo ? kGroup[k] : 0;
-			const int32_t c = listCount[g]++;
-			listIncrement[g][c] = increments[k];
-			listScale[g][c] = scales[k];
-			listSaw[g][c] = k;
+		}
+		auto line = static_cast<uint32_t>(from >> 30);
+		auto rise = static_cast<int32_t>(by >> 30);
+		if (sub != 0) {
+			// Up to a full saw's level. A square is a saw less itself half a cycle on
+			if (settings.subSquare) {
+				line += (subStart >= 0) ? (sub >> 1) : -(sub >> 1);
+			}
+			else {
+				line += mulHigh(subStart, sub);
+				rise += mulHigh(static_cast<int32_t>(increment >> 1), sub);
+			}
+		}
+
+		uint32_t* steps = p.steps[side];
+		const uint32x4_t riseQ = vdupq_n_u32(rise);
+		for (int32_t i = 0; i <= n; i += 4) {
+			vst1q_u32(steps + i, riseQ);
+		}
+		p.line[side] = static_cast<uint32_t>(line)
+		               - static_cast<uint32_t>(rise >> 1); // A ramp averaged over a sample is half a sample behind
+
+		// Every step from a ramp's top to its bottom: two, which is twice the gain
+		if (!shifting) {
+			for (int32_t q = 0, k = 0; q < 3; q++) {
+				const int32_t height = gain[q];
+				const int32_t stop = std::min(k + 4, kCentre + 1);
+				for (int32_t l = k; l < stop; l++) {
+					wraps(steps, p.time[l], p.period + l, end, height);
+				}
+				if (shape != 0) {
+					const int32_t up = -(mulHigh(height, shape) << 1);
+					for (int32_t l = k; l < stop; l++) {
+						wraps(steps, p.time2[l], p.period + l, end, up);
+					}
+				}
+				k = stop;
+			}
+		}
+		else {
+			// ahead is the half cycle (16.16) its partner is on
+			const auto play = [&](int32_t k, uint32_t wrap, uint32_t firstWrap, uint32_t ahead, int32_t height) {
+				// Most passes, neither it nor its master wraps
+				if (std::min(wrap, p.time[k]) >= end || p.slaveIncrement[k] == 0) {
+					return;
+				}
+				const auto since = static_cast<uint32_t>((static_cast<uint64_t>(p.from[k] ^ kTop) * p.ratios[k]) >> 32);
+				syncedSteps(steps,
+				            {p.time[k], p.period[k], wrap, p.slavePeriod[k], firstWrap,
+				             static_cast<int32_t>((since + ahead) >> 16), static_cast<int32_t>(p.ratios[k]),
+				             p.slaveIncrement[k]},
+				            n, height);
+			};
+			for (int32_t k = 0; k <= kCentre; k++) {
+				play(k, p.slaveTime[k], p.slavePeriod[k], 0, gain[k >> 2]);
+			}
+			if (shape != 0) {
+				for (int32_t k = 0; k <= kCentre; k++) {
+					play(k, p.time2[k], p.slavePeriod[k] >> 1, 0x8000u, -(mulHigh(gain[k >> 2], shape) << 1));
+				}
+			}
+		}
+		if (sub != 0) {
+			wraps(steps, p.time[kSub], p.period + kSub, end, sub);
+			if (settings.subSquare) {
+				const uint32x4_t half = samplesFor(vdupq_n_u32(p.from[kSub] ^ kTop), vaddq_f32(inverseF, inverseF));
+				wraps(steps, vgetq_lane_u32(half, 0), p.period + kSub, end, -sub);
+			}
 		}
 	}
+}
 
-	const float32x4_t ramp = {1.f, 2.f, 3.f, 4.f};
-	float amp = static_cast<float>(amplitude);
-	const float ampStep = static_cast<float>(amplitudeIncrement);
+namespace {
+/// Add up a side's steps and add that times an amplitude to every (stride)th sample: the stock SAW comes out at
+/// (saw * amplitude) / 2, so this matches it
+template <int32_t kStride>
+BRIBERSAW_LOOPS void addLine(int32_t* out, const uint32_t* steps, uint32_t line, int32_t n, int32_t amplitude,
+                             int32_t amplitudeIncrement) {
+	// Twice the headroom of any voice that isn't far past clipping
+	int32_t amp = std::clamp<int32_t>(amplitude, -(1 << 29), (1 << 29) - 1) * 4;
+	const int32_t by = amplitudeIncrement * 4;
+	// Four at a time, all read before any is written: on the A9 a load waits behind a store, and that on its multiply
+	for (; n >= 4; n -= 4) {
+		const uint32_t s0 = steps[0], s1 = steps[1], s2 = steps[2], s3 = steps[3];
+		int32_t o0 = out[0], o1 = out[kStride], o2 = out[2 * kStride], o3 = out[3 * kStride];
+		line += s0;
+		amp += by;
+		o0 = multiply_accumulate_32x32_rshift32_rounded(o0, static_cast<int32_t>(line), amp);
+		line += s1;
+		amp += by;
+		o1 = multiply_accumulate_32x32_rshift32_rounded(o1, static_cast<int32_t>(line), amp);
+		line += s2;
+		amp += by;
+		o2 = multiply_accumulate_32x32_rshift32_rounded(o2, static_cast<int32_t>(line), amp);
+		line += s3;
+		amp += by;
+		o3 = multiply_accumulate_32x32_rshift32_rounded(o3, static_cast<int32_t>(line), amp);
+		asm("" : "+r"(o0), "+r"(o1), "+r"(o2), "+r"(o3)); // (or the compiler moves the writes back up)
+		out[0] = o0;
+		out[kStride] = o1;
+		out[2 * kStride] = o2;
+		out[3 * kStride] = o3;
+		steps += 4;
+		out += 4 * kStride;
+	}
+	for (; n > 0; n--) {
+		line += *steps++;
+		amp += by;
+		*out = multiply_accumulate_32x32_rshift32_rounded(*out, static_cast<int32_t>(line), amp);
+		out += kStride;
+	}
+}
+} // namespace
 
+template <typename Out>
+[[gnu::always_inline]] inline void Bribersaw::passes(int32_t numSamples, const Settings& settings, bool stereo,
+                                                     Out&& out) {
+	if (((cacheSaws_ ^ settings.density) | (cacheWaveIndex_ ^ settings.waveIndex) | (cacheShift_ ^ settings.shift)
+	     | (cacheWidth_ ^ settings.width))
+	    != 0) {
+		prepare(settings);
+	}
+	Pass p;
+	const auto width = static_cast<int32_t>(settings.pulseWidth);
+	const int32_t shape = (width >= 0) ? width : (width == INT32_MIN) ? INT32_MAX : -width;
+	p.shape = (shape < (1 << 21)) ? 0 : shape;
+	p.increment = settings.phaseIncrement;
 	for (int32_t done = 0; done < numSamples; done += kChunk) {
-		const int32_t n = std::min(kChunk, numSamples - done);
-		const int32_t blocks = (n + 3) >> 2;
-		alignas(16) float sums[3][kChunk];
-		const int32_t numSums = stereo ? 3 : 1;
-
-		if (shifting) {
-			for (int32_t g = 0; g < numSums; g++) {
-				for (int32_t b = 0; b < blocks; b++) {
-					vst1q_f32(sums[g] + 4 * b, vdupq_n_f32(0.f));
-				}
-			}
-			for (int32_t k = 0; k < numSaws; k++) {
-				const uint32_t increment = increments[k];
-				if (increment == 0) {
-					continue;
-				}
-				const uint32_t start = phase_[k];
-				phase_[k] = start + increment * static_cast<uint32_t>(n);
-				addSyncedSaw(sums[stereo ? kGroup[k] : 0], blocks, start, increment, ratios[k], weight_, shape);
-			}
-		}
-		else {
-			for (int32_t g = 0; g < numSums; g++) {
-				uint32_t starts[kMaxSaws];
-				for (int32_t c = 0; c < listCount[g]; c++) {
-					const int32_t k = listSaw[g][c];
-					starts[c] = phase_[k];
-					phase_[k] = starts[c] + increments[k] * static_cast<uint32_t>(n);
-				}
-				addSawList(sums[g], blocks, starts, listIncrement[g], listScale[g], listCount[g], shape);
-			}
-		}
-
-		if (sub) {
-			const uint32_t start = subPhase_;
-			subPhase_ = start + subIncrement * static_cast<uint32_t>(n);
-			addSaw(sums[0], blocks, start, subIncrement, subScale, settings.subSquare ? 1.f : 0.f);
-		}
-
-		// Out: the stock SAW comes out at (saw * amplitude) / 2, so this matches it
-		const int32_t full = n >> 2;
-		int32_t* o = out + done;
-		if (stereo) {
-			int32_t* oR = outR + done;
-			for (int32_t b = 0; b < full; b++) {
-				const float32x4_t amps = vmulq_n_f32(vmlaq_n_f32(vdupq_n_f32(amp), ramp, ampStep), 0.5f);
-				amp += 4.f * ampStep;
-				const float32x4_t c = vld1q_f32(sums[0] + 4 * b);
-				const float32x4_t a = vld1q_f32(sums[1] + 4 * b);
-				const float32x4_t g = vld1q_f32(sums[2] + 4 * b);
-				const float32x4_t l = vmlaq_n_f32(vmlaq_n_f32(c, a, gainNear), g, gainFar);
-				const float32x4_t r = vmlaq_n_f32(vmlaq_n_f32(c, a, gainFar), g, gainNear);
-				vst1q_s32(o + 4 * b, vqaddq_s32(vld1q_s32(o + 4 * b), vcvtq_s32_f32(vmulq_f32(l, amps))));
-				vst1q_s32(oR + 4 * b, vqaddq_s32(vld1q_s32(oR + 4 * b), vcvtq_s32_f32(vmulq_f32(r, amps))));
-			}
-			for (int32_t i = full * 4; i < n; i++) {
-				amp += ampStep;
-				const float l = sums[0][i] + sums[1][i] * gainNear + sums[2][i] * gainFar;
-				const float r = sums[0][i] + sums[1][i] * gainFar + sums[2][i] * gainNear;
-				o[i] = addSaturating(o[i], toInt(l * amp * 0.5f));
-				oR[i] = addSaturating(oR[i], toInt(r * amp * 0.5f));
-			}
-		}
-		else if (applyAmplitude) {
-			for (int32_t b = 0; b < full; b++) {
-				const float32x4_t amps = vmlaq_n_f32(vdupq_n_f32(amp), ramp, ampStep);
-				amp += 4.f * ampStep;
-				const float32x4_t y = vmulq_f32(vld1q_f32(sums[0] + 4 * b), vmulq_n_f32(amps, 0.5f));
-				vst1q_s32(o + 4 * b, vqaddq_s32(vld1q_s32(o + 4 * b), vcvtq_s32_f32(y)));
-			}
-			for (int32_t i = full * 4; i < n; i++) {
-				amp += ampStep;
-				o[i] = addSaturating(o[i], toInt(sums[0][i] * amp * 0.5f));
-			}
-		}
-		else {
-			for (int32_t b = 0; b < full; b++) {
-				vst1q_s32(o + 4 * b, vcvtq_s32_f32(vmulq_n_f32(vld1q_f32(sums[0] + 4 * b), 536870912.f)));
-			}
-			for (int32_t i = full * 4; i < n; i++) {
-				o[i] = toInt(sums[0][i] * 536870912.f);
-			}
-		}
+		p.samples = std::min(kChunk, numSamples - done);
+		draw(p, settings, stereo);
+		out(p, done);
 	}
+}
+
+void Bribersaw::renderMono(int32_t* out, int32_t numSamples, const Settings& settings, int32_t amplitude,
+                           int32_t amplitudeIncrement) {
+	passes(numSamples, settings, false, [&](const Pass& p, int32_t done) {
+		addLine<1>(out + done, p.steps[0], p.line[0], p.samples, amplitude + amplitudeIncrement * done,
+		           amplitudeIncrement);
+	});
+}
+
+void Bribersaw::renderStereo(int32_t* out, int32_t numSamples, const Settings& settings, int32_t amplitude,
+                             int32_t amplitudeIncrement, int32_t amplitudeL, int32_t amplitudeR) {
+	// Each side's amplitude, a bit down for room (a pan passes no more than twice)
+	const int32_t from[2] = {mulHigh(amplitude, amplitudeL) << 2, mulHigh(amplitude, amplitudeR) << 2};
+	const int32_t by[2] = {static_cast<int32_t>((static_cast<int64_t>(amplitudeIncrement) * amplitudeL) >> 30),
+	                       static_cast<int32_t>((static_cast<int64_t>(amplitudeIncrement) * amplitudeR) >> 30)};
+	const bool wide = settings.width > 0;
+	passes(numSamples, settings, wide, [&](const Pass& p, int32_t done) {
+		for (int32_t side = 0; side < 2; side++) {
+			const int32_t s = wide ? side : 0;
+			addLine<2>(out + 2 * done + side, p.steps[s], p.line[s], p.samples, from[side] + by[side] * done, by[side]);
+		}
+	});
+}
+
+void Bribersaw::renderPlain(int32_t* out, int32_t numSamples, const Settings& settings) {
+	passes(numSamples, settings, false, [&](const Pass& p, int32_t done) {
+		uint32_t line = p.line[0];
+		for (int32_t i = 0; i < p.samples; i++) {
+			line += p.steps[0][i];
+			out[done + i] = static_cast<int32_t>(line);
+		}
+	});
 }
 
 } // namespace deluge::dsp
