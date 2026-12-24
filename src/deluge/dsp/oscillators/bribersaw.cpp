@@ -46,7 +46,9 @@ constexpr int32_t kTimeBits = 24;
 /// While a note holds, times are in 2^20ths, up to 4096 samples, and worked out again before this many
 constexpr int32_t kHeldBits = 20;
 constexpr int32_t kHeldFor = 2048;
-constexpr int32_t kHeldMoving = 96; ///< And while its pitch drifts
+constexpr int32_t kHeldMoving = 160; ///< And while its pitch drifts
+/// A sweep of SHIFT moves the pitch of the synced saws in steps of at least a 64th of an octave, or this many samples
+constexpr int32_t kShiftEvery = 48;
 
 /// One over the pitch of a saw that isn't there: its next wrap never comes
 constexpr float kNever = 1e30f;
@@ -285,6 +287,7 @@ void Bribersaw::prepare(const Settings& settings) {
 		vst1q_lane_f32(&ratio_, r, 0);
 		vst1q_lane_f32(&inverseRatio_, inverse, 0);
 		cacheShift_ = settings.shift;
+		shiftAge_ = 0;
 	}
 	if (sawsMoved || cacheWidth_ != settings.width) {
 		// WIDTH: each side gets the centre, one group louder and the other quieter, keeping the same power
@@ -709,8 +712,13 @@ BRIBERSAW_LOOPS void Bribersaw::drawHeld(Pass& p) {
 template <typename Out>
 [[gnu::always_inline]] inline void Bribersaw::passes(int32_t numSamples, const Settings& settings, bool stereo,
                                                      Out&& out) {
+	shiftAge_ += numSamples;
+	const int32_t shiftBy = settings.shift - cacheShift_;
+	const bool shiftMoved = shiftBy != 0
+	                        && (shiftAge_ >= kShiftEvery || settings.shift <= 0 || cacheShift_ <= 0
+	                            || std::abs(shiftBy) > static_cast<int32_t>(kShiftFull / (3 * 64)));
 	const bool moved = ((cacheSaws_ ^ settings.density) | (cacheWaveIndex_ ^ settings.waveIndex)
-	                    | (cacheShift_ ^ settings.shift) | (cacheWidth_ ^ settings.width))
+	                    | static_cast<int32_t>(shiftMoved) | (cacheWidth_ ^ settings.width))
 	                   != 0;
 	const uint32_t increment = settings.phaseIncrement;
 	const auto width = static_cast<int32_t>(settings.pulseWidth);

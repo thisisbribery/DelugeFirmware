@@ -108,6 +108,7 @@ private:
 	// What the above and these were worked out for: kept while DETUNE, DENSITY, SHIFT and WIDTH stay the same
 	int32_t cacheWaveIndex_ = 0;
 	int32_t cacheShift_ = 0;
+	int32_t shiftAge_ = 0; ///< Samples since
 	float ratio_ = 1.f;
 	float inverseRatio_ = 1.f;
 	int32_t weight_ = 0;   ///< 1 / sqrt(saws), 1 = 2^30
