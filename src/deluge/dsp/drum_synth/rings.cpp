@@ -79,7 +79,7 @@ constexpr float kEndLevel = 3e-3f; ///< and the voice is over once its peaks are
 constexpr float kPi = 3.14159265358979f;
 
 // Rings' tables (rings/resources.cc)
-PLACE_SDRAM_RODATA constexpr std::array<float, 257> kStiffness{{
+constexpr std::array<float, 257> kStiffness{{
     -6.250000000e-02f, -6.152343750e-02f, -6.054687500e-02f, -5.957031250e-02f, -5.859375000e-02f, -5.761718750e-02f,
     -5.664062500e-02f, -5.566406250e-02f, -5.468750000e-02f, -5.371093750e-02f, -5.273437500e-02f, -5.175781250e-02f,
     -5.078125000e-02f, -4.980468750e-02f, -4.882812500e-02f, -4.785156250e-02f, -4.687500000e-02f, -4.589843750e-02f,
@@ -124,7 +124,7 @@ PLACE_SDRAM_RODATA constexpr std::array<float, 257> kStiffness{{
     1.303356514e+00f,  1.376372085e+00f,  1.457101344e+00f,  1.543758274e+00f,  1.633725943e+00f,  1.723520185e+00f,
     1.808823654e+00f,  1.884612937e+00f,  1.945398753e+00f,  2.000000000e+00f,  2.000000000e+00f,
 }};
-PLACE_SDRAM_RODATA constexpr std::array<float, 257> kFourDecades{{
+constexpr std::array<float, 257> kFourDecades{{
     1.000000000e+00f, 1.036632928e+00f, 1.074607828e+00f, 1.113973860e+00f, 1.154781985e+00f, 1.197085030e+00f,
     1.240937761e+00f, 1.286396945e+00f, 1.333521432e+00f, 1.382372227e+00f, 1.433012570e+00f, 1.485508017e+00f,
     1.539926526e+00f, 1.596338544e+00f, 1.654817100e+00f, 1.715437896e+00f, 1.778279410e+00f, 1.843422992e+00f,
@@ -169,7 +169,7 @@ PLACE_SDRAM_RODATA constexpr std::array<float, 257> kFourDecades{{
     6.978305849e+03f, 7.233941627e+03f, 7.498942093e+03f, 7.773650302e+03f, 8.058421878e+03f, 8.353625470e+03f,
     8.659643234e+03f, 8.976871324e+03f, 9.305720409e+03f, 9.646616199e+03f, 1.000000000e+04f,
 }};
-PLACE_SDRAM_RODATA constexpr std::array<float, 257> kSvfShift{{
+constexpr std::array<float, 257> kSvfShift{{
     2.500000000e-01f, 2.408119579e-01f, 2.316544611e-01f, 2.225575501e-01f, 2.135502761e-01f, 2.046602549e-01f,
     1.959132760e-01f, 1.873329789e-01f, 1.789406032e-01f, 1.707548172e-01f, 1.627916233e-01f, 1.550643347e-01f,
     1.475836177e-01f, 1.403575876e-01f, 1.333919506e-01f, 1.266901772e-01f, 1.202537001e-01f, 1.140821254e-01f,
@@ -214,7 +214,7 @@ PLACE_SDRAM_RODATA constexpr std::array<float, 257> kSvfShift{{
     2.146521368e-07f, 2.026046381e-07f, 1.912333136e-07f, 1.805002124e-07f, 1.703695139e-07f, 1.608074078e-07f,
     1.517819816e-07f, 1.432631135e-07f, 1.352223728e-07f, 1.276329242e-07f, 1.204694386e-07f,
 }};
-PLACE_SDRAM_RODATA constexpr std::array<float, 129> kFmQuantizer{{
+constexpr std::array<float, 129> kFmQuantizer{{
     -1.200000000e+01f, -1.200000000e+01f, -1.200000000e+01f, -1.184000000e+01f, -1.184000000e+01f, -1.184000000e+01f,
     -1.111000000e+01f, -1.038000000e+01f, -9.650000000e+00f, -8.920000000e+00f, -8.190000000e+00f, -7.460000000e+00f,
     -6.730000000e+00f, -6.000000000e+00f, -6.000000000e+00f, -6.000000000e+00f, -5.545511612e+00f, -5.091023223e+00f,
@@ -410,8 +410,9 @@ struct Dispersion {
 #define RINGS_IN_ORDER [[gnu::noinline]]
 #endif
 
-/// For what only runs when something starts, or a knob moves: it can live in the slower RAM, called and not inlined
-#define RINGS_SELDOM PLACE_SDRAM_TEXT [[gnu::noinline]]
+/// For what only runs when something starts, or a knob moves: kept out of the loops it's called from. In fast RAM all
+/// the same, as that's while the audio renders.
+#define RINGS_SELDOM [[gnu::noinline]]
 
 /// The same address, but worked out where it's used: the compiler keeps a loop's addresses on the stack otherwise
 [[gnu::always_inline]] inline const float* here(const float* p) {
@@ -991,7 +992,7 @@ RINGS_SELDOM void startModel(Voice& v, Model model) {
 constexpr int32_t kHissLength = 511;
 constexpr int32_t kHissStride = 656;
 static_assert(kHissLength + kLongRun + 8 <= kHissStride);
-PLACE_SDRAM_RODATA constexpr std::array<float, 2 * kHissStride> kHiss = [] {
+constexpr std::array<float, 2 * kHissStride> kHiss = [] {
 	std::array<float, 2 * kHissStride> hiss{};
 	uint32_t bits = 1;
 	for (int32_t i = 0; i < kHissStride; i++) {
