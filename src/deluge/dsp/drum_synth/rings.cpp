@@ -37,9 +37,9 @@
  * - Delay lines aren't cleared for a new note: what hasn't been written yet reads as silence.
  */
 
+#include "dsp/drum_synth/rings.h"
 #include "definitions.h"
 #include "dsp/drum_synth/drum_synth.h"
-#include "dsp/drum_synth/rings.h"
 #include "dsp/drum_synth/sine_q31.h"
 #include "util/fixedpoint.h"
 
@@ -79,7 +79,7 @@ constexpr float kEndLevel = 3e-3f; ///< and the voice is over once its peaks are
 constexpr float kPi = 3.14159265358979f;
 
 // Rings' tables (rings/resources.cc)
-constexpr std::array<float, 257> kStiffness{{
+PLACE_SDRAM_RODATA constexpr std::array<float, 257> kStiffness{{
     -6.250000000e-02f, -6.152343750e-02f, -6.054687500e-02f, -5.957031250e-02f, -5.859375000e-02f, -5.761718750e-02f,
     -5.664062500e-02f, -5.566406250e-02f, -5.468750000e-02f, -5.371093750e-02f, -5.273437500e-02f, -5.175781250e-02f,
     -5.078125000e-02f, -4.980468750e-02f, -4.882812500e-02f, -4.785156250e-02f, -4.687500000e-02f, -4.589843750e-02f,
@@ -124,7 +124,7 @@ constexpr std::array<float, 257> kStiffness{{
     1.303356514e+00f,  1.376372085e+00f,  1.457101344e+00f,  1.543758274e+00f,  1.633725943e+00f,  1.723520185e+00f,
     1.808823654e+00f,  1.884612937e+00f,  1.945398753e+00f,  2.000000000e+00f,  2.000000000e+00f,
 }};
-constexpr std::array<float, 257> kFourDecades{{
+PLACE_SDRAM_RODATA constexpr std::array<float, 257> kFourDecades{{
     1.000000000e+00f, 1.036632928e+00f, 1.074607828e+00f, 1.113973860e+00f, 1.154781985e+00f, 1.197085030e+00f,
     1.240937761e+00f, 1.286396945e+00f, 1.333521432e+00f, 1.382372227e+00f, 1.433012570e+00f, 1.485508017e+00f,
     1.539926526e+00f, 1.596338544e+00f, 1.654817100e+00f, 1.715437896e+00f, 1.778279410e+00f, 1.843422992e+00f,
@@ -169,7 +169,7 @@ constexpr std::array<float, 257> kFourDecades{{
     6.978305849e+03f, 7.233941627e+03f, 7.498942093e+03f, 7.773650302e+03f, 8.058421878e+03f, 8.353625470e+03f,
     8.659643234e+03f, 8.976871324e+03f, 9.305720409e+03f, 9.646616199e+03f, 1.000000000e+04f,
 }};
-constexpr std::array<float, 257> kSvfShift{{
+PLACE_SDRAM_RODATA constexpr std::array<float, 257> kSvfShift{{
     2.500000000e-01f, 2.408119579e-01f, 2.316544611e-01f, 2.225575501e-01f, 2.135502761e-01f, 2.046602549e-01f,
     1.959132760e-01f, 1.873329789e-01f, 1.789406032e-01f, 1.707548172e-01f, 1.627916233e-01f, 1.550643347e-01f,
     1.475836177e-01f, 1.403575876e-01f, 1.333919506e-01f, 1.266901772e-01f, 1.202537001e-01f, 1.140821254e-01f,
@@ -214,7 +214,7 @@ constexpr std::array<float, 257> kSvfShift{{
     2.146521368e-07f, 2.026046381e-07f, 1.912333136e-07f, 1.805002124e-07f, 1.703695139e-07f, 1.608074078e-07f,
     1.517819816e-07f, 1.432631135e-07f, 1.352223728e-07f, 1.276329242e-07f, 1.204694386e-07f,
 }};
-constexpr std::array<float, 129> kFmQuantizer{{
+PLACE_SDRAM_RODATA constexpr std::array<float, 129> kFmQuantizer{{
     -1.200000000e+01f, -1.200000000e+01f, -1.200000000e+01f, -1.184000000e+01f, -1.184000000e+01f, -1.184000000e+01f,
     -1.111000000e+01f, -1.038000000e+01f, -9.650000000e+00f, -8.920000000e+00f, -8.190000000e+00f, -7.460000000e+00f,
     -6.730000000e+00f, -6.000000000e+00f, -6.000000000e+00f, -6.000000000e+00f, -5.545511612e+00f, -5.091023223e+00f,
@@ -409,6 +409,9 @@ struct Dispersion {
 #else
 #define RINGS_IN_ORDER [[gnu::noinline]]
 #endif
+
+/// For what only runs when something starts, or a knob moves: it can live in the slower RAM, called and not inlined
+#define RINGS_SELDOM PLACE_SDRAM_TEXT [[gnu::noinline]]
 
 /// The same address, but worked out where it's used: the compiler keeps a loop's addresses on the stack otherwise
 [[gnu::always_inline]] inline const float* here(const float* p) {
@@ -962,7 +965,7 @@ void resetFm(Voice& v) {
 }
 
 /// Rings switches models by setting its resonators up again: so do we
-void startModel(Voice& v, Model model) {
+RINGS_SELDOM void startModel(Voice& v, Model model) {
 	v.model = model;
 	std::memset(v.excState, 0, sizeof(v.excState));
 	for (LowPass& damping : v.damping) {
@@ -1019,7 +1022,7 @@ struct Entry {
 }
 
 /// Keeps Rings' excitation filter (low pass, q 1.5) on the note and brightness
-void tuneExciter(Voice& v, float f0, float brightness, Entry entry) {
+RINGS_SELDOM void tuneExciter(Voice& v, float f0, float brightness, Entry entry) {
 	if (brightness == v.excBrightness && !farApart(f0, v.excNote) && entry.shelf == v.excShelf
 	    && entry.gain == v.excGain) {
 		return;
@@ -1075,7 +1078,7 @@ RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
 
 /// Rings' Resonator::ComputeFilters, as far as it doesn't depend on the note: the partials' ratios and Qs run in order
 /// (each leads on from the last)
-void shapeModes(Voice& v, float structure, float brightness, float damping) {
+RINGS_SELDOM void shapeModes(Voice& v, float structure, float brightness, float damping) {
 	float stiffness = lookup(kStiffness, structure * 256.f);
 	float harmonic = 1.f;
 	float stretchFactor = 1.f;
@@ -1751,7 +1754,7 @@ RINGS_IN_ORDER void pluck(Voice& v, float* x, bool first) {
 }
 
 /// Works out the strings' frequencies (two or four), as semitones above the played note
-void sympatheticOffsets(Voice& v, const Settings& s, float* offsets, int32_t numStrings) {
+RINGS_SELDOM void sympatheticOffsets(Voice& v, const Settings& s, float* offsets, int32_t numStrings) {
 	if (v.model == Model::CHORD) {
 		// Structure picks the chord, with Rings' hysteresis
 		const float c = s.structure * static_cast<float>(kNumChords - 1);
@@ -1786,7 +1789,7 @@ void sympatheticOffsets(Voice& v, const Settings& s, float* offsets, int32_t num
 }
 
 /// What the strings' damping makes of their settings, at their frequencies now (String::ProcessInternal's setup)
-void tuneDamping(Voice& v, int32_t numStrings) {
+RINGS_SELDOM void tuneDamping(Voice& v, int32_t numStrings) {
 	std::memcpy(v.laneFreqKey, v.sFreq, sizeof(v.laneFreqKey));
 	const float32x4_t freq = vld1q_f32(v.sFreq);
 	const float32x4_t delay = vld1q_f32(v.laneDelay);
@@ -2393,8 +2396,8 @@ template <bool kStretched, bool kInput, int32_t kSamples>
 }
 
 /// The same while the string (or its all pass) hasn't sounded for as long as they reach back
-[[gnu::noinline]] void holdFresh(Voice& v, int32_t l, const Held& held, int32_t from, int32_t di, int32_t apDelay,
-                                 float* u, int32_t n) {
+RINGS_SELDOM void holdFresh(Voice& v, int32_t l, const Held& held, int32_t from, int32_t di, int32_t apDelay, float* u,
+                            int32_t n) {
 	if (v.heldLast[l]) {
 		catchUp(v, l);
 	}
@@ -2520,7 +2523,7 @@ RINGS_IN_ORDER void holdRun(Voice& v, int32_t l, const float* x, float gain, int
 }
 
 /// The first run of one that has come to hold still
-[[gnu::noinline]] void holdString(Voice& v, int32_t l, StringIn in, float delay, int32_t apDelay) {
+RINGS_SELDOM void holdString(Voice& v, int32_t l, StringIn in, float delay, int32_t apDelay) {
 	const auto di = static_cast<int32_t>(delay);
 	if (delay != v.hermiteAt[l]) {
 		v.hermiteAt[l] = delay;
@@ -2719,7 +2722,7 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 }
 
 /// A run of a string shorter than the vectors can follow (over about 7 kHz), a sample at a time
-[[gnu::noinline]] void shortString(Voice& v, int32_t l, StringIn in, float delay) {
+RINGS_SELDOM void shortString(Voice& v, int32_t l, StringIn in, float delay) {
 	const LowPass& c = v.damping[l];
 	if (v.heldLast[l]) {
 		catchUp(v, l);
@@ -2972,8 +2975,8 @@ void findPeaks(const float* x, float* peaks, int32_t n) {
 }
 
 /// The same where the string hasn't sounded for that long, or the pickup moves fast
-[[gnu::noinline]] void pickUpPieces(Voice& v, int32_t l, int32_t start, int32_t step, const float* from, float* out,
-                                    float* peaks) {
+RINGS_SELDOM void pickUpPieces(Voice& v, int32_t l, int32_t start, int32_t step, const float* from, float* out,
+                               float* peaks) {
 	const float* const line = v.line[l];
 	for (int32_t i = 0; i < v.run; i += 4) {
 		const int32_t delay = start + step * (i + 2) + (step >> 1);
