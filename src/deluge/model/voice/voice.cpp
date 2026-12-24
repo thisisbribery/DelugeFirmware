@@ -1927,7 +1927,9 @@ skipUnisonPart: {}
 
 		// No clipping
 		if (!sound.saturation.drive) {
-			saturatorChannels.fill({}); // So it doesn't come back in from an old sample
+			if (saturatorChannels[0].prevHardness >= 0.f) [[unlikely]] { // It was on: don't let it come back in from an old sample
+				saturatorChannels.fill({});
+			}
 
 			int32_t const* __restrict__ oscBufferPos = oscBuffer; // For traversal
 			StereoSample* __restrict__ outputSample = (StereoSample*)soundBuffer;
@@ -2045,7 +2047,9 @@ skipUnisonPart: {}
 
 		// No clipping
 		if (!sound.saturation.drive) {
-			saturatorChannels.fill({}); // So it doesn't come back in from an old sample
+			if (saturatorChannels[0].prevHardness >= 0.f) [[unlikely]] { // It was on: don't let it come back in from an old sample
+				saturatorChannels.fill({});
+			}
 			int32_t const* __restrict__ oscBufferPos = oscBuffer; // For traversal
 			int32_t* __restrict__ outputSample = soundBuffer;
 			int32_t overallOscAmplitudeNow = overallOscAmplitudeLastTime;

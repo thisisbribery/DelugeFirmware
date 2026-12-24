@@ -160,7 +160,9 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 		}
 	}
 	else {
-		saturatorChannels.fill({}); // So it doesn't come back in from an old sample
+		if (saturatorChannels[0].prevHardness >= 0.f) [[unlikely]] { // It was on: don't let it come back in from an old sample
+			saturatorChannels.fill({});
+		}
 	}
 
 	if (renderedLastTime) {
