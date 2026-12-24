@@ -3872,6 +3872,21 @@ RINGS_IN_ORDER bool renderMade(Voice& v, int32_t* out, int32_t n, int32_t amplit
 
 bool render(Voice& v, const Controls& controls, uint32_t basePhaseIncrement, int32_t* out, int32_t n, int32_t amplitude,
             int32_t amplitudeIncrement) {
+	if (v.pendingStrike && v.madeLeft > 0) [[unlikely]] {
+		// Struck while it sounds: at once, not after what's made. What rang skips that far ahead, so the step there is
+		// taken out and let go over 32 samples, which leaves the strike as it is.
+		const float next = v.made[Voice::kMadeEnd - v.madeLeft];
+		v.madeLeft = 0;
+		if (!makeRun(v, controls, basePhaseIncrement)) {
+			return true;
+		}
+		v.madeLeft = v.run;
+		float* const made = v.made + Voice::kMadeEnd - v.run;
+		const float step = (next - made[0]) * (1.f / 32.f);
+		for (int32_t i = 0; i < 32; i++) {
+			made[i] += step * static_cast<float>(32 - i);
+		}
+	}
 	while (n > 0) {
 		int32_t count = std::min(n, v.madeLeft);
 		if (count < n && v.madeLeft <= kRun) {
