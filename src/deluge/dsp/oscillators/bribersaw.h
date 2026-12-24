@@ -95,6 +95,9 @@ private:
 	void syncAll(Pass& pass) const;
 	/// Render up to 64 samples of the line, less its amplitude: pass.steps then holds what each adds to the one before
 	void draw(Pass& pass, const Settings& settings, bool stereo);
+	void hold(uint32_t increment, const Settings& settings, bool stereo);
+	void letGo();
+	void drawHeld(Pass& pass);
 	template <typename Out>
 	void passes(int32_t numSamples, const Settings& settings, bool stereo, Out&& out);
 
@@ -112,12 +115,17 @@ private:
 	int32_t far_ = 0;      ///< and of the other one
 	int8_t cacheSaws_ = 0; ///< 0 = nothing kept
 	int8_t cacheWidth_ = -1;
-	/// When each saw next wraps, in samples from the next pass on, for as long as the pitch holds
-	uint32_t wrapIn_[kLanes];
-	uint32_t wrapsFor_ = 0;        ///< The pitch those are for, 0 = none
-	uint32_t lastIncrement_ = 0;   ///< The last pass's pitch
-	float inverseIncrement_ = 0.f; ///< One over it
-	bool cheap_ = false;           ///< This note started with the CPU dire: 3 saws at most
+	// While the pitch and the settings hold (see hold())
+	uint32_t lastPitch_ = 0;        ///< The last render's
+	uint32_t heldPitch_ = 0;        ///< 0 = they don't
+	int32_t heldSamples_ = 0;       ///< How far they've gone since phase_
+	uint32_t heldWrap_[kSub + 2];   ///< When each saw next wraps, the sub, and the other step of a square sub
+	uint32_t heldPeriod_[kSub + 2]; ///< and how often
+	uint32_t heldLine_[2];
+	int32_t heldRise_[2];
+	int32_t heldSub_ = 0;
+	bool heldSquare_ = false, heldStereo_ = false;
+	bool cheap_ = false; ///< This note started with the CPU dire: 3 saws at most
 };
 
 } // namespace deluge::dsp
