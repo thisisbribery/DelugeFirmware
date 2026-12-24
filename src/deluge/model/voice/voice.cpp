@@ -37,6 +37,7 @@
 #include "modulation/patch/patch_cable_set.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/engines/cpu_probe.h"
 #include "processing/live/live_pitch_shifter.h"
 #include "processing/render_wave.h"
 #include "processing/sound/sound.h"
@@ -928,6 +929,14 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 	ParamManagerForTimeline* paramManager = (ParamManagerForTimeline*)modelStack->paramManager;
 	Sound& sound = *static_cast<Sound*>(modelStack->modControllable);
 
+	// The first unison part's own oscillators come from memory while the envelopes and patching are worked out
+	const bool fetching = (deluge::cpu_meter::variant & deluge::cpu_meter::kNoPrefetch) == 0;
+	if (fetching) {
+		for (const VoiceUnisonPartSource& source : unisonParts[0].sources) {
+			source.fetchAhead();
+		}
+	}
+
 	bool didStereoTempBuffer = false;
 
 	// If we've previously ignored a note-off, we need to check that the user hasn't changed the preset so that we're
@@ -1023,6 +1032,10 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 			sourceValues[s] = sound.globalSourceValues[s];
 		}
 		patcher.performPatching(sourcesChanged, sound, *paramManager);
+	}
+
+	if (fetching) {
+		unisonParts[0].sources[0].fetchAheadMore();
 	}
 
 	// Sort out pitch
@@ -1439,6 +1452,7 @@ skipAutoRelease: {}
 
 	// Normal mode: subtractive / samples. We do each source first, for all unison
 	if (synthMode == SynthMode::SUBTRACTIVE) {
+		deluge::cpu_meter::probeStep(0);
 		bool unisonPartBecameInactive = false;
 
 		uint32_t oscSyncPhaseIncrement[kMaxNumVoicesUnison];
@@ -1517,6 +1531,7 @@ skipAutoRelease: {}
 			didStereoTempBuffer = true;
 		}
 
+		deluge::cpu_meter::probeStep(1);
 		// If any unison part became inactive (for either source), and no noise-source, then it might be time to
 		// unassign the voice...
 		if (unisonPartBecameInactive && areAllUnisonPartsInactive(*modelStack)) {
@@ -1836,6 +1851,7 @@ skipUnisonPart: {}
 		}
 		// Filters
 		filterSet.renderLongStereo(oscBuffer, oscBufferEnd, voiceFeedback);
+		deluge::cpu_meter::probeStep(2);
 		deluge::dsp::drum_synth::broog::filterFm.numSamples = 0; // BROOG's FILTER MOD is this voice's alone
 
 		// No clipping
@@ -1952,6 +1968,7 @@ skipUnisonPart: {}
 		}
 
 		filterSet.renderLong(oscBuffer, oscBufferEnd, numSamples, 1, voiceFeedback);
+		deluge::cpu_meter::probeStep(2);
 		deluge::dsp::drum_synth::broog::filterFm.numSamples = 0; // BROOG's FILTER MOD is this voice's alone
 
 		// No clipping

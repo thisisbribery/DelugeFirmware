@@ -895,7 +895,8 @@ public:
 
 	alignas(16) float plComb[kPluckSize + kRun];
 	alignas(16) float stretch[kStretchSize + kLongRun];
-	alignas(32) float line[kNumStrings][kLineStride];
+	/// Each string's delay line, kept apart from the rest: only the ones that play need fast memory
+	float* line[kNumStrings];
 
 	/// A run of noise, -1 to 1
 	[[gnu::always_inline]] void noise(float* out) {
@@ -3416,7 +3417,7 @@ void advanceStrings(Voice& v) {
 	if (numStrings != v.strung) [[unlikely]] {
 		// Strings that join in while the others sound start from silence
 		for (int32_t l = v.strung; l < numStrings && !v.stringsFresh; l++) {
-			std::memset(v.line[l], 0, sizeof(v.line[l]));
+			std::memset(v.line[l], 0, kLineStride * sizeof(float));
 			std::memset(v.firPrev[l], 0, sizeof(v.firPrev[l]));
 			std::memset(v.lpState[l], 0, sizeof(v.lpState[l]));
 			v.sEff[l] = v.laneEff[l];
@@ -4224,6 +4225,31 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 
 uint32_t voiceSize() {
 	return sizeof(Voice);
+}
+
+uint32_t linesSize() {
+	return 2 * kLineStride * sizeof(float);
+}
+
+void giveLines(Voice& v, int32_t pair, float* lines) {
+	v.line[2 * pair] = lines;
+	v.line[2 * pair + 1] = lines + kLineStride;
+}
+
+float* linesOf(const Voice& v, int32_t pair) {
+	return v.line[2 * pair];
+}
+
+void fetch(const Voice& v) {
+	__builtin_prefetch(&v.madeLeft);
+	__builtin_prefetch(&v.levelValue);
+}
+
+void fetchMade(const Voice& v) {
+	const char* const next = reinterpret_cast<const char*>(v.made + Voice::kMadeEnd - v.madeLeft);
+	__builtin_prefetch(next);
+	__builtin_prefetch(next + 32);
+	__builtin_prefetch(next + 64);
 }
 
 void reset(Voice& v) {

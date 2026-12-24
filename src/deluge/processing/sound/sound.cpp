@@ -76,6 +76,7 @@
 #include <ranges>
 
 #include "processing/engines/cpu_meter.h"
+#include "processing/engines/cpu_probe.h"
 #include "processing/sound/drum_synth_params.h"
 
 namespace params = deluge::modulation::params;
@@ -3219,6 +3220,10 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 			ActiveVoice& voice = *it;
 
 			const bool timing = deluge::cpu_meter::timingVoices();
+			const bool probing = timing && deluge::cpu_meter::probing();
+			if (probing) [[unlikely]] {
+				deluge::cpu_meter::probe.begin();
+			}
 			uint32_t startTicks = timing ? getSystemTicks() : 0;
 			bool stillGoing =
 			    voice->render(modelStackWithSoundFlags, sound_mono.data(), sound_mono.size(), voice_rendered_in_stereo,
@@ -3227,6 +3232,9 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 				const uint32_t endTicks = getSystemTicks();
 				deluge::cpu_meter::voices.add(startTicks, endTicks, sound_mono.size());
 				deluge::cpu_meter::kinds[cpuKind].add(startTicks, endTicks, sound_mono.size());
+			}
+			if (probing) [[unlikely]] {
+				deluge::cpu_meter::probe.end(sound_mono.size());
 			}
 			if (!stillGoing) {
 				this->checkVoiceExists(voice, "E201");

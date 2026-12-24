@@ -59,13 +59,22 @@ struct Controls {
 	int32_t choices; ///< The model * 256, plus 1 for 4 strings a voice
 };
 
-/// The running state of one voice. Holds the strings' delay lines, so it is big (tens of KB): the Deluge allocates
-/// these separately and only for voices on this engine.
+/// The running state of one voice, about 10 KB, and apart from it the strings' delay lines, 20 KB for each two: the
+/// Deluge allocates these separately and only for voices on this engine.
 class Voice;
 
 /// Bytes a Voice needs. The caller provides the memory, aligned to 32: no constructor runs, and none needs to (reset()
 /// sets up every member), and nothing needs destroying.
 [[nodiscard]] uint32_t voiceSize();
+/// Bytes two strings' delay lines need, aligned the same. A voice wants two of those, for as long as it lives and
+/// before its first reset(): pair 0, which every string model plays, and 1, for the models at 4 strings a voice.
+[[nodiscard]] uint32_t linesSize();
+void giveLines(Voice& voice, int32_t pair, float* lines);
+[[nodiscard]] float* linesOf(const Voice& voice, int32_t pair);
+/// A render is coming up: have what it plays brought into the cache meanwhile
+void fetch(const Voice& voice);
+/// And, once that's had the time to arrive, the samples it has left from its last run
+void fetchMade(const Voice& voice);
 
 /// Sets the voice up from whatever its memory holds, silent, ready for a fresh note. Cheap: the strings' delay lines
 /// are cleared only as far as they are read, as they come to be read.

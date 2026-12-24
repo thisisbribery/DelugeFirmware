@@ -64,6 +64,7 @@
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/engines/cpu_meter.h"
+#include "processing/engines/cpu_probe.h"
 #include "processing/sound/bribe_schema.h"
 #include "processing/sound/drum_synth_params.h"
 #include "processing/sound/sound_drum.h"
@@ -5937,7 +5938,7 @@ bool runPendingMenu() {
 // subscription above: building the companion screen's state costs CPU, which would show up in what's measured.
 constexpr uint8_t kCpuHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x59};
 constexpr uint8_t kCpuVersion = 2;
-constexpr int32_t kCpuBodyMax = 96 + deluge::cpu_meter::kNumKinds * 18 + deluge::cpu_meter::kNumSections * 9;
+constexpr int32_t kCpuBodyMax = 272 + deluge::cpu_meter::kNumKinds * 18 + deluge::cpu_meter::kNumSections * 9;
 MIDICable* cpuCable = nullptr;
 uint32_t cpuUntil = 0;
 int32_t cpuPeriodMs = 100;
@@ -5973,7 +5974,7 @@ void regionFree(int32_t region, uint32_t& total, uint32_t& largest) {
 int32_t buildCpu(uint8_t* out) {
 	namespace cpu = deluge::cpu_meter;
 	int32_t i = 0;
-	out[i++] = kCpuVersion;
+	out[i++] = cpu::probing() ? 3 : kCpuVersion; // TEST ONLY: 3
 	out[i++] = cpuSeq;
 	cpuSeq = (cpuSeq + 1) & 0x7F;
 	out[i++] = (playbackHandler.isEitherClockActive() ? 1 : 0) | (cpu::variant << 1); // TEST ONLY: variant
@@ -6032,6 +6033,20 @@ int32_t buildCpu(uint8_t* out) {
 	for (const cpu::Counter& c : cpu::sections) {
 		i += put28(out + i, c.ticks);
 		i += put28(out + i, c.samples);
+	}
+	if (cpu::probing()) { // TEST ONLY
+		out[i++] = cpu::kProbeSets + 1;
+		out[i++] = 1 + cpu::kProbeEvents;
+		for (int32_t set = 0; set < cpu::kProbeSets; set++) {
+			for (const uint32_t c : cpu::probe.counted[set]) {
+				i += put28(out + i, c);
+				i += put28(out + i, cpu::probe.samples[set]);
+			}
+		}
+		for (int32_t step = 0; step < 1 + cpu::kProbeEvents; step++) {
+			i += put28(out + i, (step < cpu::kProbeSteps) ? cpu::probe.steps[step] : 0);
+			i += put28(out + i, cpu::probe.samples[0] + cpu::probe.samples[1]);
+		}
 	}
 	return i;
 }
