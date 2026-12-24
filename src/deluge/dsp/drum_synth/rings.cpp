@@ -1037,6 +1037,8 @@ void resetFm(Voice& v) {
 }
 
 /// Rings switches models by setting its resonators up again: so do we
+void restartHalf(Voice& v);
+
 RINGS_SELDOM void startModel(Voice& v, Model model) {
 	v.model = model;
 	std::memset(v.excState, 0, sizeof(v.excState));
@@ -1046,7 +1048,7 @@ RINGS_SELDOM void startModel(Voice& v, Model model) {
 	v.excNote = -1.f;
 	v.limiterPeak = 1 << 21; // Half
 	v.half = false;
-	v.halfWait = v.halfReady = 0;
+	restartHalf(v);
 	resetModes(v);
 	resetStrings(v);
 	resetFm(v);
@@ -4255,10 +4257,11 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 	// A string or two that hold still can do two runs in one, from an even one on: their lines' ends don't come up in
 	// it. Nor do modes that only ring have anything to look at in between.
 	const bool isStrings = s.model == Model::STRING || s.model == Model::SYMPATHETIC || s.model == Model::CHORD;
-	// The cheaper way: strings that hold still, and modes while the bow's on them, go at half rate
-	const bool cheaper = (variant & kCheaperRings) != 0;
+	// The cheaper way: strings that hold still, and modes while the bow's on them, go at half rate. One string alone
+	// gains nothing by it.
+	const bool cheaper = (variant & kCheaperRings) != 0 && s.model != Model::STRING && s.model != Model::FM;
 	if (strike || (isStrings ? v.moved : turned)) {
-		v.halfWait = v.halfReady = 0;
+		restartHalf(v);
 	}
 	if (v.half && (!cheaper || v.halfWait == 0 || (!isStrings && (!bowed || f0 > 1.06f * v.halfNote)))) [[unlikely]] {
 		toFull(v);
