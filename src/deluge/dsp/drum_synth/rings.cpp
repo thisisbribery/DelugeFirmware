@@ -37,9 +37,9 @@
  * - Delay lines aren't cleared for a new note: what hasn't been written yet reads as silence.
  */
 
-#include "dsp/drum_synth/rings.h"
 #include "definitions.h"
 #include "dsp/drum_synth/drum_synth.h"
+#include "dsp/drum_synth/rings.h"
 #include "dsp/drum_synth/sine_q31.h"
 #include "util/fixedpoint.h"
 
@@ -3454,6 +3454,19 @@ alignas(8) constexpr std::array<std::array<float, 2>, kBends> kBend = [] {
 	return table;
 }();
 
+/// The same as x' (second - x'^2), x' = first x: a multiplication less
+alignas(8) constexpr std::array<std::array<float, 2>, kBends> kBendAlone = [] {
+	std::array<std::array<float, 2>, kBends> table{};
+	for (int32_t i = 0; i < kBends; i++) {
+		float root = 0.6f;
+		for (int32_t k = 0; k < 8; k++) {
+			root -= (root * root * root + kBend[i][1]) / (3.f * root * root);
+		}
+		table[i] = {root, kBend[i][0] / root};
+	}
+	return table;
+}();
+
 /// Rings' limiter (gain into a peak follower, 0.8 of full scale, soft limit), eight samples a step, then the drive.
 /// peaks has the highest of each eight. Returns the run's peak, before the clipper, at kUnityLevel.
 RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks, float* out, float preGain,
@@ -3463,6 +3476,63 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 	const float makeup = 1.f + drive * 1.5f; // The drive's level back down
 	const float scale = driveGain * preGain;
 	const float back = (drive == 0.f) ? 1.f : reciprocal(makeup);
+	constexpr float kTurn = 4294967296.f;
+	// Most of the time the limiter rests and there's no drive
+	float32x4_t top = vld1q_f32(peaks), topB = vld1q_f32(peaks + 4);
+	if (n != kRun) {
+		top = vmaxq_f32(top, vld1q_f32(peaks + 8));
+		topB = vmaxq_f32(topB, vld1q_f32(peaks + 12));
+	}
+	top = vmaxq_f32(top, topB);
+	const float32x2_t top2 = vpmax_f32(vget_low_f32(top), vget_high_f32(top));
+	const float most = vget_lane_f32(vpmax_f32(top2, top2), 0) * preGain;
+	if (drive == 0.f && most <= 1.f && v.limiterPeak <= kUnityLevel) [[likely]] {
+		const auto level = static_cast<int32_t>(most * kUnityLevel);
+		const int32_t e = level - v.limiterPeak;
+		// All that matters of the follower is where it gets to: a step for the run's peak, 0.05 up / 0.00002 down a
+		// sample
+		const bool isLong = n != kRun;
+		constexpr auto kUpLeft = static_cast<int32_t>(0.0375260f * kTurn), // 0.95^64
+		    kUpLeftLong = static_cast<int32_t>(0.0014082f * kTurn),
+		               kDown = static_cast<int32_t>(0.00127920f * kTurn), // 1 - (1 - 0.00002)^64
+		    kDownLong = static_cast<int32_t>(0.00255676f * kTurn);
+		v.limiterPeak += (e > 0) ? e - multiply_32x32_rshift32(e, isLong ? kUpLeftLong : kUpLeft)
+		                         : multiply_32x32_rshift32(e, isLong ? kDownLong : kDown);
+		// 0.8 at most: the clipper only bends
+		const float32x2_t bend = vld1_f32(kBendAlone[static_cast<int32_t>(most * (0.8f * 16.f))].data());
+		const float32x2_t gain = vmul_n_f32(bend, scale);
+		const float32x4_t k = vdupq_lane_f32(bend, 1);
+		const float* const end = x + n;
+		do {
+			float32x4_t a = vld1q_f32(x + 0);
+			float32x4_t d = vld1q_f32(x + 12);
+			float32x4_t b = vld1q_f32(x + 4);
+			float32x4_t c = vld1q_f32(x + 8);
+			d = vmulq_lane_f32(d, gain, 0);
+			a = vmulq_lane_f32(a, gain, 0);
+			c = vmulq_lane_f32(c, gain, 0);
+			b = vmulq_lane_f32(b, gain, 0);
+			float32x4_t ud = vmulq_f32(d, d);
+			float32x4_t uc = vmulq_f32(c, c);
+			float32x4_t ub = vmulq_f32(b, b);
+			float32x4_t ua = vmulq_f32(a, a);
+			ud = vsubq_f32(k, ud);
+			uc = vsubq_f32(k, uc);
+			d = vmulq_f32(d, ud);
+			ub = vsubq_f32(k, ub);
+			c = vmulq_f32(c, uc);
+			x += 16;
+			ua = vsubq_f32(k, ua);
+			b = vmulq_f32(b, ub);
+			a = vmulq_f32(a, ua);
+			vst1q_f32(out + 8, c);
+			vst1q_f32(out + 4, b);
+			vst1q_f32(out + 12, d);
+			vst1q_f32(out + 0, a);
+			out += 16;
+		} while (x != end);
+		return level;
+	}
 	do {
 		constexpr int32_t kEights = kRun / 8;
 		static_assert(kEights == 8);
@@ -3476,7 +3546,6 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 		alignas(16) float steps[kEights]; // Each eight samples' gain, the drive's in it
 		float most;                       // The highest that goes into the clipper
 		// Rings' follower moves 0.05 up / 0.00002 down a sample
-		constexpr float kTurn = 4294967296.f;
 		int32_t followed = v.limiterPeak;
 		if (std::max(followed, level) <= kUnityLevel) {
 			// The limiter rests, so all that matters of its follower is where it gets to: a step for the run's peak
@@ -3592,38 +3661,60 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 
 /// Adds the next count samples of a run to out, at a level that moves evenly. In whole eights: what's up to seven past
 /// the end of out ends up as anything (it's in the buffer still, whose length is a multiple of eight).
-RINGS_IN_ORDER void mixRun(const float* from, int32_t* out, int32_t count, int32_t amplitude,
-                           int32_t amplitudeIncrement) {
-	alignas(16) static constexpr float kPlaces[8] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
+[[gnu::always_inline]] inline void mixRun(const float* from, int32_t* out, int32_t count, int32_t amplitude,
+                                          int32_t amplitudeIncrement) {
+	// A level for each four samples
+	alignas(16) static constexpr float kPlaces[4] = {2.5f, 6.5f, 10.5f, 14.5f};
 	const float32x2_t line = vcvt_f32_s32(vset_lane_s32(amplitudeIncrement, vdup_n_s32(amplitude), 1));
 	const float32x4_t places = vld1q_f32(kPlaces);
-	const float32x4_t placesB = vld1q_f32(kPlaces + 4);
-	float32x4_t g = vdupq_lane_f32(line, 0);
-	float32x4_t h = vdupq_lane_f32(line, 0);
 	float32x4_t a = vld1q_f32(from);
 	float32x4_t b = vld1q_f32(from + 4);
-	const float32x4_t step = vmulq_lane_f32(vdupq_n_f32(8.f), line, 1);
+	float32x4_t g = vdupq_lane_f32(line, 0);
+	const float32x4_t step = vmulq_lane_f32(vdupq_n_f32(16.f), line, 1);
+	int32x4_t oa = vld1q_s32(out);
+	int32x4_t ob = vld1q_s32(out + 4);
 	g = vmlaq_lane_f32(g, places, line, 1);
-	h = vmlaq_lane_f32(h, placesB, line, 1);
-	do {
-		from += 8;
-		a = vmulq_f32(a, g);
-		const int32x4_t oa = vld1q_s32(out);
-		b = vmulq_f32(b, h);
-		const int32x4_t ob = vld1q_s32(out + 4);
-		g = vaddq_f32(g, step);
-		h = vaddq_f32(h, step);
-		int32x4_t ia = vcvtq_s32_f32(a);
-		a = vld1q_f32(from);
+	for (; count > 8; count -= 16) {
+		const float32x2_t gh = vget_high_f32(g);
+		const float32x2_t gl = vget_low_f32(g);
+		float32x4_t c = vld1q_f32(from + 8);
+		const int32x4_t od = vld1q_s32(out + 12);
+		b = vmulq_lane_f32(b, gl, 1);
+		c = vmulq_lane_f32(c, gh, 0);
+		const int32x4_t oc = vld1q_s32(out + 8);
+		a = vmulq_lane_f32(a, gl, 0);
+		float32x4_t d = vld1q_f32(from + 12);
 		int32x4_t ib = vcvtq_s32_f32(b);
+		g = vaddq_f32(g, step);
+		int32x4_t ia = vcvtq_s32_f32(a);
+		ib = vaddq_s32(ib, ob);
+		d = vmulq_lane_f32(d, gh, 1);
+		from += 16;
+		int32x4_t ic = vcvtq_s32_f32(c);
+		ia = vaddq_s32(ia, oa);
+		int32x4_t id = vcvtq_s32_f32(d);
+		vst1q_s32(out + 0, ia);
+		ic = vaddq_s32(ic, oc);
+		id = vaddq_s32(id, od);
+		vst1q_s32(out + 4, ib);
+		vst1q_s32(out + 8, ic);
+		vst1q_s32(out + 12, id);
+		out += 16;
 		b = vld1q_f32(from + 4);
+		ob = vld1q_s32(out + 4);
+		oa = vld1q_s32(out);
+		a = vld1q_f32(from);
+	}
+	if (count > 0) {
+		a = vmulq_lane_f32(a, vget_low_f32(g), 0);
+		b = vmulq_lane_f32(b, vget_low_f32(g), 1);
+		int32x4_t ia = vcvtq_s32_f32(a);
+		int32x4_t ib = vcvtq_s32_f32(b);
 		ia = vaddq_s32(ia, oa);
 		ib = vaddq_s32(ib, ob);
 		vst1q_s32(out, ia);
 		vst1q_s32(out + 4, ib);
-		out += 8;
-		count -= 8;
-	} while (count > 0);
+	}
 }
 
 /// A knob, 0 to 1, at the controls' full 8.8 resolution so automation and cables move it smoothly
@@ -3764,18 +3855,18 @@ void trigger(Voice& v) {
 }
 
 namespace {
-[[gnu::always_inline]] inline void play(Voice& v, int32_t* out, int32_t n, int32_t amplitude,
-                                        int32_t amplitudeIncrement) {
+RINGS_IN_ORDER void play(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
 	mixRun(v.made + Voice::kMadeEnd - v.madeLeft, out, n, amplitude, amplitudeIncrement);
 	v.madeLeft -= n;
 }
 } // namespace
 
-bool renderMade(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+RINGS_IN_ORDER bool renderMade(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
 	if (v.madeLeft < n) {
 		return false;
 	}
-	play(v, out, n, amplitude, amplitudeIncrement);
+	mixRun(v.made + Voice::kMadeEnd - v.madeLeft, out, n, amplitude, amplitudeIncrement);
+	v.madeLeft -= n;
 	return true;
 }
 
