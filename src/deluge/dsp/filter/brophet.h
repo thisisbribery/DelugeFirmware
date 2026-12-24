@@ -41,7 +41,6 @@ public:
 	struct State {
 		q31_t bpf, lpf;   ///< First stage
 		q31_t nbpf, nlpf; ///< Second stage
-		q31_t sat;        ///< The fed back output, after the soft clipper (twice it)
 		q31_t dc;         ///< The DC blocker's running low pass
 	};
 	/// What holds for a buffer but the cutoff

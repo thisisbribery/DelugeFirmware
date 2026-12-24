@@ -53,28 +53,46 @@ constexpr std::array<int32_t, (1 << kCurveBits) + 2> kCurve = [] {
 
 constexpr uint32_t kSat = static_cast<uint32_t>(0.13335f * 65536.f * 2.f); // 1 = 2^17
 
-/// How the integrators take their frequency: below a half (cutoffs to 3.5 kHz) in one instruction
-enum class Range { LOW, FULL };
+/// How the integrators take their frequency: below a half (cutoffs to 3.5 kHz) as it is, from there to one and a half
+/// as what it is over or under one, both a quick multiply. ANY, for when it isn't looked at, takes two steps.
+enum class Range { LOW, HIGH, ANY };
 
 /// What each sample does, on local copies the compiler can keep in registers
 template <bool kDrive, Range kRange>
 struct Kernel {
 	State s;
-	q31_t f; ///< 1 = 2^32 in the low range, 2^30 in the full
+	uint32_t f;      ///< 1 = 2^30 for ANY. Otherwise the bottom half, signed, 1 = 2^16
+	q31_t fed, size; ///< The fed back output, soft clipped once size's share is off it: see clip()
 	const uint32_t damping;
 	const Fixed& k;
 
 	[[gnu::always_inline]] Kernel(const State& state, q31_t frequency, const Fixed& fixed)
-	    : s(state), f(kRange == Range::LOW ? frequency << 2 : frequency), damping(fixed.damping), k(fixed) {}
+	    : s(state), damping(fixed.damping), k(fixed) {
+		tune(frequency);
+		clip();
+	}
+
+	/// Take a frequency, 1 = 2^30
+	[[gnu::always_inline]] void tune(q31_t frequency) {
+		f = static_cast<uint32_t>((kRange == Range::ANY) ? frequency : (frequency + (1 << 13)) >> 14);
+	}
 
 	/// a + x f
 	[[gnu::always_inline]] q31_t integrate(q31_t a, q31_t x) const {
-		return (kRange == Range::LOW) ? multiply_accumulate_32x32_rshift32_rounded(a, x, f)
-		                              : a + (multiply_32x32_rshift32_rounded(x, f) << 2);
+		if constexpr (kRange == Range::ANY) {
+			return a + (multiply_32x32_rshift32_rounded(x, static_cast<q31_t>(f)) << 2);
+		}
+		// The bottom half of f being f - 1 from a half up: that one goes in whole
+		const auto whole = static_cast<q31_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(x));
+		return addMulLow((kRange == Range::HIGH) ? whole : a, x, f);
 	}
 
-	[[gnu::always_inline]] static uint32_t bracketFor(q31_t y) {
-		return kSat - (static_cast<uint32_t>(mulLow(std::abs(y), kSat)) >> 10);
+	/// Soft clipper on the fed back output: a parabola up to 4, flat beyond. y (1 - |y| / 8) x 0.13335, whose second
+	/// half the next sample gives back as it takes off the first: that's one multiply less to wait for.
+	[[gnu::always_inline]] void clip() {
+		const q31_t y = signed_saturate<26>(s.nlpf);
+		fed = mulLow(y, kSat);
+		size = (y ^ (y >> 31)) << 5;
 	}
 
 	/// One sample in, the output back
@@ -89,15 +107,14 @@ struct Kernel {
 			in = signed_saturate<27>(sample >> 4);
 		}
 		// Pro-54's two stages, step by step
-		q31_t hpf = (in - (s.lpf + (mulLow(s.bpf, damping) << 2))) - (s.sat >> 1);
+		q31_t hpf = (in - (s.lpf + (mulLow(s.bpf, damping) << 2))) - (fed >> 1);
+		hpf = multiply_accumulate_32x32_rshift32_rounded(hpf, fed, size);
 		s.bpf = integrate(s.bpf, hpf);
 		s.lpf = integrate(s.lpf, s.bpf);
 		hpf = (mulLow(s.lpf - s.nbpf, damping) << 2) - s.nlpf;
 		s.nbpf = integrate(s.nbpf, hpf);
 		s.nlpf = integrate(s.nlpf, s.nbpf);
-		// Soft clipper on the fed back output: a parabola up to 4, flat beyond. y (1 - |y| / 8) x 0.13335
-		const q31_t y = signed_saturate<26>(s.nlpf);
-		s.sat = mulLow(y, bracketFor(y));
+		clip();
 		const q31_t out = s.nlpf - s.dc;
 		s.dc = multiply_accumulate_32x32_rshift32_rounded(s.dc, out, kDcCoef);
 		return lshiftAndSaturate<5>(mulHigh(out, damping));
@@ -172,7 +189,8 @@ void BrophetFilter::run(q31_t* sample, int32_t n, int32_t increment, State& stat
 	const q31_t step = (steps == 1) ? f_ - fBefore_ : drum_synth::rampStep(fBefore_, f_, steps);
 	auto go = [&]<Range kRange>() __attribute__((always_inline)) {
 		// Each run plays at the middle of its way
-		Kernel<kDrive, kRange> kernel(state, fBefore_ + (step >> 1), fixed_);
+		q31_t at = fBefore_ + (step >> 1);
+		Kernel<kDrive, kRange> kernel(state, at, fixed_);
 		while (true) {
 			int32_t left = std::min(length, n);
 			n -= left;
@@ -183,12 +201,21 @@ void BrophetFilter::run(q31_t* sample, int32_t n, int32_t increment, State& stat
 			if (n <= 0) {
 				break;
 			}
-			kernel.f += (kRange == Range::LOW) ? step << 2 : step;
+			at += step;
+			kernel.tune(at);
 		}
 		state = kernel.s;
 	};
-	(std::max(f_, fBefore_) < (1 << 29) - 64) ? go.template operator()<Range::LOW>()
-	                                          : go.template operator()<Range::FULL>();
+	constexpr q31_t kHalf = 1 << 29;
+	if (std::max(f_, fBefore_) < kHalf - (1 << 14)) {
+		go.template operator()<Range::LOW>();
+	}
+	else if (std::min(f_, fBefore_) >= kHalf) {
+		go.template operator()<Range::HIGH>();
+	}
+	else {
+		go.template operator()<Range::ANY>();
+	}
 }
 
 void BrophetFilter::doFilter(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement) {
@@ -211,7 +238,7 @@ void BrophetFilter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
 void BrophetFilter::doFilterFeedback(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement, FeedbackChannel& fb,
                                      q31_t gain) {
 	auto go = [&]<bool kDrive>() {
-		Kernel<kDrive, Range::FULL> kernel(l, f_, fixed_);
+		Kernel<kDrive, Range::ANY> kernel(l, f_, fixed_);
 		feedbackLoopMono(startSample, endSample, sampleIncrement, fb, gain, [&](q31_t in) { return kernel.step(in); });
 		l = kernel.s;
 	};
@@ -221,8 +248,8 @@ void BrophetFilter::doFilterFeedback(q31_t* startSample, q31_t* endSample, int32
 void BrophetFilter::doFilterStereoFeedback(q31_t* startSample, q31_t* endSample, FeedbackChannel& fbL,
                                            FeedbackChannel& fbR, q31_t gain) {
 	auto go = [&]<bool kDrive>() {
-		Kernel<kDrive, Range::FULL> left(l, f_, fixed_);
-		Kernel<kDrive, Range::FULL> right(r, f_, fixed_);
+		Kernel<kDrive, Range::ANY> left(l, f_, fixed_);
+		Kernel<kDrive, Range::ANY> right(r, f_, fixed_);
 		feedbackLoopStereo(
 		    startSample, endSample, fbL, fbR, gain, [&](q31_t in) { return left.step(in); },
 		    [&](q31_t in) { return right.step(in); });
