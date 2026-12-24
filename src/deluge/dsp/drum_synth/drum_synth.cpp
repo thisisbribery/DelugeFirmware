@@ -1173,6 +1173,7 @@ void Voice::updateSettings(const Patch& patch, const DrumControls& controls) {
 void Voice::trigger(const Patch& patch) {
 	(void)patch;
 	pendingTrigger_ = true;
+	ringsPlays_ = false;
 	xiaFinished_ = false;
 }
 
@@ -1403,16 +1404,6 @@ void Voice::renderMetal(int32_t* out, int32_t n, int32_t& amplitude, int32_t amp
 		amplitude += amplitudeIncrement;
 		out[i] += multiply_32x32_rshift32(sample, amplitude) << 2;
 	}
-}
-
-bool Voice::renderMadeRings(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
-                            int32_t amplitudeIncrement) {
-	// A new note, or another engine picked, is heard at once
-	if (pendingTrigger_ || !settingsValid_ || patch.bytes()[Patch::ENGINE] != rawPatch_[Patch::ENGINE]
-	    || !isRings(settings_.engine)) {
-		return false;
-	}
-	return rings::renderMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement);
 }
 
 void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
@@ -1982,6 +1973,7 @@ void Voice::renderRings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 		pendingTrigger_ = false;
 		rings::trigger(*rings_);
 	}
+	ringsPlays_ = true;
 	using S = DrumControls;
 	const rings::Controls now{controls.values[S::RINGS_STRUCTURE],
 	                          controls.values[S::RINGS_BRIGHTNESS],

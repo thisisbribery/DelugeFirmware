@@ -717,7 +717,8 @@ public:
 	/// controls: it only looks at them for its next 64. False, and nothing done, if it's time for render().
 	[[nodiscard]] bool renderAhead(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
 	                               int32_t amplitudeIncrement) {
-		return ringsReady_ && renderMadeRings(patch, buffer, numSamples, amplitude, amplitudeIncrement);
+		return ringsPlays_ && isRings(static_cast<Engine>(patch.bytes()[Patch::ENGINE]))
+		       && rings::renderMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement);
 	}
 
 	/// True once an XIA or Cyc engine's own envelope has finished, so the Deluge voice can be freed
@@ -730,7 +731,7 @@ public:
 	void setRings(rings::Voice* rings) {
 		if (rings != rings_) {
 			rings_ = rings;
-			ringsReady_ = false;
+			ringsReady_ = ringsPlays_ = false;
 		}
 	}
 	[[nodiscard]] rings::Voice* ringsVoice() const { return rings_; }
@@ -775,8 +776,6 @@ private:
 	               int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                    int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
-	bool renderMadeRings(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
-	                     int32_t amplitudeIncrement);
 	void renderRings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                 int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
@@ -865,6 +864,7 @@ private:
 	bool xiaTrigger_ = false;
 	bool xiaFinished_ = false;
 	bool pendingTrigger_ = false;
+	bool ringsPlays_ = false; ///< rings_ sounds, with no new note for it to start
 };
 
 } // namespace deluge::dsp::drum_synth
