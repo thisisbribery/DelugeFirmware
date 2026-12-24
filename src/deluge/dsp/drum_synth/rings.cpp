@@ -415,148 +415,328 @@ struct Dispersion {
 	return p;
 }
 
-/// stmlib's Svf low pass (the same TPT filter, to rounding), four samples at a time: each four that come out are a sum
-/// of what each of the four that go in and each of the two states makes of them, and so are the states after them.
+/// A two pole low pass, four samples at a time: each four that come out are a sum of what each of the four that go in,
+/// the last two that did and the last two that came out make of them.
 struct LowPass {
-	alignas(16) float fromIn[4][4]; ///< Four samples out, from each sample in
-	alignas(16) float fromState[2][4];
-	alignas(16) float stateIn[4][2];   ///< The states, from each sample in
-	alignas(8) float stateState[2][2]; ///< and from each state, less the state itself: small, so low cutoffs stay exact
-	float g, rg, h;                    ///< For one sample at a time
+	/// Four samples out, two and two: from the four in and the last two in and out. In the order they're loaded.
+	alignas(8) float ring[3][2]; ///< Samples 0 and 1, 2 and 3, 1 and 2 of what one in sounds like
+	float lastIn[2][2], beforeIn[2][2], lastOut[2][2], beforeOut[2][2];
+	float gain;             ///< What goes in is times this first,
+	float middle, one, two; ///< then plus middle times the last and the one before, and these times the last out
 
-	/// shelf (0 and up) turns its top down as cos w does: near enough what a FIR of taps (B/2, A, B/2) after it would,
-	/// with shelf from shelfOf(), at no cost
-	void set(float g_, float r, float shelf = 0.f, float gain = 1.f) {
-		g = g_;
-		rg = r + g_;
-		h = reciprocal(1.f + rg * g_);
-		// Lane 0 rings from a sample in, 1 and 2 from each state
-		const float32x4_t i1 = {0.f, 1.f, 0.f, 0.f}, i2 = {0.f, 0.f, 1.f, 0.f};
-		float32x4_t x = {1.f, 0.f, 0.f, 0.f};
-		float32x4_t d1 = vdupq_n_f32(0.f), d2 = vdupq_n_f32(0.f);
-		float32x4x4_t y;
-		for (int32_t k = 0; k < 4; k++) {
-			const float32x4_t s1 = vaddq_f32(i1, d1), s2 = vaddq_f32(i2, d2);
-			const float32x4_t ghp = vmulq_n_f32(vsubq_f32(vmlsq_n_f32(x, s1, rg), s2), h * g);
-			const float32x4_t gbp = vmulq_n_f32(vaddq_f32(ghp, s1), g);
-			y.val[k] = vmulq_n_f32(vmlaq_n_f32(vaddq_f32(gbp, s2), ghp, g * shelf), gain);
-			d1 = vaddq_f32(d1, vaddq_f32(ghp, ghp));
-			d2 = vaddq_f32(d2, vaddq_f32(gbp, gbp));
-			stateIn[3 - k][0] = vgetq_lane_f32(d1, 0);
-			stateIn[3 - k][1] = vgetq_lane_f32(d2, 0);
-			x = vdupq_n_f32(0.f);
+	/// stmlib's Svf, g the tangent, r 1 / q. shelf (0 and up) turns its top down as cos w does:
+	/// near enough what a FIR of taps (B/2, A, B/2) after it would, at no cost
+	void set(float g, float r, float shelf = 0.f, float louder = 1.f) {
+		const float h = reciprocal(1.f + (r + g) * g);
+		one = 2.f * (1.f - g * g) * h;
+		two = -(1.f + (g - r) * g) * h;
+		gain = g * g * h * (1.f + shelf) * louder;
+		middle = (shelf == 0.f) ? 2.f : 2.f * (1.f - shelf) * reciprocal(1.f + shelf);
+		// The poles' own ring
+		const float a2 = one * one + two, a3 = one * a2 + two * one, a4 = one * a3 + two * a2;
+		beforeIn[0][0] = 1.f;
+		beforeIn[0][1] = lastOut[0][0] = one;
+		beforeIn[1][0] = lastOut[0][1] = a2;
+		beforeIn[1][1] = lastOut[1][0] = a3;
+		lastOut[1][1] = a4;
+		beforeOut[0][0] = two;
+		beforeOut[0][1] = two * one;
+		beforeOut[1][0] = two * a2;
+		beforeOut[1][1] = two * a3;
+		lastIn[0][0] = middle;
+		lastIn[0][1] = middle * one + 1.f;
+		lastIn[1][0] = middle * a2 + one;
+		lastIn[1][1] = middle * a3 + a2;
+		ring[0][0] = 0.f;
+		ring[0][1] = ring[2][0] = one + middle;
+		ring[1][0] = ring[2][1] = lastIn[0][1] + a2;
+		ring[1][1] = lastIn[1][0] + a3;
+	}
+
+	/// n (a multiple of 8) samples, times scale first (gain is to be in it) unless kReady. May read (and drop) eight
+	/// past the end of in. past has the last two that went in and came out.
+	template <bool kReady>
+	[[gnu::always_inline]] void run(float* past, const float* in, float scale, float* out, int32_t n) const {
+#if defined(__arm__)
+		if ((n & 15) == 0) [[likely]] {
+			// In assembly as it takes 27 registers, which ones matter, and the compiler makes twice the cycles of it.
+			// Sixteen samples a turn, in fours, two by two: the shares of what goes in of one eight are summed while
+			// the eight before get theirs of what came out. 4.5 cycles a sample, 5 with scale: no waiting at all. Made
+			// (and checked against the plain filter) by a script: every order and register is its choice.
+			const float* c = ring[0];
+			const float* const last = in + n - 2;
+			const float* const end = out + n;
+			if constexpr (kReady) {
+				asm volatile("vld1.32 {d16-d19}, [%[c]]!\n"
+				             "vld1.32 {d20-d23}, [%[c]]!\n"
+				             "vldr d5, [%[past]]\n"
+				             "vldr d2, [%[past], #8]\n"
+				             "vldr d30, [%[last]]\n"
+				             "vld1.32 {d24-d26}, [%[c]]\n"
+				             "vstr d30, [%[past]]\n"
+				             "vldr d10, [%[in], #0]\n"
+				             "vldr d7, [%[in], #8]\n"
+				             "vldr d9, [%[in], #16]\n"
+				             "vldr d4, [%[in], #24]\n"
+				             "vmov d27, d10\n"
+				             "vmov d1, d7\n"
+				             "vmov d28, d9\n"
+				             "vmov d0, d4\n"
+				             "vmla.f32 d1, d20, d5[1]\n"
+				             "vmla.f32 d27, d19, d5[1]\n"
+				             "vmla.f32 d0, d20, d7[1]\n"
+				             "vmla.f32 d28, d19, d7[1]\n"
+				             "vmla.f32 d1, d22, d5[0]\n"
+				             "vmla.f32 d27, d21, d5[0]\n"
+				             "vmla.f32 d0, d22, d7[0]\n"
+				             "vmla.f32 d28, d21, d7[0]\n"
+				             "vmla.f32 d1, d17, d10[0]\n"
+				             "vmla.f32 d27, d16, d10[0]\n"
+				             "vmla.f32 d0, d17, d9[0]\n"
+				             "vmla.f32 d28, d16, d9[0]\n"
+				             "vmla.f32 d1, d18, d10[1]\n"
+				             "vmla.f32 d0, d18, d9[1]\n"
+				             "vmla.f32 d1, d16, d7[0]\n"
+				             "vmla.f32 d0, d16, d4[0]\n"
+				             "add %[in], %[in], #32\n"
+				             "1:\n"
+				             "vmla.f32 d1, d26, d2[0]\n"
+				             "vldr d9, [%[in], #0]\n"
+				             "vldr d8, [%[in], #8]\n"
+				             "vldr d5, [%[in], #24]\n"
+				             "vmla.f32 d27, d25, d2[0]\n"
+				             "vmla.f32 d1, d24, d2[1]\n"
+				             "vldr d6, [%[in], #16]\n"
+				             "vmov d3, d8\n"
+				             "vmla.f32 d3, d20, d4[1]\n"
+				             "vmla.f32 d27, d23, d2[1]\n"
+				             "vmov d29, d9\n"
+				             "vmla.f32 d29, d19, d4[1]\n"
+				             "vmov d2, d5\n"
+				             "vmla.f32 d3, d22, d4[0]\n"
+				             "vmov d30, d6\n"
+				             "vmla.f32 d0, d26, d1[0]\n"
+				             "vstr d1, [%[out], #8]\n"
+				             "vmla.f32 d29, d21, d4[0]\n"
+				             "vmla.f32 d28, d25, d1[0]\n"
+				             "vmla.f32 d2, d20, d8[1]\n"
+				             "vmla.f32 d0, d24, d1[1]\n"
+				             "vmla.f32 d3, d17, d9[0]\n"
+				             "vldr d7, [%[in], #40]\n"
+				             "vmla.f32 d28, d23, d1[1]\n"
+				             "vmla.f32 d2, d22, d8[0]\n"
+				             "vmla.f32 d29, d16, d9[0]\n"
+				             "vmov d1, d7\n"
+				             "vmla.f32 d1, d20, d5[1]\n"
+				             "vmla.f32 d3, d18, d9[1]\n"
+				             "vmla.f32 d30, d19, d8[1]\n"
+				             "vmla.f32 d2, d17, d6[0]\n"
+				             "vmla.f32 d29, d25, d0[0]\n"
+				             "vldr d9, [%[in], #48]\n"
+				             "vldr d10, [%[in], #32]\n"
+				             "vmla.f32 d3, d16, d8[0]\n"
+				             "vmla.f32 d2, d18, d6[1]\n"
+				             "vldr d4, [%[in], #56]\n"
+				             "vstr d28, [%[out], #16]\n"
+				             "vstr d0, [%[out], #24]\n"
+				             "vmla.f32 d3, d26, d0[0]\n"
+				             "vmla.f32 d30, d21, d8[0]\n"
+				             "vmla.f32 d29, d23, d0[1]\n"
+				             "vstr d27, [%[out], #0]\n"
+				             "vmov d27, d10\n"
+				             "vmla.f32 d2, d16, d5[0]\n"
+				             "vmla.f32 d3, d24, d0[1]\n"
+				             "vmov d0, d4\n"
+				             "vmla.f32 d1, d22, d5[0]\n"
+				             "vmla.f32 d0, d20, d7[1]\n"
+				             "vmla.f32 d30, d16, d6[0]\n"
+				             "vmla.f32 d27, d19, d5[1]\n"
+				             "vmov d28, d9\n"
+				             "vmla.f32 d1, d17, d10[0]\n"
+				             "vmla.f32 d0, d22, d7[0]\n"
+				             "vmla.f32 d2, d26, d3[0]\n"
+				             "vmla.f32 d30, d25, d3[0]\n"
+				             "vmla.f32 d28, d19, d7[1]\n"
+				             "vmla.f32 d1, d18, d10[1]\n"
+				             "vmla.f32 d27, d21, d5[0]\n"
+				             "vmla.f32 d2, d24, d3[1]\n"
+				             "vmla.f32 d0, d17, d9[0]\n"
+				             "vmla.f32 d30, d23, d3[1]\n"
+				             "vmla.f32 d28, d21, d7[0]\n"
+				             "vmla.f32 d1, d16, d7[0]\n"
+				             "vmla.f32 d27, d16, d10[0]\n"
+				             "vmla.f32 d0, d18, d9[1]\n"
+				             "vstr d3, [%[out], #40]\n"
+				             "vstr d29, [%[out], #32]\n"
+				             "vmla.f32 d28, d16, d9[0]\n"
+				             "vstr d2, [%[out], #56]\n"
+				             "vstr d30, [%[out], #48]\n"
+				             "add %[in], %[in], #64\n"
+				             "add %[out], %[out], #64\n"
+				             "vmla.f32 d0, d16, d4[0]\n"
+				             "cmp %[out], %[end]\n"
+				             "bne 1b\n"
+				             "vstr d2, [%[past], #8]\n"
+				             : [in] "+r"(in), [out] "+r"(out), [c] "+r"(c)
+				             : [past] "r"(past), [last] "r"(last), [end] "r"(end)
+				             : "cc", "memory", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d16",
+				               "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26", "d27", "d28",
+				               "d29", "d30");
+			}
+			else {
+				register float first asm("s0") = scale;
+				asm volatile("vld1.32 {d16-d19}, [%[c]]!\n"
+				             "vld1.32 {d20-d23}, [%[c]]!\n"
+				             "vldr d9, [%[past]]\n"
+				             "vldr d2, [%[past], #8]\n"
+				             "vldr d30, [%[last]]\n"
+				             "vld1.32 {d24-d26}, [%[c]]\n"
+				             "vmul.f32 d30, d30, d0[0]\n"
+				             "vstr d30, [%[past]]\n"
+				             "vldr d6, [%[in], #0]\n"
+				             "vldr d8, [%[in], #8]\n"
+				             "vldr d3, [%[in], #16]\n"
+				             "vldr d5, [%[in], #24]\n"
+				             "vmul.f32 d27, d6, d0[0]\n"
+				             "vmul.f32 d6, d6, d0[0]\n"
+				             "vmul.f32 d4, d8, d0[0]\n"
+				             "vmul.f32 d8, d8, d0[0]\n"
+				             "vmul.f32 d28, d3, d0[0]\n"
+				             "vmul.f32 d3, d3, d0[0]\n"
+				             "vmul.f32 d1, d5, d0[0]\n"
+				             "vmul.f32 d5, d5, d0[0]\n"
+				             "vmla.f32 d4, d20, d9[1]\n"
+				             "vmla.f32 d27, d19, d9[1]\n"
+				             "vmla.f32 d1, d20, d8[1]\n"
+				             "vmla.f32 d28, d19, d8[1]\n"
+				             "vmla.f32 d4, d22, d9[0]\n"
+				             "vmla.f32 d27, d21, d9[0]\n"
+				             "vmla.f32 d1, d22, d8[0]\n"
+				             "vmla.f32 d28, d21, d8[0]\n"
+				             "vmla.f32 d4, d17, d6[0]\n"
+				             "vmla.f32 d27, d16, d6[0]\n"
+				             "vmla.f32 d1, d17, d3[0]\n"
+				             "vmla.f32 d28, d16, d3[0]\n"
+				             "vmla.f32 d4, d18, d6[1]\n"
+				             "vmla.f32 d1, d18, d3[1]\n"
+				             "vmla.f32 d4, d16, d8[0]\n"
+				             "vmla.f32 d1, d16, d5[0]\n"
+				             "add %[in], %[in], #32\n"
+				             "1:\n"
+				             "vldr d3, [%[in], #48]\n"
+				             "vmla.f32 d4, d26, d2[0]\n"
+				             "vldr d10, [%[in], #8]\n"
+				             "vldr d12, [%[in], #0]\n"
+				             "vmla.f32 d27, d25, d2[0]\n"
+				             "vldr d9, [%[in], #24]\n"
+				             "vmla.f32 d4, d24, d2[1]\n"
+				             "vmul.f32 d7, d10, d0[0]\n"
+				             "vldr d6, [%[in], #32]\n"
+				             "vmul.f32 d10, d10, d0[0]\n"
+				             "vldr d11, [%[in], #16]\n"
+				             "vmla.f32 d27, d23, d2[1]\n"
+				             "vmul.f32 d29, d12, d0[0]\n"
+				             "vmla.f32 d7, d20, d5[1]\n"
+				             "vmul.f32 d2, d9, d0[0]\n"
+				             "vmla.f32 d1, d26, d4[0]\n"
+				             "vmla.f32 d29, d19, d5[1]\n"
+				             "vmul.f32 d12, d12, d0[0]\n"
+				             "vldr d8, [%[in], #40]\n"
+				             "vmla.f32 d28, d25, d4[0]\n"
+				             "vmla.f32 d7, d22, d5[0]\n"
+				             "vmla.f32 d1, d24, d4[1]\n"
+				             "vmla.f32 d2, d20, d10[1]\n"
+				             "vmla.f32 d29, d21, d5[0]\n"
+				             "vmul.f32 d30, d11, d0[0]\n"
+				             "vmul.f32 d9, d9, d0[0]\n"
+				             "vstr d27, [%[out], #0]\n"
+				             "vmla.f32 d7, d17, d12[0]\n"
+				             "vmul.f32 d27, d6, d0[0]\n"
+				             "vmul.f32 d6, d6, d0[0]\n"
+				             "vldr d5, [%[in], #56]\n"
+				             "vmul.f32 d11, d11, d0[0]\n"
+				             "vmla.f32 d28, d23, d4[1]\n"
+				             "vstr d4, [%[out], #8]\n"
+				             "vmla.f32 d7, d18, d12[1]\n"
+				             "vmla.f32 d2, d22, d10[0]\n"
+				             "vmla.f32 d30, d19, d10[1]\n"
+				             "vmul.f32 d4, d8, d0[0]\n"
+				             "vmla.f32 d29, d16, d12[0]\n"
+				             "vmla.f32 d7, d16, d10[0]\n"
+				             "vmla.f32 d2, d17, d11[0]\n"
+				             "vmla.f32 d27, d19, d9[1]\n"
+				             "vmla.f32 d4, d20, d9[1]\n"
+				             "vmul.f32 d8, d8, d0[0]\n"
+				             "vmla.f32 d7, d26, d1[0]\n"
+				             "vmla.f32 d29, d25, d1[0]\n"
+				             "vstr d28, [%[out], #16]\n"
+				             "vmla.f32 d2, d18, d11[1]\n"
+				             "vmul.f32 d28, d3, d0[0]\n"
+				             "vmla.f32 d30, d21, d10[0]\n"
+				             "add %[in], %[in], #64\n"
+				             "vmla.f32 d4, d22, d9[0]\n"
+				             "vmla.f32 d7, d24, d1[1]\n"
+				             "vstr d1, [%[out], #24]\n"
+				             "vmla.f32 d27, d21, d9[0]\n"
+				             "vmla.f32 d30, d16, d11[0]\n"
+				             "vmla.f32 d2, d16, d9[0]\n"
+				             "vmla.f32 d29, d23, d1[1]\n"
+				             "vmul.f32 d1, d5, d0[0]\n"
+				             "vmla.f32 d1, d20, d8[1]\n"
+				             "vmla.f32 d28, d19, d8[1]\n"
+				             "vmla.f32 d30, d25, d7[0]\n"
+				             "vmla.f32 d2, d26, d7[0]\n"
+				             "vmla.f32 d4, d17, d6[0]\n"
+				             "vmul.f32 d3, d3, d0[0]\n"
+				             "vmla.f32 d1, d22, d8[0]\n"
+				             "vmla.f32 d30, d23, d7[1]\n"
+				             "vmla.f32 d28, d21, d8[0]\n"
+				             "vmla.f32 d2, d24, d7[1]\n"
+				             "vstr d29, [%[out], #32]\n"
+				             "vmla.f32 d1, d17, d3[0]\n"
+				             "vmul.f32 d5, d5, d0[0]\n"
+				             "vmla.f32 d4, d18, d6[1]\n"
+				             "vstr d7, [%[out], #40]\n"
+				             "vmla.f32 d27, d16, d6[0]\n"
+				             "vmla.f32 d1, d18, d3[1]\n"
+				             "vstr d30, [%[out], #48]\n"
+				             "vmla.f32 d4, d16, d8[0]\n"
+				             "vmla.f32 d28, d16, d3[0]\n"
+				             "vstr d2, [%[out], #56]\n"
+				             "vmla.f32 d1, d16, d5[0]\n"
+				             "add %[out], %[out], #64\n"
+				             "cmp %[out], %[end]\n"
+				             "bne 1b\n"
+				             "vstr d2, [%[past], #8]\n"
+				             : [in] "+r"(in), [out] "+r"(out), [c] "+r"(c), [scale] "+t"(first)
+				             : [past] "r"(past), [last] "r"(last), [end] "r"(end)
+				             : "cc", "memory", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11",
+				               "d12", "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26",
+				               "d27", "d28", "d29", "d30");
+			}
+			return;
 		}
-		stateState[0][0] = vgetq_lane_f32(d1, 1);
-		stateState[0][1] = vgetq_lane_f32(d2, 1);
-		stateState[1][0] = vgetq_lane_f32(d1, 2);
-		stateState[1][1] = vgetq_lane_f32(d2, 2);
-		float lanes[16];
-		vst4q_f32(lanes, y); // lane by lane: each one's four samples
-		const float32x4_t ring = vld1q_f32(lanes), zero = vdupq_n_f32(0.f);
-		vst1q_f32(fromIn[0], ring);
-		vst1q_f32(fromIn[1], vextq_f32(zero, ring, 3));
-		vst1q_f32(fromIn[2], vextq_f32(zero, ring, 2));
-		vst1q_f32(fromIn[3], vextq_f32(zero, ring, 1));
-		vst1q_f32(fromState[0], vld1q_f32(lanes + 4));
-		vst1q_f32(fromState[1], vld1q_f32(lanes + 8));
-	}
-
-	/// Four samples
-	[[gnu::always_inline]] void run4(float* state, const float* in, float* out) const {
-		const float32x4_t a = vld1q_f32(in);
-		const float32x2_t al = vget_low_f32(a), ah = vget_high_f32(a), s = vld1_f32(state);
-		float32x4_t y = vmulq_lane_f32(vld1q_f32(fromIn[0]), al, 0);
-		float32x2_t u = vmul_lane_f32(vld1_f32(stateIn[0]), al, 0);
-		y = vmlaq_lane_f32(y, vld1q_f32(fromIn[1]), al, 1);
-		u = vmla_lane_f32(u, vld1_f32(stateIn[1]), al, 1);
-		y = vmlaq_lane_f32(y, vld1q_f32(fromIn[2]), ah, 0);
-		u = vmla_lane_f32(u, vld1_f32(stateIn[2]), ah, 0);
-		y = vmlaq_lane_f32(y, vld1q_f32(fromIn[3]), ah, 1);
-		u = vmla_lane_f32(u, vld1_f32(stateIn[3]), ah, 1);
-		y = vmlaq_lane_f32(y, vld1q_f32(fromState[0]), s, 0);
-		u = vmla_lane_f32(u, vld1_f32(stateState[0]), s, 0);
-		y = vmlaq_lane_f32(y, vld1q_f32(fromState[1]), s, 1);
-		u = vmla_lane_f32(u, vld1_f32(stateState[1]), s, 1);
-		vst1q_f32(out, y);
-		vst1_f32(state, vadd_f32(s, u));
-	}
-
-	/// The same filter, louder: what goes in times a gain
-	void louder(const LowPass& of, float gain) {
-		*this = of;
-		for (float(&row)[4] : fromIn) {
-			vst1q_f32(row, vmulq_n_f32(vld1q_f32(row), gain));
+#endif
+		for (int32_t i = 0; i < n; i += 4) {
+			const float32x4_t x = vld1q_f32(in + i);
+			vst1q_f32(out + i, four(past, kReady ? x : vmulq_n_f32(x, scale)));
 		}
-		vst1q_f32(stateIn[0], vmulq_n_f32(vld1q_f32(stateIn[0]), gain));
-		vst1q_f32(stateIn[2], vmulq_n_f32(vld1q_f32(stateIn[2]), gain));
 	}
 
-	/// n (a multiple of 8) samples, the two fours side by side so the one's sums fill the time the other's take. Reads
-	/// (and drops) eight past the end of in.
-	[[gnu::always_inline]] void run(float* state, const float* in, float* out, int32_t n) const {
-		const float* c = here(fromIn[0]);
-		const float32x4_t x0 = vld1q_f32(c);
-		c += 4;
-		const float32x4_t x1 = vld1q_f32(c);
-		c += 4;
-		const float32x4_t x2 = vld1q_f32(c);
-		c += 4;
-		const float32x4_t x3 = vld1q_f32(c);
-		c += 4;
-		const float32x4_t y1 = vld1q_f32(c);
-		c += 4;
-		const float32x4_t y2 = vld1q_f32(c);
-		c += 4;
-		const float32x2_t u0 = vld1_f32(c);
-		c += 2;
-		const float32x2_t u1 = vld1_f32(c);
-		c += 2;
-		const float32x2_t u2 = vld1_f32(c);
-		c += 2;
-		const float32x2_t u3 = vld1_f32(c);
-		c += 2;
-		const float32x2_t m1 = vld1_f32(c);
-		c += 2;
-		const float32x2_t m2 = vld1_f32(c);
-		float32x2_t s = vld1_f32(state);
-		float32x4_t a = vld1q_f32(in), b = vld1q_f32(in + 4);
-		do {
-			const float32x2_t al = vget_low_f32(a), ah = vget_high_f32(a), bl = vget_low_f32(b), bh = vget_high_f32(b);
-			float32x2_t ub = vmul_lane_f32(u0, bl, 0);
-			float32x2_t ua = vmul_lane_f32(u0, al, 0);
-			ua = vmla_lane_f32(ua, u1, al, 1);
-			float32x4_t ya = vmulq_lane_f32(x0, al, 0);
-			ya = vmlaq_lane_f32(ya, x1, al, 1);
-			ua = vmla_lane_f32(ua, u2, ah, 0);
-			float32x2_t t = vmla_lane_f32(s, m1, s, 0); // The states between the two
-			ya = vmlaq_lane_f32(ya, x2, ah, 0);
-			float32x4_t yb = vmulq_lane_f32(x0, bl, 0);
-			yb = vmlaq_lane_f32(yb, x1, bl, 1);
-			ua = vmla_lane_f32(ua, u3, ah, 1);
-			t = vmla_lane_f32(t, m2, s, 1);
-			ya = vmlaq_lane_f32(ya, x3, ah, 1);
-			yb = vmlaq_lane_f32(yb, x2, bh, 0);
-			ub = vmla_lane_f32(ub, u1, bl, 1);
-			ya = vmlaq_lane_f32(ya, y1, s, 0);
-			yb = vmlaq_lane_f32(yb, x3, bh, 1);
-			t = vadd_f32(t, ua);
-			ub = vmla_lane_f32(ub, u2, bh, 0);
-			ya = vmlaq_lane_f32(ya, y2, s, 1);
-			yb = vmlaq_lane_f32(yb, y1, t, 0);
-			s = vmla_lane_f32(t, m1, t, 0);
-			ub = vmla_lane_f32(ub, u3, bh, 1);
-			yb = vmlaq_lane_f32(yb, y2, t, 1);
-			s = vmla_lane_f32(s, m2, t, 1);
-			n -= 8;
-			in += 8;
-			a = vld1q_f32(in);
-			b = vld1q_f32(in + 4);
-			vst1q_f32(out, ya);
-			vst1q_f32(out + 4, yb);
-			out += 8;
-			s = vadd_f32(s, ub);
-		} while (n > 0);
-		vst1_f32(state, s);
+	/// Four samples, gain in them
+	[[gnu::always_inline]] float32x4_t four(float* past, float32x4_t x) const {
+		const float32x4_t before = vld1q_f32(past);
+		const float32x2_t xl = vget_low_f32(x), xh = vget_high_f32(x), px = vget_low_f32(before),
+		                  py = vget_high_f32(before);
+		float32x4_t y = vmlaq_lane_f32(x, vcombine_f32(vld1_f32(ring[0]), vld1_f32(ring[1])), xl, 0);
+		const float32x2_t top = vmla_lane_f32(vmul_lane_f32(vld1_f32(ring[2]), xl, 1), vld1_f32(ring[0]), xh, 0);
+		y = vaddq_f32(y, vcombine_f32(vdup_n_f32(0.f), top));
+		y = vmlaq_lane_f32(y, vld1q_f32(lastIn[0]), px, 1);
+		y = vmlaq_lane_f32(y, vld1q_f32(beforeIn[0]), px, 0);
+		y = vmlaq_lane_f32(y, vld1q_f32(beforeOut[0]), py, 0);
+		y = vmlaq_lane_f32(y, vld1q_f32(lastOut[0]), py, 1);
+		vst1q_f32(past, vcombine_f32(xh, vget_high_f32(y)));
+		return y;
 	}
 };
 
@@ -635,7 +815,7 @@ public:
 	float hermiteAt[4];               ///< The delay that's for
 	alignas(16) float heldTaps[4][4]; ///< and the damping's FIR folded into it
 	alignas(16) float firPrev[4][4];  ///< Each string's last four samples into its damping's FIR
-	alignas(16) float lpState[4][2];
+	alignas(16) float lpState[4][4];
 	LowPass damping[4];
 	float laneKey[4];  ///< structure, brightness, damping, strings the lane settings came from
 	float stringsNote; ///< and the note
@@ -651,9 +831,7 @@ public:
 
 	// Excitation
 	LowPass exciter;
-	LowPass bowed;    ///< The same with the bow's level in it
-	float bowedLevel; ///< which was this
-	alignas(8) float excState[2];
+	alignas(16) float excState[4];
 	float excBrightness, excNote, excCutoff; ///< What exciter was worked out for, and the cutoff that made
 	float excShelf, excGain;
 	alignas(
@@ -665,7 +843,7 @@ public:
 	float sympPrev[2];
 	// Plucker
 	LowPass plucker;
-	alignas(8) float plState[2];
+	alignas(16) float plState[4];
 	float plPeriod, plGain;
 	int32_t plRemaining;
 	uint32_t plWp;
@@ -783,7 +961,10 @@ void resetFm(Voice& v) {
 /// Rings switches models by setting its resonators up again: so do we
 void startModel(Voice& v, Model model) {
 	v.model = model;
-	v.excState[0] = v.excState[1] = 0.f;
+	std::memset(v.excState, 0, sizeof(v.excState));
+	for (LowPass& damping : v.damping) {
+		damping.gain = 1.f;
+	}
 	v.excNote = -1.f;
 	v.limiterPeak = 1 << 21; // Half
 	resetModes(v);
@@ -850,7 +1031,6 @@ void tuneExciter(Voice& v, float f0, float brightness, Entry entry) {
 	const float g = tanDirty(v.excCutoff);
 	v.entryApart = g > 0.4f && (entry.shelf != 0.f || entry.gain != 1.f);
 	v.entryApart ? v.exciter.set(g, 1.f / 1.5f) : v.exciter.set(g, 1.f / 1.5f, entry.shelf, entry.gain);
-	v.bowedLevel = -1.f;
 }
 
 /// Slow average of what goes into the strings: taken off it, as Rings' DC blocker does (pole 1 - 10 / sr)
@@ -862,15 +1042,11 @@ void tuneExciter(Voice& v, float f0, float brightness, Entry entry) {
 /// A run of the bow's noise at a level, plus a pulse, through the excitation filter. False if that's silence (x isn't
 /// written then). x has room for eight more.
 RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
-	const LowPass* filter = &v.exciter;
 	const float* in = x;
+	float gain = v.exciter.gain;
 	if (level > 0.f) {
-		// The noise goes in as it is, and the filter has the level in it
-		if (level != v.bowedLevel) [[unlikely]] {
-			v.bowedLevel = level;
-			v.bowed.louder(v.exciter, level);
-		}
-		filter = &v.bowed;
+		// The noise goes in as it is, and the filter's gain has the level in it
+		gain *= level;
 		v.rng = v.rng * 1664525u + 1013904223u;
 		const auto place = static_cast<uint32_t>((static_cast<uint64_t>(v.rng) * (2 * kHissLength)) >> 32);
 		in = kHiss.data() + ((place < kHissLength) ? place : place - kHissLength + kHissStride);
@@ -880,15 +1056,15 @@ RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
 			in = x;
 		}
 	}
-	else if (pulse == 0.f && std::fabs(v.excState[0]) + std::fabs(v.excState[1]) < 1e-7f) {
-		v.excState[0] = v.excState[1] = 0.f;
+	else if (pulse == 0.f && std::fabs(v.excState[2]) + std::fabs(v.excState[3]) < 1e-7f) {
+		std::memset(v.excState, 0, sizeof(v.excState));
 		return false;
 	}
 	else {
 		std::memset(x, 0, kRun * sizeof(float));
 		x[0] = pulse;
 	}
-	filter->run(v.excState, in, x, kRun);
+	v.exciter.run<false>(v.excState, in, gain, x, kRun);
 	return true;
 }
 
@@ -1531,7 +1707,7 @@ RINGS_IN_ORDER void pluck(Voice& v, float* x, bool first) {
 	}
 	v.plWp = (wp + kRun) & (kPluckSize - 1);
 
-	v.plucker.run(v.plState, y, y, kRun);
+	v.plucker.run<false>(v.plState, y, v.plucker.gain, y, kRun);
 	if (!v.entryApart) {
 		enter(v, y);
 	}
@@ -1646,7 +1822,11 @@ void tuneDamping(Voice& v, int32_t numStrings) {
 	vst1q_f32(g, tanAccurate(dampingF));
 	vst1q_f32(cutoffs, dampingCutoff);
 	for (int32_t l = 0; l < numStrings; l++) {
+		const float before = v.damping[l].gain;
 		v.damping[l].set(g[l], 2.f);
+		const float ratio = v.damping[l].gain * reciprocal(before); // What went in last has the gain in it
+		v.lpState[l][0] *= ratio;
+		v.lpState[l][1] *= ratio;
 		v.laneCompensation[l] = 1.f - lookup(kSvfShift, cutoffs[l]);
 	}
 }
@@ -1742,7 +1922,7 @@ bool stringInput(Voice& v, const Settings& s, float f0, bool strike, int32_t num
 		v.plucker.set(tanDirty(std::min(v.excCutoff * 8.f, 0.499f)), 1.f);
 		if (!v.plActive) {
 			std::memset(v.plComb, 0, sizeof(v.plComb));
-			v.plState[0] = v.plState[1] = 0.f;
+			std::memset(v.plState, 0, sizeof(v.plState));
 			v.plActive = true;
 		}
 	}
@@ -1834,7 +2014,8 @@ struct StringIn {
 /// Finishes four samples: the damping's low pass, into the line
 [[gnu::always_inline]] inline void writeString(Voice& v, int32_t l, const float* u, uint32_t w) {
 	float* const line = v.line[l];
-	v.damping[l].run4(v.lpState[l], u, line + w);
+	const LowPass& damping = v.damping[l];
+	vst1q_f32(line + w, damping.four(v.lpState[l], vmulq_n_f32(vld1q_f32(u), damping.gain)));
 	guardLine(line, w, 4);
 }
 
@@ -2265,7 +2446,7 @@ RINGS_IN_ORDER void holdPieces(Voice& v, int32_t l, StringIn in, int32_t di, int
 		if (apDelay != 0 && (w & kStretchMask) < kRun) [[unlikely]] {
 			std::memcpy(held.sw + kStretchSize, held.sw, segment * sizeof(float));
 		}
-		v.damping[l].run(v.lpState[l], u, line + w, segment);
+		v.damping[l].run<false>(v.lpState[l], u, v.damping[l].gain, line + w, segment);
 		guardLine(line, w, segment);
 		from += segment;
 	} while (from < kRun);
@@ -2281,6 +2462,10 @@ RINGS_IN_ORDER void holdRun(Voice& v, int32_t l, const float* x, float gain, int
 	Held held;
 	held.p = line + ((w - di - 3) & kLineMask);
 	held.taps = vld1q_f32(v.heldTaps[l]);
+	const float lowPassGain = v.damping[l].gain;
+	if constexpr (!kStretched) {
+		held.taps = vmulq_n_f32(held.taps, lowPassGain); // Ready for the low pass
+	}
 	if constexpr (kInput) {
 		held.x = x;
 	}
@@ -2290,11 +2475,11 @@ RINGS_IN_ORDER void holdRun(Voice& v, int32_t l, const float* x, float gain, int
 		held.more = vdup_n_f32(v.dispersion.apGain);
 	}
 	else if constexpr (kInput) {
-		held.more = vdup_n_f32(gain);
+		held.more = vdup_n_f32(gain * lowPassGain);
 	}
 	v.heldLast[l] = true;
 	holdSamples<kStretched, kInput, 16>(held, u, kRun);
-	v.damping[l].run(v.lpState[l], u, line + w, kRun);
+	v.damping[l].run<!kStretched>(v.lpState[l], u, lowPassGain, line + w, kRun);
 	guardLine(line, w, kRun);
 }
 
@@ -2525,7 +2710,7 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 		catchUp(v, l);
 	}
 	float x1 = v.firPrev[l][3], x2 = v.firPrev[l][2];
-	float s1 = v.lpState[l][0], s2 = v.lpState[l][1];
+	float in2 = v.lpState[l][0], in1 = v.lpState[l][1], out2 = v.lpState[l][2], out1 = v.lpState[l][3];
 	float* const line = v.line[l];
 	delay = std::max(delay, 2.f);
 	const auto di = static_cast<int32_t>(delay);
@@ -2544,11 +2729,12 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 		if (in.x != nullptr) {
 			fir += in.x[i] * in.gain;
 		}
-		const float hp = (fir - c.rg * s1 - s2) * c.h;
-		const float bp = c.g * hp + s1;
-		s1 = c.g * hp + bp;
-		const float lp = c.g * bp + s2;
-		s2 = c.g * bp + lp;
+		fir *= c.gain;
+		const float lp = fir + c.middle * in1 + in2 + c.one * out1 + c.two * out2;
+		in2 = in1;
+		in1 = fir;
+		out2 = out1;
+		out1 = lp;
 		line[v.wp + i] = lp;
 		if (v.wp < kLineGuard) {
 			line[v.wp + i + kLineSize] = lp;
@@ -2556,8 +2742,10 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 	}
 	v.firPrev[l][3] = x1;
 	v.firPrev[l][2] = x2;
-	v.lpState[l][0] = s1;
-	v.lpState[l][1] = s2;
+	v.lpState[l][0] = in2;
+	v.lpState[l][1] = in1;
+	v.lpState[l][2] = out2;
+	v.lpState[l][3] = out1;
 }
 
 /// What a string sends out this run: itself less its pickup, a second, linear read of its line. The pickup's place
