@@ -805,6 +805,17 @@ public:
 	int32_t checkGroup; ///< The next to look at
 	bool modalValid;
 
+	// The modes while they only ring: each four samples at once
+	static constexpr int32_t kRingSlots = kMaxModes + 4; ///< Silent ones after the last
+	alignas(16) float ringNow[kRingSlots][4];            ///< Each mode's last four samples
+	alignas(16) float ringPast[kRingSlots][4];           ///< and the four before
+	alignas(16) float ringBy[kRingSlots][3]; ///< The next four are the first times now plus the second times past; gain
+	int8_t ringMode[kRingSlots];             ///< Which mode it is
+	int32_t ringCount;
+	int32_t ringCheck; ///< The next to look at
+	int32_t calm;      ///< Runs with nothing going in or moving
+	bool rings;        ///< The state is in these
+
 	// Strings, one per lane
 	alignas(16) float sFreq[4];     ///< Gliding frequency
 	alignas(16) float sEff[4];      ///< Hermite delay now (Rings' delay * compensation - 1)
@@ -951,6 +962,8 @@ void resetModes(Voice& v) {
 	std::memset(v.y2, 0, sizeof(v.y2));
 	v.u1 = v.u2 = 0.f;
 	v.modalValid = false;
+	v.rings = false;
+	v.calm = 0;
 	v.lastPosition = -1.f;
 	v.numGroups = v.numModes = 0;
 	v.alive = 0;
@@ -1548,6 +1561,344 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 	sumLanes(acc, out);
 }
 
+/// n samples (a multiple of eight) of kModes modes that only ring, from slot on, added to out or starting it. As
+/// y[n] = 2 r^4 cos(4 w) y[n - 4] - r^8 y[n - 8], each mode's vectors hold four samples in a row, which go straight
+/// into the output, with no wait for the sample before.
+template <int32_t kModes, bool kFirst>
+RINGS_IN_ORDER void ringModes(Voice& v, int32_t slot, float* out, int32_t n) {
+	float* const now = v.ringNow[slot];
+	float* const past = v.ringPast[slot];
+	const float* const by = v.ringBy[slot];
+	float32x4_t a0 = vld1q_f32(now), a1 = vld1q_f32(now + 4), a2 = vld1q_f32(now + 8);
+	float32x4_t b0 = vld1q_f32(past), b1 = vld1q_f32(past + 4), b2 = vld1q_f32(past + 8);
+	float32x4_t a3, a4, b3, b4;
+	const float32x2_t k0 = vld1_f32(by), k1 = vld1_f32(by + 2), k2 = vld1_f32(by + 4), k3 = vld1_f32(by + 6);
+	const float32x2_t k4 = vld1_f32(by + 8);
+	float32x2_t k5, k6, k7;
+	if constexpr (kModes >= 4) {
+		a3 = vld1q_f32(now + 12);
+		b3 = vld1q_f32(past + 12);
+		k5 = vld1_f32(by + 10);
+	}
+	if constexpr (kModes == 5) {
+		a4 = vld1q_f32(now + 16);
+		b4 = vld1q_f32(past + 16);
+		k6 = vld1_f32(by + 12);
+		k7 = vld1_f32(by + 14);
+	}
+	const float* const end = out + n;
+	do {
+		if constexpr (kModes == 5 && !kFirst) {
+			b1 = vmulq_lane_f32(b1, k2, 0);
+			b0 = vmulq_lane_f32(b0, k0, 1);
+			b0 = vmlaq_lane_f32(b0, a0, k0, 0);
+			a0 = vmulq_lane_f32(a0, k0, 1);
+			b2 = vmulq_lane_f32(b2, k3, 1);
+			b4 = vmulq_lane_f32(b4, k6, 1);
+			b2 = vmlaq_lane_f32(b2, a2, k3, 0);
+			a2 = vmulq_lane_f32(a2, k3, 1);
+			a0 = vmlaq_lane_f32(a0, b0, k0, 0);
+			b1 = vmlaq_lane_f32(b1, a1, k1, 1);
+			float32x4_t s0 = vld1q_f32(out + 0);
+			b4 = vmlaq_lane_f32(b4, a4, k6, 0);
+			s0 = vmlaq_lane_f32(s0, b0, k1, 0);
+			a1 = vmulq_lane_f32(a1, k2, 0);
+			a4 = vmulq_lane_f32(a4, k6, 1);
+			float32x4_t s1 = vld1q_f32(out + 4);
+			a1 = vmlaq_lane_f32(a1, b1, k1, 1);
+			b3 = vmulq_lane_f32(b3, k5, 0);
+			a2 = vmlaq_lane_f32(a2, b2, k3, 0);
+			b3 = vmlaq_lane_f32(b3, a3, k4, 1);
+			s1 = vmlaq_lane_f32(s1, a0, k1, 0);
+			s0 = vmlaq_lane_f32(s0, b1, k2, 1);
+			a3 = vmulq_lane_f32(a3, k5, 0);
+			s1 = vmlaq_lane_f32(s1, a1, k2, 1);
+			a3 = vmlaq_lane_f32(a3, b3, k4, 1);
+			s0 = vmlaq_lane_f32(s0, b2, k4, 0);
+			s1 = vmlaq_lane_f32(s1, a2, k4, 0);
+			a4 = vmlaq_lane_f32(a4, b4, k6, 0);
+			s0 = vmlaq_lane_f32(s0, b3, k5, 1);
+			s1 = vmlaq_lane_f32(s1, a3, k5, 1);
+			s0 = vmlaq_lane_f32(s0, b4, k7, 0);
+			s1 = vmlaq_lane_f32(s1, a4, k7, 0);
+			vst1q_f32(out + 0, s0);
+			vst1q_f32(out + 4, s1);
+			out += 8;
+		}
+		else if constexpr (kModes == 5 && kFirst) {
+			b0 = vmulq_lane_f32(b0, k0, 1);
+			b1 = vmulq_lane_f32(b1, k2, 0);
+			b1 = vmlaq_lane_f32(b1, a1, k1, 1);
+			b0 = vmlaq_lane_f32(b0, a0, k0, 0);
+			a1 = vmulq_lane_f32(a1, k2, 0);
+			b2 = vmulq_lane_f32(b2, k3, 1);
+			a0 = vmulq_lane_f32(a0, k0, 1);
+			b2 = vmlaq_lane_f32(b2, a2, k3, 0);
+			b3 = vmulq_lane_f32(b3, k5, 0);
+			a0 = vmlaq_lane_f32(a0, b0, k0, 0);
+			a1 = vmlaq_lane_f32(a1, b1, k1, 1);
+			float32x4_t s0 = vmulq_lane_f32(b0, k1, 0);
+			b3 = vmlaq_lane_f32(b3, a3, k4, 1);
+			s0 = vmlaq_lane_f32(s0, b1, k2, 1);
+			b4 = vmulq_lane_f32(b4, k6, 1);
+			float32x4_t s1 = vmulq_lane_f32(a0, k1, 0);
+			b4 = vmlaq_lane_f32(b4, a4, k6, 0);
+			a4 = vmulq_lane_f32(a4, k6, 1);
+			a2 = vmulq_lane_f32(a2, k3, 1);
+			a2 = vmlaq_lane_f32(a2, b2, k3, 0);
+			a3 = vmulq_lane_f32(a3, k5, 0);
+			s1 = vmlaq_lane_f32(s1, a1, k2, 1);
+			a3 = vmlaq_lane_f32(a3, b3, k4, 1);
+			s0 = vmlaq_lane_f32(s0, b2, k4, 0);
+			s1 = vmlaq_lane_f32(s1, a2, k4, 0);
+			a4 = vmlaq_lane_f32(a4, b4, k6, 0);
+			s0 = vmlaq_lane_f32(s0, b3, k5, 1);
+			s1 = vmlaq_lane_f32(s1, a3, k5, 1);
+			s0 = vmlaq_lane_f32(s0, b4, k7, 0);
+			s1 = vmlaq_lane_f32(s1, a4, k7, 0);
+			vst1q_f32(out + 0, s0);
+			vst1q_f32(out + 4, s1);
+			out += 8;
+		}
+		else if constexpr (kModes == 4 && !kFirst) {
+			b3 = vmulq_lane_f32(b3, k5, 0);
+			b1 = vmulq_lane_f32(b1, k2, 0);
+			b0 = vmulq_lane_f32(b0, k0, 1);
+			float32x4_t s0 = vld1q_f32(out + 0);
+			b0 = vmlaq_lane_f32(b0, a0, k0, 0);
+			b2 = vmulq_lane_f32(b2, k3, 1);
+			b1 = vmlaq_lane_f32(b1, a1, k1, 1);
+			a1 = vmulq_lane_f32(a1, k2, 0);
+			a0 = vmulq_lane_f32(a0, k0, 1);
+			s0 = vmlaq_lane_f32(s0, b0, k1, 0);
+			a0 = vmlaq_lane_f32(a0, b0, k0, 0);
+			float32x4_t s1 = vld1q_f32(out + 4);
+			b2 = vmlaq_lane_f32(b2, a2, k3, 0);
+			b3 = vmlaq_lane_f32(b3, a3, k4, 1);
+			s0 = vmlaq_lane_f32(s0, b1, k2, 1);
+			a1 = vmlaq_lane_f32(a1, b1, k1, 1);
+			a2 = vmulq_lane_f32(a2, k3, 1);
+			s1 = vmlaq_lane_f32(s1, a0, k1, 0);
+			a2 = vmlaq_lane_f32(a2, b2, k3, 0);
+			a3 = vmulq_lane_f32(a3, k5, 0);
+			s1 = vmlaq_lane_f32(s1, a1, k2, 1);
+			a3 = vmlaq_lane_f32(a3, b3, k4, 1);
+			s0 = vmlaq_lane_f32(s0, b2, k4, 0);
+			s1 = vmlaq_lane_f32(s1, a2, k4, 0);
+			s0 = vmlaq_lane_f32(s0, b3, k5, 1);
+			s1 = vmlaq_lane_f32(s1, a3, k5, 1);
+			vst1q_f32(out + 0, s0);
+			vst1q_f32(out + 4, s1);
+			out += 8;
+		}
+		else if constexpr (kModes == 4 && kFirst) {
+			b3 = vmulq_lane_f32(b3, k5, 0);
+			b2 = vmulq_lane_f32(b2, k3, 1);
+			b1 = vmulq_lane_f32(b1, k2, 0);
+			b1 = vmlaq_lane_f32(b1, a1, k1, 1);
+			b0 = vmulq_lane_f32(b0, k0, 1);
+			b0 = vmlaq_lane_f32(b0, a0, k0, 0);
+			a1 = vmulq_lane_f32(a1, k2, 0);
+			b2 = vmlaq_lane_f32(b2, a2, k3, 0);
+			a0 = vmulq_lane_f32(a0, k0, 1);
+			b3 = vmlaq_lane_f32(b3, a3, k4, 1);
+			a1 = vmlaq_lane_f32(a1, b1, k1, 1);
+			a0 = vmlaq_lane_f32(a0, b0, k0, 0);
+			float32x4_t s0 = vmulq_lane_f32(b0, k1, 0);
+			s0 = vmlaq_lane_f32(s0, b1, k2, 1);
+			a3 = vmulq_lane_f32(a3, k5, 0);
+			a2 = vmulq_lane_f32(a2, k3, 1);
+			a2 = vmlaq_lane_f32(a2, b2, k3, 0);
+			float32x4_t s1 = vmulq_lane_f32(a0, k1, 0);
+			s1 = vmlaq_lane_f32(s1, a1, k2, 1);
+			a3 = vmlaq_lane_f32(a3, b3, k4, 1);
+			s0 = vmlaq_lane_f32(s0, b2, k4, 0);
+			s1 = vmlaq_lane_f32(s1, a2, k4, 0);
+			s0 = vmlaq_lane_f32(s0, b3, k5, 1);
+			s1 = vmlaq_lane_f32(s1, a3, k5, 1);
+			vst1q_f32(out + 0, s0);
+			vst1q_f32(out + 4, s1);
+			out += 8;
+		}
+		else if constexpr (kModes == 3 && !kFirst) {
+			b0 = vmulq_lane_f32(b0, k0, 1);
+			b1 = vmulq_lane_f32(b1, k2, 0);
+			b2 = vmulq_lane_f32(b2, k3, 1);
+			float32x4_t s1 = vld1q_f32(out + 4);
+			b0 = vmlaq_lane_f32(b0, a0, k0, 0);
+			b1 = vmlaq_lane_f32(b1, a1, k1, 1);
+			a0 = vmulq_lane_f32(a0, k0, 1);
+			a1 = vmulq_lane_f32(a1, k2, 0);
+			b2 = vmlaq_lane_f32(b2, a2, k3, 0);
+			a0 = vmlaq_lane_f32(a0, b0, k0, 0);
+			a2 = vmulq_lane_f32(a2, k3, 1);
+			a1 = vmlaq_lane_f32(a1, b1, k1, 1);
+			float32x4_t s0 = vld1q_f32(out + 0);
+			s0 = vmlaq_lane_f32(s0, b0, k1, 0);
+			s1 = vmlaq_lane_f32(s1, a0, k1, 0);
+			a2 = vmlaq_lane_f32(a2, b2, k3, 0);
+			s0 = vmlaq_lane_f32(s0, b1, k2, 1);
+			s1 = vmlaq_lane_f32(s1, a1, k2, 1);
+			s0 = vmlaq_lane_f32(s0, b2, k4, 0);
+			s1 = vmlaq_lane_f32(s1, a2, k4, 0);
+			vst1q_f32(out + 0, s0);
+			vst1q_f32(out + 4, s1);
+			out += 8;
+		}
+		else if constexpr (kModes == 3 && kFirst) {
+			b1 = vmulq_lane_f32(b1, k2, 0);
+			b0 = vmulq_lane_f32(b0, k0, 1);
+			b2 = vmulq_lane_f32(b2, k3, 1);
+			b2 = vmlaq_lane_f32(b2, a2, k3, 0);
+			b0 = vmlaq_lane_f32(b0, a0, k0, 0);
+			b1 = vmlaq_lane_f32(b1, a1, k1, 1);
+			a0 = vmulq_lane_f32(a0, k0, 1);
+			a2 = vmulq_lane_f32(a2, k3, 1);
+			a1 = vmulq_lane_f32(a1, k2, 0);
+			a0 = vmlaq_lane_f32(a0, b0, k0, 0);
+			a1 = vmlaq_lane_f32(a1, b1, k1, 1);
+			float32x4_t s0 = vmulq_lane_f32(b0, k1, 0);
+			s0 = vmlaq_lane_f32(s0, b1, k2, 1);
+			a2 = vmlaq_lane_f32(a2, b2, k3, 0);
+			float32x4_t s1 = vmulq_lane_f32(a0, k1, 0);
+			s1 = vmlaq_lane_f32(s1, a1, k2, 1);
+			s0 = vmlaq_lane_f32(s0, b2, k4, 0);
+			s1 = vmlaq_lane_f32(s1, a2, k4, 0);
+			vst1q_f32(out + 0, s0);
+			vst1q_f32(out + 4, s1);
+			out += 8;
+		}
+	} while (out != end);
+	vst1q_f32(now, a0);
+	vst1q_f32(now + 4, a1);
+	vst1q_f32(now + 8, a2);
+	vst1q_f32(past, b0);
+	vst1q_f32(past + 4, b1);
+	vst1q_f32(past + 8, b2);
+	if constexpr (kModes >= 4) {
+		vst1q_f32(now + 12, a3);
+		vst1q_f32(past + 12, b3);
+	}
+	if constexpr (kModes == 5) {
+		vst1q_f32(now + 16, a4);
+		vst1q_f32(past + 16, b4);
+	}
+}
+
+/// The modes come to only ring: their first eight samples, into out, one after another as before
+RINGS_SELDOM void startRinging(Voice& v, float* out) {
+	std::memset(v.ringNow, 0, sizeof(v.ringNow));
+	std::memset(v.ringPast, 0, sizeof(v.ringPast));
+	std::memset(v.ringBy, 0, sizeof(v.ringBy));
+	std::memset(out, 0, 8 * sizeof(float));
+	int32_t count = 0;
+	for (int32_t k = 0; k < v.numGroups; k++) {
+		if (((v.alive >> k) & 1u) == 0) {
+			continue;
+		}
+		const int32_t o = 4 * k;
+		const float32x4_t c = vld1q_f32(v.c1 + o), a = vld1q_f32(v.a2 + o);
+		const float32x4_t two = vdupq_n_f32(2.f);
+		// The poles by how far they are from 2 and 1, which low modes need: twice the time ahead, twice over
+		float32x4_t p = (k == 0) ? vld1q_f32(v.e1) : vsubq_f32(two, c);
+		float32x4_t q = (k == 0) ? vld1q_f32(v.e2) : vsubq_f32(vdupq_n_f32(1.f), a);
+		float32x4_t y1 = vld1q_f32(v.y1 + o), y2 = vld1q_f32(v.y2 + o);
+		alignas(16) float y[8][4];
+		for (auto& row : y) {
+			const float32x4_t next =
+			    (k == 0) ? lowModeStep<false>(y1, y2, nullptr, p, q, y1) : modeStep<false>(y1, y2, nullptr, c, a, y1);
+			vst1q_f32(row, next);
+			y2 = y1;
+			y1 = next;
+		}
+		for (int32_t i = 0; i < 2; i++) {
+			p = vsubq_f32(vsubq_f32(vmulq_n_f32(p, 4.f), vmulq_f32(p, p)), vaddq_f32(q, q));
+			q = vsubq_f32(vaddq_f32(q, q), vmulq_f32(q, q));
+		}
+		alignas(16) float by[2][4];
+		vst1q_f32(by[0], vsubq_f32(two, p));
+		vst1q_f32(by[1], vsubq_f32(q, vdupq_n_f32(1.f)));
+		for (int32_t j = 0; j < 4 && o + j < v.numModes; j++) {
+			for (int32_t i = 0; i < 4; i++) {
+				v.ringPast[count][i] = y[i][j];
+				v.ringNow[count][i] = y[4 + i][j];
+			}
+			for (int32_t i = 0; i < 8; i++) {
+				out[i] += y[i][j] * v.gain[o + j];
+			}
+			v.ringBy[count][0] = by[0][j];
+			v.ringBy[count][1] = by[1][j];
+			v.ringBy[count][2] = v.gain[o + j];
+			v.ringMode[count++] = static_cast<int8_t>(o + j);
+		}
+	}
+	v.ringCount = count;
+	v.ringCheck = 0;
+	v.rings = true;
+}
+
+/// Back to where something can go in, or move
+RINGS_SELDOM void stopRinging(Voice& v) {
+	std::memset(v.y1, 0, sizeof(v.y1));
+	std::memset(v.y2, 0, sizeof(v.y2));
+	v.alive = 0;
+	for (int32_t i = 0; i < v.ringCount; i++) {
+		const int32_t m = v.ringMode[i];
+		v.y1[m] = v.ringNow[i][3];
+		v.y2[m] = v.ringNow[i][2];
+		v.alive |= 1u << (m >> 2);
+	}
+	v.rings = false;
+}
+
+/// A run of modes that only ring
+void ring(Voice& v, float* out) {
+	int32_t n = kRun;
+	if (!v.rings) {
+		startRinging(v, out);
+		out += 8;
+		n -= 8;
+	}
+	else if (v.ringCount > 0) {
+		// One 110 dB down rests. One is looked at each run.
+		const int32_t i = (v.ringCheck + 1 < v.ringCount) ? v.ringCheck + 1 : 0;
+		v.ringCheck = i;
+		const float32x4_t m = vabsq_f32(vld1q_f32(v.ringNow[i]));
+		const float32x2_t m2 = vmax_f32(vget_low_f32(m), vget_high_f32(m));
+		if (vget_lane_f32(vpmax_f32(m2, m2), 0) < 2e-6f) {
+			const int32_t last = --v.ringCount;
+			std::memcpy(v.ringNow[i], v.ringNow[last], sizeof(v.ringNow[i]));
+			std::memcpy(v.ringPast[i], v.ringPast[last], sizeof(v.ringPast[i]));
+			std::memcpy(v.ringBy[i], v.ringBy[last], sizeof(v.ringBy[i]));
+			v.ringMode[i] = v.ringMode[last];
+			std::memset(v.ringNow[last], 0, sizeof(v.ringNow[last]));
+			std::memset(v.ringPast[last], 0, sizeof(v.ringPast[last]));
+			std::memset(v.ringBy[last], 0, sizeof(v.ringBy[last]));
+		}
+	}
+	if (v.ringCount == 0) {
+		std::memset(out, 0, n * sizeof(float));
+		return;
+	}
+	// Five at a time is quickest, then four, then three (with silent ones among them if there are no more)
+	bool first = true;
+	for (int32_t slot = 0; slot < v.ringCount;) {
+		const int32_t left = v.ringCount - slot;
+		const int32_t take = (left >= 8 || left == 5) ? 5 : (left == 4 || left == 7) ? 4 : 3;
+		if (take == 5) {
+			first ? ringModes<5, true>(v, slot, out, n) : ringModes<5, false>(v, slot, out, n);
+		}
+		else if (take == 4) {
+			first ? ringModes<4, true>(v, slot, out, n) : ringModes<4, false>(v, slot, out, n);
+		}
+		else {
+			first ? ringModes<3, true>(v, slot, out, n) : ringModes<3, false>(v, slot, out, n);
+		}
+		first = false;
+		slot += take;
+	}
+}
+
 [[gnu::noinline]] void renderModal(Voice& v, const Settings& s, float f0, bool strike, float* out) {
 	// The modes. A small move (vibrato, a slow LFO on a knob) can wait for the next run but one.
 	const float brightness = s.brightness * s.brightness; // Rings squares it for the resonator
@@ -1557,6 +1908,10 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 	if (!shaped || f0 != v.modalFrequency) {
 		if (!v.modalValid || strike || v.modalAge * kRun >= 64
 		    || std::fabs(f0 - v.modalFrequency) > 0.002f * v.modalFrequency) {
+			if (v.rings) {
+				stopRinging(v);
+			}
+			v.calm = 0;
 			if (!shaped) {
 				shapeModes(v, s.structure, brightness, s.damping);
 				v.modalKey[0] = s.structure;
@@ -1581,6 +1936,10 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 		hasInput = true;
 	}
 	if (hasInput) {
+		if (v.rings) {
+			stopRinging(v);
+		}
+		v.calm = 0;
 		x[2] = v.u2;
 		x[3] = v.u1;
 		v.u2 = x[kRun + 2];
@@ -1593,7 +1952,7 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 		}
 		v.alive = (1u << v.numGroups) - 1u;
 	}
-	else if (v.numGroups > 0) {
+	else if (!v.rings && v.numGroups > 0) {
 		// Nothing goes in: a group of modes 110 dB down rests. One is looked at each run.
 		const int32_t k = (v.checkGroup + 1 < v.numGroups) ? v.checkGroup + 1 : 0;
 		v.checkGroup = k;
@@ -1607,6 +1966,10 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 	}
 
 	if (s.position != v.lastPosition) {
+		if (v.rings) {
+			stopRinging(v);
+		}
+		v.calm = 0;
 		alignas(16) float target[kMaxModes];
 		computeGains(s.position, v.numModes, target);
 		const bool jump = v.lastPosition < 0.f;
@@ -1621,6 +1984,10 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 			return;
 		}
 		std::memcpy(v.gain, target, sizeof(target));
+	}
+	if (!hasInput && ++v.calm > 2) [[likely]] {
+		ring(v, out);
+		return;
 	}
 	hasInput ? modalCore<true, false>(v, dx, out, nullptr) : modalCore<false, false>(v, dx, out, nullptr);
 }
