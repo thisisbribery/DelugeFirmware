@@ -39,7 +39,6 @@
 
 #pragma once
 
-#include "processing/engines/cpu_variant.h"
 #include <cstdint>
 
 namespace deluge::dsp {
@@ -83,23 +82,8 @@ public:
 	/// The slaves' pitch ratio to their masters for a FEEDBACK final value: 1 (off) to 8
 	static float shiftRatio(int32_t shift);
 
-	/// The lighter way (cpu_meter::kRide): renderMono() and renderStereo() may leave what they'd add for this, which
-	/// puts the voice's together and adds it all at once. After each voice's sources, into the same buffer
-	static void finish(int32_t* out, int32_t numSamples, bool stereo) {
-		if (numWaiting != 0) {
-			finishAll(out, numSamples, stereo);
-		}
-	}
-
 	/// A note's render is coming up: have what a held one reads brought into the cache meanwhile
 	void fetch() const {
-		if ((cpu_meter::variant & cpu_meter::kRide) != 0) {
-			__builtin_prefetch(&ride_);
-			__builtin_prefetch(ride_.wrap);
-			__builtin_prefetch(ride_.wrap + 8);
-			__builtin_prefetch(&ride_.last);
-			return;
-		}
 		__builtin_prefetch(heldWrap_);
 		__builtin_prefetch(heldPeriod_);
 	}
@@ -124,58 +108,6 @@ private:
 	void drawHeld(Pass& pass);
 	template <bool kSides, typename Out>
 	void passes(int32_t numSamples, const Settings& settings, Out&& out);
-
-	/// A held stack of any kind (see ride()): SHAPE and SHIFT too. Times are in 2^20ths of a sample, on a clock that
-	/// goes round
-	struct Ride {
-		uint32_t pitch = 0; ///< 0 = not riding
-		uint32_t now;
-		int32_t samples; ///< Since it began
-		int32_t soon;    ///< and when to catch up with what creeps
-		              // Half size, these and the heights: here the line has to stay in range before all its steps are
-		              // in, too
-		uint32_t line[2];
-		int32_t rise[2];
-		int32_t amplitude[2]; ///< This render's
-		/// The lanes to look at, in runs: from, how many. First the plain ones, then the synced
-		uint8_t runs[7][2];
-		uint8_t plainRuns, allRuns;
-		bool sides;
-		alignas(8) int32_t height[8][2]; ///< The groups' steps, the centre's, the sub's two, then the partners' three
-		// The lanes as in phase_, the other step of a square sub, then the SHAPE partners
-		alignas(16) uint32_t wrap[2 * kLanes];
-		alignas(16) uint32_t period[kLanes];
-		alignas(16) uint32_t increment[kLanes];
-		// SHIFT: when each master restarts its slave and how often, and the slaves' wraps since
-		alignas(16) uint32_t restart[kLanes];
-		alignas(16) uint32_t masterPeriod[kLanes];
-		alignas(16) uint32_t masterIncrement[kLanes];
-		alignas(16) int32_t wrapsDone[2 * kLanes];
-		int32_t ratio; ///< 16.16, 0 = not synced
-		int32_t shape;
-		int32_t masterSlope[3];
-		bool subSquare;
-		Settings last; ///< What it was last worked out for
-	};
-	bool ride(int32_t* out, int32_t numSamples, const Settings& settings, bool sides, const int32_t* amplitude,
-	          const int32_t* amplitudeIncrement);
-	bool rideAgain(const Settings& settings, bool sides);
-	void rideFrom(uint32_t increment, const Settings& settings, bool sides, int32_t shape);
-	void rideSettle(const Settings& settings, bool sides, int32_t shape);
-	void rideShift();
-	void rideTo(uint32_t increment);
-	void rideLine(const int32_t* start, const int32_t* start2, const int32_t* slope);
-	void rideOff();
-	template <bool kSides, bool kLoud>
-	void rideSteps(uint32_t* steps, int32_t numSamples);
-	template <bool kSides>
-	void rideSync(uint32_t* steps, uint32_t end, int32_t lane, const int32_t* height, const int32_t* loud);
-	template <bool kSides>
-	static void finishSides(int32_t* out, int32_t numSamples);
-	static void finishAll(int32_t* out, int32_t numSamples, bool stereo);
-	static constexpr int32_t kMostWaiting = 4;
-	static inline int32_t numWaiting = 0;
-	static inline Bribersaw* waiting[kMostWaiting];
 
 	uint32_t phase_[kLanes]; ///< Signed ramps
 	float pitch_[kCentre];   ///< Each side saw's increment over the centre's, 0 for one DENSITY leaves out
@@ -202,7 +134,6 @@ private:
 	int32_t heldRise_[2];
 	int32_t heldSub_ = 0;
 	bool heldSquare_ = false, heldStereo_ = false;
-	Ride ride_;
 	bool cheap_ = false; ///< This note started with the CPU dire: 3 saws at most
 };
 

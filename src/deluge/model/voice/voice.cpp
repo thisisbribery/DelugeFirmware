@@ -913,8 +913,9 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 }
 
 namespace {
-/// Puts the samples a drum synth engine that works ahead (BRINGS) has made already in the buffer, if it has as many: all
-/// there is to do for it in most renders, with nothing worked out about pitch or controls. False, and nothing done, if not.
+/// Puts the samples a drum synth engine that works ahead (BRINGS) has made already in the buffer, if it has as many:
+/// all there is to do for it in most renders, with nothing worked out about pitch or controls. False, and nothing done,
+/// if not.
 [[gnu::always_inline]] inline bool putMadeAhead(const VoiceUnisonPartSource& part, const Source& source,
                                                 int32_t* buffer, int32_t numSamples, int32_t amplitude,
                                                 int32_t amplitudeIncrement) {
@@ -1517,18 +1518,23 @@ skipAutoRelease: {}
 			}
 
 			if (!sound.sources[s].renderInStereo(&sound, (SampleHolder*)guides[s].audioFileHolder)) {
-				renderBasicSource(sound, paramManager, s, oscBuffer, numSamples, false, sourceAmplitudesNow[s],
-				                  &unisonPartBecameInactive, overallPitchAdjust, (s == 1) && doingOscSync, oscSyncPos,
-				                  oscSyncPhaseIncrement, sourceAmplitudeIncrements[s], getPhaseIncrements,
-				                  getOutAfterGettingPhaseIncrements, sourceWaveIndexIncrements[s]);
+				if (sound.sources[s].oscType == OscType::BRIBERSAW && sound.numUnison == 1 && !doingOscSync) {
+					renderBribersaw(sound.sources[s], s, oscBuffer, numSamples, false, sourceAmplitudesNow[s],
+					                sourceAmplitudeIncrements[s], overallPitchAdjust);
+				}
+				else {
+					renderBasicSource(sound, paramManager, s, oscBuffer, numSamples, false, sourceAmplitudesNow[s],
+					                  &unisonPartBecameInactive, overallPitchAdjust, (s == 1) && doingOscSync,
+					                  oscSyncPos, oscSyncPhaseIncrement, sourceAmplitudeIncrements[s],
+					                  getPhaseIncrements, getOutAfterGettingPhaseIncrements,
+					                  sourceWaveIndexIncrements[s]);
+				}
 				anythingInOscBuffer = true;
 			}
 			else {
 				sourcesToRenderInStereo |= (1 << s);
 			}
 		}
-
-		deluge::dsp::Bribersaw::finish(oscBuffer, numSamples, false);
 
 		// If any sources need rendering in stereo
 		if (sourcesToRenderInStereo) {
@@ -1551,6 +1557,11 @@ skipAutoRelease: {}
 			// increments and sync osc B to them just like the mono path above does.
 			for (int32_t s = 0; s < kNumSources; s++) {
 				if (sourcesToRenderInStereo & (1 << s)) {
+					if (sound.sources[s].oscType == OscType::BRIBERSAW && sound.numUnison == 1 && !doingOscSync) {
+						renderBribersaw(sound.sources[s], s, oscBuffer, numSamples, true, sourceAmplitudesNow[s],
+						                sourceAmplitudeIncrements[s], overallPitchAdjust);
+						continue;
+					}
 
 					uint32_t* getPhaseIncrements = ((s == 0) && doingOscSync) ? oscSyncPhaseIncrement : nullptr;
 					bool getOutAfterGettingPhaseIncrements =
@@ -1564,7 +1575,6 @@ skipAutoRelease: {}
 				}
 			}
 
-			deluge::dsp::Bribersaw::finish(oscBuffer, numSamples, true);
 			didStereoTempBuffer = true;
 		}
 
@@ -2428,6 +2438,52 @@ deluge::dsp::drum_synth::DrumControls modulatedDrumControls(ParamManagerForTimel
 }
 } // namespace
 
+[[gnu::always_inline]] inline void Voice::playBribersaw(const Source& source, int32_t s, VoiceUnisonPartSource& part,
+                                                        int32_t* oscBuffer, int32_t numSamples, bool stereoBuffer,
+                                                        int32_t amplitude, int32_t amplitudeIncrement,
+                                                        uint32_t phaseIncrement, int32_t amplitudeL,
+                                                        int32_t amplitudeR) {
+	// Stock osc sync doesn't apply to it. Its phase still moves on, for an osc synced to it
+	part.oscPos += phaseIncrement * static_cast<uint32_t>(numSamples);
+	deluge::dsp::Bribersaw* bribersaw = part.getBribersaw();
+	if (bribersaw == nullptr) {
+		return;
+	}
+	const deluge::dsp::Bribersaw::Settings settings{
+	    .phaseIncrement = phaseIncrement,
+	    .waveIndex = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s],
+	    .pulseWidth = (uint32_t)lshiftAndSaturate<1>(paramFinalValues[params::LOCAL_OSC_A_PHASE_WIDTH + s]),
+	    .shift = paramFinalValues[params::LOCAL_CARRIER_0_FEEDBACK + s],
+	    .density = source.bsDensity,
+	    .width = source.bsWidth,
+	    .subLevel = source.bsSub,
+	    .subSquare = source.bsSubSquare,
+	};
+	if (!stereoBuffer) {
+		bribersaw->renderMono(oscBuffer, numSamples, settings, amplitude, amplitudeIncrement);
+	}
+	else {
+		// Its own left and right, spread by WIDTH
+		bribersaw->renderStereo(oscBuffer, numSamples, settings, amplitude, amplitudeIncrement, amplitudeL, amplitudeR);
+	}
+}
+
+/// All renderBasicSource() does for a BRIBERSAW with no unison and no osc sync about: most of a note's cost there was
+/// finding that out, twice for two of them
+[[gnu::noinline]] void Voice::renderBribersaw(const Source& source, int32_t s, int32_t* oscBuffer, int32_t numSamples,
+                                              bool stereoBuffer, int32_t amplitude, int32_t amplitudeIncrement,
+                                              int32_t overallPitchAdjust) {
+	VoiceUnisonPartSource& part = unisonParts[0].sources[s];
+	uint32_t phaseIncrement = part.phaseIncrementStoredValue;
+	if (!part.active || !adjustPitch(phaseIncrement, overallPitchAdjust)
+	    || !adjustPitch(phaseIncrement, paramFinalValues[params::LOCAL_OSC_A_PITCH_ADJUST + s])) {
+		return;
+	}
+	constexpr int32_t kMiddle = 1073741823; // (as shouldDoPanning())
+	playBribersaw(source, s, part, oscBuffer, numSamples, stereoBuffer, amplitude, amplitudeIncrement, phaseIncrement,
+	              kMiddle, kMiddle);
+}
+
 void Voice::renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManager, int32_t s,
                               int32_t* __restrict__ oscBuffer, int32_t numSamples, bool stereoBuffer,
                               int32_t sourceAmplitude, bool* __restrict__ unisonPartBecameInactive,
@@ -3080,33 +3136,8 @@ dontUseCache: {}
 			// Or BRIBERSAW
 		}
 		else if (sound.sources[s].oscType == OscType::BRIBERSAW) {
-			// Stock osc sync doesn't apply to it. Its phase still moves on, for an osc synced to it
-			unisonParts[u].sources[s].oscPos += phaseIncrement * static_cast<uint32_t>(numSamples);
-			deluge::dsp::Bribersaw* bribersaw = unisonParts[u].sources[s].getBribersaw();
-			if (bribersaw == nullptr) {
-				continue;
-			}
-
-			const Source& source = sound.sources[s];
-			const deluge::dsp::Bribersaw::Settings settings{
-			    .phaseIncrement = phaseIncrement,
-			    .waveIndex = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s],
-			    .pulseWidth = (uint32_t)lshiftAndSaturate<1>(paramFinalValues[params::LOCAL_OSC_A_PHASE_WIDTH + s]),
-			    .shift = paramFinalValues[params::LOCAL_CARRIER_0_FEEDBACK + s],
-			    .density = source.bsDensity,
-			    .width = source.bsWidth,
-			    .subLevel = source.bsSub,
-			    .subSquare = source.bsSubSquare,
-			};
-
-			if (!stereoBuffer) {
-				bribersaw->renderMono(oscBuffer, numSamples, settings, sourceAmplitude, amplitudeIncrement);
-			}
-			else {
-				// Its own left and right, spread by WIDTH
-				bribersaw->renderStereo(oscBuffer, numSamples, settings, sourceAmplitude, amplitudeIncrement,
-				                        amplitudeL, amplitudeR);
-			}
+			playBribersaw(sound.sources[s], s, unisonParts[u].sources[s], oscBuffer, numSamples, stereoBuffer,
+			              sourceAmplitude, amplitudeIncrement, phaseIncrement, amplitudeL, amplitudeR);
 
 			// Or CHIP
 		}

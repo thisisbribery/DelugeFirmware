@@ -151,6 +151,11 @@ private:
 	// phaseShift);
 	bool delete_this_voice_{false};
 
+	void playBribersaw(const Source& source, int32_t s, VoiceUnisonPartSource& part, int32_t* oscBuffer,
+	                   int32_t numSamples, bool stereoBuffer, int32_t amplitude, int32_t amplitudeIncrement,
+	                   uint32_t phaseIncrement, int32_t amplitudeL, int32_t amplitudeR);
+	void renderBribersaw(const Source& source, int32_t s, int32_t* oscBuffer, int32_t numSamples, bool stereoBuffer,
+	                     int32_t amplitude, int32_t amplitudeIncrement, int32_t overallPitchAdjust);
 	void renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManager, int32_t s, int32_t* oscBuffer,
 	                       int32_t numSamples, bool stereoBuffer, int32_t sourceAmplitude,
 	                       bool* unisonPartBecameInactive, int32_t overallPitchAdjust, bool doOscSync,
