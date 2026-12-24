@@ -350,7 +350,7 @@ RINGS_SELDOM void recallDamping(Voice& v, int32_t l, const float* taps, int32_t 
 		float in = 0.f;
 		if (slow != 0.f) {
 			// 1 / (1 + D / g)^2 the other way round, D the slope over two
-			auto y = [&](int32_t k) { return line[(w - k) & kLineMask]; };
+			auto y = [&](int32_t k) { return line[(w - k) & v.lineMask]; };
 			auto slope = [&](int32_t k) { return 3.f * y(k) - 4.f * y(k + 1) + y(k + 2); };
 			in = y(0) + slow * (2.f * slope(0) + slow * (3.f * slope(0) - 4.f * slope(1) + slope(2)));
 		}
@@ -359,18 +359,18 @@ RINGS_SELDOM void recallDamping(Voice& v, int32_t l, const float* taps, int32_t 
 		}
 		else {
 			for (int32_t k = 0; k < count; k++) {
-				in += taps[k] * line[(w - newest - (count - 1) + k) & kLineMask];
+				in += taps[k] * line[(w - newest - (count - 1) + k) & v.lineMask];
 			}
 		}
 		v.lpState[l][i] = in * v.damping[l].gain;
-		v.lpState[l][2 + i] = line[w & kLineMask];
+		v.lpState[l][2 + i] = line[w & v.lineMask];
 	}
 }
 
 /// What its start is again after its end, for reads across it
 void guardStrings(Voice& v, int32_t numStrings) {
 	for (int32_t l = 0; l < numStrings; l++) {
-		std::memcpy(v.line[l] + kLineSize, v.line[l], kLineGuard * sizeof(float));
+		std::memcpy(v.line[l] + v.lineMask + 1, v.line[l], kLineGuard * sizeof(float));
 	}
 	std::memcpy(v.stretch + kStretchSize, v.stretch, kLongRun * sizeof(float));
 }
@@ -388,6 +388,11 @@ bool longEnough(const Voice& v) {
 	return (allPass == 0 || allPass >= 32) && v.valid >= longest + allPass + 48;
 }
 
+/// As much of the lines as every second sample can come from
+[[gnu::always_inline]] inline int32_t halfLine(const Voice& v) {
+	return static_cast<int32_t>((v.lineMask + 1) / 2) - 16;
+}
+
 /// Takes the strings to half rate. Every one holds still, and is worked out.
 RINGS_SELDOM void halveStrings(Voice& v) {
 	const int32_t numStrings = stringsOf(v);
@@ -395,9 +400,9 @@ RINGS_SELDOM void halveStrings(Voice& v) {
 	h.allPass = (v.model == Model::STRING) ? v.heldAllPass : 0;
 	const int32_t longest = *std::max_element(v.heldDelay, v.heldDelay + numStrings);
 	// Room for an octave down when it goes back
-	const int32_t k = std::min({longest + (longest >> 4) + 48, kLineSize / 2 - 16, v.valid >> 1}) & ~3;
+	const int32_t k = std::min({longest + (longest >> 4) + 48, halfLine(v), v.valid >> 1}) & ~3;
 	for (int32_t l = 0; l < numStrings; l++) {
-		halveLine(v.line[l], v.wp, kLineMask, k);
+		halveLine(v.line[l], v.wp, v.lineMask, k);
 		v.sComb[l] = (v.sComb[l] + kPlace) >> 1; // A sample less than that is what it reads back
 		v.heldLast[l] = false;
 		v.damping[l] = h.strings[l].damping;
@@ -417,9 +422,9 @@ RINGS_SELDOM void halveStrings(Voice& v) {
 /// And back
 RINGS_SELDOM void doubleStrings(Voice& v) {
 	const int32_t numStrings = stringsOf(v);
-	const int32_t k = std::min((v.valid - kHalfAhead - 4) & ~3, kLineSize / 2 - 16);
+	const int32_t k = std::min((v.valid - kHalfAhead - 4) & ~3, halfLine(v));
 	for (int32_t l = 0; l < numStrings; l++) {
-		doubleLine(v.line[l], v.wp, kLineMask, k);
+		doubleLine(v.line[l], v.wp, v.lineMask, k);
 		v.sComb[l] = 2 * v.sComb[l] - kPlace;
 	}
 	if (halfRate(v).allPass != 0) {
@@ -438,8 +443,8 @@ RINGS_SELDOM void doubleStrings(Voice& v) {
 	const float f = static_cast<float>(v.sComb[0] & (kPlace - 1)) * (1.f / kPlace);
 	for (int32_t i = 0; i < 2; i++) {
 		const uint32_t w = v.wp - 2 + i;
-		const float past = v.line[0][(w - ci) & kLineMask], near = v.line[0][(w - ci + 1) & kLineMask];
-		v.sympPrev[i] = v.line[0][w & kLineMask] - near - f * (past - near);
+		const float past = v.line[0][(w - ci) & v.lineMask], near = v.line[0][(w - ci + 1) & v.lineMask];
+		v.sympPrev[i] = v.line[0][w & v.lineMask] - near - f * (past - near);
 	}
 	v.steady = false;
 	v.stringsNote = -1.f;
@@ -719,11 +724,12 @@ void holdHalf(Voice& v, int32_t l, StringIn in) {
 	uint32_t w = v.wp;
 	const uint32_t end = w + kRun;
 	do {
-		const float* const p = line + ((w - di - 5) & kLineMask);
+		const uint32_t to = w & v.lineMask;
+		const float* const p = line + ((w - di - 5) & v.lineMask);
 		if (allPass == 0) {
 			(in.x != nullptr) ? holdSix<false, true>(p, taps, in.gain * gain, in.x, nullptr, nullptr, u, n)
 			                  : holdSix<false, false>(p, taps, 0.f, nullptr, nullptr, nullptr, u, n);
-			damping.run<true>(v.lpState[l], u, gain, line + w, n);
+			damping.run<true>(v.lpState[l], u, gain, line + to, n);
 		}
 		else {
 			const uint32_t at = w & kStretchMask;
@@ -734,9 +740,9 @@ void holdHalf(Voice& v, int32_t l, StringIn in) {
 			if (at < kLongRun) [[unlikely]] {
 				std::memcpy(sw + kStretchSize, sw, n * sizeof(float));
 			}
-			damping.run<false>(v.lpState[l], u, gain, line + w, n);
+			damping.run<false>(v.lpState[l], u, gain, line + to, n);
 		}
-		guardLine(line, w, n);
+		guardLine(line, v.lineMask, to, n);
 		in.x = (in.x != nullptr) ? in.x + n : nullptr;
 		w += n;
 	} while (w != end);
