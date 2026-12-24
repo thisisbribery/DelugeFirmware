@@ -53,6 +53,7 @@ struct Voice {
 	uint32_t rawSwitches;
 	uint32_t phaseA, phaseB; ///< A cycle is 2^32, Pro-54's -1 to 1 being the phase as a signed 32 bit number
 	uint32_t baseFor;        ///< The pitch incA and incB are for
+	int32_t pitchAge;        ///< Samples since
 	uint32_t incA, incB;
 	uint32_t recipA, recipB; ///< 2^62 / (inc << its leading zeros)
 	uint32_t recipAFor;

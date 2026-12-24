@@ -32,6 +32,7 @@ constexpr int32_t kX = 1 << 30;     ///< One sample, for how far past an edge a 
 constexpr uint32_t kHalfCycle = 0x80000000u;
 /// Osc B under this (20 Hz) is an LFO: what it bends moves once a buffer
 constexpr uint32_t kSlowB = 2000000u;
+constexpr int32_t kPitchEvery = 96;
 /// Middle C as a phase increment, for osc B off the keys
 constexpr float kMiddleCIncrement = 261.625565f / 44100.f * 4294967296.f;
 /// The EQ takes this much of the sample before off each: up to 3.1 dB more at the top, for what the anti-aliasing loses
@@ -188,14 +189,28 @@ void fillFor(int32_t* out, int32_t n, const Ramps& r, Gains g, Gains d) {
 /// Two oscillators at still levels in one pass, the first without a triangle. Eight at a time, each step for both
 /// fours, as every one waits on the step before.
 template <bool kPulseA, bool kPulseB, bool kTriB>
-void fillBoth(int32_t* out, int32_t n, const Ramps& ra, Gains ga, const Ramps& rb, Gains gb) {
+void fillBoth(int32_t* out, int32_t n, const Ramps& ra, const Gains& ga, const Ramps& rb, const Gains& gb) {
 	const uint32x4_t lanes = {1, 2, 3, 4};
-	auto start = [&](uint32_t phase, uint32_t inc) { return vmlaq_n_u32(vdupq_n_u32(phase), lanes, inc); };
-	uint32x4_t a = start(ra.phase, ra.inc), b = start(rb.phase, rb.inc);
-	uint32x4_t pa = start(ra.pulse, ra.pulseInc), pb = start(rb.pulse, rb.pulseInc);
-	const uint32x4_t a4 = vdupq_n_u32(ra.inc * 4), b4 = vdupq_n_u32(rb.inc * 4);
-	const uint32x4_t pa4 = vdupq_n_u32(ra.pulseInc * 4), pb4 = vdupq_n_u32(rb.pulseInc * 4);
-	const int32x2_t ramps = {ga.ramp, gb.ramp}, pulses = {ga.pulse, gb.pulse};
+	// Phase, step, pulse's phase and step, loaded whole: moved over from core registers one by one, and multiplied on
+	// their own, they took longer than the loop
+	static_assert(sizeof(Ramps) == 16 && offsetof(Ramps, pulse) == 8);
+	const uint32x4_t inA = vld1q_u32(&ra.phase), inB = vld1q_u32(&rb.phase);
+	const uint32x2_t a0 = vget_low_u32(inA), b0 = vget_low_u32(inB), pa0 = vget_high_u32(inA), pb0 = vget_high_u32(inB);
+	uint32x4_t a = vdupq_lane_u32(a0, 0), b = vdupq_lane_u32(b0, 0);
+	uint32x4_t pa = vdupq_lane_u32(pa0, 0), pb = vdupq_lane_u32(pb0, 0);
+	a = vmlaq_lane_u32(a, lanes, a0, 1);
+	b = vmlaq_lane_u32(b, lanes, b0, 1);
+	if constexpr (kPulseA) {
+		pa = vmlaq_lane_u32(pa, lanes, pa0, 1);
+	}
+	if constexpr (kPulseB) {
+		pb = vmlaq_lane_u32(pb, lanes, pb0, 1);
+	}
+	const uint32x4_t fourA = vshlq_n_u32(inA, 2), fourB = vshlq_n_u32(inB, 2);
+	const uint32x4_t a4 = vdupq_lane_u32(vget_low_u32(fourA), 1), b4 = vdupq_lane_u32(vget_low_u32(fourB), 1);
+	const uint32x4_t pa4 = vdupq_lane_u32(vget_high_u32(fourA), 1), pb4 = vdupq_lane_u32(vget_high_u32(fourB), 1);
+	const int32x2x2_t gains = vtrn_s32(vld1_s32(&ga.ramp), vld1_s32(&gb.ramp));
+	const int32x2_t ramps = gains.val[0], pulses = gains.val[1];
 	// (the triangle as fill()'s)
 	const int32x4_t late = vdupq_n_s32(-static_cast<int32_t>(rb.inc >> 2)), middle = vdupq_n_s32(1 << 29);
 	const int32x2_t gt = vdup_n_s32(gb.tri * 2);
@@ -246,8 +261,8 @@ void fillBoth(int32_t* out, int32_t n, const Ramps& ra, Gains ga, const Ramps& r
 }
 
 /// fillBoth() with what these waves need
-[[gnu::always_inline]] inline void fillBothFor(int32_t* out, int32_t n, const Ramps& ra, Gains ga, const Ramps& rb,
-                                               Gains gb) {
+[[gnu::always_inline]] inline void fillBothFor(int32_t* out, int32_t n, const Ramps& ra, const Gains& ga,
+                                               const Ramps& rb, const Gains& gb) {
 	if (gb.tri != 0) {
 		// (a pulse at no level is right too, and rarely the case)
 		return fillBoth<true, true, true>(out, n, ra, ga, rb, gb);
@@ -618,20 +633,21 @@ void bentAtOnce(const Bent& b, const int32_t* sawB, const int32_t* pulseB, const
 }
 
 void bentEdges(const Bent& b, const uint8_t* flags) {
-	for (int32_t i = 0; i < b.n; i += 8) {
-		const auto* const fours = reinterpret_cast<const uint32_t*>(flags + i);
-		if ((fours[0] | fours[1]) == 0) [[likely]] {
-			continue;
-		}
-		uint64_t eight = fours[0] | (static_cast<uint64_t>(fours[1]) << 32);
-		for (int32_t k = i; eight != 0 && k < b.n; k++, eight >>= 8) {
-			const auto four = static_cast<uint32_t>(eight);
+	auto edgesOf = [&](uint32_t four, int32_t k) {
+		for (; four != 0 && k < b.n; k++, four >>= 8) {
 			if ((four & 1) != 0) {
 				addEdge(b.mix, k, past(b.phase[k] - kHalfCycle, b.inc[k]), b.saw + b.pulse);
 			}
 			if ((four & 2) != 0) {
 				addEdge(b.mix, k, past(b.phase[k] - b.width[k], b.inc[k]), -b.pulse);
 			}
+		}
+	};
+	const auto* fours = reinterpret_cast<const uint32_t*>(flags);
+	for (int32_t i = 0; i < b.n; i += 8, fours += 2) {
+		if ((fours[0] | fours[1]) != 0) [[unlikely]] {
+			edgesOf(fours[0], i);
+			edgesOf(fours[1], i + 4);
 		}
 	}
 }
@@ -914,8 +930,14 @@ void useSettings(Voice& v, const Settings& s) {
 	if (n <= 0) {
 		return;
 	}
+	// Vibrato moves the pitch a hair every buffer: under 0.9 of a cent it waits, for up to a couple of milliseconds
+	v.pitchAge += n;
 	if (baseIncrement != v.baseFor) {
-		usePitch(v, baseIncrement);
+		const uint32_t by = (baseIncrement > v.baseFor) ? baseIncrement - v.baseFor : v.baseFor - baseIncrement;
+		if (v.pitchAge >= kPitchEvery || by > (v.baseFor >> 11)) {
+			usePitch(v, baseIncrement);
+			v.pitchAge = 0;
+		}
 	}
 
 	// Poly mod from the envelope: once a buffer
