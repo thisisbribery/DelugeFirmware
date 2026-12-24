@@ -813,6 +813,7 @@ public:
 	int8_t ringMode[kRingSlots];             ///< Which mode it is
 	int32_t ringCount;
 	int32_t ringCheck; ///< The next to look at
+	float ringFloor;   ///< What a mode puts out when it can't be heard
 	int32_t calm;      ///< Runs with nothing going in or moving
 	bool rings;        ///< The state is in these
 
@@ -963,6 +964,7 @@ void resetModes(Voice& v) {
 	v.u1 = v.u2 = 0.f;
 	v.modalValid = false;
 	v.rings = false;
+	v.ringFloor = 0.f;
 	v.calm = 0;
 	v.lastPosition = -1.f;
 	v.numGroups = v.numModes = 0;
@@ -1834,6 +1836,7 @@ RINGS_SELDOM void startRinging(Voice& v, float* out) {
 	}
 	v.ringCount = count;
 	v.ringCheck = 0;
+	v.ringFloor = 0.f;
 	v.rings = true;
 }
 
@@ -1867,12 +1870,14 @@ void ring(Voice& v, float* out) {
 		n -= 8;
 	}
 	else if (v.ringCount > 0) {
-		// One 110 dB down rests. One is looked at each run.
+		// One 110 dB down rests, or one that can't be heard (as if it had some gain: the position may move). One is
+		// looked at each run.
 		const int32_t i = (v.ringCheck + 1 < v.ringCount) ? v.ringCheck + 1 : 0;
 		v.ringCheck = i;
 		const float32x4_t m = vabsq_f32(vld1q_f32(v.ringNow[i]));
 		const float32x2_t m2 = vmax_f32(vget_low_f32(m), vget_high_f32(m));
-		if (vget_lane_f32(vpmax_f32(m2, m2), 0) < 2e-6f) {
+		const float most = vget_lane_f32(vpmax_f32(m2, m2), 0);
+		if (most < 2e-6f || most * std::max(std::fabs(v.ringBy[i][2]), 0.1f) < v.ringFloor) {
 			const int32_t last = --v.ringCount;
 			std::memcpy(v.ringNow[i], v.ringNow[last], sizeof(v.ringNow[i]));
 			std::memcpy(v.ringPast[i], v.ringPast[last], sizeof(v.ringPast[i]));
@@ -4168,6 +4173,15 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 	case Model::MODAL:
 		ringing ? ring(v, x) : renderModal(v, s, f0, strike, x);
 		findPeaks(x, peaks, v.run);
+		if (ringing) {
+			// 80 dB under the voice now, and 90 dB under the limiter. Drive would bring it up.
+			float32x4_t most = vld1q_f32(peaks);
+			for (int32_t i = 4; i < kLongRun / 8; i += 4) {
+				most = vmaxq_f32(most, vld1q_f32(peaks + i));
+			}
+			const float32x2_t m2 = vmax_f32(vget_low_f32(most), vget_high_f32(most));
+			v.ringFloor = (s.drive > 0.f) ? 0.f : std::min(vget_lane_f32(vpmax_f32(m2, m2), 0) * 1e-4f, 2.5e-5f);
+		}
 		break;
 	case Model::SYMPATHETIC:
 	case Model::CHORD:
