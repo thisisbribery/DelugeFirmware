@@ -21,6 +21,7 @@
 #include "dsp/dx/engine.h"
 #include "dsp/filter/filter_set.h"
 #include "dsp/oscillators/sine_osc.h"
+#include "dsp/stereo_pan.h"
 #include "dsp/timestretch/time_stretcher.h"
 #include "dsp/util.hpp"
 #include "gui/waveform/waveform_renderer.h"
@@ -1893,10 +1894,7 @@ noModulatorsActive:
 carriersDone: {}
 				if (stereoUnison) {
 					// double up the temp buffer
-					for (int32_t i = 0; i < numSamples; i++) {
-						oscBuffer[(i << 1)] += multiply_32x32_rshift32(fmOscBuffer[i], unisonAmplitudeL) << 2;
-						oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(fmOscBuffer[i], unisonAmplitudeR) << 2;
-					}
+					dsp::addPannedMonoToStereo(oscBuffer, fmOscBuffer, numSamples, unisonAmplitudeL, unisonAmplitudeR);
 				}
 			}
 		}
@@ -2897,7 +2895,8 @@ dontUseCache: {}
 				// for now settle for "don't pay what you don't use", i e no extra copies/maths
 				// if you don't use unison stereo on a sample - bfredl
 				renderBuffer = spareRenderingBuffer[2]; // note: 2 and 3 are used
-				memset(renderBuffer, 0, 2 * SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+				// Only clear what render() can touch: numSamples frames, rounded up to a vector of 4
+				memset(renderBuffer, 0, numChannels * ((numSamples + 3) & ~3) * sizeof(int32_t));
 			}
 
 			// We no longer do caching when there's just time stretching with no pitch adjustment, because the time
@@ -2916,18 +2915,10 @@ dontUseCache: {}
 
 			if (stereoUnison) {
 				if (numChannels == 2) {
-					// TODO: society if renderBasicSource() took a StereoSample[] buffer already
-					for (int32_t i = 0; i < numSamples; i++) {
-						oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[(i << 1)], amplitudeL) << 2;
-						oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[(i << 1) + 1], amplitudeR) << 2;
-					}
+					dsp::addPannedStereoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 				}
 				else {
-					// TODO: if render buffer was typed we could use addPannedMono()
-					for (int32_t i = 0; i < numSamples; i++) {
-						oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[i], amplitudeL) << 2;
-						oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[i], amplitudeR) << 2;
-					}
+					dsp::addPannedMonoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 				}
 			}
 
@@ -2991,10 +2982,7 @@ dontUseCache: {}
 					source->livePitchShifter->render(renderBuffer, numSamples, phaseIncrement, sourceAmplitude,
 					                                 amplitudeIncrement, interpolationBufferSize);
 
-					for (int32_t i = 0; i < numSamples; i++) {
-						oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[i], amplitudeL) << 2;
-						oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[i], amplitudeR) << 2;
-					}
+					dsp::addPannedMonoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 				}
 				else {
 					source->livePitchShifter->render(oscBuffer, numSamples, phaseIncrement, sourceAmplitude,
@@ -3166,10 +3154,7 @@ dontUseCache: {}
 			}
 
 			if (stereoBuffer) {
-				for (int32_t i = 0; i < numSamples; i++) {
-					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[i], amplitudeL) << 2;
-					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[i], amplitudeR) << 2;
-				}
+				dsp::addPannedMonoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 			}
 
 			if (timing) {
@@ -3217,10 +3202,7 @@ dontUseCache: {}
 				int32_t* render = spareRenderingBuffer[2];
 				memset(render, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
 				chip->render(render, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
-				for (int32_t i = 0; i < numSamples; i++) {
-					oscBuffer[(i << 1)] += multiply_32x32_rshift32(render[i], amplitudeL) << 2;
-					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(render[i], amplitudeR) << 2;
-				}
+				dsp::addPannedMonoToStereo(oscBuffer, render, numSamples, amplitudeL, amplitudeR);
 			}
 
 			// Or regular wave
@@ -3247,7 +3229,8 @@ dontUseCache: {}
 
 			if (stereoBuffer) {
 				renderBuffer = spareRenderingBuffer[2];
-				memset(renderBuffer, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+				// renderOsc() accumulates in vectors of 4, so clear numSamples rounded up to that
+				memset(renderBuffer, 0, ((numSamples + 3) & ~3) * sizeof(int32_t));
 			}
 
 			int32_t* oscBufferEnd =
@@ -3270,11 +3253,7 @@ dontUseCache: {}
 			                           sourceWaveIndexesLastTime[s], waveTable);
 
 			if (stereoBuffer) {
-				// TODO: if render buffer was typed we could use addPannedMono()
-				for (int32_t i = 0; i < numSamples; i++) {
-					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[i], amplitudeL) << 2;
-					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[i], amplitudeR) << 2;
-				}
+				dsp::addPannedMonoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 			}
 		}
 	}
