@@ -38,6 +38,7 @@
  */
 
 #include "dsp/drum_synth/rings.h"
+#include "definitions.h"
 #include "dsp/drum_synth/drum_synth.h"
 #include "dsp/drum_synth/sine_q31.h"
 #include "util/fixedpoint.h"
@@ -478,7 +479,18 @@ struct LowPass {
 		vst1_f32(state, vadd_f32(s, u));
 	}
 
-	/// n (a multiple of 8) samples, the two fours side by side so the one's sums fill the time the other's take
+	/// The same filter, louder: what goes in times a gain
+	void louder(const LowPass& of, float gain) {
+		*this = of;
+		for (float(&row)[4] : fromIn) {
+			vst1q_f32(row, vmulq_n_f32(vld1q_f32(row), gain));
+		}
+		vst1q_f32(stateIn[0], vmulq_n_f32(vld1q_f32(stateIn[0]), gain));
+		vst1q_f32(stateIn[2], vmulq_n_f32(vld1q_f32(stateIn[2]), gain));
+	}
+
+	/// n (a multiple of 8) samples, the two fours side by side so the one's sums fill the time the other's take. Reads
+	/// (and drops) eight past the end of in.
 	[[gnu::always_inline]] void run(float* state, const float* in, float* out, int32_t n) const {
 		const float* c = here(fromIn[0]);
 		const float32x4_t x0 = vld1q_f32(c);
@@ -534,7 +546,7 @@ struct LowPass {
 			yb = vmlaq_lane_f32(yb, y2, t, 1);
 			s = vmla_lane_f32(s, m2, t, 1);
 			n -= 8;
-			in += (n > 0) ? 8 : 0; // The last ones again rather than past the end
+			in += 8;
 			a = vld1q_f32(in);
 			b = vld1q_f32(in + 4);
 			vst1q_f32(out, ya);
@@ -630,6 +642,8 @@ public:
 
 	// Excitation
 	LowPass exciter;
+	LowPass bowed;    ///< The same with the bow's level in it
+	float bowedLevel; ///< which was this
 	alignas(8) float excState[2];
 	float excBrightness, excNote, excCutoff; ///< What exciter was worked out for, and the cutoff that made
 	float u1, u2;                            ///< Modal input history for the shared numerator
@@ -671,9 +685,8 @@ public:
 	alignas(16) float stretch[kStretchSize + kRun];
 	alignas(32) float line[kNumStrings][kLineStride];
 
-	/// A run of the noise, -1 to 1, times a level. The generator's states are half a turn round for the plucker's.
-	template <bool kTurned>
-	[[gnu::always_inline]] void noise(float* out, float level) {
+	/// A run of noise, -1 to 1
+	[[gnu::always_inline]] void noise(float* out) {
 		constexpr uint32_t a = 1664525u, c = 1013904223u;
 		constexpr uint32_t a4 = a * a * a * a, c4 = c * (1u + a + a * a + a * a * a);
 		constexpr uint32_t a8 = a4 * a4, c8 = c4 * (1u + a4);
@@ -681,19 +694,14 @@ public:
 		rng = rng * kNoiseRunScale + kNoiseRunStep;
 		uint32x4_t p = {r1, r2, r3, r4};
 		uint32x4_t q = vmlaq_n_u32(vdupq_n_u32(c4), p, a4);
-		if constexpr (kTurned) {
-			const uint32x4_t turn = vdupq_n_u32(0x80000000u);
-			p = veorq_u32(p, turn);
-			q = veorq_u32(q, turn);
-		}
+		const uint32x4_t turn = vdupq_n_u32(0x80000000u); // As Rings' plucker has it
+		p = veorq_u32(p, turn);
+		q = veorq_u32(q, turn);
 		const uint32x2_t scale = vdup_n_u32(a8);
 		const uint32x4_t back = vdupq_n_u32(0u - c8); // Taken off: the compiler makes an add a slower multiply-add
-		const float32x2_t gain = vdup_n_f32(level);
 		for (int32_t i = 0; i < kRun; i += 8) {
 			float32x4_t xa = vcvtq_n_f32_s32(vreinterpretq_s32_u32(p), 31);
 			float32x4_t xb = vcvtq_n_f32_s32(vreinterpretq_s32_u32(q), 31);
-			xa = vmulq_lane_f32(xa, gain, 0);
-			xb = vmulq_lane_f32(xb, gain, 0);
 			p = vmulq_lane_u32(p, scale, 0);
 			q = vmulq_lane_u32(q, scale, 0);
 			p = vsubq_u32(p, back);
@@ -770,6 +778,25 @@ void startModel(Voice& v, Model model) {
 
 // Excitation ---------------------------------------------------------------------------------------------------------
 
+/// White noise as strong as numbers from -1 to 1 would be: a maximum length sequence of 511, raised by what makes its
+/// spectrum flat however a run starts in it, and the same upside down, so a run is as often the one as the other. Each
+/// with a run's length more, for the ones that go round.
+constexpr int32_t kHissLength = 511;
+constexpr int32_t kHissStride = 592;
+static_assert(kHissLength + kRun + 8 <= kHissStride);
+PLACE_SDRAM_RODATA constexpr std::array<float, 2 * kHissStride> kHiss = [] {
+	std::array<float, 2 * kHissStride> hiss{};
+	uint32_t bits = 1;
+	for (int32_t i = 0; i < kHissStride; i++) {
+		constexpr float kRaise = 0.0423237f; // (sqrt(512) - 1) / 511
+		const float h = (((bits & 1u) != 0) ? 1.f : -1.f) + kRaise;
+		hiss[i] = h * 0.57678f; // 1 / sqrt(3), less what raising it adds
+		hiss[i + kHissStride] = -hiss[i];
+		bits = (bits >> 1) | (((bits ^ (bits >> 4)) & 1u) << 8); // x^9 + x^4 + 1
+	}
+	return hiss;
+}();
+
 /// The bow's noise level, before the excitation filter
 float bowGain(float bow) {
 	return bow * bow * 0.5f;
@@ -785,6 +812,7 @@ void tuneExciter(Voice& v, float f0, float brightness) {
 	const float cutoff = brightness * (2.f - brightness);
 	v.excCutoff = std::min(f0 * semitonesToRatio((cutoff - 0.5f) * 96.f), 0.499f);
 	v.exciter.set(tanDirty(v.excCutoff), 1.f / 1.5f);
+	v.bowedLevel = -1.f;
 }
 
 /// Slow average of what goes into the strings: taken off it, as Rings' DC blocker does (pole 1 - 10 / sr)
@@ -794,10 +822,25 @@ void tuneExciter(Voice& v, float f0, float brightness) {
 }
 
 /// A run of the bow's noise at a level, plus a pulse, through the excitation filter. False if that's silence (x isn't
-/// written then).
+/// written then). x has room for eight more.
 RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
+	const LowPass* filter = &v.exciter;
+	const float* in = x;
 	if (level > 0.f) {
-		v.noise<false>(x, level);
+		// The noise goes in as it is, and the filter has the level in it
+		if (level != v.bowedLevel) [[unlikely]] {
+			v.bowedLevel = level;
+			v.bowed.louder(v.exciter, level);
+		}
+		filter = &v.bowed;
+		v.rng = v.rng * 1664525u + 1013904223u;
+		const auto place = static_cast<uint32_t>((static_cast<uint64_t>(v.rng) * (2 * kHissLength)) >> 32);
+		in = kHiss.data() + ((place < kHissLength) ? place : place - kHissLength + kHissStride);
+		if (pulse != 0.f) [[unlikely]] {
+			std::memcpy(x, in, kRun * sizeof(float));
+			x[0] += pulse / level;
+			in = x;
+		}
 	}
 	else if (pulse == 0.f && std::fabs(v.excState[0]) + std::fabs(v.excState[1]) < 1e-7f) {
 		v.excState[0] = v.excState[1] = 0.f;
@@ -805,9 +848,9 @@ RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
 	}
 	else {
 		std::memset(x, 0, kRun * sizeof(float));
+		x[0] = pulse;
 	}
-	x[0] += pulse;
-	v.exciter.run(v.excState, x, x, kRun);
+	filter->run(v.excState, in, x, kRun);
 	return true;
 }
 
@@ -1304,7 +1347,7 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 	}
 
 	// The input: the bow, and Rings' internal exciter, a pulse into the excitation filter
-	alignas(16) float x[4 + kRun];
+	alignas(16) float x[4 + kRun + 8];
 	alignas(16) float dx[kRun];
 	if (v.moved) {
 		tuneExciter(v, f0, s.brightness);
@@ -1364,10 +1407,10 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 
 /// Rings' plucker: a noise burst through a comb, then a low pass, added to x or starting it
 RINGS_IN_ORDER void pluck(Voice& v, float* x, bool first) {
-	alignas(16) float y[kRun];
+	alignas(16) float y[kRun + 8];
 	const int32_t burst = std::min(v.plRemaining, kRun);
 	if (burst > 0) {
-		v.noise<true>(y, 1.f);
+		v.noise(y);
 		v.plRemaining -= burst;
 	}
 	std::memset(y + burst, 0, (kRun - burst) * sizeof(float));
@@ -1456,7 +1499,7 @@ RINGS_IN_ORDER void pluck(Voice& v, float* x, bool first) {
 	peak = vmaxq_f32(peak, peak2);
 	followDc(v.plDc, sum);
 	const float32x2_t high = vmax_f32(vget_low_f32(peak), vget_high_f32(peak));
-	if (v.plRemaining == 0 && vget_lane_f32(vpmax_f32(high, high), 0) < 2e-5f) {
+	if (v.plRemaining == 0 && vget_lane_f32(vpmax_f32(high, high), 0) < 2e-4f) {
 		v.plActive = false;
 	}
 }
@@ -2009,7 +2052,7 @@ RINGS_IN_ORDER void holdPieces(Voice& v, int32_t l, StringIn in, int32_t di, int
 	const int32_t segment = (reach >= kRun) ? kRun : (reach >= 32) ? 32 : (reach >= 16) ? 16 : 8;
 	float32x4_t prev = vld1q_f32(v.firPrev[l]);
 	const bool fresh = v.valid < di + 4;
-	alignas(16) float u[kRun];
+	alignas(16) float u[kRun + 8];
 	int32_t from = 0;
 	float* const line = v.line[l];
 	do {
@@ -2295,7 +2338,7 @@ template <bool kStretched, bool kInput>
 /// A run that can be read from the line all at once
 template <bool kStretched, bool kInput, bool kShort = false>
 RINGS_IN_ORDER void holdRun(Voice& v, int32_t l, const float* x, float gain, int32_t di, int32_t apDelay) {
-	alignas(16) float u[kRun];
+	alignas(16) float u[kRun + 8];
 	float* const line = v.line[l];
 	const uint32_t w = v.wp;
 	float* const firPrev = v.firPrev[l];
@@ -2726,7 +2769,7 @@ void advanceStrings(Voice& v) {
 /// Sympathetic strings and chords: four strings a voice (Rings at 2-voice polyphony) or two (at 4-voice)
 [[gnu::noinline]] void renderSympathetic(Voice& v, const Settings& s, float f0, bool strike, float* out) {
 	const int32_t numStrings = (s.strings >= 4) ? 4 : 2;
-	alignas(16) float x[kRun];
+	alignas(16) float x[kRun + 8];
 	const bool hasInput = stringInput(v, s, f0, strike, numStrings, x);
 	if (v.moved || !v.settled) {
 		setupStrings(v, s, f0, numStrings);
@@ -2770,7 +2813,7 @@ void advanceStrings(Voice& v) {
 
 /// The inharmonic string: one string with dispersion, as Rings' String::ProcessInternal<true>, on line 0
 [[gnu::noinline]] void renderString(Voice& v, const Settings& s, float f0, bool strike, float* out) {
-	alignas(16) float x[kRun];
+	alignas(16) float x[kRun + 8];
 	const bool hasInput = stringInput(v, s, f0, strike, 1, x);
 	if (v.moved || !v.settled) {
 		setupStrings(v, s, f0, 1);
