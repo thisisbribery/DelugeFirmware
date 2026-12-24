@@ -31,6 +31,8 @@ constexpr float kOne = 134217728.f; ///< 2^27, a full saw
 constexpr int32_t kX = 1 << 30;     ///< One sample, for how far past an edge a sample is
 constexpr uint32_t kHalfCycle = 0x80000000u;
 /// Middle C as a phase increment, for osc B off the keys
+/// Osc B under this (20 Hz) is an LFO: what it bends moves once a buffer
+constexpr uint32_t kSlowB = 2000000u;
 constexpr float kMiddleCIncrement = 261.625565f / 44100.f * 4294967296.f;
 /// The EQ takes this much of the sample before off each: up to 3.1 dB more at the top, for what the anti-aliasing loses
 constexpr float kEq = 0.171f;
@@ -187,8 +189,8 @@ void fillFor(int32_t* out, int32_t n, const Ramps& r, Gains g, Gains d) {
 
 /// The EQ, the noise, the amplitude, and into the voice buffer
 template <bool kNoise>
-void finish(Voice& v, const int32_t* mix, int32_t n, int32_t dc, int32_t noise, int32_t* out, int32_t amplitude,
-            int32_t amplitudeIncrement) {
+void finish(Voice& v, const int32_t* mix, int32_t n, int32_t dc, int32_t pulseDc, int32_t noise, int32_t* out,
+            int32_t amplitude, int32_t amplitudeIncrement) {
 	constexpr uint32_t kA = 196314165u, kC = 907633515u;
 	constexpr uint32_t kA2 = kA * kA, kC2 = kA * kC + kC;
 	constexpr uint32_t kA4 = kA2 * kA2, kC4 = kA2 * kC2 + kC2; // four steps of the generator at once
@@ -197,7 +199,7 @@ void finish(Voice& v, const int32_t* mix, int32_t n, int32_t dc, int32_t noise, 
 	const int32x4_t loud = vdupq_n_s32(noise);
 	int32x4_t amp = vmlaq_n_s32(vdupq_n_s32(amplitude), int32x4_t{1, 2, 3, 4}, amplitudeIncrement);
 	const int32x4_t dAmp = vdupq_n_s32(amplitudeIncrement * 4);
-	int32x4_t last = vdupq_n_s32(v.last);
+	int32x4_t last = vdupq_n_s32(v.last + pulseDc); // (kept without it, as only the bent way leaves it in)
 	auto four = [&](int32_t i) __attribute__((always_inline)) {
 		const int32x4_t x = vld1q_s32(mix + i);
 		int32x4_t y = vsubq_s32(vsubq_s32(x, vqrdmulhq_s32(vextq_s32(last, x, 3), eq)), off);
@@ -224,7 +226,7 @@ void finish(Voice& v, const int32_t* mix, int32_t n, int32_t dc, int32_t noise, 
 	if constexpr (kNoise) {
 		vst1q_u32(v.seeds.data(), seeds);
 	}
-	v.last = mix[n - 1];
+	v.last = mix[n - 1] - pulseDc;
 }
 
 /// Osc A when osc B bends its pitch or width sample by sample, or syncs it. mix comes with osc B in it.
@@ -496,6 +498,33 @@ void useSettings(Voice& v, const Settings& s) {
 			pwTarget = phaseOf(static_cast<float>(static_cast<int32_t>(s.pwA)) * (1.f / 2147483648.f) - modEnv);
 		}
 	}
+	const bool runB = v.incB != 0;
+	bool bends = runB && s.pmB > 0.f && (s.pmFreq || s.pmWidth);
+	// Where osc B's middle bends it to, and the envelope
+	float rest = 0.f;
+	if (bends) {
+		const float pwBNow = static_cast<float>(static_cast<int32_t>(s.pwB)) * (1.f / 2147483648.f);
+		rest = modEnv + s.pmB * ((s.isSawB ? 0.5f : 0.f) + (s.isPulseB ? 0.5f + 0.5f * pwBNow : 0.f));
+	}
+	if (bends && v.incB < kSlowB) {
+		bends = false;
+		const uint32_t end = v.phaseB + v.incB * static_cast<uint32_t>(n);
+		const auto ramp = static_cast<float>(static_cast<int32_t>(end));
+		float b = s.isSawB ? 0.5f * ramp : 0.f;
+		if (s.isPulseB) {
+			b -= 0.5f * (ramp - static_cast<float>(static_cast<int32_t>(end - s.pwB + kHalfCycle)));
+		}
+		if (s.isTriB) {
+			b -= std::abs(ramp) - 1073741824.f;
+		}
+		const float m = std::min(rest, 40.f) + s.pmB * b * (1.f / 2147483648.f);
+		if (s.pmFreq) {
+			incA = static_cast<uint32_t>(std::clamp(static_cast<float>(v.incA) * (1.f + 0.4f * m), 1.f, 2147483520.f));
+		}
+		if (s.pmWidth) {
+			pwTarget = phaseOf(static_cast<float>(static_cast<int32_t>(s.pwA)) * (1.f / 2147483648.f) - m);
+		}
+	}
 	incA = std::max<uint32_t>(incA, 4);
 
 	const std::array<int32_t, 5> to = {s.sawA, s.pulseA, s.sawB, s.pulseB, s.triB};
@@ -520,9 +549,10 @@ void useSettings(Voice& v, const Settings& s) {
 	                                      -static_cast<int32_t>(v.incB >> 2), static_cast<int32_t>(v.incB >> 2))
 	                         : 0;
 
-	const bool runB = v.incB != 0;
-	const bool bends = runB && s.pmB > 0.f && (s.pmFreq || s.pmWidth);
-	const bool sync = runB && s.sync;
+	// Sync only needs its own way in the buffers osc B wraps in
+	const bool sync =
+	    runB && s.sync
+	    && static_cast<uint64_t>(v.phaseB ^ kHalfCycle) + static_cast<uint64_t>(v.incB) * n > 0xFFFFFFFFull;
 	const bool usePulseA = (to[PULSE_A] | v.levels[PULSE_A]) != 0; // (v.levels are to when still)
 	// The plain way needs osc A's width to move slower than its phase, and the phase to hold its step
 	const bool plain =
@@ -532,7 +562,7 @@ void useSettings(Voice& v, const Settings& s) {
 	const Ramps rampsB{v.phaseB, v.incB, v.phaseB - v.pwB + kHalfCycle, v.incB - static_cast<uint32_t>(dPwB)};
 	const bool heardB =
 	    runB && (to[SAW_B] | to[PULSE_B] | to[TRI_B] | v.levels[SAW_B] | v.levels[PULSE_B] | v.levels[TRI_B]) != 0;
-	int32_t dc = 0;
+	int32_t dc = 0, pulseDc = 0;
 
 	if (plain) {
 		if (incA != v.recipAFor) {
@@ -550,6 +580,11 @@ void useSettings(Voice& v, const Settings& s) {
 			fillFor<false>(mix, n, rampsA, toA, {});
 		}
 		mix[0] += v.tail;
+		if ((v.tailSaw | v.tailPulse) != 0) {
+			// Osc B's last edge, from the bent way
+			const int32_t mixB = std::max({v.levels[SAW_B] * 2, v.levels[PULSE_B] * 2, v.levels[TRI_B]});
+			mix[0] += multiply_32x32_rshift32((v.tailSaw + v.tailPulse) << 2, mixB * 2) << 2;
+		}
 		mix[n] = 0;
 		if (heardB) {
 			if (moving) {
@@ -604,8 +639,6 @@ void useSettings(Voice& v, const Settings& s) {
 
 		// Osc A's pitch and width for each sample
 		constexpr float kMod = 33554432.f;
-		const float pwBNow = static_cast<float>(static_cast<int32_t>(s.pwB)) * (1.f / 2147483648.f);
-		const float rest = modEnv + s.pmB * ((s.isSawB ? 0.5f : 0.f) + (s.isPulseB ? 0.5f + 0.5f * pwBNow : 0.f));
 		const bool bendFreq = bends && s.pmFreq, bendWidth = bends && s.pmWidth;
 		if (bends) {
 			const Bend k{static_cast<int32_t>(s.pmB * 0.0625f * 2147483648.f),
@@ -680,7 +713,7 @@ void useSettings(Voice& v, const Settings& s) {
 		v.phaseA = p;
 		if (usePulseA) {
 			// The pulse's DC, by its knob
-			dc = -(multiply_32x32_rshift32(to[PULSE_A], static_cast<int32_t>(s.pwA)) << 1);
+			pulseDc = dc = -(multiply_32x32_rshift32(to[PULSE_A], static_cast<int32_t>(s.pwA)) << 1);
 		}
 	}
 	v.tail = mix[n];
@@ -689,7 +722,7 @@ void useSettings(Voice& v, const Settings& s) {
 	dc += multiply_32x32_rshift32(to[SAW_A], static_cast<int32_t>(incA)) << 1;
 	dc += multiply_32x32_rshift32(to[SAW_B], static_cast<int32_t>(v.incB)) << 1;
 	dc -= multiply_32x32_rshift32(dc, static_cast<int32_t>(kEq * 2147483648.f)) << 1;
-	(s.noise != 0 ? finish<true> : finish<false>)(v, mix, n, dc, s.noise, out, amplitude, amplitudeIncrement);
+	(s.noise != 0 ? finish<true> : finish<false>)(v, mix, n, dc, pulseDc, s.noise, out, amplitude, amplitudeIncrement);
 
 	v.phaseB += v.incB * static_cast<uint32_t>(n);
 	v.pwA = (dPwA != 0) ? pwTarget : v.pwA;
