@@ -30,9 +30,9 @@ using dco::uniform;
 constexpr float kOne = 134217728.f; ///< 2^27, a full saw
 constexpr int32_t kX = 1 << 30;     ///< One sample, for how far past an edge a sample is
 constexpr uint32_t kHalfCycle = 0x80000000u;
-/// Middle C as a phase increment, for osc B off the keys
 /// Osc B under this (20 Hz) is an LFO: what it bends moves once a buffer
 constexpr uint32_t kSlowB = 2000000u;
+/// Middle C as a phase increment, for osc B off the keys
 constexpr float kMiddleCIncrement = 261.625565f / 44100.f * 4294967296.f;
 /// The EQ takes this much of the sample before off each: up to 3.1 dB more at the top, for what the anti-aliasing loses
 constexpr float kEq = 0.171f;
@@ -60,11 +60,10 @@ template <typename Edge>
 	int32_t k = -1;
 	while (true) {
 		const uint32_t room = ~phase;
-		uint32_t steps = mulHigh(room, recip) >> (30 - shift);
-		if (k + static_cast<int32_t>(std::min<uint32_t>(steps, 0x10000u) - (std::min<uint32_t>(steps, 0x10000u) >> 2))
-		    > n) {
-			return;
+		if (static_cast<uint64_t>(inc) * static_cast<uint32_t>(n - 1 - k) <= room) {
+			return; // no wrap left before n
 		}
+		uint32_t steps = mulHigh(room, recip) >> (30 - shift);
 		// recip is only near (the pulse's own ramp can run a quarter faster or slower): put it right
 		int64_t left = static_cast<int64_t>(room) - static_cast<int64_t>(static_cast<uint64_t>(inc) * steps);
 		while (left < 0) {
@@ -167,6 +166,33 @@ void fillFor(int32_t* out, int32_t n, const Ramps& r, Gains g, Gains d) {
 	return pulse ? fill<true, false, kAdd, false>(out, n, r, g, d) : fill<false, false, kAdd, false>(out, n, r, g, d);
 }
 
+/// Two oscillators at still levels in one pass, without triangles
+template <bool kPulseA, bool kPulseB>
+void fillBoth(int32_t* out, int32_t n, const Ramps& ra, Gains ga, const Ramps& rb, Gains gb) {
+	const uint32x4_t lanes = {1, 2, 3, 4};
+	auto start = [&](uint32_t phase, uint32_t inc) { return vmlaq_n_u32(vdupq_n_u32(phase), lanes, inc); };
+	uint32x4_t a = start(ra.phase, ra.inc), b = start(rb.phase, rb.inc);
+	uint32x4_t pa = start(ra.pulse, ra.pulseInc), pb = start(rb.pulse, rb.pulseInc);
+	const uint32x4_t a4 = vdupq_n_u32(ra.inc * 4), b4 = vdupq_n_u32(rb.inc * 4);
+	const uint32x4_t pa4 = vdupq_n_u32(ra.pulseInc * 4), pb4 = vdupq_n_u32(rb.pulseInc * 4);
+	const int32x2_t ramps = {ga.ramp, gb.ramp}, pulses = {ga.pulse, gb.pulse};
+	for (int32_t i = 0; i < n; i += 4) {
+		int32x4_t x = vqrdmulhq_lane_s32(vreinterpretq_s32_u32(a), ramps, 0);
+		a = vaddq_u32(a, a4);
+		x = vaddq_s32(x, vqrdmulhq_lane_s32(vreinterpretq_s32_u32(b), ramps, 1));
+		b = vaddq_u32(b, b4);
+		if constexpr (kPulseA) {
+			x = vsubq_s32(x, vqrdmulhq_lane_s32(vreinterpretq_s32_u32(pa), pulses, 0));
+			pa = vaddq_u32(pa, pa4);
+		}
+		if constexpr (kPulseB) {
+			x = vsubq_s32(x, vqrdmulhq_lane_s32(vreinterpretq_s32_u32(pb), pulses, 1));
+			pb = vaddq_u32(pb, pb4);
+		}
+		vst1q_s32(out + i, x);
+	}
+}
+
 /// The edges of those waves
 [[gnu::always_inline]] inline void addEdges(int32_t* out, int32_t n, const Ramps& r, uint32_t recip, Gains g) {
 	const int32_t corner = (g.tri != 0) ? multiply_32x32_rshift32(g.tri, static_cast<int32_t>(r.inc)) << 1 : 0;
@@ -213,8 +239,32 @@ void finish(Voice& v, const int32_t* mix, int32_t n, int32_t dc, int32_t pulseDc
 		return y;
 	};
 	int32_t i = 0;
-	for (; i + 4 <= n; i += 4) {
+	// Eight at a time, each step for both fours, as every one waits on the step before
+	for (; i + 8 <= n; i += 8) {
+		const int32x4_t x = vld1q_s32(mix + i), x2 = vld1q_s32(mix + i + 4);
+		int32x4_t y = vqrdmulhq_s32(vextq_s32(last, x, 3), eq), y2 = vqrdmulhq_s32(vextq_s32(x, x2, 3), eq);
+		last = x2;
+		y = vsubq_s32(vsubq_s32(x, off), y);
+		y2 = vsubq_s32(vsubq_s32(x2, off), y2);
+		if constexpr (kNoise) {
+			y = vaddq_s32(y, veorq_s32(loud, vshrq_n_s32(vreinterpretq_s32_u32(seeds), 31)));
+			seeds = vmlaq_u32(vdupq_n_u32(kC4), seeds, vdupq_n_u32(kA4));
+			y2 = vaddq_s32(y2, veorq_s32(loud, vshrq_n_s32(vreinterpretq_s32_u32(seeds), 31)));
+			seeds = vmlaq_u32(vdupq_n_u32(kC4), seeds, vdupq_n_u32(kA4));
+		}
+		const int32x4_t amp2 = vaddq_s32(amp, dAmp);
+		y = vqrdmulhq_s32(y, amp);
+		y2 = vqrdmulhq_s32(y2, amp2);
+		amp = vaddq_s32(amp2, dAmp);
+		const int32x4_t o = vld1q_s32(out + i), o2 = vld1q_s32(out + i + 4);
+		y = vqshlq_n_s32(y, 4);
+		y2 = vqshlq_n_s32(y2, 4);
+		vst1q_s32(out + i, vqaddq_s32(o, y));
+		vst1q_s32(out + i + 4, vqaddq_s32(o2, y2));
+	}
+	if (i + 4 <= n) {
 		vst1q_s32(out + i, vqaddq_s32(vld1q_s32(out + i), four(i)));
+		i += 4;
 	}
 	if (i < n) {
 		int32x4_t y = four(i);
@@ -375,6 +425,121 @@ void bend(const int32_t* sawB, const int32_t* pulseB, int32_t n, const Bend& k, 
 	}
 }
 
+/// All of that at once, when nothing but osc B and the envelope moves osc A and it stays under half the sample rate:
+/// its pitch and width, phases, waves, flags, and osc B in the mix. kTwo: osc B is sawB and pulseB, or only sawB
+/// (k.depth being negative for a pulse or triangle).
+template <bool kFreq, bool kWidth, bool kPulse, bool kTwo>
+void bentAtOnce(const Bent& b, const int32_t* sawB, const int32_t* pulseB, const Bend& k, int32_t mixB, uint32_t step,
+                uint8_t* flags) {
+	constexpr float kMod = 33554432.f, kFm = 0.4f;
+	const int32x4_t gs = vdupq_n_s32(b.saw), gp = vdupq_n_s32(b.pulse), gB = vdupq_n_s32(mixB);
+	const int32x4_t base = vdupq_n_s32(static_cast<int32_t>(k.base)), knob = vdupq_n_s32(k.knob);
+	const uint32x4_t zero = vdupq_n_u32(0), one = vdupq_n_u32(1);
+	const int32x4_t fm = vdupq_n_s32(static_cast<int32_t>(kFm * 2147483648.f));
+	const int32x4_t unity = vdupq_n_s32(static_cast<int32_t>(kMod));
+	int32x4_t depth = vdupq_n_s32(k.depth), rest = vdupq_n_s32(k.rest);
+	if constexpr (!kWidth) {
+		// straight to osc A's pitch
+		depth = vqrdmulhq_s32(depth, fm);
+		rest = vaddq_s32(vqrdmulhq_s32(rest, fm), unity);
+	}
+	uint32x4_t inc = vdupq_n_u32(b.inc[0]);
+	uint32x4_t w = vld1q_u32(b.width);
+	const uint32x4_t dW = vdupq_n_u32(step * 4);
+	uint32x4_t before = vdupq_n_u32(b.phase[-1]);
+	uint32x4_t last = before;
+	if constexpr (!kFreq) {
+		before = vmlsq_n_u32(before, uint32x4_t{3, 2, 1, 0}, k.base);
+		last = before;
+	}
+	// Eight at a time, each step for both fours, as every one waits on the step before
+	for (int32_t i = 0; i < b.n; i += 8) {
+		int32x4_t m = vld1q_s32(sawB + i), m2 = vld1q_s32(sawB + i + 4);
+		int32x4_t heard = m, heard2 = m2;
+		if constexpr (kTwo) {
+			const int32x4_t other = vld1q_s32(pulseB + i), other2 = vld1q_s32(pulseB + i + 4);
+			heard = vaddq_s32(m, other);
+			heard2 = vaddq_s32(m2, other2);
+			m = vsubq_s32(m, other);
+			m2 = vsubq_s32(m2, other2);
+		}
+		m = vqrdmulhq_s32(vqshlq_n_s32(m, 2), depth);
+		m2 = vqrdmulhq_s32(vqshlq_n_s32(m2, 2), depth);
+		heard = vqrdmulhq_s32(vshlq_n_s32(heard, 2), gB);
+		heard2 = vqrdmulhq_s32(vshlq_n_s32(heard2, 2), gB);
+		m = vaddq_s32(m, rest);
+		m2 = vaddq_s32(m2, rest);
+		uint32x4_t w2;
+		if constexpr (kWidth) {
+			w = vreinterpretq_u32_s32(vqshlq_n_s32(vsubq_s32(knob, m), 6));
+			w2 = vreinterpretq_u32_s32(vqshlq_n_s32(vsubq_s32(knob, m2), 6));
+		}
+		else {
+			w2 = vaddq_u32(w, dW);
+		}
+		uint32x4_t ph, ph2, inc2 = inc;
+		if constexpr (kFreq) {
+			if constexpr (kWidth) {
+				m = vqrdmulhq_s32(m, fm);
+				m2 = vqrdmulhq_s32(m2, fm);
+				m = vaddq_s32(unity, m);
+				m2 = vaddq_s32(unity, m2);
+			}
+			m = vmaxq_s32(m, vreinterpretq_s32_u32(zero));
+			m2 = vmaxq_s32(m2, vreinterpretq_s32_u32(zero));
+			m = vqrdmulhq_s32(m, base);
+			m2 = vqrdmulhq_s32(m2, base);
+			inc = vorrq_u32(vreinterpretq_u32_s32(vqshlq_n_s32(m, 6)), one);
+			inc2 = vorrq_u32(vreinterpretq_u32_s32(vqshlq_n_s32(m2, 6)), one);
+			vst1q_u32(b.inc + i, inc);
+			vst1q_u32(b.inc + i + 4, inc2);
+			ph = vaddq_u32(inc, vextq_u32(zero, inc, 3));
+			ph2 = vaddq_u32(inc2, vextq_u32(zero, inc2, 3));
+			ph = vaddq_u32(ph, vextq_u32(zero, ph, 2));
+			ph2 = vaddq_u32(ph2, vextq_u32(zero, ph2, 2));
+			ph = vaddq_u32(ph, before);
+			ph2 = vaddq_u32(ph2, vdupq_lane_u32(vget_high_u32(ph), 1));
+			before = vdupq_lane_u32(vget_high_u32(ph2), 1);
+		}
+		else {
+			// its pitch holds: before is the four samples before
+			ph = vaddq_u32(before, vdupq_n_u32(k.base * 4));
+			ph2 = vaddq_u32(ph, vdupq_n_u32(k.base * 4));
+			before = ph2;
+		}
+		vst1q_u32(b.phase + i, ph);
+		vst1q_u32(b.phase + i + 4, ph2);
+		const int32x4_t sph = vreinterpretq_s32_u32(ph), sph2 = vreinterpretq_s32_u32(ph2);
+		int32x4_t x = vqrdmulhq_s32(sph, gs), y = vqrdmulhq_s32(sph2, gs);
+		// (flags negative until they're bytes)
+		uint32x4_t flag = vcltq_s32(sph, vreinterpretq_s32_u32(vextq_u32(last, ph, 3)));
+		uint32x4_t flag2 = vcltq_s32(sph2, vreinterpretq_s32_u32(vextq_u32(ph, ph2, 3)));
+		last = ph2;
+		if constexpr (kPulse) {
+			vst1q_u32(b.width + i, w);
+			vst1q_u32(b.width + i + 4, w2);
+			const int32x4_t over = vreinterpretq_s32_u32(vcltq_s32(sph, vreinterpretq_s32_u32(w)));
+			const int32x4_t over2 = vreinterpretq_s32_u32(vcltq_s32(sph2, vreinterpretq_s32_u32(w2)));
+			// 0 < phase - width < inc
+			uint32x4_t rise = vsubq_u32(vsubq_u32(ph, w), one), rise2 = vsubq_u32(vsubq_u32(ph2, w2), one);
+			rise = vcltq_u32(rise, vsubq_u32(inc, one));
+			rise2 = vcltq_u32(rise2, vsubq_u32(inc2, one));
+			flag = vaddq_u32(flag, vaddq_u32(rise, rise));
+			flag2 = vaddq_u32(flag2, vaddq_u32(rise2, rise2));
+			x = vaddq_s32(x, veorq_s32(gp, over));
+			y = vaddq_s32(y, veorq_s32(gp, over2));
+			if constexpr (!kWidth) {
+				w = vaddq_u32(w2, dW);
+			}
+		}
+		const int16x8_t both =
+		    vcombine_s16(vmovn_s32(vreinterpretq_s32_u32(flag)), vmovn_s32(vreinterpretq_s32_u32(flag2)));
+		vst1_u8(flags + i, vreinterpret_u8_s8(vneg_s8(vmovn_s16(both))));
+		vst1q_s32(b.mix + i, vaddq_s32(x, vshlq_n_s32(heard, 1)));
+		vst1q_s32(b.mix + i + 4, vaddq_s32(y, vshlq_n_s32(heard2, 1)));
+	}
+}
+
 /// first, first + step...
 [[gnu::always_inline]] inline void fillRamp(uint32_t* out, int32_t n, uint32_t first, uint32_t step) {
 	uint32x4_t w = vmlaq_n_u32(vdupq_n_u32(first), uint32x4_t{0, 1, 2, 3}, step);
@@ -433,6 +598,11 @@ Settings settingsFor(WaveA waveA, WaveB waveB, PolyModDest dest, bool sync, bool
 	s.pmWidth = dest != PolyModDest::FREQ_A && s.pulseA != 0;
 	s.sync = sync;
 	s.keysB = keysB;
+	s.depthB = static_cast<int32_t>(pmB * 0.0625f * 2147483648.f) * (s.isSawB ? 1 : -1);
+	s.middleB = pmB * ((s.isSawB ? 0.5f : 0.f) + (s.isPulseB ? 0.5f + 0.5f * pwB : 0.f));
+	s.mixB = std::max({s.sawB * 2, s.pulseB * 2, s.triB}) * 2;
+	// (a note's own envelope depth can reach four times the knob's)
+	s.steadyTo = static_cast<uint32_t>(2.0e9f / (1.f + 0.4f * (4.f * pmEnv + 4.f * pmB)));
 	return s;
 }
 
@@ -465,6 +635,78 @@ void useSettings(Voice& v, const Settings& s) {
 	v.still = false;
 	v.ratioB = exp2f((s.semitonesB + v.driftB) * (1.f / 12.f));
 	v.baseFor = 0;
+}
+
+/// render() when osc B bends osc A sample by sample and no knob moves
+[[gnu::hot, gnu::noinline]] static void renderBent(Voice& v, uint32_t incA, uint32_t pwTarget, float rest, int32_t* out,
+                                                   int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+	const Settings& s = v.settings;
+	alignas(16) int32_t mix[kRoom], first[kRoom], second[kRoom];
+	alignas(16) uint32_t inc[kRoom], width[kRoom], phases[kRoom + 4];
+	alignas(16) uint8_t flags[kRoom];
+	// Osc B by itself, at half its level: its saw, and its pulse and triangle (poly mod hears those upside down)
+	constexpr auto kHalf = static_cast<int32_t>(kOne * 0.5f);
+	const Ramps rampsB{v.phaseB, v.incB, v.phaseB - v.pwB + kHalfCycle, v.incB};
+	auto wave = [&](int32_t* to, Gains g, int32_t& tail) {
+		fillFor<false>(to, n, rampsB, g, {});
+		to[0] += tail;
+		to[n] = 0;
+		addEdges(to, n, rampsB, v.recipB, g);
+		tail = to[n];
+	};
+	const bool pt = s.isPulseB || s.isTriB, two = pt && s.isSawB;
+	if (s.isSawB) {
+		wave(first, {kHalf, 0, 0}, v.tailSaw);
+	}
+	if (pt) {
+		const int32_t pulse = s.isPulseB ? kHalf : 0;
+		wave(two ? second : first, {pulse, pulse, s.isTriB ? 2 * kHalf : 0}, v.tailPulse);
+	}
+
+	const Bent b{v, n, mix, phases + 4, inc, width, s.sawA, s.pulseA, 0, 0};
+	b.phase[-1] = v.phaseA;
+	const Bend k{s.depthB, static_cast<int32_t>(std::min(rest, 40.f) * 33554432.f), s.pmFreq ? v.incA : incA,
+	             static_cast<int32_t>(s.pwA) >> 6};
+	int32_t dc = 0;
+	if (s.pmWidth) {
+		if (s.pmFreq) {
+			(two ? bentAtOnce<true, true, true, true> : bentAtOnce<true, true, true, false>)(b, first, second, k,
+			                                                                                 s.mixB, 0, flags);
+		}
+		else {
+			fillRamp(inc, n, incA, 0);
+			(two ? bentAtOnce<false, true, true, true> : bentAtOnce<false, true, true, false>)(b, first, second, k,
+			                                                                                   s.mixB, 0, flags);
+		}
+	}
+	else if (s.pulseA != 0) {
+		const int32_t step = (pwTarget != v.pwA) ? rampStep(0, static_cast<int32_t>(pwTarget - v.pwA), n) : 0;
+		fillRamp(width, 4, v.pwA + static_cast<uint32_t>(step), static_cast<uint32_t>(step));
+		(two ? bentAtOnce<true, false, true, true>
+		     : bentAtOnce<true, false, true, false>)(b, first, second, k, s.mixB, static_cast<uint32_t>(step), flags);
+	}
+	else {
+		(two ? bentAtOnce<true, false, false, true> : bentAtOnce<true, false, false, false>)(b, first, second, k,
+		                                                                                     s.mixB, 0, flags);
+	}
+	if (s.pulseA != 0) {
+		// The pulse's DC, by its knob
+		dc = -(multiply_32x32_rshift32(s.pulseA, static_cast<int32_t>(s.pwA)) << 1);
+	}
+	const int32_t pulseDc = dc;
+	v.phaseA = b.phase[n - 1];
+	mix[0] += v.tail;
+	mix[n] = 0;
+	bentEdges(b, flags);
+	v.tail = mix[n];
+
+	// (as render()'s)
+	dc += multiply_32x32_rshift32(s.sawA, static_cast<int32_t>(incA)) << 1;
+	dc += multiply_32x32_rshift32(s.sawB, static_cast<int32_t>(v.incB)) << 1;
+	dc -= multiply_32x32_rshift32(dc, static_cast<int32_t>(kEq * 2147483648.f)) << 1;
+	(s.noise != 0 ? finish<true> : finish<false>)(v, mix, n, dc, pulseDc, s.noise, out, amplitude, amplitudeIncrement);
+	v.phaseB += v.incB * static_cast<uint32_t>(n);
+	v.pwA = pwTarget;
 }
 
 [[gnu::hot]] void render(Voice& v, uint32_t baseIncrement, float env, int32_t* out, int32_t n, int32_t amplitude,
@@ -503,8 +745,7 @@ void useSettings(Voice& v, const Settings& s) {
 	// Where osc B's middle bends it to, and the envelope
 	float rest = 0.f;
 	if (bends) {
-		const float pwBNow = static_cast<float>(static_cast<int32_t>(s.pwB)) * (1.f / 2147483648.f);
-		rest = modEnv + s.pmB * ((s.isSawB ? 0.5f : 0.f) + (s.isPulseB ? 0.5f + 0.5f * pwBNow : 0.f));
+		rest = modEnv + s.middleB;
 	}
 	if (bends && v.incB < kSlowB) {
 		bends = false;
@@ -526,6 +767,13 @@ void useSettings(Voice& v, const Settings& s) {
 		}
 	}
 	incA = std::max<uint32_t>(incA, 4);
+	// Sync only needs its own way in the buffers osc B wraps in
+	const bool sync =
+	    runB && s.sync
+	    && static_cast<uint64_t>(v.phaseB ^ kHalfCycle) + static_cast<uint64_t>(v.incB) * n > 0xFFFFFFFFull;
+	if (bends && !sync && v.still && v.pwB == s.pwB && v.incA < s.steadyTo) {
+		return renderBent(v, incA, pwTarget, rest, out, n, amplitude, amplitudeIncrement);
+	}
 
 	const std::array<int32_t, 5> to = {s.sawA, s.pulseA, s.sawB, s.pulseB, s.triB};
 	if (!v.started) {
@@ -549,10 +797,6 @@ void useSettings(Voice& v, const Settings& s) {
 	                                      -static_cast<int32_t>(v.incB >> 2), static_cast<int32_t>(v.incB >> 2))
 	                         : 0;
 
-	// Sync only needs its own way in the buffers osc B wraps in
-	const bool sync =
-	    runB && s.sync
-	    && static_cast<uint64_t>(v.phaseB ^ kHalfCycle) + static_cast<uint64_t>(v.incB) * n > 0xFFFFFFFFull;
 	const bool usePulseA = (to[PULSE_A] | v.levels[PULSE_A]) != 0; // (v.levels are to when still)
 	// The plain way needs osc A's width to move slower than its phase, and the phase to hold its step
 	const bool plain =
@@ -572,7 +816,16 @@ void useSettings(Voice& v, const Settings& s) {
 		const Ramps rampsA{v.phaseA, incA, v.phaseA - v.pwA + kHalfCycle, incA - static_cast<uint32_t>(dPwA)};
 		const Gains toA{to[SAW_A] + to[PULSE_A], to[PULSE_A], 0};
 		const Gains toB{to[SAW_B] + to[PULSE_B], to[PULSE_B], to[TRI_B]};
-		if (moving) {
+		const bool both = heardB && !moving && toB.tri == 0;
+		if (both) {
+			if (toA.pulse != 0) {
+				(toB.pulse != 0 ? fillBoth<true, true> : fillBoth<true, false>)(mix, n, rampsA, toA, rampsB, toB);
+			}
+			else {
+				(toB.pulse != 0 ? fillBoth<false, true> : fillBoth<false, false>)(mix, n, rampsA, toA, rampsB, toB);
+			}
+		}
+		else if (moving) {
 			fillFor<false>(mix, n, rampsA, {from[SAW_A] + from[PULSE_A], from[PULSE_A], 0},
 			               {d[SAW_A] + d[PULSE_A], d[PULSE_A], 0});
 		}
@@ -591,7 +844,7 @@ void useSettings(Voice& v, const Settings& s) {
 				fillFor<true>(mix, n, rampsB, {from[SAW_B] + from[PULSE_B], from[PULSE_B], from[TRI_B]},
 				              {d[SAW_B] + d[PULSE_B], d[PULSE_B], d[TRI_B]});
 			}
-			else {
+			else if (!both) {
 				fillFor<true>(mix, n, rampsB, toB, {});
 			}
 			mix[n] = 0;
@@ -621,7 +874,6 @@ void useSettings(Voice& v, const Settings& s) {
 			v.tailSaw = sawB[n];
 		}
 		else {
-			std::fill_n(sawB, n, 0);
 			v.tailSaw = 0;
 		}
 		const Gains gPt{s.isPulseB ? kHalf : 0, s.isPulseB ? kHalf : 0, s.isTriB ? 2 * kHalf : 0};
@@ -633,81 +885,88 @@ void useSettings(Voice& v, const Settings& s) {
 			v.tailPulse = pulseB[n];
 		}
 		else {
-			std::fill_n(pulseB, n, 0);
 			v.tailPulse = 0;
 		}
 
-		// Osc A's pitch and width for each sample
-		constexpr float kMod = 33554432.f;
 		const bool bendFreq = bends && s.pmFreq, bendWidth = bends && s.pmWidth;
-		if (bends) {
-			const Bend k{static_cast<int32_t>(s.pmB * 0.0625f * 2147483648.f),
-			             static_cast<int32_t>(std::min(rest, 40.f) * kMod), v.incA, static_cast<int32_t>(s.pwA) >> 6};
-			bendFreq ? (bendWidth ? bend<true, true> : bend<true, false>)(sawB, pulseB, n, k, inc, width)
-			         : bend<false, true>(sawB, pulseB, n, k, inc, width);
-		}
 		if (!bendFreq) {
 			fillRamp(inc, n, incA, 0);
 		}
 		if (!bendWidth && usePulseA) {
 			fillRamp(width, n, v.pwA + static_cast<uint32_t>(dPwA), static_cast<uint32_t>(dPwA));
 		}
-
-		// Osc B in the mix, its level (up to 2) moving
-		const int32_t mixB = std::max({to[SAW_B] * 2, to[PULSE_B] * 2, to[TRI_B]});
-		const int32_t mixBFrom = std::max({from[SAW_B] * 2, from[PULSE_B] * 2, from[TRI_B]});
-		if ((mixB | mixBFrom) == 0) {
-			std::fill_n(mix, n, 0); // it only bends osc A
-		}
-		else {
-			const int32_t dMixB = moving ? rampStep(mixBFrom, mixB, n) : 0;
-			int32x4_t gB = vmlaq_n_s32(vdupq_n_s32(mixBFrom * 2), int32x4_t{1, 2, 3, 4}, dMixB * 2);
-			const int32x4_t dB = vdupq_n_s32(dMixB * 8);
-			for (int32_t i = 0; i < n; i += 8) {
-				int32x4_t x = vaddq_s32(vld1q_s32(sawB + i), vld1q_s32(pulseB + i));
-				int32x4_t y = vaddq_s32(vld1q_s32(sawB + i + 4), vld1q_s32(pulseB + i + 4));
-				const int32x4_t gY = vaddq_s32(gB, dB);
-				x = vqrdmulhq_s32(vshlq_n_s32(x, 2), gB);
-				y = vqrdmulhq_s32(vshlq_n_s32(y, 2), gY);
-				gB = vaddq_s32(gY, dB);
-				vst1q_s32(mix + i, vshlq_n_s32(x, 1));
-				vst1q_s32(mix + i + 4, vshlq_n_s32(y, 1));
-			}
-		}
-		mix[0] += v.tail;
-		mix[n] = 0;
-
 		uint32_t* phase = phases + 4;
 		phase[-1] = v.phaseA;
 		const Bent b{v, n, mix, phase, inc, width, to[SAW_A], to[PULSE_A], d[SAW_A], d[PULSE_A]};
-		uint32_t p = v.phaseA;
-		int32_t done = 0;
-		std::array<uint8_t, kMaxRampSamples> syncs;
-		int32_t numSyncs = 0;
-		if (sync) {
-			forEachWrap(rampsB.phase ^ kHalfCycle, rampsB.inc, v.recipB, n, [&](int32_t k, int32_t x) {
-				p = runPhases(b, p, done, k);
-				p = syncAt(b, p, k, x);
-				phase[k] = p;
-				done = k + 1;
-				syncs[numSyncs++] = static_cast<uint8_t>(k);
-			});
-		}
-		p = runPhases(b, p, done, n);
-		const int32_t spill = mix[n]; // the waves go four at a time, past n
+		constexpr float kMod = 33554432.f;
+		Bend k{static_cast<int32_t>(s.pmB * 0.0625f * 2147483648.f), static_cast<int32_t>(std::min(rest, 40.f) * kMod),
+		       bendFreq ? v.incA : incA, static_cast<int32_t>(s.pwA) >> 6};
 		// Only a high note bent up hard gets near half the sample rate (osc B reaches 2.5)
 		const bool stops =
 		    incA >= 0x7FFFFFFFu
 		    || (bendFreq && static_cast<float>(v.incA) * (1.f + 0.4f * (std::max(rest, 0.f) + 2.5f * s.pmB)) > 2.1e9f);
-		if (moving || stops) [[unlikely]] {
-			usePulseA ? bentWaves<true, true, true>(b, flags) : bentWaves<false, true, true>(b, flags);
-		}
-		else {
-			usePulseA ? bentWaves<true, false, false>(b, flags) : bentWaves<false, false, false>(b, flags);
-		}
-		mix[n] = spill;
-		for (int32_t i = 0; i < numSyncs; i++) {
-			flags[syncs[i]] = 0; // done above
+		const int32_t mixB = std::max({to[SAW_B] * 2, to[PULSE_B] * 2, to[TRI_B]});
+		uint32_t p = v.phaseA;
+		{
+			// A step at a time
+			if (!saw) {
+				std::fill_n(sawB, n, 0);
+			}
+			if (!pt) {
+				std::fill_n(pulseB, n, 0);
+			}
+			if (bends) {
+				k.base = v.incA;
+				bendFreq ? (bendWidth ? bend<true, true> : bend<true, false>)(sawB, pulseB, n, k, inc, width)
+				         : bend<false, true>(sawB, pulseB, n, k, inc, width);
+			}
+			// Osc B in the mix, its level (up to 2) moving
+			const int32_t mixBFrom = std::max({from[SAW_B] * 2, from[PULSE_B] * 2, from[TRI_B]});
+			if ((mixB | mixBFrom) == 0) {
+				std::fill_n(mix, n, 0); // it only bends osc A
+			}
+			else {
+				const int32_t dMixB = moving ? rampStep(mixBFrom, mixB, n) : 0;
+				int32x4_t gB = vmlaq_n_s32(vdupq_n_s32(mixBFrom * 2), int32x4_t{1, 2, 3, 4}, dMixB * 2);
+				const int32x4_t dB = vdupq_n_s32(dMixB * 8);
+				for (int32_t i = 0; i < n; i += 8) {
+					int32x4_t x = vaddq_s32(vld1q_s32(sawB + i), vld1q_s32(pulseB + i));
+					int32x4_t y = vaddq_s32(vld1q_s32(sawB + i + 4), vld1q_s32(pulseB + i + 4));
+					const int32x4_t gY = vaddq_s32(gB, dB);
+					x = vqrdmulhq_s32(vshlq_n_s32(x, 2), gB);
+					y = vqrdmulhq_s32(vshlq_n_s32(y, 2), gY);
+					gB = vaddq_s32(gY, dB);
+					vst1q_s32(mix + i, vshlq_n_s32(x, 1));
+					vst1q_s32(mix + i + 4, vshlq_n_s32(y, 1));
+				}
+			}
+			mix[0] += v.tail;
+			mix[n] = 0;
+
+			int32_t done = 0;
+			std::array<uint8_t, kMaxRampSamples> syncs;
+			int32_t numSyncs = 0;
+			if (sync) {
+				forEachWrap(rampsB.phase ^ kHalfCycle, rampsB.inc, v.recipB, n, [&](int32_t k, int32_t x) {
+					p = runPhases(b, p, done, k);
+					p = syncAt(b, p, k, x);
+					phase[k] = p;
+					done = k + 1;
+					syncs[numSyncs++] = static_cast<uint8_t>(k);
+				});
+			}
+			p = runPhases(b, p, done, n);
+			const int32_t spill = mix[n]; // the waves go four at a time, past n
+			if (moving || stops) [[unlikely]] {
+				usePulseA ? bentWaves<true, true, true>(b, flags) : bentWaves<false, true, true>(b, flags);
+			}
+			else {
+				usePulseA ? bentWaves<true, false, false>(b, flags) : bentWaves<false, false, false>(b, flags);
+			}
+			mix[n] = spill;
+			for (int32_t i = 0; i < numSyncs; i++) {
+				flags[syncs[i]] = 0; // done above
+			}
 		}
 		bentEdges(b, flags);
 		v.phaseA = p;

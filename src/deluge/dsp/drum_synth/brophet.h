@@ -37,6 +37,11 @@ struct Settings {
 	bool isSawB, isPulseB, isTriB; ///< Osc B's waves, as poly mod hears them
 	bool sync;                     ///< Osc A synced to osc B
 	bool keysB;                    ///< Osc B follows the keys
+	// What osc B bending osc A needs
+	int32_t depthB;    ///< pmB, for the loop: negative if osc B is only a pulse or triangle, as poly mod hears those
+	float middleB;     ///< Where osc B's middle bends to
+	int32_t mixB;      ///< Osc B's level x 2
+	uint32_t steadyTo; ///< Osc A pitches that can't be bent up to half the sample rate
 };
 Settings settingsFor(WaveA waveA, WaveB waveB, PolyModDest dest, bool sync, bool keysB, float mixA, float mixB,
                      float noise, float pmEnv, float pmB, float pwA, float pwB, float semitonesB);
