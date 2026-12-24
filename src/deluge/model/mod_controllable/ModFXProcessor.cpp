@@ -21,6 +21,7 @@
 #include "memory/general_memory_allocator.h"
 #include "modulation/params/param_set.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/engines/cpu_meter.h"
 #include "util/comparison.h"
 #include <cmath>
 #include <cstdint>
@@ -37,23 +38,31 @@ void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXTyp
 		if (modFXBuffer == nullptr) {
 			return;
 		}
-		if (!brunoChorus.started) {
+		const uint8_t wanted = (deluge::cpu_meter::variant & deluge::cpu_meter::kOldBrunoChorus) != 0 ? 2 : 1;
+		if (brunoChorusRunning != wanted) {
 			memset(modFXBuffer, 0, kModFXBufferSize * sizeof(StereoSample));
-			brunoChorus.reset();
+			wanted == 2 ? brunoChorusOld.reset() : brunoChorus.reset();
+			brunoChorusRunning = wanted;
 		}
-		static_assert(kModFXBufferSize * sizeof(StereoSample)
-		              >= deluge::dsp::drum_synth::bruno106::Chorus::kMemoryFloats * sizeof(float));
-		brunoChorus.process(buffer, reinterpret_cast<float*>(modFXBuffer), brunoChorusMode, brunoChorusRate,
-		                    brunoChorusDepth);
+		if (wanted == 2) { // TEST ONLY
+			static_assert(kModFXBufferSize * sizeof(StereoSample)
+			              >= deluge::dsp::drum_synth::bruno106::Chorus::kMemoryFloats * sizeof(float));
+			brunoChorusOld.process(buffer, reinterpret_cast<float*>(modFXBuffer), brunoChorusMode, brunoChorusRate,
+			                       brunoChorusDepth);
+		}
+		else {
+			static_assert(kModFXBufferSize == deluge::dsp::drum_synth::bruno106::ChorusFast::kLineLength);
+			brunoChorus.process(buffer, modFXBuffer, brunoChorusMode, brunoChorusRate, brunoChorusDepth);
+		}
 		*postFXVolume = multiply_32x32_rshift32(*postFXVolume, 1518500250) << 1; // Divide by sqrt(2), as the chorus
 		return;
 	}
-	if (brunoChorus.started) {
-		// BRUNO CHORUS kept floats in the shared buffer: the other mod FX would read them as samples, a loud burst
+	if (brunoChorusRunning != 0) {
+		// The other mod FX share the buffer: start them clean (the old BRUNO CHORUS kept floats in it, a loud burst)
 		if (modFXBuffer != nullptr) {
 			memset(modFXBuffer, 0, kModFXBufferSize * sizeof(StereoSample));
 		}
-		brunoChorus.started = false;
+		brunoChorusRunning = 0;
 	}
 	if (modFXType == ModFXType::SHIFT) {
 		if (freqShift == nullptr) {
@@ -322,7 +331,7 @@ StereoSample ModFXProcessor::processOnePhaserSample(StereoSample sample, int32_t
 }
 
 void ModFXProcessor::resetMemory() {
-	brunoChorus.started = false;
+	brunoChorusRunning = 0;
 	if (freqShift != nullptr) {
 		freqShift->started = false;
 	}

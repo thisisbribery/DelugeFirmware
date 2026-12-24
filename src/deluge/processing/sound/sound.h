@@ -19,6 +19,7 @@
 
 #include "definitions_cxx.hpp"
 #include "dsp/drum_synth/bruno106_hpf.h"
+#include "dsp/soft_ceiling.h"
 #include "dsp/tb303/open303.h"
 #include "memory/lazy_block.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
@@ -462,6 +463,8 @@ private:
 			bool fishRange;
 			bool valid = false;
 		} tb303Mapping;
+		/// The soft ceiling on the analogue Bribe engines (dsp/soft_ceiling.h), and on what their compressor puts back
+		deluge::dsp::soft_ceiling::Limiter ceiling, compressedCeiling;
 	};
 	deluge::memory::LazyBlock<EngineFxState> engineFx_;
 	uint32_t getGlobalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::params::Global param);

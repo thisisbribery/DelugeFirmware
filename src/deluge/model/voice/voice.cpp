@@ -2360,14 +2360,15 @@ deluge::dsp::drum_synth::DrumControls modulatedDrumControls(ParamManagerForTimel
 		if (slot < 0) {
 			continue;
 		}
-		int64_t total = controls.values[slot];
+		// The control's own value and the cables', each 2 bits down, so whole numbers of 32 bits hold the sum
+		int32_t total = controls.values[slot] >> 2;
 		for (int32_t c = destination->firstCable; c < destination->endCable; c++) {
 			PatchCable& cable = cables.patchCables[c];
 			const int32_t source = cable.toPolarity(sourceValues[util::to_underlying(cable.from)]);
-			total += int64_t{cable.applyRangeAdjustment(multiply_32x32_rshift32(source, cable.param.getCurrentValue()))}
-			         << 2;
+			total = add_saturate(
+			    total, cable.applyRangeAdjustment(multiply_32x32_rshift32(source, cable.param.getCurrentValue())));
 		}
-		controls.values[slot] = static_cast<int32_t>(std::clamp<int64_t>(total, INT32_MIN, INT32_MAX));
+		controls.values[slot] = lshiftAndSaturate<2>(total);
 	}
 	return controls;
 }

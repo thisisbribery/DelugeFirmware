@@ -6,8 +6,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * This is a modified version of KR-106's HPF (KR106_DSP.h) and bass boost (KR106_HPF.h): Juno-106 positions only,
- * coefficients worked out for 44.1 kHz, the 0.35 Hz coupling cap left out. It runs once per track on the summed voices,
- * as on the hardware, and not at all at FLAT. Not affiliated with or endorsed by Roland.
+ * coefficients worked out for 44.1 kHz in whole numbers, the 0.35 Hz coupling cap left out. It runs once per track on
+ * the summed voices, as on the hardware, and not at all at FLAT. Not affiliated with or endorsed by Roland.
  */
 
 #pragma once
@@ -32,15 +32,12 @@ public:
 	void idle() { active_ = false; }
 
 private:
-	struct Channel {
-		double z1, z2; ///< The bass boost (its poles sit near 60 Hz: double keeps them quiet)
-		float hp;      ///< The cut's one pole
-	};
 	struct Filter {
 		Hpf position;
-		Channel l, r;
+		int32_t l, r; ///< The one pole's state, at a quarter level
 	};
-	static float run(float x, Hpf position, Channel& c);
+	/// Filter n samples of a channel in place
+	static void run(int32_t* sample, int32_t n, Hpf position, int32_t& state);
 
 	Filter cur_{};
 	Filter prev_{};

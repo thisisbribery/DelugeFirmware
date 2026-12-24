@@ -13,9 +13,11 @@
 #pragma once
 
 #include "dsp/drum_synth/brash101.h"
+#include "dsp/drum_synth/brash101_vco.h"
 #include "dsp/drum_synth/broog.h"
 #include "dsp/drum_synth/brophet.h"
 #include "dsp/drum_synth/bruno106.h"
+#include "dsp/drum_synth/bruno106_dco.h"
 #include "dsp/drum_synth/bruno106_hpf.h"
 #include "dsp/drum_synth/cyc.h"
 #include "dsp/drum_synth/gin.h"
@@ -598,6 +600,7 @@ constexpr int32_t switchToValue(int32_t option, int32_t options) {
 	return std::clamp<int32_t>(1 + ((2 * option + 1) * 127) / (2 * options), 1, 127);
 }
 /// The switches an engine reads, overwritten by their params where those pick an option
+uint32_t switchSlotsOf(Engine engine); ///< The slots of those switches, a bit each
 void applySwitchControls(std::array<uint8_t, Patch::NUM_PARAMS>& effective, const DrumControls& controls,
                          Engine engine);
 /// Set an engine's switch slots to follow the bytes
@@ -797,9 +800,11 @@ private:
 	Settings settings_{};
 	std::array<uint8_t, Patch::NUM_PARAMS> settingsFrom_{}; ///< Effective bytes settings_ was built from
 	bool settingsValid_ = false;
+	uint8_t patchPart_ = 0; ///< Which quarter of the patch updateSettings() compares next
 	// The patch and controls settingsFrom_ came from, so an unchanged buffer skips working the bytes out again
 	std::array<uint8_t, Patch::NUM_PARAMS> rawPatch_{};
 	std::array<int32_t, DrumControls::NUM_SLOTS> rawControls_{};
+	uint32_t switchSlots_ = 0; ///< The control slots that pick a switch on this engine, a bit each
 
 	Osc main_, mod_, mod2_, noise_;
 	uint32_t transientPhase_ = 0;
@@ -825,8 +830,10 @@ private:
 		ultrakik::Voice ultrakik;
 		brophet::Voice brophet;
 		bruno106::Voice bruno106;
+		bruno106::DcoVoice bruno106Dco;
 		broog::Voice broog;
 		brash101::Voice brash101;
+		brash101::VcoVoice brash101Vco;
 		tribe::Voice tribe;
 	} xia_{};
 	std::array<int32_t, xia::kBlockSize> xiaBlock_{};
@@ -836,9 +843,11 @@ private:
 	bool ginReady_ = false;               ///< xia_ holds GIN's state
 	bool ultrakikReady_ = false;          ///< xia_ holds ULTRAKIK's state
 	bool brophetReady_ = false;           ///< xia_ holds BROPHET's state
+	bool bruno106Old_ = false;            ///< TEST ONLY: that state is the old oscillator's (cpu_meter::variant)
 	bool bruno106Ready_ = false;          ///< xia_ holds BRUNO106's state
 	bool broogReady_ = false;             ///< xia_ holds BROOG's state
 	bool brash101Ready_ = false;          ///< xia_ holds BRASH101's state
+	bool brash101Old_ = false;            ///< TEST ONLY: that state is the old oscillator's (cpu_meter::variant)
 	bool tribeReady_ = false;             ///< xia_ holds TRIBE's state
 	int32_t polyModEnvelope_ = INT32_MIN; ///< BROPHET's poly mod envelope, as the Deluge gives it
 	rings::Voice* rings_ = nullptr;       ///< RINGS' state, given by the Deluge voice

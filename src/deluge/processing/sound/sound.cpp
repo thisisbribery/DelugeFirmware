@@ -19,6 +19,7 @@
 #include "definitions_cxx.hpp"
 #include "dsp/dx/engine.h"
 #include "dsp/oscillators/chip.h"
+#include "dsp/soft_ceiling.h"
 #include "dsp/timestretch/chop_stretch.h"
 #include "gui/l10n/l10n.h"
 #include "gui/ui/root_ui.h"
@@ -3322,6 +3323,29 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	          anyVoicesActive, reverbSendAmount >> 1);
 	processStutter(sound_stereo, paramManager);
 
+	// The analogue Bribe engines come out 4 to 6 dB over the stock synth with everything up, so they'd clip the codec
+	// sooner. Rounded off here, ahead of the reverb send, by the volume about to go on; the compressor may put level
+	// back on, so then again after it. Kit rows come out lower, through the kit's own volume.
+	bool ceiling = false;
+	if (!isDrum() && sources[0].oscType == OscType::DRUM_SYNTH
+	    && (deluge::cpu_meter::variant & deluge::cpu_meter::kNoCeiling) == 0) {
+		namespace ds = deluge::dsp::drum_synth;
+		const ds::Engine engine = sources[0].drumPatch().engine();
+		ceiling = ds::isBruno106(engine) || ds::isBrash101(engine) || ds::isBrophet(engine) || ds::isBroog(engine);
+		if (ceiling) {
+			const int32_t volume =
+			    multiply_32x32_rshift32(std::max(postReverbVolume, postReverbVolumeLastTime), postFXVolume) << 5;
+			const float clip = deluge::dsp::soft_ceiling::fullScale * 134217728.f
+			                   / static_cast<float>(std::max<int32_t>(volume, 1 << 10));
+			EngineFxState* fx = engineFx_.get();
+			if (deluge::dsp::soft_ceiling::process(sound_stereo, clip, (fx != nullptr) ? &fx->ceiling : nullptr)) {
+				// Loud for the first time: the limiter's state is made straight after this render, as the HPF's above
+				deluge::memory::requestMakeAfterRender(
+				    this, [](void* sound) { (void)static_cast<Sound*>(sound)->engineFx_.getOrMake(); });
+			}
+		}
+	}
+
 	processReverbSendAndVolume(sound_stereo, reverbBuffer, postFXVolume, postReverbVolume, reverbSendAmount, 0, true);
 
 	q31_t compThreshold = paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_COMPRESSOR_THRESHOLD);
@@ -3331,6 +3355,12 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	}
 	else {
 		compressor.reset();
+	}
+
+	if (ceiling && compThreshold > 0) {
+		EngineFxState* fx = engineFx_.get();
+		(void)deluge::dsp::soft_ceiling::process(sound_stereo, deluge::dsp::soft_ceiling::fullScale,
+		                                         (fx != nullptr) ? &fx->compressedCeiling : nullptr);
 	}
 
 	if (recorder && recorder->status < RecorderStatus::FINISHED_CAPTURING_BUT_STILL_WRITING) {
@@ -3410,6 +3440,12 @@ void Sound::stopSkippingRendering(ArpeggiatorSettings* arpSettings) {
 			}
 			// Special state to make it grab the actual value the first time it's rendered
 			postReverbVolumeLastTime = -1;
+
+			// The soft ceiling starts afresh: a loud chord before the silence doesn't turn the next note down
+			if (EngineFxState* fx = engineFx_.get()) {
+				fx->ceiling = {};
+				fx->compressedCeiling = {};
+			}
 
 			// clearModFXMemory(); // No need anymore, now we wait for this to basically empty before starting skipping
 		}

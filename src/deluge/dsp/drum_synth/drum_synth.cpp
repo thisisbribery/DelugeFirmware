@@ -26,6 +26,7 @@
 
 #include "dsp/drum_synth/drum_synth.h"
 #include "definitions.h"
+#include "processing/engines/cpu_variant.h"
 #include "util/fixedpoint.h"
 #include <algorithm>
 #include <arm_neon.h>
@@ -1056,10 +1057,56 @@ void storeControlsInPatch(const DrumControls& controls, Patch& patch) {
 
 // Voice ---------------------------------------------------------------------------------------------------------------
 
+namespace {
+/// memcmp() == 0 for a few dozen bytes, a word at a time and inline: the library's goes byte by byte, and this runs for
+/// every voice in every buffer
+[[gnu::always_inline]] inline bool sameWords(const void* a, const void* b, size_t bytes) {
+	const auto* x = static_cast<const uint8_t*>(a);
+	const auto* y = static_cast<const uint8_t*>(b);
+	uint32_t differ = 0;
+	for (; bytes >= 4; bytes -= 4, x += 4, y += 4) {
+		uint32_t p, q;
+		__builtin_memcpy(&p, x, 4);
+		__builtin_memcpy(&q, y, 4);
+		differ |= p ^ q;
+	}
+	for (; bytes != 0; bytes--) {
+		differ |= *x++ ^ *y++;
+	}
+	return differ == 0;
+}
+} // namespace
+
 void Voice::updateSettings(const Patch& patch, const DrumControls& controls) {
-	// Most buffers bring the same patch and controls as the last one
-	if (settingsValid_ && patch.bytes() == rawPatch_ && controls.values == rawControls_) {
-		return;
+	// Most buffers bring the same patch as the last one. Controls only matter here where the settings are built from
+	// them: all of them on the LXR engines, the slots that pick a switch on the others. A knob an LFO moves goes
+	// straight to the engine's own render, so it mustn't bring every buffer through the work below.
+	// An edit made while a note sounds may land three buffers late, so there's a quarter of the patch to compare in
+	// each, and the switches in one of the four. A new note, or another engine, is seen at once.
+	constexpr size_t kPart = 16;
+	static_assert(Patch::NUM_PARAMS > 3 * kPart);
+	const size_t from = pendingTrigger_ ? 0 : (patchPart_++ & 3u) * kPart;
+	const size_t length = (pendingTrigger_ || from == 3 * kPart) ? Patch::NUM_PARAMS - from : kPart;
+	if (settingsValid_ && patch.bytes()[Patch::ENGINE] == rawPatch_[Patch::ENGINE]
+	    && sameWords(patch.bytes().data() + from, rawPatch_.data() + from, length)) {
+		if (isLxr(settings_.engine)) {
+			if (sameWords(controls.values.data(), rawControls_.data(), sizeof(rawControls_))) {
+				return;
+			}
+		}
+		else {
+			if (from != 0) {
+				return;
+			}
+			int32_t moved = 0;
+			for (uint32_t slots = switchSlots_; slots != 0; slots &= slots - 1) {
+				const int32_t slot = __builtin_ctz(slots);
+				moved |= controls.values[slot] ^ rawControls_[slot];
+			}
+			if (moved == 0) {
+				return;
+			}
+		}
 	}
 	rawPatch_ = patch.bytes();
 	rawControls_ = controls.values;
@@ -1083,6 +1130,7 @@ void Voice::updateSettings(const Patch& patch, const DrumControls& controls) {
 	}
 
 	applySwitchControls(effective, controls, engine);
+	switchSlots_ = switchSlotsOf(engine);
 
 	if (settingsValid_ && effective == settingsFrom_) {
 		return;
@@ -2020,6 +2068,18 @@ constexpr SwitchOnSlot kSwitchSlots[] = {
 };
 } // namespace
 
+uint32_t switchSlotsOf(Engine engine) {
+	uint32_t slots = 0;
+	if (isBrophet(engine) || isBruno106(engine) || isBroog(engine) || isBrash101(engine)) {
+		for (const SwitchOnSlot& s : kSwitchSlots) {
+			if (Patch::isUsedBy(s.param, engine)) {
+				slots |= 1u << s.slot;
+			}
+		}
+	}
+	return slots;
+}
+
 int32_t switchSlot(Patch::Param p) {
 	for (const SwitchOnSlot& s : kSwitchSlots) {
 		if (s.param == p) {
@@ -2164,6 +2224,7 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
 
 namespace deluge::dsp::drum_synth {
 
+// (used by the old sound only, see cpu_meter::variant)
 bruno106::Settings bruno106Settings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
 	using S = DrumControls;
 	bruno106::Settings s{};
@@ -2194,10 +2255,17 @@ DrumControls bruno106ControlsFor() {
 void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
-	if (!bruno106Ready_) {
+	const bool oldSound = (cpu_meter::variant & cpu_meter::kOldBrunoOsc) != 0;
+	if (!bruno106Ready_ || bruno106Old_ != oldSound) {
+		bruno106Old_ = oldSound;
 		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = broogReady_ = brash101Ready_ = false;
 		xiaEngine_ = Engine::DRUM;
-		xia_.bruno106 = bruno106::Voice{};
+		if (oldSound) {
+			xia_.bruno106 = bruno106::Voice{};
+		}
+		else {
+			xia_.bruno106Dco = bruno106::DcoVoice{};
+		}
 		bruno106Ready_ = true;
 		pendingTrigger_ = true;
 	}
@@ -2206,7 +2274,32 @@ void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 		// Each note its own slop and starting phase
 		static uint32_t seed = 0x6A09E667;
 		seed += 0x9E3779B9;
-		bruno106::trigger(xia_.bruno106, ringsKnob(controls, DrumControls::BRUNO_SLOP), seed);
+		if (oldSound) {
+			bruno106::trigger(xia_.bruno106, ringsKnob(controls, DrumControls::BRUNO_SLOP), seed);
+		}
+		else {
+			bruno106::triggerDco(xia_.bruno106Dco, ringsKnob(controls, DrumControls::BRUNO_SLOP), seed);
+		}
+	}
+	if (!oldSound) {
+		// The knobs are converted when they move, which most buffers they don't
+		bruno106::DcoVoice& v = xia_.bruno106Dco;
+		bruno106::DcoSettings& s = v.settings;
+		const int32_t pw = controls.values[DrumControls::BRUNO_PW], sub = controls.values[DrumControls::BRUNO_SUB],
+		              noise = controls.values[DrumControls::BRUNO_NOISE];
+		if (((pw ^ v.rawPw) | (sub ^ v.rawSub) | (noise ^ v.rawNoise)) != 0 || !v.started) {
+			auto knob = [](int32_t raw) { return std::clamp<int32_t>(DrumControls::toKnob(raw), 0, 0x7F00); };
+			v.rawPw = pw;
+			v.rawSub = sub;
+			v.rawNoise = noise;
+			s.pw = knob(pw);
+			s.sub = knob(sub);
+			s.noise = knob(noise);
+		}
+		s.sawOn = p[Patch::BRUNO_SAW] != 0;
+		s.pulseOn = p[Patch::BRUNO_PULSE] != 0;
+		bruno106::renderDco(v, s, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
+		return;
 	}
 	const bruno106::Settings s = bruno106Settings(p, controls);
 
@@ -2461,10 +2554,17 @@ DrumControls brash101ControlsFor() {
 void Voice::renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
-	if (!brash101Ready_) {
+	const bool oldSound = (cpu_meter::variant & cpu_meter::kOldBrunoOsc) != 0;
+	if (!brash101Ready_ || brash101Old_ != oldSound) {
+		brash101Old_ = oldSound;
 		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ = false;
 		xiaEngine_ = Engine::DRUM;
-		xia_.brash101 = brash101::Voice{};
+		if (oldSound) {
+			xia_.brash101 = brash101::Voice{};
+		}
+		else {
+			xia_.brash101Vco = brash101::VcoVoice{};
+		}
 		brash101Ready_ = true;
 		pendingTrigger_ = true;
 	}
@@ -2473,7 +2573,21 @@ void Voice::renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 		// Each note its own slop; the VCO keeps running through a mono voice's notes
 		static uint32_t seed = 0xA54FF53A;
 		seed += 0x9E3779B9;
-		brash101::trigger(xia_.brash101, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
+		if (oldSound) {
+			brash101::trigger(xia_.brash101, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
+		}
+		else {
+			brash101::triggerVco(xia_.brash101Vco, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
+		}
+	}
+	if (!oldSound) {
+		using S = DrumControls;
+		auto knob = [&](int32_t slot) { return std::clamp<int32_t>(S::toKnob(controls.values[slot]), 0, 0x7F00); };
+		const brash101::VcoSettings s{knob(S::BRASH_PULSE), knob(S::BRASH_SAW),
+		                              knob(S::BRASH_SUB),   knob(S::BRASH_NOISE),
+		                              knob(S::BRASH_PW),    static_cast<brash101::SubMode>(p[Patch::BRASH_SUB_MODE])};
+		brash101::renderVco(xia_.brash101Vco, s, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
+		return;
 	}
 	const brash101::Settings s = brash101Settings(p, controls);
 

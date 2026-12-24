@@ -18,6 +18,7 @@
 
 #include "definitions_cxx.hpp"
 #include "dsp/drum_synth/bruno106_chorus.h"
+#include "dsp/drum_synth/bruno106_chorus_fast.h"
 #include "dsp/freq_shift.h"
 #include "dsp/stereo_sample.h"
 #include "modulation/lfo.h"
@@ -71,7 +72,11 @@ public:
 	LFO modFXLFO;
 	LFO modFXLFOStereo;
 	/// BRUNO CHORUS: its state (its delay lines are modFXBuffer) and mode, 1 to 3 (I, II, I+II)
-	deluge::dsp::drum_synth::bruno106::Chorus brunoChorus;
+	union {
+		deluge::dsp::drum_synth::bruno106::ChorusFast brunoChorus{};
+		deluge::dsp::drum_synth::bruno106::Chorus brunoChorusOld; // TEST ONLY: for A/B (cpu_meter::variant)
+	};
+	uint8_t brunoChorusRunning{0}; ///< 0: neither has been reset since it was last off. 1 brunoChorus, 2 the old one
 	uint8_t brunoChorusMode{1};
 	/// BRUNO CHORUS's rate and depth, 0 to 127; 64 = the mode's own (the synth's fixed values), so older sounds are
 	/// unchanged

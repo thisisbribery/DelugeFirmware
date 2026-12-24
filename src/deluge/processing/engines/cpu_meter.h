@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "processing/engines/cpu_variant.h"
 #include "scheduler_api.h"
 #include <cstdint>
 

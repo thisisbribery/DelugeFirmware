@@ -19,7 +19,11 @@ set_source_files_properties(
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/rings.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/brophet.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/bruno106.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/drum_synth/bruno106_dco.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/drum_synth/bruno106_chorus_fast.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/filter/bruno106_fast.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/brash101.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/drum_synth/brash101_vco.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/bruno106_hpf.cpp
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/bruno106_chorus.cpp
   ${CMAKE_CURRENT_LIST_DIR}/filter/bruno106.cpp
