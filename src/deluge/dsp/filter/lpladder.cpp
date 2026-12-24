@@ -16,6 +16,8 @@
  */
 #include "dsp/filter/lpladder.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/engines/cpu_variant.h"
+#include "util/waves.h"
 
 namespace deluge::dsp::filter {
 const int16_t resonanceThresholdsForOversampling[] = {
@@ -239,7 +241,201 @@ q31_t LpLadderFilter::setConfig(q31_t lpfFrequency, q31_t lpfResonance, FilterMo
 		}
 	}
 }
+
+namespace {
+/// Stereo samples at a time
+constexpr int32_t kStereoChunk = 32;
+/// What CONG multiplies by and adds
+constexpr uint32_t kCongTimes = 69069, kCongMore = 1234567;
+
+} // namespace
+
+/// Both channels a step at a time, bit for bit what doFilterStereoInTurn() makes of them one after the other. Most of
+/// what one channel takes on the A9 is waiting for its own multiplies: each needs the last. The other channel's fit in
+/// between, so the two take little longer than one.
+template <LpLadderFilter::Slope kSlope, LpLadderFilter::Input kInput>
+LADDER_IN_ORDER void LpLadderFilter::stereoLoop(q31_t* startSample, q31_t* endSample) {
+	constexpr bool kDrive = kSlope == Slope::DRIVE || kSlope == Slope::DRIVE_OVERSAMPLED;
+	constexpr int32_t kTimes = (kSlope == Slope::DRIVE_OVERSAMPLED) ? 2 : 1;
+	q31_t* sample = startSample;
+	q31_t l1 = l.lpfLPF1.memory, l2 = l.lpfLPF2.memory, l3 = l.lpfLPF3.memory, l4 = l.lpfLPF4.memory;
+	q31_t r1 = r.lpfLPF1.memory, r2 = r.lpfLPF2.memory, r3 = r.lpfLPF3.memory, r4 = r.lpfLPF4.memory;
+	// The feedback for the next sample adds up as each pole gets there
+	const q31_t back1 = lpf1Feedback, back2 = lpf2Feedback;
+	const q31_t back3 = (kSlope == Slope::HALF) ? divideBy1PlusTannedFrequency : lpf3Feedback;
+	const q31_t back4 = divideBy1PlusTannedFrequency;
+	const q31_t resonance = processedResonance, divide = divideByTotalMoveabilityAndProcessedResonance;
+	q31_t backL = multiply_32x32_rshift32_rounded(l1, back1);
+	q31_t backR = multiply_32x32_rshift32_rounded(r1, back1);
+	backL = multiply_accumulate_32x32_rshift32_rounded(backL, l2, back2);
+	backR = multiply_accumulate_32x32_rshift32_rounded(backR, r2, back2);
+	backL = multiply_accumulate_32x32_rshift32_rounded(backL, l3, back3);
+	backR = multiply_accumulate_32x32_rshift32_rounded(backR, r3, back3);
+	if constexpr (kSlope != Slope::HALF) {
+		backL = multiply_accumulate_32x32_rshift32_rounded(backL, l4, back4);
+		backR = multiply_accumulate_32x32_rshift32_rounded(backR, r4, back4);
+	}
+	do {
+		// How far the poles move: the setting, wandering a little with the noise. Left's and right's turn about
+		q31_t moves[2 * kTimes * kStereoChunk];
+		const int32_t frames = std::min<int32_t>((endSample - sample + 1) >> 1, kStereoChunk);
+		{
+			const q31_t move = moveability;
+			q31_t wanderL = l.noiseLastValue, wanderR = r.noiseLastValue;
+			// The next one of CONG's, and this many ahead of it
+			constexpr auto times = [](int32_t n) {
+				return n == 1 ? kCongTimes : n == 2 ? kCongTimes * kCongTimes : kCongTimes * kCongTimes * kCongTimes;
+			};
+			constexpr auto more = [](int32_t n) {
+				return kCongMore * (n == 1 ? 1 : n == 2 ? 1 + kCongTimes : 1 + kCongTimes + kCongTimes * kCongTimes);
+			};
+			uint32_t noiseL = jcong * times(1) + more(1);
+			uint32_t noiseR = noiseL * times(kTimes) + more(kTimes);
+			q31_t* to = moves;
+			q31_t* const end = moves + 2 * kTimes * frames;
+			// (the next noise is under way before what this one makes is worked out: they'd wait in line otherwise)
+			const auto step = [&]<int32_t kAhead>() {
+				const auto hereL = static_cast<q31_t>(noiseL), hereR = static_cast<q31_t>(noiseR);
+				if (kAhead != 0) {
+					noiseL = noiseL * times(kAhead) + more(kAhead);
+					noiseR = noiseR * times(kAhead) + more(kAhead);
+					asm("" : "+r"(noiseL), "+r"(noiseR), "+r"(wanderL), "+r"(wanderR)); // (and stays there)
+				}
+				wanderL += ((hereL >> 2) - wanderL) >> 7;
+				wanderR += ((hereR >> 2) - wanderR) >> 7;
+				const q31_t moveL = multiply_accumulate_32x32_rshift32(move, move, wanderL);
+				const q31_t moveR = multiply_accumulate_32x32_rshift32(move, move, wanderR);
+				to[0] = moveL;
+				to[1] = moveR;
+				to += 2;
+			};
+			q31_t* const last = end - 2 * kTimes;
+			while (to != last) {
+				if constexpr (kTimes == 2) {
+					step.template operator()<1>();
+				}
+				step.template operator()<kTimes + 1>();
+			}
+			if constexpr (kTimes == 2) {
+				step.template operator()<1>();
+			}
+			step.template operator()<0>();
+			jcong = noiseR;
+			l.noiseLastValue = wanderL;
+			r.noiseLastValue = wanderR;
+		}
+
+		const q31_t* move = moves;
+		q31_t* const end = sample + 2 * frames;
+		do {
+			q31_t xL, xR;
+#pragma GCC unroll 2
+			for (int32_t time = 0; time < kTimes; time++) {
+				backL = up<2>(backL);
+				backR = up<2>(backR);
+				if constexpr (kDrive) {
+					tanHBoth<7>(backL, backR);
+				}
+				backL = multiply_32x32_rshift32_rounded(backL, resonance);
+				backR = multiply_32x32_rshift32_rounded(backR, resonance);
+				xL = sample[0];
+				xR = sample[1];
+				q31_t moreL = 0, moreR = 0;
+				if constexpr (kInput == Input::MORPHED) {
+					moreL = multiply_32x32_rshift32(xL, morph);
+					moreR = multiply_32x32_rshift32(xR, morph);
+				}
+				xL = minus(xL, up<3>(backL));
+				xR = minus(xR, up<3>(backR));
+				xL = up<2>(multiply_32x32_rshift32_rounded(xL, divide));
+				xR = up<2>(multiply_32x32_rshift32_rounded(xR, divide));
+				if constexpr (kInput == Input::MORPHED) {
+					xL = plus(xL, up<1>(moreL));
+					xR = plus(xR, up<1>(moreR));
+				}
+				if constexpr (kInput != Input::CLEAN) {
+					tanHBoth<2>(xL, xR);
+				}
+				const q31_t moveL = move[0], moveR = move[1];
+				move += 2;
+				poleBoth(xL, xR, l1, r1, moveL, moveR, []() {});
+				poleBoth(xL, xR, l2, r2, moveL, moveR, [&]() {
+					backL = multiply_32x32_rshift32_rounded(l1, back1);
+					backR = multiply_32x32_rshift32_rounded(r1, back1);
+				});
+				const q31_t inL = xL, inR = xR;
+				poleBoth(xL, xR, l3, r3, moveL, moveR, [&]() {
+					backL = multiply_accumulate_32x32_rshift32_rounded(backL, l2, back2);
+					backR = multiply_accumulate_32x32_rshift32_rounded(backR, r2, back2);
+				});
+				if constexpr (kSlope == Slope::HALF) {
+					backL = multiply_accumulate_32x32_rshift32_rounded(backL, l3, back3);
+					backR = multiply_accumulate_32x32_rshift32_rounded(backR, r3, back3);
+					// The last is an all pass
+					xL = minus(up<1>(xL), inL);
+					xR = minus(up<1>(xR), inR);
+				}
+				else {
+					poleBoth(xL, xR, l4, r4, moveL, moveR, [&]() {
+						backL = multiply_accumulate_32x32_rshift32_rounded(backL, l3, back3);
+						backR = multiply_accumulate_32x32_rshift32_rounded(backR, r3, back3);
+					});
+					backL = multiply_accumulate_32x32_rshift32_rounded(backL, l4, back4);
+					backR = multiply_accumulate_32x32_rshift32_rounded(backR, r4, back4);
+				}
+				xL = up<1>(xL);
+				xR = up<1>(xR);
+			}
+			if constexpr (kDrive) {
+				tanHBoth<4>(xL, xR);
+			}
+			sample[0] = xL;
+			sample[1] = xR;
+			sample += 2;
+		} while (sample != end);
+	} while (sample < endSample);
+	l.lpfLPF1.memory = l1, l.lpfLPF2.memory = l2, l.lpfLPF3.memory = l3, l.lpfLPF4.memory = l4;
+	r.lpfLPF1.memory = r1, r.lpfLPF2.memory = r2, r.lpfLPF3.memory = r3, r.lpfLPF4.memory = r4;
+}
+
+template <LpLadderFilter::Slope kSlope>
+[[gnu::always_inline]] inline void LpLadderFilter::stereoBySettings(q31_t* startSample, q31_t* endSample) {
+	// What scaleInput() asks each time
+	if (kSlope
+	        != Slope::DRIVE_OVERSAMPLED // (only ever with more resonance than that: resonanceThresholdsForOversampling)
+	    && morph <= 0 && processedResonance <= 510000000) {
+		stereoLoop<kSlope == Slope::DRIVE_OVERSAMPLED ? Slope::DRIVE : kSlope, Input::CLEAN>(startSample, endSample);
+	}
+	else if (morph == 0) {
+		stereoLoop<kSlope, Input::SATURATED>(startSample, endSample);
+	}
+	else {
+		stereoLoop<kSlope, Input::MORPHED>(startSample, endSample);
+	}
+}
+
 [[gnu::hot]] void LpLadderFilter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
+	if ((cpu_meter::variant & cpu_meter::kStereoInTurn) != 0) [[unlikely]] { // TEST BINS ONLY
+		doFilterStereoInTurn(startSample, endSample);
+	}
+	else if (lpfMode == FilterMode::TRANSISTOR_24DB) {
+		stereoBySettings<Slope::FULL>(startSample, endSample);
+	}
+	else if (lpfMode == FilterMode::TRANSISTOR_12DB) {
+		stereoBySettings<Slope::HALF>(startSample, endSample);
+	}
+	else if (lpfMode == FilterMode::TRANSISTOR_24DB_DRIVE) {
+		if (doOversampling) {
+			stereoBySettings<Slope::DRIVE_OVERSAMPLED>(startSample, endSample);
+		}
+		else {
+			stereoBySettings<Slope::DRIVE>(startSample, endSample);
+		}
+	}
+}
+
+/// TEST BINS ONLY, for timing against
+void LpLadderFilter::doFilterStereoInTurn(q31_t* startSample, q31_t* endSample) {
 
 	// Half ladder
 	if (lpfMode == FilterMode::TRANSISTOR_12DB) {

@@ -82,13 +82,10 @@ public:
 	/// The slaves' pitch ratio to their masters for a FEEDBACK final value: 1 (off) to 8
 	static float shiftRatio(int32_t shift);
 
-	/// A note's render is coming up: have what it reads brought into the cache meanwhile
+	/// A note's render is coming up: have what a held one reads brought into the cache meanwhile
 	void fetch() const {
-		const auto* at = reinterpret_cast<const char*>(heldAt());
-		__builtin_prefetch(at);
-		__builtin_prefetch(at + 32);
-		__builtin_prefetch(at + 64);
-		__builtin_prefetch(at + 96);
+		__builtin_prefetch(heldWrap_);
+		__builtin_prefetch(heldPeriod_);
 	}
 
 private:
@@ -103,19 +100,14 @@ private:
 	void rest(uint32_t increment, float* pitch, float* inverse);
 	void syncAll(Pass& pass) const;
 	/// Render up to 64 samples of the line, less its amplitude: pass.steps then holds what each adds to the one before
-	void draw(Pass& pass, const Settings& settings, bool stereo);
+	template <bool kSides>
+	void draw(Pass& pass, const Settings& settings);
 	void hold(uint32_t increment, const Settings& settings, bool stereo);
 	void letGo();
+	template <bool kSides>
 	void drawHeld(Pass& pass);
-	struct Held;
-	[[nodiscard]] Held& held();
-	void adopt(const Settings& settings, bool stereo);
-	void giveBack();
-	template <bool kStereo>
-	bool glide(int32_t* out, int32_t numSamples, const Settings& settings, const int32_t* amplitude,
-	           const int32_t* amplitudeIncrement);
-	template <typename Out>
-	void passes(int32_t numSamples, const Settings& settings, bool stereo, Out&& out);
+	template <bool kSides, typename Out>
+	void passes(int32_t numSamples, const Settings& settings, Out&& out);
 
 	uint32_t phase_[kLanes]; ///< Signed ramps
 	float pitch_[kCentre];   ///< Each side saw's increment over the centre's, 0 for one DENSITY leaves out
@@ -143,13 +135,6 @@ private:
 	int32_t heldSub_ = 0;
 	bool heldSquare_ = false, heldStereo_ = false;
 	bool cheap_ = false; ///< This note started with the CPU dire: 3 saws at most
-	/// All that glide() needs, on four cache lines of its own (somewhere in here: the pool only aligns to a word or
-	/// two), so that a render with no wrap in it only reads the first
-	static constexpr int32_t kLine = 32;
-	uint8_t heldRoom_[6 * kLine];
-	[[nodiscard]] uintptr_t heldAt() const {
-		return (reinterpret_cast<uintptr_t>(heldRoom_) + kLine - 1) & ~static_cast<uintptr_t>(kLine - 1);
-	}
 };
 
 } // namespace deluge::dsp

@@ -72,6 +72,14 @@ private:
 
 		return temp;
 	}
+	// The two channels side by side (see doFilterStereo())
+	enum class Slope { HALF, FULL, DRIVE, DRIVE_OVERSAMPLED };
+	enum class Input { CLEAN, SATURATED, MORPHED };
+	template <Slope kSlope>
+	[[gnu::always_inline]] inline void stereoBySettings(q31_t* startSample, q31_t* endSample);
+	template <Slope kSlope, Input kInput>
+	void stereoLoop(q31_t* startSample, q31_t* endSample);
+	void doFilterStereoInTurn(q31_t* startSample, q31_t* endSample);
 	[[gnu::always_inline]] inline q31_t do24dBLPFOnSample(q31_t input, LpLadderState& state);
 	[[gnu::always_inline]] inline q31_t do12dBLPFOnSample(q31_t input, LpLadderState& state);
 	[[gnu::always_inline]] inline q31_t doDriveLPFOnSample(q31_t input, LpLadderState& state);
