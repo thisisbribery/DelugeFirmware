@@ -15,6 +15,7 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 #include "dsp/filter/hpladder.h"
+#include "processing/engines/cpu_variant.h"
 
 namespace deluge::dsp::filter {
 
@@ -85,7 +86,7 @@ q31_t HpLadderFilter::setConfig(q31_t hpfFrequency, q31_t hpfResonance, FilterMo
 //    branch is loop invariant and both tanh paths make the loop bigger than it needs to be.
 //  - Templating on morph sign as well, or folding the 6 variants down to fewer to save code size. Not done: only one
 //    variant is hot per voice.
-//  - Interleaving left and right (or two voices) to hide smmulr latency, as for the LP ladder. Not done here either.
+//  - Interleaving two voices to hide smmulr latency, as left and right are in doFilterStereoT(). Not done.
 template <typename F>
 [[gnu::always_inline]] inline void HpLadderFilter::dispatch(F&& f) {
 	bool morph = morph_ != 0;
@@ -106,6 +107,12 @@ template <typename F>
 }
 // filter an interleaved stereo buffer
 [[gnu::hot]] void HpLadderFilter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
+	if ((cpu_meter::variant & cpu_meter::kStereoInTurn) != 0) [[unlikely]] { // TEST BINS ONLY
+		dispatch([&]<int kSaturation, bool kMorph>() {
+			doFilterStereoInTurnT<kSaturation, kMorph>(startSample, endSample);
+		});
+		return;
+	}
 	dispatch([&]<int kSaturation, bool kMorph>() { doFilterStereoT<kSaturation, kMorph>(startSample, endSample); });
 }
 template <int kSaturation, bool kMorph>
@@ -119,8 +126,75 @@ template <int kSaturation, bool kMorph>
 	} while (currentSample < endSample);
 	l = s;
 }
+/// Both channels side by side, bit for bit what doHPF() makes of them (see LADDER_IN_ORDER). The feedback for the next
+/// sample is worked out as each pole gets there.
 template <int kSaturation, bool kMorph>
-[[gnu::hot]] void HpLadderFilter::doFilterStereoT(q31_t* startSample, q31_t* endSample) {
+LADDER_IN_ORDER void HpLadderFilter::doFilterStereoT(q31_t* startSample, q31_t* endSample) {
+	constexpr q31_t kLowest = -(ONE_Q31 >> 8); // (as in doHPF())
+	const Coeffs c = getCoeffs();
+	const q31_t back3 = c.hpfHPF3Feedback, back1 = c.hpfLPF1Feedback;
+	const q31_t divide = c.divideByTotalMoveability, level = c.hpfDivideByProcessedResonance;
+	q31_t l1 = l.hpfHPF1.memory, l2 = l.hpfHPF3.memory, l3 = l.hpfLPF1.memory;
+	q31_t r1 = r.hpfHPF1.memory, r2 = r.hpfHPF3.memory, r3 = r.hpfLPF1.memory;
+	uint32_t lastL = l.hpfLastWorkingValue, lastR = r.hpfLastWorkingValue;
+	q31_t aL, aR;
+	q31_t backL = multiply_32x32_rshift32_rounded(l2, back3);
+	q31_t backR = multiply_32x32_rshift32_rounded(r2, back3);
+	backL = multiply_accumulate_32x32_rshift32_rounded(backL, l3, back1);
+	backR = multiply_accumulate_32x32_rshift32_rounded(backR, r3, back1);
+	q31_t moveL = std::max(c.fc, kLowest), moveR = moveL;
+	q31_t* sample = startSample;
+	do {
+		const q31_t inL = sample[0], inR = sample[1];
+		if constexpr (kMorph) {
+			moveL = std::max(multiply_accumulate_32x32_rshift32_rounded(c.fc, up<4>(inL), c.morph), kLowest);
+			moveR = std::max(multiply_accumulate_32x32_rshift32_rounded(c.fc, up<4>(inR), c.morph), kLowest);
+		}
+		q31_t xL = inL, xR = inR;
+		poleBoth(xL, xR, l1, r1, moveL, moveR, []() {});
+		aL = plus(minus(inL, xL), up<2>(backL));
+		aR = plus(minus(inR, xR), up<2>(backR));
+		aL = up<5>(multiply_32x32_rshift32_rounded(divide, aL));
+		aR = up<5>(multiply_32x32_rshift32_rounded(divide, aR));
+		q31_t outL = aL, outR = aR;
+		if constexpr (kSaturation == 2) {
+			outL = getTanHAntialiased(aL, &lastL, 1);
+			outR = getTanHAntialiased(aR, &lastR, 1);
+		}
+		else if constexpr (kSaturation == 1) {
+			tanHBoth<2>(outL, outR);
+		}
+		xL = outL, xR = outR;
+		q31_t madeL, madeR;
+		poleBoth(xL, xR, l2, r2, moveL, moveR, [&]() {
+			madeL = multiply_32x32_rshift32_rounded(outL, level);
+			madeR = multiply_32x32_rshift32_rounded(outR, level);
+		});
+		xL = minus(outL, xL);
+		xR = minus(outR, xR);
+		sample[0] = up<7>(madeL);
+		sample[1] = up<7>(madeR);
+		poleBoth(xL, xR, l3, r3, moveL, moveR, [&]() {
+			backL = multiply_32x32_rshift32_rounded(l2, back3);
+			backR = multiply_32x32_rshift32_rounded(r2, back3);
+		});
+		backL = multiply_accumulate_32x32_rshift32_rounded(backL, l3, back1);
+		backR = multiply_accumulate_32x32_rshift32_rounded(backR, r3, back1);
+		sample += 2;
+	} while (sample < endSample);
+	l.hpfHPF1.memory = l1, l.hpfHPF3.memory = l2, l.hpfLPF1.memory = l3;
+	r.hpfHPF1.memory = r1, r.hpfHPF3.memory = r2, r.hpfLPF1.memory = r3;
+	if constexpr (kSaturation != 2) {
+		// Only the last one is ever read: by the first anti-aliased render
+		lastL = static_cast<uint32_t>(lshiftAndSaturate<2>(aL)) + 2147483648u;
+		lastR = static_cast<uint32_t>(lshiftAndSaturate<2>(aR)) + 2147483648u;
+	}
+	l.hpfLastWorkingValue = lastL;
+	r.hpfLastWorkingValue = lastR;
+}
+/// TEST BINS ONLY, for timing against
+template <int kSaturation, bool kMorph>
+void HpLadderFilter::doFilterStereoInTurnT(q31_t* startSample, q31_t* endSample) {
 	const Coeffs c = getCoeffs();
 	HPLadderState sl = l;
 	HPLadderState sr = r;
