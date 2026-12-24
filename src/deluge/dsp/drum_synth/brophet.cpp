@@ -6,753 +6,627 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * The oscillators below are Pro-54's "old" oscillators (the ones it plays: its newer ones are switched off), with its
- * anti-aliasing, osc A's sync to osc B, and poly mod, translated from Cmajor line for line. Modified: the wheel mod,
- * LFO, envelopes, glide, unison, filter and delay are gone (the Deluge has its own); osc B's DC is taken out of the
- * mix; the phases run as 32 bit integers (a cycle 2^32, as the Deluge's oscillators), so the per sample tests (wrap,
- * pulse edge, triangle bottom) are integer compares: on the A9 each float compare waits for its flags.
+ * anti-aliasing, osc A's sync to osc B, and poly mod. Modified: the wheel mod, LFO, envelopes, glide, unison, filter
+ * and delay are gone (the Deluge has its own); osc B's DC is taken out of the mix; and it is built to cost what the
+ * Deluge's own oscillators do. The waves are plain ramps in whole numbers, four samples at a time, and Pro-54's
+ * anti-aliasing (which only ever touches the two samples after an edge) is added where the edges fall.
  */
 
 #include "dsp/drum_synth/brophet.h"
+#include "dsp/drum_synth/dco_parts.h"
+#include "dsp/drum_synth/per_sample.h"
+#include "util/fixedpoint.h"
 #include <algorithm>
 #include <arm_neon.h>
-#include <bit>
 #include <cmath>
 
 namespace deluge::dsp::drum_synth::brophet {
 
 namespace {
 
-/// min / max through NEON: no compare, so no wait for the compare's flags (VFP has no scalar min or max)
-[[gnu::always_inline]] inline float fastClamp(float x, float lo, float hi) {
-	return vget_lane_f32(vmin_f32(vmax_f32(vdup_n_f32(x), vdup_n_f32(lo)), vdup_n_f32(hi)), 0);
-}
-[[gnu::always_inline]] inline float fastMax(float x, float lo) {
-	return vget_lane_f32(vmax_f32(vdup_n_f32(x), vdup_n_f32(lo)), 0);
-}
+using dco::mulHigh;
+using dco::uniform;
 
-[[gnu::always_inline]] inline float sgn(float x) {
-	return x >= 0 ? 1.0f : -1.0f;
-}
-
-[[gnu::always_inline]] inline float getPhase(float ph2) {
-	if (ph2 >= 1.0f) {
-		return ph2 - 2.0f;
-	}
-	if (ph2 <= -1.0f) {
-		return ph2 + 2.0f;
-	}
-	return ph2;
-}
-
-/// The 32-bit noise shift register Pro-54 uses
-[[gnu::always_inline]] inline uint32_t nextNoise(uint32_t w) {
-	const uint32_t feedback = ((w ^ (w >> 5) ^ (w >> 13)) & 1u) << 31;
-	return (w >> 1) | feedback;
-}
-
-float unitRandom(uint32_t& seed) {
-	seed = seed * 1664525u + 1013904223u;
-	return static_cast<float>(seed >> 8) * (1.f / 8388608.f) - 1.f; // -1 to 1
-}
-
+constexpr float kOne = 134217728.f; ///< 2^27, a full saw
+constexpr int32_t kX = 1 << 30;     ///< One sample, for how far past an edge a sample is
+constexpr uint32_t kHalfCycle = 0x80000000u;
 /// Middle C as a phase increment, for osc B off the keys
 constexpr float kMiddleCIncrement = 261.625565f / 44100.f * 4294967296.f;
+/// The EQ takes this much of the sample before off each: up to 3.1 dB more at the top, for what the anti-aliasing loses
+constexpr float kEq = 0.171f;
+/// Buffers have room to write four at a time past n
+constexpr int32_t kRoom = kMaxRampSamples + 8;
 
-/// A phase (a cycle 2^32) as Pro-54's -1 to 1, and back
-[[gnu::always_inline]] inline float phaseF(uint32_t p) {
-	return static_cast<float>(static_cast<int32_t>(p)) * (1.f / 2147483648.f);
-}
-[[gnu::always_inline]] inline uint32_t phaseI(float ph) {
-	return static_cast<uint32_t>(static_cast<int32_t>(fastClamp(ph, -1.f, 0.99999994f) * 2147483648.f));
-}
-/// Pro-54's f (a cycle being 2) as a phase step; 1 or more (the oscillator stops) as 2^31 or more
-[[gnu::always_inline]] inline uint32_t stepI(float f) {
-	return std::max<uint32_t>(static_cast<uint32_t>(fastClamp(f, 0.f, 1.5f) * 2147483648.f), 1u);
-}
-/// 0 < d < inc, d and inc as signed phases: Pro-54's x * (x - f) < 0, for x within the last step
-[[gnu::always_inline]] inline bool within(uint32_t d, uint32_t inc) {
-	return d - 1u < inc - 1u;
-}
-/// sgn(a - b) >= 0 for two phases (a - b not wrapped)
-[[gnu::always_inline]] inline bool notBelow(uint32_t a, uint32_t b) {
-	return static_cast<int32_t>(a) >= static_cast<int32_t>(b);
-}
-constexpr float kSignF[2] = {-1.f, 1.f};
-/// x != 0 as an integer test: a float compare in the loop would wait on the FPU's flags
-[[gnu::always_inline]] inline bool nonZero(float x) {
-	return (std::bit_cast<uint32_t>(x) << 1) != 0u;
+enum Level : int32_t { SAW_A, PULSE_A, SAW_B, PULSE_B, TRI_B };
+
+[[gnu::always_inline]] inline int32_t mulX(int32_t a, int32_t x) {
+	return multiply_32x32_rshift32(a, x) << 2;
 }
 
-/// mixDc() with its clamps and tests done without float compares (each waits on the FPU's flags on the A9)
-[[gnu::always_inline]] inline float mixDcNoFlags(const Settings& s) {
-	const float pulseA = s.oscillatorA_PulseActive ? -s.mixerOscillatorA * fastClamp(s.pwA, -1.f, 1.f) : 0.f;
-	const float pulseB = nonZero(s.oscillatorB_PulseA) ? 0.5f + 0.5f * fastClamp(s.pwB, -1.f, 1.f) : 0.f;
-	return (pulseA + s.mixerOscillatorB * (s.oscillatorB_SawA - pulseB)) * (1.f - 0.171f);
+/// Pro-54's anti-aliasing for a step down of 2 x height, x (1 = kX) of a sample before sample k
+[[gnu::always_inline]] inline void addEdge(int32_t* out, int32_t k, int32_t x, int32_t height) {
+	const int32_t y = kX - x;
+	out[k] += (height << 1) - mulX(height, mulX(x, x));
+	out[k + 1] += mulX(height, mulX(y, y));
 }
 
-/// x > 0 as an integer test, for x not negative zero or NaN
-[[gnu::always_inline]] inline bool positive(float x) {
-	return std::bit_cast<int32_t>(x) > 0;
+/// Find each sample of 0 to n - 1 a ramp wraps on, and how far past it is. phase: the sample before's, as a plain
+/// (unsigned) ramp
+template <typename Edge>
+[[gnu::always_inline]] inline void forEachWrap(uint32_t phase, uint32_t inc, uint32_t recip, int32_t n, Edge&& edge) {
+	const int32_t shift = __builtin_clz(inc);
+	int32_t k = -1;
+	while (true) {
+		const uint32_t room = ~phase;
+		uint32_t steps = mulHigh(room, recip) >> (30 - shift);
+		if (k + static_cast<int32_t>(std::min<uint32_t>(steps, 0x10000u) - (std::min<uint32_t>(steps, 0x10000u) >> 2))
+		    > n) {
+			return;
+		}
+		// recip is only near (the pulse's own ramp can run a quarter faster or slower): put it right
+		int64_t left = static_cast<int64_t>(room) - static_cast<int64_t>(static_cast<uint64_t>(inc) * steps);
+		while (left < 0) {
+			left += inc;
+			steps--;
+		}
+		while (left >= inc) {
+			left -= inc;
+			steps++;
+		}
+		k += static_cast<int32_t>(steps) + 1;
+		if (k >= n) {
+			return;
+		}
+		phase = inc - 1 - static_cast<uint32_t>(left);
+		edge(k, static_cast<int32_t>(std::min<uint32_t>(mulHigh(phase << shift, recip), kX - 1)));
+	}
 }
 
-/// Phases (a cycle 2^32) as Pro-54's -1 to 1, four at a time (as phaseF)
-[[gnu::always_inline]] inline float32x4_t phaseF4(uint32x4_t p) {
-	return vcvtq_n_f32_s32(vreinterpretq_s32_u32(p), 31);
+[[gnu::always_inline]] inline uint32_t recipFor(uint32_t inc) {
+	return static_cast<uint32_t>(4611686018427387904.f / static_cast<float>(inc << __builtin_clz(inc)));
 }
-/// Pro-54's -1 to 1 as phases, four at a time (as phaseI)
-[[gnu::always_inline]] inline uint32x4_t phaseI4(float32x4_t ph) {
-	const float32x4_t c = vminq_f32(vmaxq_f32(ph, vdupq_n_f32(-1.f)), vdupq_n_f32(0.99999994f));
-	return vreinterpretq_u32_s32(vcvtq_n_s32_f32(c, 31));
+
+/// d / inc, 1 = kX, for an edge whose phase step is its own
+[[gnu::always_inline]] inline int32_t past(uint32_t d, uint32_t inc) {
+	return static_cast<int32_t>(static_cast<float>(d) / static_cast<float>(inc) * 1073741760.f);
 }
-/// within() four at a time: all ones where 0 < d < inc (incMinus1 = inc - 1)
-[[gnu::always_inline]] inline uint32x4_t within4(uint32x4_t d, uint32x4_t incMinus1) {
-	return vcltq_u32(vsubq_u32(d, vdupq_n_u32(1u)), incMinus1);
+
+/// The waves of one oscillator, before their anti-aliasing: g.ramp x its saw, less g.pulse x the same saw a pulse
+/// width on (two saws make the pulse, with its DC already gone), and g.tri x its triangle
+struct Gains {
+	int32_t ramp, pulse, tri;
+};
+struct Ramps {
+	uint32_t phase, inc;      ///< The sample before the first
+	uint32_t pulse, pulseInc; ///< The same for the pulse's own
+};
+template <bool kPulse, bool kTri, bool kAdd, bool kMoving>
+void fill(int32_t* out, int32_t n, const Ramps& r, Gains g, Gains d) {
+	const uint32x4_t lanes = {1, 2, 3, 4};
+	uint32x4_t a = vmlaq_n_u32(vdupq_n_u32(r.phase), lanes, r.inc);
+	uint32x4_t b = vmlaq_n_u32(vdupq_n_u32(r.pulse), lanes, r.pulseInc);
+	const uint32x4_t a4 = vdupq_n_u32(r.inc * 4), b4 = vdupq_n_u32(r.pulseInc * 4);
+	int32x4_t gr = vdupq_n_s32(g.ramp), gp = vdupq_n_s32(g.pulse), gt = vdupq_n_s32(g.tri * 2);
+	int32x4_t dr, dp, dt;
+	if constexpr (kMoving) {
+		const int32x4_t sLanes = vreinterpretq_s32_u32(lanes);
+		gr = vmlaq_n_s32(gr, sLanes, d.ramp);
+		gp = vmlaq_n_s32(gp, sLanes, d.pulse);
+		gt = vmlaq_n_s32(gt, sLanes, d.tri * 2);
+		dr = vdupq_n_s32(d.ramp * 4);
+		dp = vdupq_n_s32(d.pulse * 4);
+		dt = vdupq_n_s32(d.tri * 8);
+	}
+	// The triangle (|phase| - 1/2) sits half a sample late, as Pro-54's
+	const int32x4_t late = vdupq_n_s32(-static_cast<int32_t>(r.inc >> 2)), middle = vdupq_n_s32(1 << 29);
+	auto four = [&]() __attribute__((always_inline)) {
+		const int32x4_t ph = vreinterpretq_s32_u32(a);
+		int32x4_t x = vqrdmulhq_s32(ph, gr);
+		a = vaddq_u32(a, a4);
+		if constexpr (kPulse) {
+			x = vsubq_s32(x, vqrdmulhq_s32(vreinterpretq_s32_u32(b), gp));
+			b = vaddq_u32(b, b4);
+		}
+		if constexpr (kTri) {
+			const int32x4_t sign = vshrq_n_s32(ph, 31);
+			// (in halves, so its top has room)
+			const int32x4_t t = vaddq_s32(vshrq_n_s32(veorq_s32(ph, sign), 1), veorq_s32(late, sign));
+			x = vaddq_s32(x, vqrdmulhq_s32(vsubq_s32(t, middle), gt));
+		}
+		if constexpr (kMoving) {
+			gr = vaddq_s32(gr, dr);
+			gp = vaddq_s32(gp, dp);
+			gt = vaddq_s32(gt, dt);
+		}
+		return x;
+	};
+	for (int32_t i = 0; i < n; i += 8) {
+		int32x4_t x = four();
+		int32x4_t y = four();
+		if constexpr (kAdd) {
+			x = vaddq_s32(x, vld1q_s32(out + i));
+			y = vaddq_s32(y, vld1q_s32(out + i + 4));
+		}
+		vst1q_s32(out + i, x);
+		vst1q_s32(out + i + 4, y);
+	}
 }
-/// +1 where a >= b (as signed phases), else -1: kSignF[notBelow(a, b)] four at a time
-[[gnu::always_inline]] inline float32x4_t sign4(uint32x4_t a, uint32x4_t b) {
-	return vbslq_f32(vcgeq_s32(vreinterpretq_s32_u32(a), vreinterpretq_s32_u32(b)), vdupq_n_f32(1.f),
-	                 vdupq_n_f32(-1.f));
+
+/// fill() with what these waves need
+template <bool kAdd>
+void fillFor(int32_t* out, int32_t n, const Ramps& r, Gains g, Gains d) {
+	const bool pulse = (g.pulse | d.pulse) != 0, tri = (g.tri | d.tri) != 0;
+	if ((d.ramp | d.pulse | d.tri) != 0) {
+		return tri ? fill<true, true, kAdd, true>(out, n, r, g, d) : fill<true, false, kAdd, true>(out, n, r, g, d);
+	}
+	if (tri) {
+		return pulse ? fill<true, true, kAdd, false>(out, n, r, g, d) : fill<false, true, kAdd, false>(out, n, r, g, d);
+	}
+	return pulse ? fill<true, false, kAdd, false>(out, n, r, g, d) : fill<false, false, kAdd, false>(out, n, r, g, d);
 }
-/// {x, 0, 0, 0}
-[[gnu::always_inline]] inline float32x4_t first(float x) {
-	return vsetq_lane_f32(x, vdupq_n_f32(0.f), 0);
+
+/// The edges of those waves
+[[gnu::always_inline]] inline void addEdges(int32_t* out, int32_t n, const Ramps& r, uint32_t recip, Gains g) {
+	const int32_t corner = (g.tri != 0) ? multiply_32x32_rshift32(g.tri, static_cast<int32_t>(r.inc)) << 1 : 0;
+	forEachWrap(r.phase ^ kHalfCycle, r.inc, recip, n, [&](int32_t k, int32_t x) {
+		addEdge(out, k, x, g.ramp);
+		if (g.tri != 0) {
+			out[k] -= mulX(corner, mulX(kX - x, kX - x));
+		}
+	});
+	if (g.pulse != 0) {
+		forEachWrap(r.pulse ^ kHalfCycle, r.pulseInc, recip, n,
+		            [&](int32_t k, int32_t x) { addEdge(out, k, x, -g.pulse); });
+	}
+	if (g.tri != 0) {
+		// Its bottom corner, half a cycle on
+		forEachWrap(r.phase, r.inc, recip, n,
+		            [&](int32_t k, int32_t x) { out[k] += mulX(corner, mulX(kX - x, kX - x)); });
+	}
 }
+
+/// The EQ, the noise, the amplitude, and into the voice buffer
+template <bool kNoise>
+void finish(Voice& v, const int32_t* mix, int32_t n, int32_t dc, int32_t noise, int32_t* out, int32_t amplitude,
+            int32_t amplitudeIncrement) {
+	constexpr uint32_t kA = 196314165u, kC = 907633515u;
+	constexpr uint32_t kA2 = kA * kA, kC2 = kA * kC + kC;
+	constexpr uint32_t kA4 = kA2 * kA2, kC4 = kA2 * kC2 + kC2; // four steps of the generator at once
+	const int32x4_t eq = vdupq_n_s32(static_cast<int32_t>(kEq * 2147483648.f)), off = vdupq_n_s32(dc);
+	uint32x4_t seeds = vld1q_u32(v.seeds.data());
+	const int32x4_t loud = vdupq_n_s32(noise);
+	int32x4_t amp = vmlaq_n_s32(vdupq_n_s32(amplitude), int32x4_t{1, 2, 3, 4}, amplitudeIncrement);
+	const int32x4_t dAmp = vdupq_n_s32(amplitudeIncrement * 4);
+	int32x4_t last = vdupq_n_s32(v.last);
+	auto four = [&](int32_t i) __attribute__((always_inline)) {
+		const int32x4_t x = vld1q_s32(mix + i);
+		int32x4_t y = vsubq_s32(vsubq_s32(x, vqrdmulhq_s32(vextq_s32(last, x, 3), eq)), off);
+		last = x;
+		if constexpr (kNoise) {
+			y = vaddq_s32(y, veorq_s32(loud, vshrq_n_s32(vreinterpretq_s32_u32(seeds), 31)));
+			seeds = vmlaq_u32(vdupq_n_u32(kC4), seeds, vdupq_n_u32(kA4));
+		}
+		y = vqshlq_n_s32(vqrdmulhq_s32(y, amp), 4);
+		amp = vaddq_s32(amp, dAmp);
+		return y;
+	};
+	int32_t i = 0;
+	for (; i + 4 <= n; i += 4) {
+		vst1q_s32(out + i, vqaddq_s32(vld1q_s32(out + i), four(i)));
+	}
+	if (i < n) {
+		int32x4_t y = four(i);
+		for (; i < n; i++) {
+			vst1q_lane_s32(out + i, vqaddq_s32(vld1q_dup_s32(out + i), y), 0);
+			y = vextq_s32(y, y, 1);
+		}
+	}
+	if constexpr (kNoise) {
+		vst1q_u32(v.seeds.data(), seeds);
+	}
+	v.last = mix[n - 1];
+}
+
+/// Osc A when osc B bends its pitch or width sample by sample, or syncs it. mix comes with osc B in it.
+struct Bent {
+	Voice& v;
+	int32_t n;
+	int32_t* mix;
+	uint32_t* phase; ///< phase[-1]: the sample before
+	uint32_t* inc;   ///< Per sample
+	uint32_t* width; ///< The same
+	int32_t saw, pulse;
+	int32_t dSaw, dPulse; ///< Up to saw and pulse, a sample
+};
+
+/// The phases of samples from to to - 1
+[[gnu::always_inline]] inline uint32_t runPhases(const Bent& b, uint32_t p, int32_t from, int32_t to) {
+	for (int32_t i = from; i < to; i++) {
+		p += b.inc[i];
+		b.phase[i] = p;
+	}
+	return p;
+}
+
+/// Osc B wrapped x of a sample before sample k, so osc A starts over there. Its new phase back.
+uint32_t syncAt(const Bent& b, uint32_t before, int32_t k, int32_t x) {
+	const uint32_t inc = b.inc[k], width = b.width[k];
+	const uint32_t since = mulHigh(inc, static_cast<uint32_t>(x)) << 2;
+	const uint32_t would = before + inc; // where it would be by now
+	const uint32_t then = would - since; // and was when osc B wrapped
+	const uint32_t now = kHalfCycle + since;
+	auto below = [](uint32_t p, uint32_t q) { return static_cast<int32_t>(p) < static_cast<int32_t>(q); };
+	if (below(then, before)) {
+		// It wrapped by itself just before
+		addEdge(b.mix, k, past(would - kHalfCycle, inc), b.saw + b.pulse);
+	}
+	const int32_t drop = (static_cast<int32_t>(would) >> 1) - (static_cast<int32_t>(now) >> 1);
+	addEdge(b.mix, k, x, multiply_32x32_rshift32(b.saw, drop) << 1);
+	if (b.pulse != 0) {
+		if (would - width < inc && would - width > since) {
+			addEdge(b.mix, k, past(would - width, inc), -b.pulse); // up, before
+		}
+		if (!below(then, width)) {
+			addEdge(b.mix, k, x, b.pulse); // down, on the sync
+		}
+		if (!below(now, width)) {
+			addEdge(b.mix, k, past(std::min(now - width, inc), inc), -b.pulse); // and up again already
+		}
+	}
+	return now;
+}
+
+/// Osc A's waves from its phases, into the mix; and which samples are the first after an edge (1: a wrap, 2: the
+/// pulse's rise)
+template <bool kPulse>
+void bentWaves(const Bent& b, uint8_t* flags) {
+	const int32x4_t lanes = {1, 2, 3, 4};
+	int32x4_t gs = vmlaq_n_s32(vdupq_n_s32(b.saw - b.dSaw * b.n), lanes, b.dSaw);
+	int32x4_t gp = vmlaq_n_s32(vdupq_n_s32(b.pulse - b.dPulse * b.n), lanes, b.dPulse);
+	const int32x4_t ds = vdupq_n_s32(b.dSaw * 4), dp = vdupq_n_s32(b.dPulse * 4);
+	const uint32x4_t one = vdupq_n_u32(1);
+	for (int32_t i = 0; i < b.n; i += 4) {
+		const uint32x4_t p = vld1q_u32(b.phase + i), inc = vld1q_u32(b.inc + i);
+		const int32x4_t ph = vreinterpretq_s32_u32(p);
+		int32x4_t x = vqrdmulhq_s32(ph, gs);
+		uint32x4_t flag = vandq_u32(vcltq_s32(ph, vreinterpretq_s32_u32(vld1q_u32(b.phase + i - 1))), one);
+		gs = vaddq_s32(gs, ds);
+		if constexpr (kPulse) {
+			const uint32x4_t w = vld1q_u32(b.width + i);
+			const int32x4_t low = vreinterpretq_s32_u32(vcltq_s32(ph, vreinterpretq_s32_u32(w)));
+			x = vaddq_s32(x, veorq_s32(gp, low));
+			gp = vaddq_s32(gp, dp);
+			const uint32x4_t rise = vcltq_u32(vsubq_u32(vsubq_u32(p, w), one), vsubq_u32(inc, one));
+			flag = vorrq_u32(flag, vandq_u32(rise, vdupq_n_u32(2)));
+		}
+		// Stopped (half the sample rate and up): silent
+		const uint32x4_t stopped = vcgeq_u32(inc, vdupq_n_u32(INT32_MAX));
+		x = vbicq_s32(x, vreinterpretq_s32_u32(stopped));
+		flag = vbicq_u32(flag, stopped);
+		const uint16x4_t narrow = vmovn_u32(flag);
+		vst1_lane_u32(reinterpret_cast<uint32_t*>(flags + i),
+		              vreinterpret_u32_u8(vmovn_u16(vcombine_u16(narrow, narrow))), 0);
+		vst1q_s32(b.mix + i, vaddq_s32(vld1q_s32(b.mix + i), x));
+	}
+}
+
+void bentEdges(const Bent& b, const uint8_t* flags) {
+	for (int32_t i = 0; i < b.n; i += 4) {
+		uint32_t four = *reinterpret_cast<const uint32_t*>(flags + i);
+		if (four == 0) [[likely]] {
+			continue;
+		}
+		for (int32_t k = i; four != 0 && k < b.n; k++, four >>= 8) {
+			if ((four & 1) != 0) {
+				addEdge(b.mix, k, past(b.phase[k] - kHalfCycle, b.inc[k]), b.saw + b.pulse);
+			}
+			if ((four & 2) != 0) {
+				addEdge(b.mix, k, past(b.phase[k] - b.width[k], b.inc[k]), -b.pulse);
+			}
+		}
+	}
+}
+
+/// A pulse width (or phase), -1 to 1, as a phase
+[[gnu::always_inline]] inline uint32_t phaseOf(float x) {
+	return static_cast<uint32_t>(static_cast<int32_t>(std::clamp(x, -1.f, 0.99999994f) * 2147483648.f));
+}
+
 } // namespace
 
+Settings settingsFor(WaveA waveA, WaveB waveB, PolyModDest dest, bool sync, bool keysB, float mixA, float mixB,
+                     float noise, float pmEnv, float pmB, float pwA, float pwB, float semitonesB) {
+	Settings s{};
+	auto level = [](float x) { return static_cast<int32_t>(x * kOne); };
+	s.sawA = (waveA != WaveA::PULSE) ? level(mixA) : 0;
+	s.pulseA = (waveA != WaveA::SAW) ? level(mixA) : 0;
+	s.isSawB = waveB == WaveB::SAW || waveB == WaveB::SAW_TRIANGLE || waveB == WaveB::SAW_PULSE || waveB == WaveB::ALL;
+	s.isTriB = waveB == WaveB::TRIANGLE || waveB == WaveB::SAW_TRIANGLE || waveB == WaveB::TRIANGLE_PULSE
+	           || waveB == WaveB::ALL;
+	s.isPulseB =
+	    waveB == WaveB::PULSE || waveB == WaveB::SAW_PULSE || waveB == WaveB::TRIANGLE_PULSE || waveB == WaveB::ALL;
+	s.sawB = s.isSawB ? level(mixB * 0.5f) : 0;
+	s.pulseB = s.isPulseB ? level(mixB * 0.5f) : 0;
+	s.triB = s.isTriB ? level(mixB) : 0;
+	s.noise = level(noise * 0.5f);
+	s.pwA = phaseOf(pwA);
+	s.pwB = phaseOf(pwB);
+	s.pmEnv = pmEnv;
+	s.pmB = pmB;
+	s.semitonesB = semitonesB;
+	s.pmFreq = dest != PolyModDest::PW_A;
+	s.pmWidth = dest != PolyModDest::FREQ_A && s.pulseA != 0;
+	s.sync = sync;
+	s.keysB = keysB;
+	return s;
+}
+
 void trigger(Voice& v, float analog, uint32_t seed) {
+	auto random = [&seed]() {
+		seed = seed * 1664525u + 1013904223u;
+		return static_cast<float>(seed >> 8) * (1.f / 8388608.f) - 1.f; // -1 to 1
+	};
 	// Pro-53's Analog knob: up to about a quarter tone of drift on each oscillator and 10x as much on the poly mod
 	// depth (it also drifts the filter, which here is the Deluge's)
 	const float tune = (analog > 0.f) ? expf(5.f * analog) * 0.19205f : 0.f;
-	v.driftA = 0.01f * tune * unitRandom(seed);
-	v.driftB = 0.01f * tune * unitRandom(seed);
-	v.pmEnvRnd = 1.f + 0.1f * tune * unitRandom(seed);
+	v.ratioA = exp2f(0.01f * tune * random() * (1.f / 12.f));
+	v.driftB = 0.01f * tune * random();
+	v.pmEnvRnd = 1.f + 0.1f * tune * random();
 	// Free running oscillators: each note catches them somewhere
-	v.phaseA = phaseI(unitRandom(seed) * 0.999f);
-	v.phaseB = phaseI(unitRandom(seed) * 0.999f);
-	v.oscillatorA_Saw_AA2 = v.oscillatorA_Pulse_AA2 = 0.f;
-	v.oscillatorB_Saw_AA2 = v.oscillatorB_Pulse_AA2 = 0.f;
-	v.eqLast = 0.f;
-	v.noise = seed | 1u;
-	v.started = false;
+	v.phaseA = phaseOf(random() * 0.999f);
+	v.phaseB = phaseOf(random() * 0.999f);
+	v.tail = v.tailSaw = v.tailPulse = v.last = 0;
+	for (uint32_t& s : v.seeds) {
+		(void)random();
+		s = seed;
+	}
+	v.settled = v.started = v.still = false;
+	v.baseFor = 0;
+	v.recipAFor = 0;
 }
 
-float mixDc(const Settings& s) {
-	// Over a cycle osc A's pulse averages -pw (its saw 0); osc B's saw 0.5, its pulse 0.5 + 0.5 pw, its triangle 0, and
-	// its pulse and triangle are subtracted. Then the EQ, whose gain at DC is 1 - 0.171.
-	const float pulseA = s.oscillatorA_PulseActive ? -s.mixerOscillatorA * std::clamp(s.pwA, -1.f, 1.f) : 0.f;
-	const float pulseB = (s.oscillatorB_PulseA != 0.f) ? 0.5f + 0.5f * std::clamp(s.pwB, -1.f, 1.f) : 0.f;
-	return (pulseA + s.mixerOscillatorB * (s.oscillatorB_SawA - pulseB)) * (1.f - 0.171f);
+void useSettings(Voice& v, const Settings& s) {
+	v.settings = s;
+	v.still = false;
+	v.ratioB = exp2f((s.semitonesB + v.driftB) * (1.f / 12.f));
+	v.baseFor = 0;
 }
 
-Pitch pitchFor(const Voice& v, const Settings& settings, uint32_t baseIncrement) {
-	// Osc A at the Deluge's pitch, osc B against it (or against middle C off the keys); a cycle is 2 here
-	const float baseA = static_cast<float>(baseIncrement) * (1.f / 2147483648.f);
-	const float baseB = (settings.keysB ? static_cast<float>(baseIncrement) : kMiddleCIncrement) * (1.f / 2147483648.f);
-	return {baseA * exp2f(v.driftA * (1.f / 12.f)), baseB * exp2f((settings.semitonesB + v.driftB) * (1.f / 12.f))};
-}
+[[gnu::hot]] void render(Voice& v, uint32_t baseIncrement, float env, int32_t* out, int32_t n, int32_t amplitude,
+                         int32_t amplitudeIncrement) {
+	const Settings& s = v.settings;
+	n = std::min(n, kMaxRampSamples);
+	if (n <= 0) {
+		return;
+	}
+	if (baseIncrement != v.baseFor) {
+		v.baseFor = baseIncrement;
+		const float base = static_cast<float>(baseIncrement);
+		v.incA = static_cast<uint32_t>(std::min(base * v.ratioA, 2147483520.f));
+		// At or past the sample rate's half it stops
+		const float b = (s.keysB ? base : kMiddleCIncrement) * v.ratioB;
+		v.incB = (b < 2147483520.f) ? std::max<uint32_t>(static_cast<uint32_t>(b), 4) : 0;
+		v.recipB = (v.incB != 0) ? recipFor(v.incB) : 0;
+	}
 
-// The per sample code (step1 below) is v1.63's, unchanged. Runs of four samples in which no oscillator edge falls (no
-// wrap, pulse edge, triangle bottom or sync, osc A running) go four at a time in NEON lanes instead: the same
-// arithmetic in the same order in each lane, so the output is the same to the bit. The four are worked out first and
-// then tested: on an edge they are thrown away and run one at a time. On the A9 each sample of the per sample code is
-// one long chain (osc B, poly mod, osc A's pulse width back to an integer, its sign, the mixer); four lanes share one
-// chain. No loop unswitching: GCC would copy the loops once per setting (29 KB of code); the settings are tested per
-// four.
-[[gnu::noinline, gnu::hot, gnu::optimize("no-unswitch-loops")]] void
-render(Voice& voice, const Settings& settings, Pitch pitch, float env, float* out, int32_t n) {
-	// Work on a copy: out is floats too, so writing it could (as far as the compiler knows) change the voice, which
-	// would make it reload and store every phase and anti-aliasing term each sample. A local stays in registers.
-	Voice v = voice;
-	v.oscillatorA_F = pitch.a;
-	v.oscillatorB_F = pitch.b;
+	// Poly mod from the envelope: once a buffer
+	uint32_t incA = v.incA;
+	uint32_t pwTarget = s.pwA;
+	float modEnv = 0.f;
+	if (s.pmEnv > 0.f) {
+		modEnv = s.pmEnv * env * v.pmEnvRnd;
+		if (s.pmFreq) {
+			incA =
+			    static_cast<uint32_t>(std::clamp(static_cast<float>(incA) * (1.f + 0.4f * modEnv), 1.f, 2147483520.f));
+		}
+		if (s.pmWidth) {
+			pwTarget = phaseOf(static_cast<float>(static_cast<int32_t>(s.pwA)) * (1.f / 2147483648.f) - modEnv);
+		}
+	}
+	incA = std::max<uint32_t>(incA, 4);
 
-	// The mixer levels and pulse widths ramp across the buffer, as Pro-54 smooths its knobs
-	const float sawA = settings.mixerOscillatorA * settings.sawActiveA;
+	const std::array<int32_t, 5> to = {s.sawA, s.pulseA, s.sawB, s.pulseB, s.triB};
 	if (!v.started) {
-		v.mixA = settings.mixerOscillatorA;
-		v.sawA = sawA;
-		v.mixB = settings.mixerOscillatorB;
-		v.pwA = settings.pwA;
-		v.pwB = settings.pwB;
 		v.started = true;
+		v.levels = to;
+		v.pwA = pwTarget;
+		v.pwB = s.pwB;
 	}
-	const float step = (n > 0) ? 1.f / static_cast<float>(n) : 0.f;
-	const float dMixA = (settings.mixerOscillatorA - v.mixA) * step;
-	const float dSawA = (sawA - v.sawA) * step;
-	const float dMixB = (settings.mixerOscillatorB - v.mixB) * step;
-	const float dPwA = (settings.pwA - v.pwA) * step;
-	// The saws' anti-aliasing lands each wrap a sample late, which leaves a DC of their phase step: taken out too
-	const float dc =
-	    mixDcNoFlags(settings)
-	    + (1.f - 0.171f)
-	          * (sawA * v.oscillatorA_F + settings.mixerOscillatorB * settings.oscillatorB_SawA * v.oscillatorB_F);
-
-	float mixA = v.mixA;
-	float sawLevelA = v.sawA;
-	float mixerB = v.mixB;
-	float pwA = v.pwA;
-	const float polymodB = settings.polymodOscillatorB;
-	const float polymodEnv = settings.polymodEnvelopeF * env * v.pmEnvRnd;
-	const float mixerNoise = settings.mixerNoise;
-
-	// Everything the loop tests that holds for the buffer, worked out here
-	const bool pulseA = settings.oscillatorA_PulseActive;
-	const bool syncOn = settings.oscillatorSyncActive;
-	const float fmPm = settings.oscillatorA_FM_PM;
-	const float pwPm = settings.oscillatorA_PW_PM;
-	const float sawB = settings.oscillatorB_SawA;
-	const bool triB = settings.oscillatorB_TriA;
-	const bool pulseB = nonZero(settings.oscillatorB_PulseA);
-	const bool noiseOn = nonZero(mixerNoise);
-
-	// Osc B: its frequency holds for the buffer. It runs when heard, when it poly mods osc A or when osc A syncs to it;
-	// otherwise its phase just moves on.
-	const float fB = fastMax(v.oscillatorB_F, 0.f);
-	const bool bStopped = std::bit_cast<int32_t>(fB) >= std::bit_cast<int32_t>(1.f); // fB >= 1 (fB is 0 or more)
-	const bool runB =
-	    !bStopped
-	    && (syncOn || nonZero(polymodB)
-	        || ((nonZero(v.mixB) || nonZero(settings.mixerOscillatorB)) && (nonZero(sawB) || triB || pulseB)));
-	const uint32_t incB = bStopped ? 0u : stepI(fB);
-	const float rcpB = positive(fB) ? 1.f / fB : 0.f; // one divide here, not one per pulse edge
-	// Osc B's pulse width as a phase, ramped (the knob is -1 to 1 already)
-	const uint32_t pwBFrom = phaseI(v.pwB);
-	const int32_t dPwB = static_cast<int32_t>(
-	    (fastClamp(settings.pwB, -1.f, 0.99999994f) - fastClamp(v.pwB, -1.f, 0.99999994f)) * step * 2147483648.f);
-
-	// Osc A's frequency moves every sample only when osc B poly mods it; its pulse width likewise, or while its knob
-	// moves
-	const bool fmPerSample = nonZero(fmPm) && nonZero(polymodB);
-	const bool pwPerSample = pulseA && ((nonZero(pwPm) && nonZero(polymodB)) || nonZero(dPwA));
-	const float fAHeld = fastMax(v.oscillatorA_F * (1.0f + fmPm * polymodEnv), 0.0f);
-	const uint32_t incAHeld = stepI(fAHeld);
-	const float rcpAHeld = positive(fAHeld) ? 1.f / fAHeld : 0.f;
-	const uint32_t pwAHeld = phaseI(pwA + pwPm * polymodEnv);
-
-	uint32_t pA = v.phaseA, pB = v.phaseB, pwBI = pwBFrom;
-	float sawAA2A = v.oscillatorA_Saw_AA2, pulseAA2A = v.oscillatorA_Pulse_AA2;
-	float sawAA2B = v.oscillatorB_Saw_AA2, pulseAA2B = v.oscillatorB_Pulse_AA2;
-	float eqLast = v.eqLast;
-	uint32_t noise = v.noise;
-
-	if (!runB) {
-		pB = bStopped ? 0u : pB + incB * static_cast<uint32_t>(n);
-		sawAA2B = pulseAA2B = 0.f;
+	// Levels and widths ramp across the buffer, as Pro-54 smooths its knobs. Most buffers nothing moves.
+	std::array<int32_t, 5> from, d;
+	const bool moving = !v.still;
+	if (moving) [[unlikely]] {
+		for (int32_t i = 0; i < 5; i++) {
+			d[i] = rampStep(v.levels[i], to[i], n);
+			from[i] = to[i] - d[i] * n;
+		}
 	}
+	const int32_t dPwA = (pwTarget != v.pwA) ? rampStep(0, static_cast<int32_t>(pwTarget - v.pwA), n) : 0;
+	const int32_t dPwB = (s.pwB != v.pwB)
+	                         ? std::clamp(rampStep(0, static_cast<int32_t>(s.pwB - v.pwB), n),
+	                                      -static_cast<int32_t>(v.incB >> 2), static_cast<int32_t>(v.incB >> 2))
+	                         : 0;
 
-	// One sample, as v1.63's loop
-	auto step1 = [&](int32_t i) __attribute__((always_inline)) {
-		mixA += dMixA;
-		sawLevelA += dSawA;
-		mixerB += dMixB;
-		pwA += dPwA;
+	const bool runB = v.incB != 0;
+	const bool bends = runB && s.pmB > 0.f && (s.pmFreq || s.pmWidth);
+	const bool sync = runB && s.sync;
+	const bool usePulseA = (to[PULSE_A] | v.levels[PULSE_A]) != 0; // (v.levels are to when still)
+	// The plain way needs osc A's width to move slower than its phase, and the phase to hold its step
+	const bool plain =
+	    !bends && !sync && incA < 0x70000000u && (!usePulseA || static_cast<uint32_t>(std::abs(dPwA)) <= (incA >> 2));
 
-		float OscB_Saw = 0.f, OscB_Pulse = 0.f, OscB_Tri = 0.f, OscA_Saw, OscA_Pulse = 0.f;
-		bool oscillatorSyncNow = false;
-		float Osc_Sync_x = 0.f;
+	alignas(16) int32_t mix[kRoom];
+	const Ramps rampsB{v.phaseB, v.incB, v.phaseB - v.pwB + kHalfCycle, v.incB - static_cast<uint32_t>(dPwB)};
+	const bool heardB =
+	    runB && (to[SAW_B] | to[PULSE_B] | to[TRI_B] | v.levels[SAW_B] | v.levels[PULSE_B] | v.levels[TRI_B]) != 0;
+	int32_t dc = 0;
 
-		// Oscillator B
-		if (runB) {
-			const float f = fB;
-			const uint32_t before = pB;
-			pB += incB;
-			pwBI += static_cast<uint32_t>(dPwB);
-			const float ph = phaseF(pB);
-			if (static_cast<int32_t>(pB) < static_cast<int32_t>(before)) [[unlikely]] { // ph_mask_p=1, dn_mask=1
-				oscillatorSyncNow = syncOn;                                             // Sync OSC-A now if sync is on
-
-				float d = 1.0f + ph; // float d = 1 - ph_abs;
-				float x = d * rcpB;
-				float x_1 = x - 1.0f;
-				Osc_Sync_x = x;
-
-				const float aa_dn_1 = (2.0f - x * x); // first part of anti-aliasing
-				const float y_saw = ph + sawAA2B + aa_dn_1;
-				const float aa_dn_2 = x_1 * x_1;
-				sawAA2B = aa_dn_2;                // second part of anti-aliasing, use once then reset
-				OscB_Saw = sawB * (y_saw + 1.0f); // add one to give correct modulation DC offset
-
-				if (pulseB) {
-					const float ph2_sign = kSignF[notBelow(pB, pwBI)];
-					const uint32_t ph3 = pB - pwBI; // getPhase(ph - pw)
-					if (within(ph3, incB)) {        // up_mask=1
-						const float x3 = phaseF(ph3) * rcpB;
-						const float x3_1 = x3 - 1.0f;
-						const float aa_up_1 = (2.0f - x3 * x3); // first part of anti-aliasing
-						const float aa_up_2 = x3_1 * x3_1;
-						const float y_pulse = ph2_sign + pulseAA2B + aa_dn_1 - aa_up_1;
-						pulseAA2B = aa_dn_2 - aa_up_2;      // second part of anti-aliasing, use once then reset
-						OscB_Pulse = 0.5f - 0.5f * y_pulse; // add one to give correct modulation DC offset
-					}
-					else {
-						const float y_pulse = ph2_sign + pulseAA2B + aa_dn_1;
-						pulseAA2B = aa_dn_2;                // second part of anti-aliasing, reset
-						OscB_Pulse = 0.5f - 0.5f * y_pulse; // add one to give correct modulation DC offset
-					}
-				}
-
-				if (triB) {
-					const float aa_top = (x * (2.0f - x) - 1.0f);
-					if (within(pB, incB)) { // btm_mask=1
-						const float aa_btm = (1.0f - rcpB * (2.0f + rcpB));
-						OscB_Tri = 0.5f - (0.5f * f - ph) - f * (aa_top - aa_btm);
-					}
-					else { // btm_mask=0
-						OscB_Tri = 0.5f - (0.5f * f - ph) - f * (aa_top);
-					}
-				}
+	if (plain) {
+		if (incA != v.recipAFor) {
+			v.recipAFor = incA;
+			v.recipA = recipFor(incA);
+		}
+		const Ramps rampsA{v.phaseA, incA, v.phaseA - v.pwA + kHalfCycle, incA - static_cast<uint32_t>(dPwA)};
+		const Gains toA{to[SAW_A] + to[PULSE_A], to[PULSE_A], 0};
+		const Gains toB{to[SAW_B] + to[PULSE_B], to[PULSE_B], to[TRI_B]};
+		if (moving) {
+			fillFor<false>(mix, n, rampsA, {from[SAW_A] + from[PULSE_A], from[PULSE_A], 0},
+			               {d[SAW_A] + d[PULSE_A], d[PULSE_A], 0});
+		}
+		else {
+			fillFor<false>(mix, n, rampsA, toA, {});
+		}
+		mix[0] += v.tail;
+		mix[n] = 0;
+		if (heardB) {
+			if (moving) {
+				fillFor<true>(mix, n, rampsB, {from[SAW_B] + from[PULSE_B], from[PULSE_B], from[TRI_B]},
+				              {d[SAW_B] + d[PULSE_B], d[PULSE_B], d[TRI_B]});
 			}
 			else {
-				const float y_saw = ph + sawAA2B;
-				sawAA2B = 0;                      // second part of anti-aliasing, reset
-				OscB_Saw = sawB * (y_saw + 1.0f); // add one to give correct modulation DC offset
+				fillFor<true>(mix, n, rampsB, toB, {});
+			}
+			mix[n] = 0;
+			addEdges(mix, n, rampsB, v.recipB, toB);
+		}
+		addEdges(mix, n, rampsA, v.recipA, toA);
+		v.phaseA += incA * static_cast<uint32_t>(n);
+		v.tailSaw = v.tailPulse = 0;
+	}
+	else {
+		if (!moving) {
+			from = to;
+			d = {};
+		}
+		alignas(16) int32_t sawB[kRoom], pulseB[kRoom];
+		alignas(16) uint32_t inc[kRoom], width[kRoom], phases[kRoom + 4];
+		alignas(16) uint8_t flags[kRoom];
+		// Osc B by itself: its saw, and its pulse and triangle (poly mod hears those upside down)
+		const bool pt = runB && (s.isPulseB || s.isTriB);
+		const bool saw = runB && s.isSawB;
+		constexpr auto kHalf = static_cast<int32_t>(kOne * 0.5f);
+		if (saw) {
+			fillFor<false>(sawB, n, rampsB, {kHalf, 0, 0}, {});
+			sawB[0] += v.tailSaw;
+			sawB[n] = 0;
+			addEdges(sawB, n, rampsB, v.recipB, {kHalf, 0, 0});
+			v.tailSaw = sawB[n];
+		}
+		else {
+			std::fill_n(sawB, n, 0);
+			v.tailSaw = 0;
+		}
+		const Gains gPt{s.isPulseB ? kHalf : 0, s.isPulseB ? kHalf : 0, s.isTriB ? 2 * kHalf : 0};
+		if (pt) {
+			fillFor<false>(pulseB, n, rampsB, gPt, {});
+			pulseB[0] += v.tailPulse;
+			pulseB[n] = 0;
+			addEdges(pulseB, n, rampsB, v.recipB, gPt);
+			v.tailPulse = pulseB[n];
+		}
+		else {
+			std::fill_n(pulseB, n, 0);
+			v.tailPulse = 0;
+		}
 
-				if (pulseB) {
-					const float ph2_sign = kSignF[notBelow(pB, pwBI)];
-					const uint32_t ph3 = pB - pwBI;
-					float y_pulse = ph2_sign + pulseAA2B;
-					pulseAA2B = 0;                        // second part of anti-aliasing, reset
-					if (within(ph3, incB)) [[unlikely]] { // up_mask=1
-						const float x3 = phaseF(ph3) * rcpB;
-						const float x3_1 = x3 - 1.0f;
-						y_pulse -= (2.0f - x3 * x3); // first part of anti-aliasing
-						pulseAA2B = -(x3_1 * x3_1);  // second part of anti-aliasing, use once then reset
-					}
-					OscB_Pulse = 0.5f - 0.5f * y_pulse;
-				}
-
-				if (triB) {
-					const float ph_sign = kSignF[static_cast<int32_t>(pB) >= 0]; // for tri
-					OscB_Tri = 0.5f + ph_sign * (0.5f * f - ph);
-					if (within(pB, incB)) [[unlikely]] { // btm_mask=1
-						const float x5 = ph * rcpB;
-						OscB_Tri += f * (x5 * (2.0f - x5) - 1.0f);
-					}
-				}
+		// Osc A's pitch and width for each sample. Poly mod in 2^25ths.
+		constexpr float kMod = 33554432.f;
+		const float pwBNow = static_cast<float>(static_cast<int32_t>(s.pwB)) * (1.f / 2147483648.f);
+		const float rest = modEnv + s.pmB * ((s.isSawB ? 0.5f : 0.f) + (s.isPulseB ? 0.5f + 0.5f * pwBNow : 0.f));
+		const bool bendFreq = bends && s.pmFreq, bendWidth = bends && s.pmWidth;
+		// (osc B reaches 2.5: 2 bits up from 2^27, by a depth that takes 4 off)
+		const int32x4_t depth = vdupq_n_s32(static_cast<int32_t>(s.pmB * 0.0625f * 2147483648.f));
+		const int32x4_t restF = vdupq_n_s32(static_cast<int32_t>(std::min(rest, 40.f) * kMod));
+		const int32x4_t fm = vdupq_n_s32(static_cast<int32_t>(0.4f * 2147483648.f));
+		const int32x4_t one = vdupq_n_s32(static_cast<int32_t>(kMod)), zero = vdupq_n_s32(0);
+		const int32x4_t base = vdupq_n_s32(static_cast<int32_t>(v.incA));
+		const uint32x4_t held = vdupq_n_u32(incA);
+		uint32x4_t w = vmlaq_n_u32(vdupq_n_u32(v.pwA), uint32x4_t{1, 2, 3, 4}, static_cast<uint32_t>(dPwA));
+		const uint32x4_t dW = vdupq_n_u32(static_cast<uint32_t>(dPwA) * 4);
+		const int32x4_t knob = vdupq_n_s32(static_cast<int32_t>(s.pwA) >> 6);
+		for (int32_t i = 0; i < n; i += 4) {
+			int32x4_t m = zero;
+			if (bends) {
+				m = vaddq_s32(
+				    vqrdmulhq_s32(vqshlq_n_s32(vsubq_s32(vld1q_s32(sawB + i), vld1q_s32(pulseB + i)), 2), depth),
+				    restF);
+			}
+			if (bendFreq) {
+				const int32x4_t by = vmaxq_s32(vaddq_s32(one, vqrdmulhq_s32(m, fm)), zero);
+				vst1q_u32(inc + i,
+				          vorrq_u32(vreinterpretq_u32_s32(vqshlq_n_s32(vqrdmulhq_s32(by, base), 6)), vdupq_n_u32(1)));
+			}
+			else {
+				vst1q_u32(inc + i, held);
+			}
+			if (bendWidth) {
+				vst1q_u32(width + i, vreinterpretq_u32_s32(vqshlq_n_s32(vsubq_s32(knob, m), 6)));
+			}
+			else {
+				vst1q_u32(width + i, w);
+				w = vaddq_u32(w, dW);
 			}
 		}
 
-		// Poly Mod
-		const float OscB_PulseTri = OscB_Pulse + OscB_Tri;
-		const float PolyMod = polymodB * (OscB_Saw + OscB_PulseTri) + polymodEnv;
-
-		// Oscillator A
-		{
-			float f = fAHeld;
-			uint32_t incA = incAHeld;
-			if (fmPerSample) {
-				f = fastMax(v.oscillatorA_F * (1.0f + fmPm * PolyMod), 0.0f);
-				incA = stepI(f);
-			}
-			uint32_t pwAI = pwAHeld;
-			if (pwPerSample) {
-				pwAI = phaseI(pwA + pwPm * PolyMod);
-			}
-
-			if (incA >= 0x80000000u) [[unlikely]] { // f_mask=0
-				pA = 0;
-				OscA_Saw = 0.0f;
-				OscA_Pulse = 0.0f;
-			}
-			else if (oscillatorSyncNow) [[unlikely]] {
-				// Rare (once a cycle of osc B): Pro-54's float maths, then back to the integer phase
-				float ph = phaseF(pA) + f;
-				const float ph_pwm = phaseF(pwAI);
-				const float x_snc = Osc_Sync_x;
-				const float x_snc_1 = x_snc - 1.0f;
-				const float d_snc = x_snc * f;
-				const float snc_ph = d_snc - 1.0f;
-				const float ph_adj = ph - d_snc;
-
-				if (ph_adj >= 1.0f) //  ph_mask_p=1, dn_mask=1
-				{
-					ph = ph - 2.0f;
-
-					const float ph_abs = std::fabs(ph);
-					const float d = 1.0f - ph_abs;
-					const float f_rcp = 1.0f / f; // reciprocal estimate operator
-					const float x = d * f_rcp;
-					const float x_1 = x - 1.0f;
-
-					float ph2 = ph;
-					const float ph_snc_change = (snc_ph - ph);
-					ph = ph + ph_snc_change;
-
-					const float snc_aa_amp = (-0.5f) * ph_snc_change;
-
-					const float aa_dn_1 = (2.0f - x * x);          // first part of anti-aliasing
-					const float aa_snc_1 = (2.0f - x_snc * x_snc); // first part of anti-aliasing
-					const float aa_snc_1_saw = aa_snc_1 * snc_aa_amp;
-
-					const float aa_dn_2 = x_1 * x_1;          // second part of anti-aliasing, use once then reset
-					const float aa_snc_2 = x_snc_1 * x_snc_1; // second part of anti-aliasing, use once then reset
-					const float aa_snc_2_saw =
-					    aa_snc_2 * snc_aa_amp; // second part of anti-aliasing, use once then reset
-
-					const float y_saw = ph + sawAA2A + aa_dn_1 + aa_snc_1_saw;
-					sawAA2A = aa_dn_2 + aa_snc_2_saw;
-					OscA_Saw = sawLevelA * y_saw;
-
-					if (pulseA) {
-						ph2 = ph2 - ph_pwm;
-
-						const float ph3 = getPhase(ph2);
-						float ph4 = ph2 + ph_snc_change;
-
-						float aa_up_snc_1 = 0.0f, aa_up_snc_2 = 0.0f; // Cmajor starts a variable at 0
-						if (ph4 * (ph4 + ph_snc_change - f) < 0.0f)   // up_snc_mask=1
-						{
-							float x4 = std::fabs(ph4) * f_rcp;
-							float x4_1 = x4 - 1.0f;
-							aa_up_snc_1 = (2.0f - x4 * x4); // first part of anti-aliasing
-							aa_up_snc_2 = x4_1 * x4_1;      // second part of anti-aliasing, use once then reset
-						}
-
-						float aa_snc_1_pulse = 0.0f, aa_snc_2_pulse = 0.0f;
-						if ((ph2 - d_snc) > 0.0f) // snc_pulse_mask=1
-						{
-							aa_snc_1_pulse = aa_snc_1;
-							aa_snc_2_pulse = aa_snc_2;
-						}
-
-						const float ph2_sign = sgn(ph - ph_pwm);
-						float pulse_aa_2 = pulseAA2A;
-
-						if ((ph3 - d_snc) * (ph3 - f) < 0.0f) // up_mask=1
-						{
-							const float ph3_abs = std::fabs(ph3);
-							const float x3 = ph3_abs * f_rcp;
-							const float x3_1 = x3 - 1.0f;
-							const float aa_up_1 = (2.0f - x3 * x3); // first part of anti-aliasing
-							const float aa_up_2 = x3_1 * x3_1;      // second part of anti-aliasing, use once then reset
-							const float y_pulse =
-							    ph2_sign + pulse_aa_2 + aa_dn_1 - aa_up_1 - aa_up_snc_1 + aa_snc_1_pulse;
-							pulse_aa_2 = aa_dn_2 - aa_up_2 - aa_up_snc_2
-							             + aa_snc_2_pulse; // second part of anti-aliasing, use once then reset
-							OscA_Pulse = mixA * y_pulse;
-						}
-						else {
-							const float y_pulse = ph2_sign + pulse_aa_2 + aa_dn_1 - aa_up_snc_1 + aa_snc_1_pulse;
-							pulse_aa_2 = aa_dn_2 - aa_up_snc_2
-							             + aa_snc_2_pulse; // second part of anti-aliasing, use once then reset
-							OscA_Pulse = mixA * y_pulse;
-						}
-						pulseAA2A = pulse_aa_2;
-					}
-				}
-				else // dn_mask=0
-				{
-					float ph2 = ph;
-					const float ph_snc_change = (snc_ph - ph);
-					ph = ph + ph_snc_change;
-
-					const float snc_aa_amp = (-0.5f) * ph_snc_change;
-
-					const float aa_snc_1 = (2.0f - x_snc * x_snc); // first part of anti-aliasing
-					const float aa_snc_1_saw = aa_snc_1 * snc_aa_amp;
-
-					const float aa_snc_2 = x_snc_1 * x_snc_1; // second part of anti-aliasing, use once then reset
-					const float aa_snc_2_saw =
-					    aa_snc_2 * snc_aa_amp; // second part of anti-aliasing, use once then reset
-
-					const float y_saw = ph + sawAA2A + aa_snc_1_saw;
-					sawAA2A = aa_snc_2_saw;
-					OscA_Saw = sawLevelA * y_saw;
-
-					if (pulseA) {
-						ph2 = ph2 - ph_pwm;
-
-						const float ph3 = getPhase(ph2);
-						const float ph4 = ph2 + ph_snc_change;
-						float aa_up_snc_1 = 0.0f, aa_up_snc_2 = 0.0f; // Cmajor starts a variable at 0
-
-						if (ph4 * (ph4 + ph_snc_change - f) < 0.0f) // up_snc_mask=1
-						{
-							const float x4 = std::fabs(ph4) / f;
-							const float x4_1 = x4 - 1.0f;
-							aa_up_snc_1 = (2.0f - x4 * x4); // first part of anti-aliasing
-							aa_up_snc_2 = x4_1 * x4_1;      // second part of anti-aliasing, use once then reset
-						}
-
-						float aa_snc_1_pulse = 0.0f, aa_snc_2_pulse = 0.0f;
-						if ((ph2 - d_snc) > 0.0f) // snc_pulse_mask=1
-						{
-							aa_snc_1_pulse = aa_snc_1;
-							aa_snc_2_pulse = aa_snc_2;
-						}
-
-						const float ph2_sign = sgn(ph - ph_pwm);
-						float pulse_aa_2 = pulseAA2A;
-
-						if ((ph3 - d_snc) * (ph3 - f) < 0.0f) // up_mask=1
-						{
-							const float ph3_abs = std::fabs(ph3);
-							const float x3 = ph3_abs / f;
-							const float x3_1 = x3 - 1.0f;
-							const float aa_up_1 = (2.0f - x3 * x3); // first part of anti-aliasing
-							const float aa_up_2 = x3_1 * x3_1;      // second part of anti-aliasing, use once then reset
-							const float y_pulse = ph2_sign + pulse_aa_2 - aa_up_1 - aa_up_snc_1 + aa_snc_1_pulse;
-							pulse_aa_2 = -aa_up_2 - aa_up_snc_2
-							             + aa_snc_2_pulse; // second part of anti-aliasing, use once then reset
-							OscA_Pulse = mixA * y_pulse;
-						}
-						else {
-							const float y_pulse = ph2_sign + pulse_aa_2 - aa_up_snc_1 + aa_snc_1_pulse;
-							pulse_aa_2 =
-							    -aa_up_snc_2 + aa_snc_2_pulse; // second part of anti-aliasing, use once then reset
-							OscA_Pulse = mixA * y_pulse;
-						}
-
-						pulseAA2A = pulse_aa_2;
-					}
-				}
-				pA = phaseI(ph); // the sync's new phase, snc_ph
-			}
-			else // no sync
-			{
-				const uint32_t before = pA;
-				pA += incA;
-				const float ph = phaseF(pA);
-				if (static_cast<int32_t>(pA) < static_cast<int32_t>(before)) [[unlikely]] { // ph_mask_p=1, dn_mask=1
-					const float d = 1.0f + ph;                                              // float d = 1 - ph_abs;
-					const float f_rcp = fmPerSample ? 1.0f / f : rcpAHeld; // reciprocal estimate operator
-					const float x = d * f_rcp;
-					const float x_1 = x - 1.0f;
-					const float aa_dn_1 = (2.0f - x * x); // first part of anti-aliasing
-					const float aa_dn_2 = x_1 * x_1;      // second part of anti-aliasing, use once then reset
-
-					const float y_saw = ph + sawAA2A + aa_dn_1;
-					sawAA2A = aa_dn_2;
-					OscA_Saw = sawLevelA * y_saw;
-
-					if (pulseA) {
-						const float ph2_sign = kSignF[notBelow(pA, pwAI)];
-						const uint32_t ph3 = pA - pwAI; // getPhase(ph - pw)
-						float pulse_aa_2 = pulseAA2A;
-
-						if (within(ph3, incA)) // up_mask=1
-						{
-							const float x3 = phaseF(ph3) * f_rcp;
-							const float x3_1 = x3 - 1.0f;
-							const float aa_up_1 = (2.0f - x3 * x3); // first part of anti-aliasing
-							const float aa_up_2 = x3_1 * x3_1;      // second part of anti-aliasing, use once then reset
-							const float y_pulse = ph2_sign + pulse_aa_2 + aa_dn_1 - aa_up_1;
-							pulse_aa_2 = aa_dn_2 - aa_up_2; // second part of anti-aliasing, use once then reset
-							OscA_Pulse = mixA * y_pulse;
-						}
-						else {
-							const float y_pulse = ph2_sign + pulse_aa_2 + aa_dn_1;
-							pulse_aa_2 = aa_dn_2; // second part of anti-aliasing, reset
-							OscA_Pulse = mixA * y_pulse;
-						}
-						pulseAA2A = pulse_aa_2;
-					}
-				}
-				else // dn_mask=0
-				{
-					const float y_saw = ph + sawAA2A;
-					sawAA2A = 0;
-					OscA_Saw = sawLevelA * y_saw;
-
-					if (pulseA) {
-						const float ph2_sign = kSignF[notBelow(pA, pwAI)];
-						const uint32_t ph3 = pA - pwAI;
-						float y_pulse = ph2_sign + pulseAA2A;
-						pulseAA2A = 0;                        // second part of anti-aliasing, use once then reset
-						if (within(ph3, incA)) [[unlikely]] { // up_mask=1
-							const float x3 = phaseF(ph3) * (fmPerSample ? 1.0f / f : rcpAHeld);
-							const float x3_1 = x3 - 1.0f;
-							y_pulse -= (2.0f - x3 * x3); // first part of anti-aliasing
-							pulseAA2A = -(x3_1 * x3_1);  // second part of anti-aliasing, use once then reset
-						}
-						OscA_Pulse = mixA * y_pulse;
-					}
-				}
-			}
+		// Osc B in the mix, its level (up to 2) moving
+		const int32_t mixB = std::max({to[SAW_B] * 2, to[PULSE_B] * 2, to[TRI_B]});
+		const int32_t mixBFrom = std::max({from[SAW_B] * 2, from[PULSE_B] * 2, from[TRI_B]});
+		const int32_t dMixB = rampStep(mixBFrom, mixB, n);
+		int32x4_t gB = vmlaq_n_s32(vdupq_n_s32(mixBFrom * 2), int32x4_t{1, 2, 3, 4}, dMixB * 2);
+		const int32x4_t dB = vdupq_n_s32(dMixB * 8);
+		for (int32_t i = 0; i < n; i += 4) {
+			const int32x4_t x = vaddq_s32(vld1q_s32(sawB + i), vld1q_s32(pulseB + i));
+			vst1q_s32(mix + i, vshlq_n_s32(vqrdmulhq_s32(vshlq_n_s32(x, 2), gB), 1));
+			gB = vaddq_s32(gB, dB);
 		}
+		mix[0] += v.tail;
+		mix[n] = 0;
 
-		// EQ: boosts the top (up to 3.1 dB at Nyquist) to make up for the anti-aliasing
-		const float EQ_In = OscA_Pulse + OscA_Saw + mixerB * (OscB_Saw - OscB_PulseTri);
-		float y = EQ_In + -0.171f * eqLast - dc;
-		eqLast = EQ_In;
-
-		// Noise, then the mixer (no noise heard: its register rests)
-		if (noiseOn) {
-			noise = nextNoise(noise);
-			y += mixerNoise * (-0.5f + static_cast<float>(noise & 1u));
+		uint32_t* phase = phases + 4;
+		phase[-1] = v.phaseA;
+		const Bent b{v, n, mix, phase, inc, width, to[SAW_A], to[PULSE_A], d[SAW_A], d[PULSE_A]};
+		uint32_t p = v.phaseA;
+		int32_t done = 0;
+		std::array<uint8_t, kMaxRampSamples> syncs;
+		int32_t numSyncs = 0;
+		if (sync) {
+			forEachWrap(rampsB.phase ^ kHalfCycle, rampsB.inc, v.recipB, n, [&](int32_t k, int32_t x) {
+				p = runPhases(b, p, done, k);
+				p = syncAt(b, p, k, x);
+				phase[k] = p;
+				done = k + 1;
+				syncs[numSyncs++] = static_cast<uint8_t>(k);
+			});
 		}
-		out[i] = y;
-	};
-
-	// Four at a time, unless osc A is held stopped (its frequency at or above the sample rate's half). Four samples
-	// with an edge, and the last few of the buffer, go one at a time (step1).
-	const bool quad = fmPerSample || incAHeld < 0x80000000u;
-	const bool ramps = nonZero(dMixA) || nonZero(dSawA) || nonZero(dMixB) || nonZero(dPwA);
-	// A level held at zero is left out: its term would only add a zero (x + 0 is x)
-	const bool sawAHeard = ramps || nonZero(sawLevelA);
-	const bool mixBHeard = ramps || nonZero(mixerB);
-	const uint32x4_t k1234 = {1u, 2u, 3u, 4u};
-	const uint32x4_t incB4 = vmulq_n_u32(k1234, incB);
-	const uint32x4_t incA4 = vmulq_n_u32(k1234, incAHeld);
-	const uint32x4_t dPwB4 = vmulq_n_u32(k1234, static_cast<uint32_t>(dPwB));
-	const float halfFB = 0.5f * fB;
-	int32_t i = 0;
-	while (true) {
-		if (quad && i + 4 <= n) {
-			// Into the lanes: what the last sample left (an anti-aliasing term lands on the first sample only)
-			float32x4_t aaSawA = first(sawAA2A), aaPulseA = first(pulseAA2A);
-			float32x4_t aaSawB = first(sawAA2B), aaPulseB = first(pulseAA2B);
-			float32x4_t eqPrev = vdupq_n_f32(eqLast); // lane 3: the sample before
-			uint32x4_t pAPrev = vdupq_n_u32(pA);      // lane 3: osc A's phase
-			uint32x4_t pBPrev = vdupq_n_u32(pB);      // lane 3: osc B's phase
-			float32x4_t mixA4 = vdupq_n_f32(mixA), sawLevel4 = vdupq_n_f32(sawLevelA);
-			float32x4_t mixB4 = vdupq_n_f32(mixerB), pwA4 = vdupq_n_f32(pwA);
-			bool moved = false;
-			do {
-				float mixAN = mixA, sawLevelAN = sawLevelA, mixerBN = mixerB, pwAN = pwA;
-				if (ramps) {
-					// Four sums in a row, as the per sample code
-					const float a1 = mixA + dMixA, a2 = a1 + dMixA, a3 = a2 + dMixA, a4 = a3 + dMixA;
-					const float s1 = sawLevelA + dSawA, s2 = s1 + dSawA, s3 = s2 + dSawA, s4 = s3 + dSawA;
-					const float b1 = mixerB + dMixB, b2 = b1 + dMixB, b3 = b2 + dMixB, b4 = b3 + dMixB;
-					const float w1 = pwA + dPwA, w2 = w1 + dPwA, w3 = w2 + dPwA, w4 = w3 + dPwA;
-					mixA4 = float32x4_t{a1, a2, a3, a4};
-					sawLevel4 = float32x4_t{s1, s2, s3, s4};
-					mixB4 = float32x4_t{b1, b2, b3, b4};
-					pwA4 = float32x4_t{w1, w2, w3, w4};
-					mixAN = a4, sawLevelAN = s4, mixerBN = b4, pwAN = w4;
-				}
-
-				// Oscillator B
-				const float32x4_t zero = vdupq_n_f32(0.f);
-				float32x4_t oscBSaw = zero, oscBPulse = zero, oscBTri = zero;
-				uint32x4_t edge = vdupq_n_u32(0u);
-				uint32x4_t pB4 = pBPrev;
-				if (runB) {
-					pB4 = vaddq_u32(vdupq_lane_u32(vget_high_u32(pBPrev), 1), incB4);
-					edge = vcltq_s32(vreinterpretq_s32_u32(pB4), vreinterpretq_s32_u32(vextq_u32(pBPrev, pB4, 3)));
-					const uint32x4_t incBm1 = vdupq_n_u32(incB - 1u);
-					const float32x4_t ph = phaseF4(pB4);
-					oscBSaw = vmulq_n_f32(vaddq_f32(vaddq_f32(ph, aaSawB), vdupq_n_f32(1.f)), sawB);
-					if (pulseB) {
-						const uint32x4_t pw = vaddq_u32(vdupq_n_u32(pwBI), dPwB4);
-						edge = vorrq_u32(edge, within4(vsubq_u32(pB4, pw), incBm1));
-						const float32x4_t yPulse = vaddq_f32(sign4(pB4, pw), aaPulseB);
-						oscBPulse = vsubq_f32(vdupq_n_f32(0.5f), vmulq_n_f32(yPulse, 0.5f));
-					}
-					if (triB) {
-						edge = vorrq_u32(edge, within4(pB4, incBm1));
-						const float32x4_t phSign = sign4(pB4, vdupq_n_u32(0u));
-						oscBTri = vaddq_f32(vdupq_n_f32(0.5f), vmulq_f32(phSign, vsubq_f32(vdupq_n_f32(halfFB), ph)));
-					}
-				}
-
-				// Poly Mod
-				const float32x4_t pulseTri = vaddq_f32(oscBPulse, oscBTri);
-				const float32x4_t polyMod =
-				    vaddq_f32(vmulq_n_f32(vaddq_f32(oscBSaw, pulseTri), polymodB), vdupq_n_f32(polymodEnv));
-
-				// Oscillator A
-				uint32x4_t incA, pA4;
-				if (fmPerSample) {
-					const float32x4_t f = vmaxq_f32(
-					    vmulq_n_f32(vaddq_f32(vdupq_n_f32(1.f), vmulq_n_f32(polyMod, fmPm)), v.oscillatorA_F), zero);
-					incA = vmaxq_u32(vcvtq_n_u32_f32(vminq_f32(vmaxq_f32(f, zero), vdupq_n_f32(1.5f)), 31),
-					                 vdupq_n_u32(1u));
-					edge = vorrq_u32(edge, vcgeq_u32(incA, vdupq_n_u32(0x80000000u))); // stopped
-					uint32x4_t sum = vaddq_u32(incA, vextq_u32(vdupq_n_u32(0u), incA, 3));
-					sum = vaddq_u32(sum, vextq_u32(vdupq_n_u32(0u), sum, 2));
-					pA4 = vaddq_u32(vdupq_lane_u32(vget_high_u32(pAPrev), 1), sum);
-				}
-				else {
-					incA = vdupq_n_u32(incAHeld);
-					pA4 = vaddq_u32(vdupq_lane_u32(vget_high_u32(pAPrev), 1), incA4);
-				}
-				edge = vorrq_u32(
-				    edge, vcltq_s32(vreinterpretq_s32_u32(pA4), vreinterpretq_s32_u32(vextq_u32(pAPrev, pA4, 3))));
-				float32x4_t eqIn = zero;
-				if (pulseA) {
-					const uint32x4_t pw =
-					    pwPerSample ? phaseI4(vaddq_f32(pwA4, vmulq_n_f32(polyMod, pwPm))) : vdupq_n_u32(pwAHeld);
-					edge = vorrq_u32(edge, within4(vsubq_u32(pA4, pw), vsubq_u32(incA, vdupq_n_u32(1u))));
-					eqIn = vmulq_f32(mixA4, vaddq_f32(sign4(pA4, pw), aaPulseA));
-				}
-				if (sawAHeard) {
-					eqIn = vaddq_f32(eqIn, vmulq_f32(sawLevel4, vaddq_f32(phaseF4(pA4), aaSawA)));
-				}
-
-				// EQ, noise
-				if (mixBHeard) {
-					eqIn = vaddq_f32(eqIn, vmulq_f32(mixB4, vsubq_f32(oscBSaw, pulseTri)));
-				}
-				float32x4_t y =
-				    vsubq_f32(vaddq_f32(eqIn, vmulq_n_f32(vextq_f32(eqPrev, eqIn, 3), -0.171f)), vdupq_n_f32(dc));
-				if (noiseOn) {
-					// After k steps of the shift register its bottom bit is bit k of where it started (k < 32)
-					const int32x4_t shifts = {-1, -2, -3, -4};
-					const uint32x4_t bits = vandq_u32(vshlq_u32(vdupq_n_u32(noise), shifts), vdupq_n_u32(1u));
-					y = vaddq_f32(y, vmulq_n_f32(vaddq_f32(vdupq_n_f32(-0.5f), vcvtq_f32_u32(bits)), mixerNoise));
-				}
-				vst1q_f32(out + i, y);
-
-				const uint32x2_t e = vorr_u32(vget_low_u32(edge), vget_high_u32(edge));
-				if (vget_lane_u32(vpmax_u32(e, e), 0) != 0u) [[unlikely]] {
-					break; // an edge (or osc A stopped): these four go one at a time
-				}
-				// On to the next four: what these leave
-				moved = true;
-				pAPrev = pA4;
-				pBPrev = pB4;
-				eqPrev = eqIn;
-				aaSawA = aaPulseA = aaSawB = aaPulseB = zero;
-				if (runB) {
-					pwBI += 4u * static_cast<uint32_t>(dPwB);
-				}
-				if (noiseOn) {
-					noise = nextNoise(nextNoise(nextNoise(nextNoise(noise))));
-				}
-				mixA = mixAN, sawLevelA = sawLevelAN, mixerB = mixerBN, pwA = pwAN;
-				i += 4;
-			} while (i + 4 <= n);
-			// Out of the lanes
-			if (moved) {
-				pA = vgetq_lane_u32(pAPrev, 3);
-				pB = vgetq_lane_u32(pBPrev, 3);
-				eqLast = vgetq_lane_f32(eqPrev, 3);
-				sawAA2A = 0.f;
-				if (pulseA) {
-					pulseAA2A = 0.f;
-				}
-				if (runB) {
-					sawAA2B = 0.f;
-					if (pulseB) {
-						pulseAA2B = 0.f;
-					}
-				}
-			}
+		p = runPhases(b, p, done, n);
+		const int32_t spill = mix[n]; // the waves go four at a time, past n
+		usePulseA ? bentWaves<true>(b, flags) : bentWaves<false>(b, flags);
+		mix[n] = spill;
+		for (int32_t i = 0; i < numSyncs; i++) {
+			flags[syncs[i]] = 0; // done above
 		}
-		if (i >= n) {
-			break;
-		}
-		for (const int32_t stop = std::min(i + 4, n); i < stop; i++) {
-			step1(i);
+		bentEdges(b, flags);
+		v.phaseA = p;
+		if (usePulseA) {
+			// The pulse's DC, by its knob
+			dc = -(multiply_32x32_rshift32(to[PULSE_A], static_cast<int32_t>(s.pwA)) << 1);
 		}
 	}
+	v.tail = mix[n];
 
-	v.phaseA = pA;
-	v.phaseB = pB;
-	v.oscillatorA_Saw_AA2 = sawAA2A;
-	v.oscillatorA_Pulse_AA2 = pulseAA2A;
-	v.oscillatorB_Saw_AA2 = sawAA2B;
-	v.oscillatorB_Pulse_AA2 = pulseAA2B;
-	v.eqLast = eqLast;
-	v.noise = noise;
-	v.mixA = settings.mixerOscillatorA;
-	v.sawA = sawA;
-	v.mixB = settings.mixerOscillatorB;
-	v.pwA = settings.pwA;
-	v.pwB = settings.pwB;
-	voice = v;
+	// The anti-aliasing lands each edge a sample late, which leaves a DC of their phase step
+	dc += multiply_32x32_rshift32(to[SAW_A], static_cast<int32_t>(incA)) << 1;
+	dc += multiply_32x32_rshift32(to[SAW_B], static_cast<int32_t>(v.incB)) << 1;
+	dc -= multiply_32x32_rshift32(dc, static_cast<int32_t>(kEq * 2147483648.f)) << 1;
+	(s.noise != 0 ? finish<true> : finish<false>)(v, mix, n, dc, s.noise, out, amplitude, amplitudeIncrement);
+
+	v.phaseB += v.incB * static_cast<uint32_t>(n);
+	v.pwA = (dPwA != 0) ? pwTarget : v.pwA;
+	v.pwB += static_cast<uint32_t>(dPwB * n);
+	if (moving) {
+		v.levels = to;
+		v.still = true;
+	}
 }
 
 } // namespace deluge::dsp::drum_synth::brophet

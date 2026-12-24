@@ -182,9 +182,13 @@ public:
 	uint8_t voiceStereoSpread = 0;
 	VoiceSpreadMode voiceSpreadMode = VoiceSpreadMode::ALTERNATE;
 	uint8_t voiceSpreadCounter = 0;
-	[[nodiscard]] bool voiceSpreadActive() const {
-		return voiceStereoSpread != 0 && polyphonic == PolyphonyMode::POLY && synthMode != SynthMode::TB303;
+	/// Whether this sound plays several notes at once, so SPREAD has voices to place: POLY, or AUTO on a synth track
+	/// (which plays chords too; a kit row's AUTO is one hit after another)
+	[[nodiscard]] bool canSpreadVoices() const {
+		return synthMode != SynthMode::TB303
+		       && (polyphonic == PolyphonyMode::POLY || (polyphonic == PolyphonyMode::AUTO && !isDrum()));
 	}
+	[[nodiscard]] bool voiceSpreadActive() const { return voiceStereoSpread != 0 && canSpreadVoices(); }
 	int32_t nextVoiceSpreadPan(int32_t noteCode);
 
 	// For sending MIDI notes for SoundDrums
@@ -295,7 +299,7 @@ public:
 	void setSynthMode(SynthMode value, Song* song);
 	[[nodiscard]] SynthMode getSynthMode() const { return synthMode; }
 
-	virtual bool isDrum() { return false; }
+	[[nodiscard]] virtual bool isDrum() const { return false; }
 	/// Kit gate out (SoundDrum): a note of this sound began / ended after the arpeggiator
 	virtual void gateOutNoteOn(ModelStackWithSoundFlags* modelStack) {}
 	virtual void gateOutNoteOff(bool force) {}

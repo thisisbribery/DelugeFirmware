@@ -48,8 +48,7 @@ inline void forEachTargetSound(Fn fn) {
 }
 
 inline bool relevantFor(ModControllableAudio* modControllable) {
-	Sound* sound = static_cast<Sound*>(modControllable);
-	return sound->polyphonic == PolyphonyMode::POLY && sound->synthMode != SynthMode::TB303;
+	return static_cast<Sound*>(modControllable)->canSpreadVoices();
 }
 } // namespace pan_spread_detail
 

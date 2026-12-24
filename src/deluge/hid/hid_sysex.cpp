@@ -4749,7 +4749,7 @@ bool soundShows(Sound* sound, const SoundControl& s) {
 	case S_FMMOD:
 		return ownOscs && fm;
 	case S_PANSPREAD:
-		return sound->polyphonic == PolyphonyMode::POLY && mode != SynthMode::TB303;
+		return sound->canSpreadVoices();
 	case S_REVCUT: {
 		const auto model = AudioEngine::reverb.getModel();
 		return model == deluge::dsp::Reverb::Model::MUTABLE || model == deluge::dsp::Reverb::Model::DIGITAL

@@ -2118,47 +2118,28 @@ brophet::Settings brophetSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& 
 	using S = DrumControls;
 	using namespace brophet;
 	auto knob = [&](int32_t slot) { return ringsKnob(controls, slot); };
-	Settings s{};
 	const auto waveA =
 	    static_cast<WaveA>(std::min<uint8_t>(p[Patch::BROPHET_WAVE_A], static_cast<uint8_t>(WaveA::NUM) - 1));
 	const auto waveB =
 	    static_cast<WaveB>(std::min<uint8_t>(p[Patch::BROPHET_WAVE_B], static_cast<uint8_t>(WaveB::NUM) - 1));
 	const auto dest = static_cast<PolyModDest>(
 	    std::min<uint8_t>(p[Patch::BROPHET_PM_DEST], static_cast<uint8_t>(PolyModDest::NUM) - 1));
-
-	s.mixerOscillatorA = knob(S::BROPHET_MIX_A);
-	s.sawActiveA = (waveA != WaveA::PULSE) ? 1.f : 0.f;
-	s.oscillatorA_PulseActive = waveA != WaveA::SAW;
-	s.oscillatorA_FM_PM = (dest != PolyModDest::PW_A) ? 0.4f : 0.f;
-	s.oscillatorA_PW_PM = (dest != PolyModDest::FREQ_A) ? -1.f : 0.f;
-	const bool sawB =
-	    waveB == WaveB::SAW || waveB == WaveB::SAW_TRIANGLE || waveB == WaveB::SAW_PULSE || waveB == WaveB::ALL;
-	const bool triB = waveB == WaveB::TRIANGLE || waveB == WaveB::SAW_TRIANGLE || waveB == WaveB::TRIANGLE_PULSE
-	                  || waveB == WaveB::ALL;
-	const bool pulseB =
-	    waveB == WaveB::PULSE || waveB == WaveB::SAW_PULSE || waveB == WaveB::TRIANGLE_PULSE || waveB == WaveB::ALL;
-	s.oscillatorB_SawA = sawB ? 0.5f : 0.f;
-	s.oscillatorB_TriA = triB;
-	s.oscillatorB_PulseA = pulseB ? 1.f : 0.f;
-	s.oscillatorSyncActive = p[Patch::BROPHET_SYNC] != 0;
-	s.mixerOscillatorB = 2.f * knob(S::BROPHET_MIX_B);
-	s.mixerNoise = 0.35f * 5.f * knob(S::BROPHET_NOISE);
 	// Pro-53's poly mod depths: the envelope's squared from 0.4 to 5.1, so its first half is fine and its top sweeps
 	// octaves
 	const float envKnob = 0.4f + 4.7f * knob(S::BROPHET_PM_ENV);
-	s.polymodEnvelopeF = envKnob * envKnob - 0.16f;
-	s.polymodOscillatorB = 3.09f * knob(S::BROPHET_PM_OSC_B);
-	s.pwA = knob(S::BROPHET_PW_A) * 2.f - 1.f;
-	s.pwB = knob(S::BROPHET_PW_B) * 2.f - 1.f;
+	const float pmEnv = (controls.values[S::BROPHET_PM_ENV] <= S::fromValue(0)) ? 0.f : envKnob * envKnob - 0.16f;
 	// Osc B in semitone steps, two octaves each way on the keys and four off them (around middle C), as Pro-53's knob
 	// doubles its range with the keyboard off; then the detune; 91.3 semitones down in the low range, as Pro-53
-	s.keysB = p[Patch::BROPHET_FIXED_B] == 0;
-	const int32_t range = s.keysB ? 24 : 48;
+	const bool keysB = p[Patch::BROPHET_FIXED_B] == 0;
+	const int32_t range = keysB ? 24 : 48;
 	const int32_t coarse =
 	    std::clamp<int32_t>((static_cast<int32_t>(controls.value(S::BROPHET_FREQ_B)) - 64) * range / 63, -range, range);
-	s.semitonesB = static_cast<float>(coarse) + (knob(S::BROPHET_FINE_B) - 64.f / 127.f) * (127.f / 126.f)
-	               + ((p[Patch::BROPHET_LOW_B] != 0) ? -91.3f : 0.f);
-	return s;
+	const float semitonesB = static_cast<float>(coarse) + (knob(S::BROPHET_FINE_B) - 64.f / 127.f) * (127.f / 126.f)
+	                         + ((p[Patch::BROPHET_LOW_B] != 0) ? -91.3f : 0.f);
+	return settingsFor(waveA, waveB, dest, p[Patch::BROPHET_SYNC] != 0, keysB, knob(S::BROPHET_MIX_A),
+	                   2.f * knob(S::BROPHET_MIX_B), 0.35f * 5.f * knob(S::BROPHET_NOISE), pmEnv,
+	                   3.09f * knob(S::BROPHET_PM_OSC_B), knob(S::BROPHET_PW_A) * 2.f - 1.f,
+	                   knob(S::BROPHET_PW_B) * 2.f - 1.f, semitonesB);
 }
 
 DrumControls brophetControlsFor() {
@@ -2200,22 +2181,31 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
 		seed += 0x9E3779B9;
 		brophet::trigger(xia_.brophet, ringsKnob(controls, DrumControls::BROPHET_ANALOG), seed);
 	}
-	const brophet::Settings s = brophetSettings(p, controls);
-	const float env = (static_cast<float>(polyModEnvelope_) * (1.f / 4294967296.f)) + 0.5f;
-
-	constexpr int32_t kChunk = 64;
-	std::array<float, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	const brophet::Pitch pitch = brophet::pitchFor(xia_.brophet, s, basePhaseIncrement);
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		brophet::render(xia_.brophet, s, pitch, env, chunk.data(), n);
-		// A full saw lands as the LXR engines' full sine does.
-		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
-		out += n;
-		remaining -= n;
+	// The controls are converted when they move, which most buffers they don't
+	brophet::Voice& v = xia_.brophet;
+	{
+		using S = DrumControls;
+		static constexpr std::array<uint8_t, 9> kSlots = {S::BROPHET_PW_A,   S::BROPHET_PW_B,   S::BROPHET_FREQ_B,
+		                                                  S::BROPHET_FINE_B, S::BROPHET_PM_ENV, S::BROPHET_PM_OSC_B,
+		                                                  S::BROPHET_MIX_A,  S::BROPHET_MIX_B,  S::BROPHET_NOISE};
+		const uint32_t switches = p[Patch::BROPHET_WAVE_A] | (p[Patch::BROPHET_WAVE_B] << 4)
+		                          | (p[Patch::BROPHET_PM_DEST] << 8) | ((p[Patch::BROPHET_SYNC] != 0) << 12)
+		                          | ((p[Patch::BROPHET_LOW_B] != 0) << 13) | ((p[Patch::BROPHET_FIXED_B] != 0) << 14);
+		uint32_t moved = switches ^ v.rawSwitches;
+		for (size_t i = 0; i < kSlots.size(); i++) {
+			moved |= static_cast<uint32_t>(controls.values[kSlots[i]] ^ v.rawControls[i]);
+		}
+		if (moved != 0 || !v.settled) {
+			v.settled = true;
+			v.rawSwitches = switches;
+			for (size_t i = 0; i < kSlots.size(); i++) {
+				v.rawControls[i] = controls.values[kSlots[i]];
+			}
+			brophet::useSettings(v, brophetSettings(p, controls));
+		}
 	}
+	const float env = (static_cast<float>(polyModEnvelope_) * (1.f / 4294967296.f)) + 0.5f;
+	brophet::render(v, basePhaseIncrement, env, buffer, numSamples, amplitude, amplitudeIncrement);
 }
 
 } // namespace deluge::dsp::drum_synth

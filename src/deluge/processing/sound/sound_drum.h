@@ -48,7 +48,7 @@ public:
 	using Sound::prepareForHibernation;
 	void killAllVoices() override;
 
-	bool isDrum() override { return true; }
+	[[nodiscard]] bool isDrum() const override { return true; }
 	void gateOutNoteOn(ModelStackWithSoundFlags* modelStack) override;
 	void gateOutNoteOff(bool force) override;
 	void noteOn(ModelStackWithThreeMainThings* modelStack, uint8_t velocity, int16_t const* mpeValues,
