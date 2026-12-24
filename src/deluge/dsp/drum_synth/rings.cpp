@@ -37,8 +37,9 @@
  * - Delay lines aren't cleared for a new note: what hasn't been written yet reads as silence.
  */
 
-#include "dsp/drum_synth/rings.h"
+#include "definitions.h"
 #include "dsp/drum_synth/drum_synth.h"
+#include "dsp/drum_synth/rings.h"
 #include "dsp/drum_synth/sine_q31.h"
 #include "util/fixedpoint.h"
 
@@ -55,7 +56,8 @@ namespace {
 
 constexpr float kSampleRate = 44100.f;
 constexpr int32_t kRunBits = 6;
-constexpr int32_t kRun = 1 << kRunBits; ///< Samples a voice works out at a time
+constexpr int32_t kRun = 1 << kRunBits; ///< Samples a voice works out at a time,
+constexpr int32_t kLongRun = 2 * kRun;  ///< or, while a string or two hold still, two runs in one
 constexpr int32_t kBlock = 24;          ///< Rings' control rate block
 constexpr int32_t kMaxModes = 24;
 constexpr int32_t kModeGroups = kMaxModes / 4;
@@ -64,7 +66,7 @@ constexpr int32_t kLineBits = 11;
 constexpr int32_t kLineSize = 1 << kLineBits; ///< 2048, as Rings
 constexpr uint32_t kLineMask = kLineSize - 1;
 /// The first samples again at the end, so a run read across the end of a line reads in one go
-constexpr int32_t kLineGuard = 2 * kRun;
+constexpr int32_t kLineGuard = kLongRun + kRun;
 /// Each line's place in memory, a quarter of a cache way (2 KB) further on than a whole number of ways, so the strings'
 /// write positions don't land in the same few sets of the A9's 4-way L1.
 constexpr int32_t kLineStride = kLineSize + 512;
@@ -408,141 +410,338 @@ struct Dispersion {
 #define RINGS_IN_ORDER [[gnu::noinline]]
 #endif
 
+/// For what only runs when something starts, or a knob moves: kept out of the loops it's called from. In fast RAM all
+/// the same, as that's while the audio renders.
+#define RINGS_SELDOM [[gnu::noinline]]
+
 /// The same address, but worked out where it's used: the compiler keeps a loop's addresses on the stack otherwise
 [[gnu::always_inline]] inline const float* here(const float* p) {
 	asm("" : "+r"(p));
 	return p;
 }
 
-/// stmlib's Svf low pass (the same TPT filter, to rounding), four samples at a time: each four that come out are a sum
-/// of what each of the four that go in and each of the two states makes of them, and so are the states after them.
+/// A two pole low pass, four samples at a time: each four that come out are a sum of what each of the four that go in,
+/// the last two that did and the last two that came out make of them.
 struct LowPass {
-	alignas(16) float fromIn[4][4]; ///< Four samples out, from each sample in
-	alignas(16) float fromState[2][4];
-	alignas(16) float stateIn[4][2];   ///< The states, from each sample in
-	alignas(8) float stateState[2][2]; ///< and from each state, less the state itself: small, so low cutoffs stay exact
-	float g, rg, h;                    ///< For one sample at a time
+	/// Four samples out, two and two: from the four in and the last two in and out. In the order they're loaded.
+	alignas(8) float ring[3][2]; ///< Samples 0 and 1, 2 and 3, 1 and 2 of what one in sounds like
+	float lastIn[2][2], beforeIn[2][2], lastOut[2][2], beforeOut[2][2];
+	float gain;             ///< What goes in is times this first,
+	float middle, one, two; ///< then plus middle times the last and the one before, and these times the last out
 
-	void set(float g_, float r) {
-		g = g_;
-		rg = r + g_;
-		h = reciprocal(1.f + rg * g_);
-		// Lane 0 rings from a sample in, 1 and 2 from each state
-		const float32x4_t i1 = {0.f, 1.f, 0.f, 0.f}, i2 = {0.f, 0.f, 1.f, 0.f};
-		float32x4_t x = {1.f, 0.f, 0.f, 0.f};
-		float32x4_t d1 = vdupq_n_f32(0.f), d2 = vdupq_n_f32(0.f);
-		float32x4x4_t y;
-		for (int32_t k = 0; k < 4; k++) {
-			const float32x4_t s1 = vaddq_f32(i1, d1), s2 = vaddq_f32(i2, d2);
-			const float32x4_t ghp = vmulq_n_f32(vsubq_f32(vmlsq_n_f32(x, s1, rg), s2), h * g);
-			const float32x4_t gbp = vmulq_n_f32(vaddq_f32(ghp, s1), g);
-			y.val[k] = vaddq_f32(gbp, s2);
-			d1 = vaddq_f32(d1, vaddq_f32(ghp, ghp));
-			d2 = vaddq_f32(d2, vaddq_f32(gbp, gbp));
-			stateIn[3 - k][0] = vgetq_lane_f32(d1, 0);
-			stateIn[3 - k][1] = vgetq_lane_f32(d2, 0);
-			x = vdupq_n_f32(0.f);
+	/// stmlib's Svf, g the tangent, r 1 / q. shelf (0 and up) turns its top down as cos w does:
+	/// near enough what a FIR of taps (B/2, A, B/2) after it would, at no cost
+	void set(float g, float r, float shelf = 0.f, float louder = 1.f) {
+		const float h = reciprocal(1.f + (r + g) * g);
+		one = 2.f * (1.f - g * g) * h;
+		two = -(1.f + (g - r) * g) * h;
+		gain = g * g * h * (1.f + shelf) * louder;
+		middle = (shelf == 0.f) ? 2.f : 2.f * (1.f - shelf) * reciprocal(1.f + shelf);
+		// The poles' own ring
+		const float a2 = one * one + two, a3 = one * a2 + two * one, a4 = one * a3 + two * a2;
+		beforeIn[0][0] = 1.f;
+		beforeIn[0][1] = lastOut[0][0] = one;
+		beforeIn[1][0] = lastOut[0][1] = a2;
+		beforeIn[1][1] = lastOut[1][0] = a3;
+		lastOut[1][1] = a4;
+		beforeOut[0][0] = two;
+		beforeOut[0][1] = two * one;
+		beforeOut[1][0] = two * a2;
+		beforeOut[1][1] = two * a3;
+		lastIn[0][0] = middle;
+		lastIn[0][1] = middle * one + 1.f;
+		lastIn[1][0] = middle * a2 + one;
+		lastIn[1][1] = middle * a3 + a2;
+		ring[0][0] = 0.f;
+		ring[0][1] = ring[2][0] = one + middle;
+		ring[1][0] = ring[2][1] = lastIn[0][1] + a2;
+		ring[1][1] = lastIn[1][0] + a3;
+	}
+
+	/// n (a multiple of 8) samples, times scale first (gain is to be in it) unless kReady. May read (and drop) eight
+	/// past the end of in. past has the last two that went in and came out.
+	template <bool kReady>
+	[[gnu::always_inline]] void run(float* past, const float* in, float scale, float* out, int32_t n) const {
+#if defined(__arm__)
+		if ((n & 15) == 0) [[likely]] {
+			// In assembly as it takes 27 registers, which ones matter, and the compiler makes twice the cycles of it.
+			// Sixteen samples a turn, in fours, two by two: the shares of what goes in of one eight are summed while
+			// the eight before get theirs of what came out. 4.5 cycles a sample, 5 with scale: no waiting at all. Made
+			// (and checked against the plain filter) by a script: every order and register is its choice.
+			const float* c = ring[0];
+			const float* const last = in + n - 2;
+			const float* const end = out + n;
+			if constexpr (kReady) {
+				asm volatile("vld1.32 {d16-d19}, [%[c]]!\n"
+				             "vld1.32 {d20-d23}, [%[c]]!\n"
+				             "vldr d5, [%[past]]\n"
+				             "vldr d2, [%[past], #8]\n"
+				             "vldr d30, [%[last]]\n"
+				             "vld1.32 {d24-d26}, [%[c]]\n"
+				             "vstr d30, [%[past]]\n"
+				             "vldr d10, [%[in], #0]\n"
+				             "vldr d7, [%[in], #8]\n"
+				             "vldr d9, [%[in], #16]\n"
+				             "vldr d4, [%[in], #24]\n"
+				             "vmov d27, d10\n"
+				             "vmov d1, d7\n"
+				             "vmov d28, d9\n"
+				             "vmov d0, d4\n"
+				             "vmla.f32 d1, d20, d5[1]\n"
+				             "vmla.f32 d27, d19, d5[1]\n"
+				             "vmla.f32 d0, d20, d7[1]\n"
+				             "vmla.f32 d28, d19, d7[1]\n"
+				             "vmla.f32 d1, d22, d5[0]\n"
+				             "vmla.f32 d27, d21, d5[0]\n"
+				             "vmla.f32 d0, d22, d7[0]\n"
+				             "vmla.f32 d28, d21, d7[0]\n"
+				             "vmla.f32 d1, d17, d10[0]\n"
+				             "vmla.f32 d27, d16, d10[0]\n"
+				             "vmla.f32 d0, d17, d9[0]\n"
+				             "vmla.f32 d28, d16, d9[0]\n"
+				             "vmla.f32 d1, d18, d10[1]\n"
+				             "vmla.f32 d0, d18, d9[1]\n"
+				             "vmla.f32 d1, d16, d7[0]\n"
+				             "vmla.f32 d0, d16, d4[0]\n"
+				             "add %[in], %[in], #32\n"
+				             "1:\n"
+				             "vmla.f32 d1, d26, d2[0]\n"
+				             "vldr d9, [%[in], #0]\n"
+				             "vldr d8, [%[in], #8]\n"
+				             "vldr d5, [%[in], #24]\n"
+				             "vmla.f32 d27, d25, d2[0]\n"
+				             "vmla.f32 d1, d24, d2[1]\n"
+				             "vldr d6, [%[in], #16]\n"
+				             "vmov d3, d8\n"
+				             "vmla.f32 d3, d20, d4[1]\n"
+				             "vmla.f32 d27, d23, d2[1]\n"
+				             "vmov d29, d9\n"
+				             "vmla.f32 d29, d19, d4[1]\n"
+				             "vmov d2, d5\n"
+				             "vmla.f32 d3, d22, d4[0]\n"
+				             "vmov d30, d6\n"
+				             "vmla.f32 d0, d26, d1[0]\n"
+				             "vstr d1, [%[out], #8]\n"
+				             "vmla.f32 d29, d21, d4[0]\n"
+				             "vmla.f32 d28, d25, d1[0]\n"
+				             "vmla.f32 d2, d20, d8[1]\n"
+				             "vmla.f32 d0, d24, d1[1]\n"
+				             "vmla.f32 d3, d17, d9[0]\n"
+				             "vldr d7, [%[in], #40]\n"
+				             "vmla.f32 d28, d23, d1[1]\n"
+				             "vmla.f32 d2, d22, d8[0]\n"
+				             "vmla.f32 d29, d16, d9[0]\n"
+				             "vmov d1, d7\n"
+				             "vmla.f32 d1, d20, d5[1]\n"
+				             "vmla.f32 d3, d18, d9[1]\n"
+				             "vmla.f32 d30, d19, d8[1]\n"
+				             "vmla.f32 d2, d17, d6[0]\n"
+				             "vmla.f32 d29, d25, d0[0]\n"
+				             "vldr d9, [%[in], #48]\n"
+				             "vldr d10, [%[in], #32]\n"
+				             "vmla.f32 d3, d16, d8[0]\n"
+				             "vmla.f32 d2, d18, d6[1]\n"
+				             "vldr d4, [%[in], #56]\n"
+				             "vstr d28, [%[out], #16]\n"
+				             "vstr d0, [%[out], #24]\n"
+				             "vmla.f32 d3, d26, d0[0]\n"
+				             "vmla.f32 d30, d21, d8[0]\n"
+				             "vmla.f32 d29, d23, d0[1]\n"
+				             "vstr d27, [%[out], #0]\n"
+				             "vmov d27, d10\n"
+				             "vmla.f32 d2, d16, d5[0]\n"
+				             "vmla.f32 d3, d24, d0[1]\n"
+				             "vmov d0, d4\n"
+				             "vmla.f32 d1, d22, d5[0]\n"
+				             "vmla.f32 d0, d20, d7[1]\n"
+				             "vmla.f32 d30, d16, d6[0]\n"
+				             "vmla.f32 d27, d19, d5[1]\n"
+				             "vmov d28, d9\n"
+				             "vmla.f32 d1, d17, d10[0]\n"
+				             "vmla.f32 d0, d22, d7[0]\n"
+				             "vmla.f32 d2, d26, d3[0]\n"
+				             "vmla.f32 d30, d25, d3[0]\n"
+				             "vmla.f32 d28, d19, d7[1]\n"
+				             "vmla.f32 d1, d18, d10[1]\n"
+				             "vmla.f32 d27, d21, d5[0]\n"
+				             "vmla.f32 d2, d24, d3[1]\n"
+				             "vmla.f32 d0, d17, d9[0]\n"
+				             "vmla.f32 d30, d23, d3[1]\n"
+				             "vmla.f32 d28, d21, d7[0]\n"
+				             "vmla.f32 d1, d16, d7[0]\n"
+				             "vmla.f32 d27, d16, d10[0]\n"
+				             "vmla.f32 d0, d18, d9[1]\n"
+				             "vstr d3, [%[out], #40]\n"
+				             "vstr d29, [%[out], #32]\n"
+				             "vmla.f32 d28, d16, d9[0]\n"
+				             "vstr d2, [%[out], #56]\n"
+				             "vstr d30, [%[out], #48]\n"
+				             "add %[in], %[in], #64\n"
+				             "add %[out], %[out], #64\n"
+				             "vmla.f32 d0, d16, d4[0]\n"
+				             "cmp %[out], %[end]\n"
+				             "bne 1b\n"
+				             "vstr d2, [%[past], #8]\n"
+				             : [in] "+r"(in), [out] "+r"(out), [c] "+r"(c)
+				             : [past] "r"(past), [last] "r"(last), [end] "r"(end)
+				             : "cc", "memory", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d16",
+				               "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26", "d27", "d28",
+				               "d29", "d30");
+			}
+			else {
+				register float first asm("s0") = scale;
+				asm volatile("vld1.32 {d16-d19}, [%[c]]!\n"
+				             "vld1.32 {d20-d23}, [%[c]]!\n"
+				             "vldr d9, [%[past]]\n"
+				             "vldr d2, [%[past], #8]\n"
+				             "vldr d30, [%[last]]\n"
+				             "vld1.32 {d24-d26}, [%[c]]\n"
+				             "vmul.f32 d30, d30, d0[0]\n"
+				             "vstr d30, [%[past]]\n"
+				             "vldr d6, [%[in], #0]\n"
+				             "vldr d8, [%[in], #8]\n"
+				             "vldr d3, [%[in], #16]\n"
+				             "vldr d5, [%[in], #24]\n"
+				             "vmul.f32 d27, d6, d0[0]\n"
+				             "vmul.f32 d6, d6, d0[0]\n"
+				             "vmul.f32 d4, d8, d0[0]\n"
+				             "vmul.f32 d8, d8, d0[0]\n"
+				             "vmul.f32 d28, d3, d0[0]\n"
+				             "vmul.f32 d3, d3, d0[0]\n"
+				             "vmul.f32 d1, d5, d0[0]\n"
+				             "vmul.f32 d5, d5, d0[0]\n"
+				             "vmla.f32 d4, d20, d9[1]\n"
+				             "vmla.f32 d27, d19, d9[1]\n"
+				             "vmla.f32 d1, d20, d8[1]\n"
+				             "vmla.f32 d28, d19, d8[1]\n"
+				             "vmla.f32 d4, d22, d9[0]\n"
+				             "vmla.f32 d27, d21, d9[0]\n"
+				             "vmla.f32 d1, d22, d8[0]\n"
+				             "vmla.f32 d28, d21, d8[0]\n"
+				             "vmla.f32 d4, d17, d6[0]\n"
+				             "vmla.f32 d27, d16, d6[0]\n"
+				             "vmla.f32 d1, d17, d3[0]\n"
+				             "vmla.f32 d28, d16, d3[0]\n"
+				             "vmla.f32 d4, d18, d6[1]\n"
+				             "vmla.f32 d1, d18, d3[1]\n"
+				             "vmla.f32 d4, d16, d8[0]\n"
+				             "vmla.f32 d1, d16, d5[0]\n"
+				             "add %[in], %[in], #32\n"
+				             "1:\n"
+				             "vldr d3, [%[in], #48]\n"
+				             "vmla.f32 d4, d26, d2[0]\n"
+				             "vldr d10, [%[in], #8]\n"
+				             "vldr d12, [%[in], #0]\n"
+				             "vmla.f32 d27, d25, d2[0]\n"
+				             "vldr d9, [%[in], #24]\n"
+				             "vmla.f32 d4, d24, d2[1]\n"
+				             "vmul.f32 d7, d10, d0[0]\n"
+				             "vldr d6, [%[in], #32]\n"
+				             "vmul.f32 d10, d10, d0[0]\n"
+				             "vldr d11, [%[in], #16]\n"
+				             "vmla.f32 d27, d23, d2[1]\n"
+				             "vmul.f32 d29, d12, d0[0]\n"
+				             "vmla.f32 d7, d20, d5[1]\n"
+				             "vmul.f32 d2, d9, d0[0]\n"
+				             "vmla.f32 d1, d26, d4[0]\n"
+				             "vmla.f32 d29, d19, d5[1]\n"
+				             "vmul.f32 d12, d12, d0[0]\n"
+				             "vldr d8, [%[in], #40]\n"
+				             "vmla.f32 d28, d25, d4[0]\n"
+				             "vmla.f32 d7, d22, d5[0]\n"
+				             "vmla.f32 d1, d24, d4[1]\n"
+				             "vmla.f32 d2, d20, d10[1]\n"
+				             "vmla.f32 d29, d21, d5[0]\n"
+				             "vmul.f32 d30, d11, d0[0]\n"
+				             "vmul.f32 d9, d9, d0[0]\n"
+				             "vstr d27, [%[out], #0]\n"
+				             "vmla.f32 d7, d17, d12[0]\n"
+				             "vmul.f32 d27, d6, d0[0]\n"
+				             "vmul.f32 d6, d6, d0[0]\n"
+				             "vldr d5, [%[in], #56]\n"
+				             "vmul.f32 d11, d11, d0[0]\n"
+				             "vmla.f32 d28, d23, d4[1]\n"
+				             "vstr d4, [%[out], #8]\n"
+				             "vmla.f32 d7, d18, d12[1]\n"
+				             "vmla.f32 d2, d22, d10[0]\n"
+				             "vmla.f32 d30, d19, d10[1]\n"
+				             "vmul.f32 d4, d8, d0[0]\n"
+				             "vmla.f32 d29, d16, d12[0]\n"
+				             "vmla.f32 d7, d16, d10[0]\n"
+				             "vmla.f32 d2, d17, d11[0]\n"
+				             "vmla.f32 d27, d19, d9[1]\n"
+				             "vmla.f32 d4, d20, d9[1]\n"
+				             "vmul.f32 d8, d8, d0[0]\n"
+				             "vmla.f32 d7, d26, d1[0]\n"
+				             "vmla.f32 d29, d25, d1[0]\n"
+				             "vstr d28, [%[out], #16]\n"
+				             "vmla.f32 d2, d18, d11[1]\n"
+				             "vmul.f32 d28, d3, d0[0]\n"
+				             "vmla.f32 d30, d21, d10[0]\n"
+				             "add %[in], %[in], #64\n"
+				             "vmla.f32 d4, d22, d9[0]\n"
+				             "vmla.f32 d7, d24, d1[1]\n"
+				             "vstr d1, [%[out], #24]\n"
+				             "vmla.f32 d27, d21, d9[0]\n"
+				             "vmla.f32 d30, d16, d11[0]\n"
+				             "vmla.f32 d2, d16, d9[0]\n"
+				             "vmla.f32 d29, d23, d1[1]\n"
+				             "vmul.f32 d1, d5, d0[0]\n"
+				             "vmla.f32 d1, d20, d8[1]\n"
+				             "vmla.f32 d28, d19, d8[1]\n"
+				             "vmla.f32 d30, d25, d7[0]\n"
+				             "vmla.f32 d2, d26, d7[0]\n"
+				             "vmla.f32 d4, d17, d6[0]\n"
+				             "vmul.f32 d3, d3, d0[0]\n"
+				             "vmla.f32 d1, d22, d8[0]\n"
+				             "vmla.f32 d30, d23, d7[1]\n"
+				             "vmla.f32 d28, d21, d8[0]\n"
+				             "vmla.f32 d2, d24, d7[1]\n"
+				             "vstr d29, [%[out], #32]\n"
+				             "vmla.f32 d1, d17, d3[0]\n"
+				             "vmul.f32 d5, d5, d0[0]\n"
+				             "vmla.f32 d4, d18, d6[1]\n"
+				             "vstr d7, [%[out], #40]\n"
+				             "vmla.f32 d27, d16, d6[0]\n"
+				             "vmla.f32 d1, d18, d3[1]\n"
+				             "vstr d30, [%[out], #48]\n"
+				             "vmla.f32 d4, d16, d8[0]\n"
+				             "vmla.f32 d28, d16, d3[0]\n"
+				             "vstr d2, [%[out], #56]\n"
+				             "vmla.f32 d1, d16, d5[0]\n"
+				             "add %[out], %[out], #64\n"
+				             "cmp %[out], %[end]\n"
+				             "bne 1b\n"
+				             "vstr d2, [%[past], #8]\n"
+				             : [in] "+r"(in), [out] "+r"(out), [c] "+r"(c), [scale] "+t"(first)
+				             : [past] "r"(past), [last] "r"(last), [end] "r"(end)
+				             : "cc", "memory", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11",
+				               "d12", "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26",
+				               "d27", "d28", "d29", "d30");
+			}
+			return;
 		}
-		stateState[0][0] = vgetq_lane_f32(d1, 1);
-		stateState[0][1] = vgetq_lane_f32(d2, 1);
-		stateState[1][0] = vgetq_lane_f32(d1, 2);
-		stateState[1][1] = vgetq_lane_f32(d2, 2);
-		float lanes[16];
-		vst4q_f32(lanes, y); // lane by lane: each one's four samples
-		const float32x4_t ring = vld1q_f32(lanes), zero = vdupq_n_f32(0.f);
-		vst1q_f32(fromIn[0], ring);
-		vst1q_f32(fromIn[1], vextq_f32(zero, ring, 3));
-		vst1q_f32(fromIn[2], vextq_f32(zero, ring, 2));
-		vst1q_f32(fromIn[3], vextq_f32(zero, ring, 1));
-		vst1q_f32(fromState[0], vld1q_f32(lanes + 4));
-		vst1q_f32(fromState[1], vld1q_f32(lanes + 8));
+#endif
+		for (int32_t i = 0; i < n; i += 4) {
+			const float32x4_t x = vld1q_f32(in + i);
+			vst1q_f32(out + i, four(past, kReady ? x : vmulq_n_f32(x, scale)));
+		}
 	}
 
-	/// Four samples
-	[[gnu::always_inline]] void run4(float* state, const float* in, float* out) const {
-		const float32x4_t a = vld1q_f32(in);
-		const float32x2_t al = vget_low_f32(a), ah = vget_high_f32(a), s = vld1_f32(state);
-		float32x4_t y = vmulq_lane_f32(vld1q_f32(fromIn[0]), al, 0);
-		float32x2_t u = vmul_lane_f32(vld1_f32(stateIn[0]), al, 0);
-		y = vmlaq_lane_f32(y, vld1q_f32(fromIn[1]), al, 1);
-		u = vmla_lane_f32(u, vld1_f32(stateIn[1]), al, 1);
-		y = vmlaq_lane_f32(y, vld1q_f32(fromIn[2]), ah, 0);
-		u = vmla_lane_f32(u, vld1_f32(stateIn[2]), ah, 0);
-		y = vmlaq_lane_f32(y, vld1q_f32(fromIn[3]), ah, 1);
-		u = vmla_lane_f32(u, vld1_f32(stateIn[3]), ah, 1);
-		y = vmlaq_lane_f32(y, vld1q_f32(fromState[0]), s, 0);
-		u = vmla_lane_f32(u, vld1_f32(stateState[0]), s, 0);
-		y = vmlaq_lane_f32(y, vld1q_f32(fromState[1]), s, 1);
-		u = vmla_lane_f32(u, vld1_f32(stateState[1]), s, 1);
-		vst1q_f32(out, y);
-		vst1_f32(state, vadd_f32(s, u));
-	}
-
-	/// n (a multiple of 8) samples, the two fours side by side so the one's sums fill the time the other's take
-	[[gnu::always_inline]] void run(float* state, const float* in, float* out, int32_t n) const {
-		const float* c = here(fromIn[0]);
-		const float32x4_t x0 = vld1q_f32(c);
-		c += 4;
-		const float32x4_t x1 = vld1q_f32(c);
-		c += 4;
-		const float32x4_t x2 = vld1q_f32(c);
-		c += 4;
-		const float32x4_t x3 = vld1q_f32(c);
-		c += 4;
-		const float32x4_t y1 = vld1q_f32(c);
-		c += 4;
-		const float32x4_t y2 = vld1q_f32(c);
-		c += 4;
-		const float32x2_t u0 = vld1_f32(c);
-		c += 2;
-		const float32x2_t u1 = vld1_f32(c);
-		c += 2;
-		const float32x2_t u2 = vld1_f32(c);
-		c += 2;
-		const float32x2_t u3 = vld1_f32(c);
-		c += 2;
-		const float32x2_t m1 = vld1_f32(c);
-		c += 2;
-		const float32x2_t m2 = vld1_f32(c);
-		float32x2_t s = vld1_f32(state);
-		float32x4_t a = vld1q_f32(in), b = vld1q_f32(in + 4);
-		do {
-			const float32x2_t al = vget_low_f32(a), ah = vget_high_f32(a), bl = vget_low_f32(b), bh = vget_high_f32(b);
-			float32x2_t ub = vmul_lane_f32(u0, bl, 0);
-			float32x2_t ua = vmul_lane_f32(u0, al, 0);
-			ua = vmla_lane_f32(ua, u1, al, 1);
-			float32x4_t ya = vmulq_lane_f32(x0, al, 0);
-			ya = vmlaq_lane_f32(ya, x1, al, 1);
-			ua = vmla_lane_f32(ua, u2, ah, 0);
-			float32x2_t t = vmla_lane_f32(s, m1, s, 0); // The states between the two
-			ya = vmlaq_lane_f32(ya, x2, ah, 0);
-			float32x4_t yb = vmulq_lane_f32(x0, bl, 0);
-			yb = vmlaq_lane_f32(yb, x1, bl, 1);
-			ua = vmla_lane_f32(ua, u3, ah, 1);
-			t = vmla_lane_f32(t, m2, s, 1);
-			ya = vmlaq_lane_f32(ya, x3, ah, 1);
-			yb = vmlaq_lane_f32(yb, x2, bh, 0);
-			ub = vmla_lane_f32(ub, u1, bl, 1);
-			ya = vmlaq_lane_f32(ya, y1, s, 0);
-			yb = vmlaq_lane_f32(yb, x3, bh, 1);
-			t = vadd_f32(t, ua);
-			ub = vmla_lane_f32(ub, u2, bh, 0);
-			ya = vmlaq_lane_f32(ya, y2, s, 1);
-			yb = vmlaq_lane_f32(yb, y1, t, 0);
-			s = vmla_lane_f32(t, m1, t, 0);
-			ub = vmla_lane_f32(ub, u3, bh, 1);
-			yb = vmlaq_lane_f32(yb, y2, t, 1);
-			s = vmla_lane_f32(s, m2, t, 1);
-			n -= 8;
-			in += (n > 0) ? 8 : 0; // The last ones again rather than past the end
-			a = vld1q_f32(in);
-			b = vld1q_f32(in + 4);
-			vst1q_f32(out, ya);
-			vst1q_f32(out + 4, yb);
-			out += 8;
-			s = vadd_f32(s, ub);
-		} while (n > 0);
-		vst1_f32(state, s);
+	/// Four samples, gain in them
+	[[gnu::always_inline]] float32x4_t four(float* past, float32x4_t x) const {
+		const float32x4_t before = vld1q_f32(past);
+		const float32x2_t xl = vget_low_f32(x), xh = vget_high_f32(x), px = vget_low_f32(before),
+		                  py = vget_high_f32(before);
+		float32x4_t y = vmlaq_lane_f32(x, vcombine_f32(vld1_f32(ring[0]), vld1_f32(ring[1])), xl, 0);
+		const float32x2_t top = vmla_lane_f32(vmul_lane_f32(vld1_f32(ring[2]), xl, 1), vld1_f32(ring[0]), xh, 0);
+		y = vaddq_f32(y, vcombine_f32(vdup_n_f32(0.f), top));
+		y = vmlaq_lane_f32(y, vld1q_f32(lastIn[0]), px, 1);
+		y = vmlaq_lane_f32(y, vld1q_f32(beforeIn[0]), px, 0);
+		y = vmlaq_lane_f32(y, vld1q_f32(beforeOut[0]), py, 0);
+		y = vmlaq_lane_f32(y, vld1q_f32(lastOut[0]), py, 1);
+		vst1q_f32(past, vcombine_f32(xh, vget_high_f32(y)));
+		return y;
 	}
 };
 
@@ -570,15 +769,18 @@ constexpr uint32_t kNoiseRunStep = [] {
 
 class alignas(32) Voice {
 public:
+	static constexpr int32_t kMadeEnd = kRun + kLongRun;
 	// What the last run left for the next buffer
-	alignas(
-	    16) float made[2 * kRun + 8]; ///< The end of the one before, the run, and room to read a whole eight from any
-	int32_t madeLeft;                 ///< The last samples there that haven't been played yet
+	/// The end of the run before, the run up to kMadeEnd, and room to read on two whole eights from any
+	alignas(16) float made[kMadeEnd + 16];
+	int32_t madeLeft; ///< The last samples there that haven't been played yet
+	int32_t run;      ///< How long the one that's being worked out is
 	Controls controls;
 	Settings settings;
 	bool controlsValid;
-	bool moved; ///< The note or a knob other than the position isn't where the last run had it
-	float lastNote;
+	bool moved;        ///< The note or a knob other than the position isn't where the last run had it
+	uint32_t lastNote; ///< Its pitch as it came, and as cycles a sample
+	float note;
 	bool ended; ///< Struck a while ago, not bowed, and died away
 
 	// Modes, four to a vector: state, poles, numerator, output gains (signed: odd minus even)
@@ -614,30 +816,41 @@ public:
 	alignas(16) float laneFreqKey[4]; ///< The frequencies the damping was worked out at
 	alignas(16) float laneDelay[4];
 	alignas(16) float laneCompensation[4];
-	alignas(16) float laneEff[4];    ///< Where sEff is going
-	alignas(8) float laneH[4][2];    ///< The damping's FIR: outer taps, middle
-	alignas(16) float hermite[4][4]; ///< Each string's interpolation while its delay holds still
-	float hermiteAt[4];              ///< The delay that's for
-	alignas(16) float firPrev[4][4]; ///< Each string's last four samples into its damping
-	alignas(16) float lpState[4][2];
+	alignas(16) float laneEff[4];     ///< Where sEff is going
+	alignas(8) float laneH[4][2];     ///< The damping's FIR: outer taps, middle
+	alignas(16) float hermite[4][4];  ///< Each string's interpolation while its delay holds still
+	float hermiteAt[4];               ///< The delay that's for
+	alignas(16) float heldTaps[4][4]; ///< and the damping's FIR folded into it
+	alignas(16) float firPrev[4][4];  ///< Each string's last four samples into its damping's FIR
+	alignas(16) float lpState[4][4];
 	LowPass damping[4];
 	float laneKey[4];  ///< structure, brightness, damping, strings the lane settings came from
 	float stringsNote; ///< and the note
 	bool laneValid;
-	bool settled;      ///< No string is gliding
-	int32_t strung;    ///< Strings the last run had
+	bool settled;   ///< No string is gliding
+	int32_t strung; ///< Strings the last run had
+	bool steady;    ///< Every string only holds still, until something moves: these are their settings
+	int32_t heldDelay[4], heldAllPass;
+	bool heldLast[4];  ///< The last run left firPrev to be worked out
+	bool stretchRests; ///< The all pass's line has been left alone
+	float pickedAt;    ///< Where the one string's pickup was set to
 	bool stringsFresh; ///< Nothing played yet: the strings start at their settings rather than gliding to them
 
 	// Excitation
 	LowPass exciter;
-	alignas(8) float excState[2];
+	alignas(16) float excState[4];
 	float excBrightness, excNote, excCutoff; ///< What exciter was worked out for, and the cutoff that made
-	float u1, u2;                            ///< Modal input history for the shared numerator
-	float plDc;                              ///< Slow average of the plucker's
-	float sympPrev;
+	float excShelf, excGain;
+	alignas(
+	    8) float entryTaps[2]; ///< The first string's damping FIR for what goes into it, where exciter hasn't got it
+	float entryPast[2];        ///< and what went into that last
+	bool entryApart;
+	float u1, u2; ///< Modal input history for the shared numerator
+	float plDc;   ///< Slow average of the plucker's
+	float sympPrev[2];
 	// Plucker
 	LowPass plucker;
-	alignas(8) float plState[2];
+	alignas(16) float plState[4];
 	float plPeriod, plGain;
 	int32_t plRemaining;
 	uint32_t plWp;
@@ -668,12 +881,11 @@ public:
 	bool silent;
 
 	alignas(16) float plComb[kPluckSize + kRun];
-	alignas(16) float stretch[kStretchSize + kRun];
+	alignas(16) float stretch[kStretchSize + kLongRun];
 	alignas(32) float line[kNumStrings][kLineStride];
 
-	/// A run of the noise, -1 to 1, times a level. The generator's states are half a turn round for the plucker's.
-	template <bool kTurned>
-	[[gnu::always_inline]] void noise(float* out, float level) {
+	/// A run of noise, -1 to 1
+	[[gnu::always_inline]] void noise(float* out) {
 		constexpr uint32_t a = 1664525u, c = 1013904223u;
 		constexpr uint32_t a4 = a * a * a * a, c4 = c * (1u + a + a * a + a * a * a);
 		constexpr uint32_t a8 = a4 * a4, c8 = c4 * (1u + a4);
@@ -681,19 +893,14 @@ public:
 		rng = rng * kNoiseRunScale + kNoiseRunStep;
 		uint32x4_t p = {r1, r2, r3, r4};
 		uint32x4_t q = vmlaq_n_u32(vdupq_n_u32(c4), p, a4);
-		if constexpr (kTurned) {
-			const uint32x4_t turn = vdupq_n_u32(0x80000000u);
-			p = veorq_u32(p, turn);
-			q = veorq_u32(q, turn);
-		}
+		const uint32x4_t turn = vdupq_n_u32(0x80000000u); // As Rings' plucker has it
+		p = veorq_u32(p, turn);
+		q = veorq_u32(q, turn);
 		const uint32x2_t scale = vdup_n_u32(a8);
 		const uint32x4_t back = vdupq_n_u32(0u - c8); // Taken off: the compiler makes an add a slower multiply-add
-		const float32x2_t gain = vdup_n_f32(level);
 		for (int32_t i = 0; i < kRun; i += 8) {
 			float32x4_t xa = vcvtq_n_f32_s32(vreinterpretq_s32_u32(p), 31);
 			float32x4_t xb = vcvtq_n_f32_s32(vreinterpretq_s32_u32(q), 31);
-			xa = vmulq_lane_f32(xa, gain, 0);
-			xb = vmulq_lane_f32(xb, gain, 0);
 			p = vmulq_lane_u32(p, scale, 0);
 			q = vmulq_lane_u32(q, scale, 0);
 			p = vsubq_u32(p, back);
@@ -718,7 +925,9 @@ void resetStrings(Voice& v) {
 		v.lfoPhase[l] = 0.f; // Each string's pickup wobble starts at its top, as Rings' LFOs do
 		v.hermiteAt[l] = -1.f;
 	}
-	v.plDc = v.sympPrev = v.dispNoise = v.sdc = 0.f;
+	v.sympPrev[0] = v.sympPrev[1] = 0.f;
+	v.entryPast[0] = v.entryPast[1] = 0.f;
+	v.plDc = v.dispNoise = v.sdc = 0.f;
 	v.noiseKey = -1.f;
 	v.plRemaining = 0;
 	v.plWp = 0;
@@ -728,6 +937,10 @@ void resetStrings(Voice& v) {
 	v.valid = 0;
 	v.laneValid = false;
 	v.settled = false;
+	v.steady = false;
+	std::memset(v.heldLast, 0, sizeof(v.heldLast));
+	v.stretchRests = false; // Covered by valid
+	v.pickedAt = -1.f;
 	v.strung = 0;
 	v.stringsFresh = true;
 }
@@ -753,9 +966,12 @@ void resetFm(Voice& v) {
 }
 
 /// Rings switches models by setting its resonators up again: so do we
-void startModel(Voice& v, Model model) {
+RINGS_SELDOM void startModel(Voice& v, Model model) {
 	v.model = model;
-	v.excState[0] = v.excState[1] = 0.f;
+	std::memset(v.excState, 0, sizeof(v.excState));
+	for (LowPass& damping : v.damping) {
+		damping.gain = 1.f;
+	}
 	v.excNote = -1.f;
 	v.limiterPeak = 1 << 21; // Half
 	resetModes(v);
@@ -770,21 +986,58 @@ void startModel(Voice& v, Model model) {
 
 // Excitation ---------------------------------------------------------------------------------------------------------
 
+/// White noise as strong as numbers from -1 to 1 would be: a maximum length sequence of 511, raised by what makes its
+/// spectrum flat however a run starts in it, and the same upside down, so a run is as often the one as the other. Each
+/// with a run's length more, for the ones that go round.
+constexpr int32_t kHissLength = 511;
+constexpr int32_t kHissStride = 656;
+static_assert(kHissLength + kLongRun + 8 <= kHissStride);
+constexpr std::array<float, 2 * kHissStride> kHiss = [] {
+	std::array<float, 2 * kHissStride> hiss{};
+	uint32_t bits = 1;
+	for (int32_t i = 0; i < kHissStride; i++) {
+		constexpr float kRaise = 0.0423237f; // (sqrt(512) - 1) / 511
+		const float h = (((bits & 1u) != 0) ? 1.f : -1.f) + kRaise;
+		hiss[i] = h * 0.57678f; // 1 / sqrt(3), less what raising it adds
+		hiss[i + kHissStride] = -hiss[i];
+		bits = (bits >> 1) | (((bits ^ (bits >> 4)) & 1u) << 8); // x^9 + x^4 + 1
+	}
+	return hiss;
+}();
+
 /// The bow's noise level, before the excitation filter
 float bowGain(float bow) {
 	return bow * bow * 0.5f;
 }
 
+/// What a string's damping FIR does to what goes into the string, which the excitation filters do for it
+struct Entry {
+	float shelf = 0.f, gain = 1.f;
+};
+[[gnu::always_inline]] inline Entry entryOf(const float* taps) {
+	// The FIR's amplitude is middle + 2 outer cos w, on a low pass's 1 + cos w: both together as p + q cos w, the same
+	// at 0 and at a sixth of the sample rate
+	const float outer = 2.f * taps[0], middle = taps[1];
+	const float gain = outer + middle;
+	return {3.f - 3.f * (middle + 0.5f * outer) / gain, gain};
+}
+
 /// Keeps Rings' excitation filter (low pass, q 1.5) on the note and brightness
-void tuneExciter(Voice& v, float f0, float brightness) {
-	if (brightness == v.excBrightness && !farApart(f0, v.excNote)) {
+RINGS_SELDOM void tuneExciter(Voice& v, float f0, float brightness, Entry entry) {
+	if (brightness == v.excBrightness && !farApart(f0, v.excNote) && entry.shelf == v.excShelf
+	    && entry.gain == v.excGain) {
 		return;
 	}
 	v.excBrightness = brightness;
 	v.excNote = f0;
+	v.excShelf = entry.shelf;
+	v.excGain = entry.gain;
 	const float cutoff = brightness * (2.f - brightness);
 	v.excCutoff = std::min(f0 * semitonesToRatio((cutoff - 0.5f) * 96.f), 0.499f);
-	v.exciter.set(tanDirty(v.excCutoff), 1.f / 1.5f);
+	// Up high the shelf would lift what's near half the sample rate
+	const float g = tanDirty(v.excCutoff);
+	v.entryApart = g > 0.4f && (entry.shelf != 0.f || entry.gain != 1.f);
+	v.entryApart ? v.exciter.set(g, 1.f / 1.5f) : v.exciter.set(g, 1.f / 1.5f, entry.shelf, entry.gain);
 }
 
 /// Slow average of what goes into the strings: taken off it, as Rings' DC blocker does (pole 1 - 10 / sr)
@@ -794,20 +1047,31 @@ void tuneExciter(Voice& v, float f0, float brightness) {
 }
 
 /// A run of the bow's noise at a level, plus a pulse, through the excitation filter. False if that's silence (x isn't
-/// written then).
+/// written then). x has room for eight more.
 RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
+	const float* in = x;
+	float gain = v.exciter.gain;
 	if (level > 0.f) {
-		v.noise<false>(x, level);
+		// The noise goes in as it is, and the filter's gain has the level in it
+		gain *= level;
+		v.rng = v.rng * 1664525u + 1013904223u;
+		const auto place = static_cast<uint32_t>((static_cast<uint64_t>(v.rng) * (2 * kHissLength)) >> 32);
+		in = kHiss.data() + ((place < kHissLength) ? place : place - kHissLength + kHissStride);
+		if (pulse != 0.f) [[unlikely]] {
+			std::memcpy(x, in, v.run * sizeof(float));
+			x[0] += pulse / level;
+			in = x;
+		}
 	}
-	else if (pulse == 0.f && std::fabs(v.excState[0]) + std::fabs(v.excState[1]) < 1e-7f) {
-		v.excState[0] = v.excState[1] = 0.f;
+	else if (pulse == 0.f && std::fabs(v.excState[2]) + std::fabs(v.excState[3]) < 1e-7f) {
+		std::memset(v.excState, 0, sizeof(v.excState));
 		return false;
 	}
 	else {
-		std::memset(x, 0, kRun * sizeof(float));
+		std::memset(x, 0, v.run * sizeof(float));
+		x[0] = pulse;
 	}
-	x[0] += pulse;
-	v.exciter.run(v.excState, x, x, kRun);
+	v.exciter.run<false>(v.excState, in, gain, x, v.run);
 	return true;
 }
 
@@ -815,7 +1079,7 @@ RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
 
 /// Rings' Resonator::ComputeFilters, as far as it doesn't depend on the note: the partials' ratios and Qs run in order
 /// (each leads on from the last)
-void shapeModes(Voice& v, float structure, float brightness, float damping) {
+RINGS_SELDOM void shapeModes(Voice& v, float structure, float brightness, float damping) {
 	float stiffness = lookup(kStiffness, structure * 256.f);
 	float harmonic = 1.f;
 	float stretchFactor = 1.f;
@@ -1304,10 +1568,10 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 	}
 
 	// The input: the bow, and Rings' internal exciter, a pulse into the excitation filter
-	alignas(16) float x[4 + kRun];
+	alignas(16) float x[4 + kRun + 8];
 	alignas(16) float dx[kRun];
 	if (v.moved) {
-		tuneExciter(v, f0, s.brightness);
+		tuneExciter(v, f0, s.brightness, {});
 	}
 	const float pulse = strike ? 0.25f * semitonesToRatio(v.excCutoff * v.excCutoff * 24.f) / v.excCutoff : 0.f;
 	bool hasInput = excite(v, bowGain(s.bow), pulse, x + 4);
@@ -1362,12 +1626,38 @@ void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
 
 // Strings ------------------------------------------------------------------------------------------------------------
 
+/// The first string's damping FIR on a run of what goes into it
+RINGS_IN_ORDER void enter(Voice& v, float* x) {
+	const float32x2_t h = vld1_f32(v.entryTaps);
+	float32x4_t before = vcombine_f32(vdup_n_f32(0.f), vld1_f32(v.entryPast));
+	vst1_f32(v.entryPast, vld1_f32(x + v.run - 2));
+	const float* const end = x + v.run;
+	do {
+		const float32x4_t a = vld1q_f32(x);
+		const float32x4_t b = vld1q_f32(x + 4);
+		float32x4_t a2 = vextq_f32(before, a, 2);
+		float32x4_t b2 = vextq_f32(a, b, 2);
+		float32x4_t a1 = vextq_f32(before, a, 3);
+		float32x4_t b1 = vextq_f32(a, b, 3);
+		a2 = vaddq_f32(a2, a);
+		b2 = vaddq_f32(b2, b);
+		a1 = vmulq_lane_f32(a1, h, 1);
+		b1 = vmulq_lane_f32(b1, h, 1);
+		before = b;
+		a1 = vmlaq_lane_f32(a1, a2, h, 0);
+		b1 = vmlaq_lane_f32(b1, b2, h, 0);
+		vst1q_f32(x, a1);
+		vst1q_f32(x + 4, b1);
+		x += 8;
+	} while (x != end);
+}
+
 /// Rings' plucker: a noise burst through a comb, then a low pass, added to x or starting it
 RINGS_IN_ORDER void pluck(Voice& v, float* x, bool first) {
-	alignas(16) float y[kRun];
+	alignas(16) float y[kRun + 8];
 	const int32_t burst = std::min(v.plRemaining, kRun);
 	if (burst > 0) {
-		v.noise<true>(y, 1.f);
+		v.noise(y);
 		v.plRemaining -= burst;
 	}
 	std::memset(y + burst, 0, (kRun - burst) * sizeof(float));
@@ -1424,7 +1714,10 @@ RINGS_IN_ORDER void pluck(Voice& v, float* x, bool first) {
 	}
 	v.plWp = (wp + kRun) & (kPluckSize - 1);
 
-	v.plucker.run(v.plState, y, y, kRun);
+	v.plucker.run<false>(v.plState, y, v.plucker.gain, y, kRun);
+	if (!v.entryApart) {
+		enter(v, y);
+	}
 	if (first) {
 		std::memset(x, 0, kRun * sizeof(float));
 	}
@@ -1456,44 +1749,13 @@ RINGS_IN_ORDER void pluck(Voice& v, float* x, bool first) {
 	peak = vmaxq_f32(peak, peak2);
 	followDc(v.plDc, sum);
 	const float32x2_t high = vmax_f32(vget_low_f32(peak), vget_high_f32(peak));
-	if (v.plRemaining == 0 && vget_lane_f32(vpmax_f32(high, high), 0) < 2e-5f) {
+	if (v.plRemaining == 0 && vget_lane_f32(vpmax_f32(high, high), 0) < 2e-4f) {
 		v.plActive = false;
 	}
 }
 
-/// The input every string voice shares (Rings' RenderStringVoice up to the strings): bow, gain, excitation filter,
-/// the plucker's noise burst, DC blocker. False if that's silence.
-bool stringInput(Voice& v, const Settings& s, float f0, bool strike, int32_t numStrings, float* x) {
-	if (v.moved) {
-		tuneExciter(v, f0, s.brightness);
-	}
-	const float share = (numStrings == 1) ? 0.70710678f : (numStrings == 2) ? 0.5f : 0.35355339f;
-	bool hasInput = excite(v, bowGain(s.bow) * share, 0.f, x);
-	if (strike) {
-		const float ratio = s.position * 0.9f + 0.05f;
-		float period = ratio / f0;
-		v.plRemaining = static_cast<int32_t>(period);
-		while (period >= 255.f) {
-			period *= 0.5f;
-		}
-		v.plPeriod = std::max(period, 1.f);
-		v.plGain = (1.f - s.position) * 0.8f;
-		v.plucker.set(tanDirty(std::min(v.excCutoff * 8.f, 0.499f)), 1.f);
-		if (!v.plActive) {
-			std::memset(v.plComb, 0, sizeof(v.plComb));
-			v.plState[0] = v.plState[1] = 0.f;
-			v.plActive = true;
-		}
-	}
-	if (v.plActive) {
-		pluck(v, x, !hasInput);
-		hasInput = true;
-	}
-	return hasInput;
-}
-
 /// Works out the strings' frequencies (two or four), as semitones above the played note
-void sympatheticOffsets(Voice& v, const Settings& s, float* offsets, int32_t numStrings) {
+RINGS_SELDOM void sympatheticOffsets(Voice& v, const Settings& s, float* offsets, int32_t numStrings) {
 	if (v.model == Model::CHORD) {
 		// Structure picks the chord, with Rings' hysteresis
 		const float c = s.structure * static_cast<float>(kNumChords - 1);
@@ -1528,7 +1790,7 @@ void sympatheticOffsets(Voice& v, const Settings& s, float* offsets, int32_t num
 }
 
 /// What the strings' damping makes of their settings, at their frequencies now (String::ProcessInternal's setup)
-void tuneDamping(Voice& v, int32_t numStrings) {
+RINGS_SELDOM void tuneDamping(Voice& v, int32_t numStrings) {
 	std::memcpy(v.laneFreqKey, v.sFreq, sizeof(v.laneFreqKey));
 	const float32x4_t freq = vld1q_f32(v.sFreq);
 	const float32x4_t delay = vld1q_f32(v.laneDelay);
@@ -1567,7 +1829,11 @@ void tuneDamping(Voice& v, int32_t numStrings) {
 	vst1q_f32(g, tanAccurate(dampingF));
 	vst1q_f32(cutoffs, dampingCutoff);
 	for (int32_t l = 0; l < numStrings; l++) {
+		const float before = v.damping[l].gain;
 		v.damping[l].set(g[l], 2.f);
+		const float ratio = v.damping[l].gain * reciprocal(before); // What went in last has the gain in it
+		v.lpState[l][0] *= ratio;
+		v.lpState[l][1] *= ratio;
 		v.laneCompensation[l] = 1.f - lookup(kSvfShift, cutoffs[l]);
 	}
 }
@@ -1639,6 +1905,44 @@ void setupStrings(Voice& v, const Settings& s, float f0, int32_t numStrings) {
 	}
 }
 
+/// The input every string voice shares (Rings' RenderStringVoice up to the strings): bow, gain, excitation filter,
+/// the plucker's noise burst, DC blocker, and the first string's damping FIR. False if that's silence.
+bool stringInput(Voice& v, const Settings& s, float f0, bool strike, int32_t numStrings, float* x) {
+	if (v.moved || !v.settled) {
+		setupStrings(v, s, f0, numStrings);
+	}
+	if (v.moved) {
+		tuneExciter(v, f0, s.brightness, entryOf(v.laneH[0]));
+		std::memcpy(v.entryTaps, v.laneH[0], sizeof(v.entryTaps));
+	}
+	const float share = (numStrings == 1) ? 0.70710678f : (numStrings == 2) ? 0.5f : 0.35355339f;
+	bool hasInput = excite(v, bowGain(s.bow) * share, 0.f, x);
+	if (strike) {
+		const float ratio = s.position * 0.9f + 0.05f;
+		float period = ratio / f0;
+		v.plRemaining = static_cast<int32_t>(period);
+		while (period >= 255.f) {
+			period *= 0.5f;
+		}
+		v.plPeriod = std::max(period, 1.f);
+		v.plGain = (1.f - s.position) * 0.8f;
+		v.plucker.set(tanDirty(std::min(v.excCutoff * 8.f, 0.499f)), 1.f);
+		if (!v.plActive) {
+			std::memset(v.plComb, 0, sizeof(v.plComb));
+			std::memset(v.plState, 0, sizeof(v.plState));
+			v.plActive = true;
+		}
+	}
+	if (v.plActive) {
+		pluck(v, x, !hasInput);
+		hasInput = true;
+	}
+	if (hasInput && v.entryApart) {
+		enter(v, x);
+	}
+	return hasInput;
+}
+
 /// The pickups' places are in 2^20ths of a sample
 constexpr int32_t kPlaceBits = 20;
 constexpr int32_t kPlace = 1 << kPlaceBits;
@@ -1648,8 +1952,9 @@ constexpr int32_t kPlace = 1 << kPlaceBits;
 	float32x4_t position = vdupq_n_f32(s.position);
 	if (numStrings > 1) {
 		// The LFOs (Rings': 0.5, 0.35, 0.211 and 0.171 Hz for a voice's strings) wobble the sympathetic strings'
-		constexpr float kStep = kRun / kSampleRate;
-		const float32x4_t increments = {0.5f * kStep, 0.35f * kStep, 0.211f * kStep, 0.171f * kStep};
+		constexpr float kStep = 1.f / kSampleRate;
+		constexpr float32x4_t kSteps = {0.5f * kStep, 0.35f * kStep, 0.211f * kStep, 0.171f * kStep};
+		const float32x4_t increments = vmulq_n_f32(kSteps, static_cast<float>(v.run));
 		float32x4_t phase = vld1q_f32(v.lfoPhase);
 		// (1 + cos(2 pi phase)) / 2 = sin(pi (phase - 1/2))^2
 		const float32x4_t x = vsubq_f32(phase, vdupq_n_f32(0.5f));
@@ -1692,7 +1997,7 @@ struct StringIn {
 	const float32x4_t write = vmlaq_n_f32(sv, read, gain);
 	const uint32_t w = at & kStretchMask;
 	vst1q_f32(v.stretch + w, write);
-	if (w < kRun) {
+	if (w < kLongRun) {
 		vst1q_f32(v.stretch + w + kStretchSize, write);
 	}
 	return vmlsq_n_f32(read, write, gain);
@@ -1717,7 +2022,8 @@ struct StringIn {
 /// Finishes four samples: the damping's low pass, into the line
 [[gnu::always_inline]] inline void writeString(Voice& v, int32_t l, const float* u, uint32_t w) {
 	float* const line = v.line[l];
-	v.damping[l].run4(v.lpState[l], u, line + w);
+	const LowPass& damping = v.damping[l];
+	vst1q_f32(line + w, damping.four(v.lpState[l], vmulq_n_f32(vld1q_f32(u), damping.gain)));
 	guardLine(line, w, 4);
 }
 
@@ -1728,266 +2034,383 @@ struct Held {
 	float* sw;      ///< and written
 	const float* x; ///< The input
 	float32x4_t taps;
-	float32x2_t h;    ///< The damping's FIR: outer taps, middle
 	float32x2_t more; ///< The gain of the input, and the all pass's
 };
 
-/// The same samples with nothing but the string's own coming round: its taps and the damping's FIR are one FIR then
-[[gnu::always_inline]] inline void holdAlone(const Held& held, float32x4_t& last, float* u, int32_t n) {
-	const float32x4_t zero = vdupq_n_f32(0.f), taps = held.taps;
-	const float32x2_t h = held.h;
-	const float32x4_t lo = vextq_f32(zero, taps, 2), hi = vextq_f32(taps, zero, 2);
-	float32x4_t c = vmulq_lane_f32(vaddq_f32(lo, taps), h, 0);
-	c = vmlaq_lane_f32(c, vextq_f32(zero, taps, 3), h, 1);
-	// Oldest first: c holds taps 0 to 3 of the six from two samples before held.p, and these the last two
-	const float32x2_t c01 = vget_low_f32(c), c23 = vget_high_f32(c);
-	const float32x2_t c45 =
-	    vmla_lane_f32(vmul_lane_f32(vget_low_f32(hi), h, 0), vget_low_f32(vextq_f32(taps, zero, 3)), h, 1);
-	const float* p = held.p - 2;
-	const float* const end = held.p + n - 4;
-	do {
-		const float32x4_t t5z = vld1q_f32(p + 13);
-		const float32x4_t t1 = vld1q_f32(p + 1);
-		const float32x4_t t3 = vld1q_f32(p + 3);
-		const float32x4_t t2 = vld1q_f32(p + 2);
-		const float32x4_t t1z = vld1q_f32(p + 9);
-		const float32x4_t t0z = vld1q_f32(p + 8);
-		const float32x4_t t0 = vld1q_f32(p);
-		const float32x4_t t4z = vld1q_f32(p + 12);
-		float32x4_t az = vmulq_lane_f32(t0z, c01, 0);
-		float32x4_t a = vmulq_lane_f32(t0, c01, 0);
-		a = vmlaq_lane_f32(a, t1, c01, 1);
-		float32x4_t bz = vmulq_lane_f32(t4z, c01, 0);
-		const float32x4_t t2z = vld1q_f32(p + 10);
-		az = vmlaq_lane_f32(az, t1z, c01, 1);
-		a = vmlaq_lane_f32(a, t2, c23, 0);
-		const float32x4_t t4 = vld1q_f32(p + 4);
-		const float32x4_t t6z = vld1q_f32(p + 14);
-		a = vmlaq_lane_f32(a, t3, c23, 1);
-		az = vmlaq_lane_f32(az, t2z, c23, 0);
-		const float32x4_t t3z = vld1q_f32(p + 11);
-		a = vmlaq_lane_f32(a, t4, c45, 0);
-		const float32x4_t t8z = vld1q_f32(p + 16);
-		const float32x4_t t5 = vld1q_f32(p + 5);
-		float32x4_t b = vmulq_lane_f32(t4, c01, 0);
-		bz = vmlaq_lane_f32(bz, t5z, c01, 1);
-		az = vmlaq_lane_f32(az, t3z, c23, 1);
-		const float32x4_t t7z = vld1q_f32(p + 15);
-		b = vmlaq_lane_f32(b, t5, c01, 1);
-		bz = vmlaq_lane_f32(bz, t6z, c23, 0);
-		const float32x4_t t6 = vld1q_f32(p + 6);
-		az = vmlaq_lane_f32(az, t4z, c45, 0);
-		const float32x4_t t7 = vld1q_f32(p + 7);
-		b = vmlaq_lane_f32(b, t6, c23, 0);
-		const float32x4_t t8 = vld1q_f32(p + 8);
-		bz = vmlaq_lane_f32(bz, t7z, c23, 1);
-		const float32x4_t t9 = vld1q_f32(p + 9);
-		b = vmlaq_lane_f32(b, t7, c23, 1);
-		bz = vmlaq_lane_f32(bz, t8z, c45, 0);
-		const float32x4_t t9z = vld1q_f32(p + 17);
-		b = vmlaq_lane_f32(b, t8, c45, 0);
-		az = vmlaq_lane_f32(az, t5z, c45, 1);
-		bz = vmlaq_lane_f32(bz, t9z, c45, 1);
-		b = vmlaq_lane_f32(b, t9, c45, 1);
-		a = vmlaq_lane_f32(a, t5, c45, 1);
-		vst1q_f32(u + 8, az);
-		vst1q_f32(u + 12, bz);
-		vst1q_f32(u + 4, b);
-		vst1q_f32(u, a);
-		u += 16;
-		p += 16;
-		n -= 16;
-	} while (n > 0);
-	// For whoever is next
-	float32x4_t s = vmulq_lane_f32(vld1q_f32(end), vget_low_f32(taps), 0);
-	s = vmlaq_lane_f32(s, vld1q_f32(end + 1), vget_low_f32(taps), 1);
-	s = vmlaq_lane_f32(s, vld1q_f32(end + 2), vget_high_f32(taps), 0);
-	last = vmlaq_lane_f32(s, vld1q_f32(end + 3), vget_high_f32(taps), 1);
-}
-
-/// n (a multiple of 8) samples of a string that holds still, up to its damping's low pass
-template <bool kStretched, bool kInput>
-[[gnu::always_inline]] inline void holdSamples(const Held& held, float32x4_t& last, float* u, int32_t n) {
+/// n (a multiple of kSamples) samples of a string that holds still, up to its damping's low pass: its interpolation and
+/// the damping's FIR in one, the all pass, and what comes in (as it is where there's an all pass, which only the one
+/// string has)
+template <bool kStretched, bool kInput, int32_t kSamples>
+[[gnu::always_inline]] inline void holdSamples(const Held& held, float* u, int32_t n) {
 	const float* p = held.p;
 	const float* s = held.s;
 	const float* x = held.x;
 	float* sw = held.sw;
-	const float32x2_t k01 = vget_low_f32(held.taps), k23 = vget_high_f32(held.taps), h = held.h, more = held.more;
-	float32x4_t prev = last;
+	const float32x2_t k01 = vget_low_f32(held.taps), k23 = vget_high_f32(held.taps), more = held.more;
 	do {
-		if constexpr (!kStretched && !kInput) {
-			const float32x4_t t4 = vld1q_f32(p + 4);
-			const float32x4_t t0 = vld1q_f32(p);
-			const float32x4_t t1 = vld1q_f32(p + 1);
-			const float32x4_t t2 = vld1q_f32(p + 2);
-			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
-			a = vmlaq_lane_f32(a, t1, k01, 1);
-			const float32x4_t t3 = vld1q_f32(p + 3);
-			const float32x4_t t5 = vld1q_f32(p + 5);
-			a = vmlaq_lane_f32(a, t2, k23, 0);
-			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
-			b = vmlaq_lane_f32(b, t5, k01, 1);
-			a = vmlaq_lane_f32(a, t3, k23, 1);
-			const float32x4_t t6 = vld1q_f32(p + 6);
-			const float32x4_t t7 = vld1q_f32(p + 7);
-			b = vmlaq_lane_f32(b, t6, k23, 0);
-			float32x4_t a1 = vextq_f32(prev, a, 3);
-			float32x4_t a2 = vextq_f32(prev, a, 2);
-			prev = vmlaq_lane_f32(b, t7, k23, 1);
-			a2 = vaddq_f32(a, a2);
-			a1 = vmulq_lane_f32(a1, h, 1);
-			a1 = vmlaq_lane_f32(a1, a2, h, 0);
-			p += 8;
-			float32x4_t b2 = vextq_f32(a, prev, 2);
-			float32x4_t b1 = vextq_f32(a, prev, 3);
-			b2 = vaddq_f32(prev, b2);
-			b1 = vmulq_lane_f32(b1, h, 1);
-			b1 = vmlaq_lane_f32(b1, b2, h, 0);
-			vst1q_f32(u, a1);
-			vst1q_f32(u + 4, b1);
-			u += 8;
+		if constexpr (kSamples == 16 && !kStretched && !kInput) {
+			const float32x4_t t0b = vld1q_f32(p + 4);
+			const float32x4_t t0a = vld1q_f32(p + 0);
+			const float32x4_t t2b = vld1q_f32(p + 6);
+			const float32x4_t t1c = vld1q_f32(p + 9);
+			const float32x4_t t3a = vld1q_f32(p + 3);
+			const float32x4_t t0d = vld1q_f32(p + 12);
+			const float32x4_t t0c = vld1q_f32(p + 8);
+			float32x4_t sa = vmulq_lane_f32(t0a, k01, 0);
+			const float32x4_t t1d = vld1q_f32(p + 13);
+			float32x4_t sc = vmulq_lane_f32(t0c, k01, 0);
+			const float32x4_t t2a = vld1q_f32(p + 2);
+			const float32x4_t t1a = vld1q_f32(p + 1);
+			const float32x4_t t1b = vld1q_f32(p + 5);
+			float32x4_t sb = vmulq_lane_f32(t0b, k01, 0);
+			float32x4_t sd = vmulq_lane_f32(t0d, k01, 0);
+			sc = vmlaq_lane_f32(sc, t1c, k01, 1);
+			sb = vmlaq_lane_f32(sb, t1b, k01, 1);
+			const float32x4_t t2d = vld1q_f32(p + 14);
+			sa = vmlaq_lane_f32(sa, t1a, k01, 1);
+			const float32x4_t t2c = vld1q_f32(p + 10);
+			sd = vmlaq_lane_f32(sd, t1d, k01, 1);
+			sb = vmlaq_lane_f32(sb, t2b, k23, 0);
+			const float32x4_t t3d = vld1q_f32(p + 15);
+			const float32x4_t t3c = vld1q_f32(p + 11);
+			sc = vmlaq_lane_f32(sc, t2c, k23, 0);
+			sd = vmlaq_lane_f32(sd, t2d, k23, 0);
+			sa = vmlaq_lane_f32(sa, t2a, k23, 0);
+			const float32x4_t t3b = vld1q_f32(p + 7);
+			sc = vmlaq_lane_f32(sc, t3c, k23, 1);
+			sa = vmlaq_lane_f32(sa, t3a, k23, 1);
+			sb = vmlaq_lane_f32(sb, t3b, k23, 1);
+			sd = vmlaq_lane_f32(sd, t3d, k23, 1);
+			vst1q_f32(u + 8, sc);
+			vst1q_f32(u + 0, sa);
+			vst1q_f32(u + 4, sb);
+			p += 16;
+			vst1q_f32(u + 12, sd);
+			u += 16;
 		}
-		else if constexpr (!kStretched) {
-			const float32x4_t t0 = vld1q_f32(p);
-			const float32x4_t t1 = vld1q_f32(p + 1);
-			const float32x4_t t2 = vld1q_f32(p + 2);
-			const float32x4_t t5 = vld1q_f32(p + 5);
-			const float32x4_t t3 = vld1q_f32(p + 3);
-			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
-			a = vmlaq_lane_f32(a, t1, k01, 1);
-			const float32x4_t t4 = vld1q_f32(p + 4);
-			const float32x4_t xa = vld1q_f32(x);
-			a = vmlaq_lane_f32(a, t2, k23, 0);
-			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
-			b = vmlaq_lane_f32(b, t5, k01, 1);
-			a = vmlaq_lane_f32(a, t3, k23, 1);
-			const float32x4_t t6 = vld1q_f32(p + 6);
-			const float32x4_t t7 = vld1q_f32(p + 7);
-			a = vmlaq_lane_f32(a, xa, more, 0);
-			b = vmlaq_lane_f32(b, t6, k23, 0);
+		else if constexpr (kSamples == 16 && !kStretched && kInput) {
+			const float32x4_t t0c = vld1q_f32(p + 8);
+			const float32x4_t t1a = vld1q_f32(p + 1);
 			const float32x4_t xb = vld1q_f32(x + 4);
-			b = vmlaq_lane_f32(b, t7, k23, 1);
-			float32x4_t a2 = vextq_f32(prev, a, 2);
-			float32x4_t a1 = vextq_f32(prev, a, 3);
-			prev = vmlaq_lane_f32(b, xb, more, 0);
-			a2 = vaddq_f32(a, a2);
-			a1 = vmulq_lane_f32(a1, h, 1);
-			a1 = vmlaq_lane_f32(a1, a2, h, 0);
-			float32x4_t b2 = vextq_f32(a, prev, 2);
-			float32x4_t b1 = vextq_f32(a, prev, 3);
-			p += 8;
-			b2 = vaddq_f32(prev, b2);
-			b1 = vmulq_lane_f32(b1, h, 1);
-			b1 = vmlaq_lane_f32(b1, b2, h, 0);
-			vst1q_f32(u, a1);
-			vst1q_f32(u + 4, b1);
-			u += 8;
-			x += 8;
+			const float32x4_t t0a = vld1q_f32(p + 0);
+			const float32x4_t t0b = vld1q_f32(p + 4);
+			float32x4_t sc = vmulq_lane_f32(t0c, k01, 0);
+			const float32x4_t t1c = vld1q_f32(p + 9);
+			float32x4_t sa = vmulq_lane_f32(t0a, k01, 0);
+			const float32x4_t t1b = vld1q_f32(p + 5);
+			sa = vmlaq_lane_f32(sa, t1a, k01, 1);
+			sc = vmlaq_lane_f32(sc, t1c, k01, 1);
+			const float32x4_t t2b = vld1q_f32(p + 6);
+			float32x4_t sb = vmulq_lane_f32(t0b, k01, 0);
+			const float32x4_t t1d = vld1q_f32(p + 13);
+			const float32x4_t t2a = vld1q_f32(p + 2);
+			const float32x4_t t0d = vld1q_f32(p + 12);
+			const float32x4_t t2d = vld1q_f32(p + 14);
+			const float32x4_t t3b = vld1q_f32(p + 7);
+			const float32x4_t xc = vld1q_f32(x + 8);
+			sb = vmlaq_lane_f32(sb, t1b, k01, 1);
+			const float32x4_t t2c = vld1q_f32(p + 10);
+			float32x4_t sd = vmulq_lane_f32(t0d, k01, 0);
+			const float32x4_t t3d = vld1q_f32(p + 15);
+			sd = vmlaq_lane_f32(sd, t1d, k01, 1);
+			sa = vmlaq_lane_f32(sa, t2a, k23, 0);
+			const float32x4_t t3c = vld1q_f32(p + 11);
+			const float32x4_t xa = vld1q_f32(x + 0);
+			sb = vmlaq_lane_f32(sb, t2b, k23, 0);
+			const float32x4_t t3a = vld1q_f32(p + 3);
+			sd = vmlaq_lane_f32(sd, t2d, k23, 0);
+			p += 16;
+			const float32x4_t xd = vld1q_f32(x + 12);
+			sa = vmlaq_lane_f32(sa, t3a, k23, 1);
+			sc = vmlaq_lane_f32(sc, t2c, k23, 0);
+			sb = vmlaq_lane_f32(sb, t3b, k23, 1);
+			sd = vmlaq_lane_f32(sd, t3d, k23, 1);
+			sc = vmlaq_lane_f32(sc, t3c, k23, 1);
+			sb = vmlaq_lane_f32(sb, xb, more, 0);
+			sd = vmlaq_lane_f32(sd, xd, more, 0);
+			sa = vmlaq_lane_f32(sa, xa, more, 0);
+			sc = vmlaq_lane_f32(sc, xc, more, 0);
+			vst1q_f32(u + 4, sb);
+			vst1q_f32(u + 12, sd);
+			vst1q_f32(u + 0, sa);
+			vst1q_f32(u + 8, sc);
+			x += 16;
+			u += 16;
 		}
-		else if constexpr (!kInput) {
-			const float32x4_t t1 = vld1q_f32(p + 1);
-			const float32x4_t t4 = vld1q_f32(p + 4);
-			const float32x4_t t0 = vld1q_f32(p);
-			const float32x4_t t2 = vld1q_f32(p + 2);
-			const float32x4_t ra = vld1q_f32(s);
-			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
-			a = vmlaq_lane_f32(a, t1, k01, 1);
-			const float32x4_t t3 = vld1q_f32(p + 3);
-			const float32x4_t t5 = vld1q_f32(p + 5);
-			a = vmlaq_lane_f32(a, t2, k23, 0);
-			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
-			b = vmlaq_lane_f32(b, t5, k01, 1);
-			a = vmlaq_lane_f32(a, t3, k23, 1);
-			const float32x4_t t6 = vld1q_f32(p + 6);
-			const float32x4_t t7 = vld1q_f32(p + 7);
-			const float32x4_t wa = vmlaq_lane_f32(a, ra, more, 1);
-			b = vmlaq_lane_f32(b, t6, k23, 0);
-			const float32x4_t rb = vld1q_f32(s + 4);
-			b = vmlaq_lane_f32(b, t7, k23, 1);
-			a = vmlsq_lane_f32(ra, wa, more, 1);
-			const float32x4_t wb = vmlaq_lane_f32(b, rb, more, 1);
-			float32x4_t a1 = vextq_f32(prev, a, 3);
-			float32x4_t a2 = vextq_f32(prev, a, 2);
-			prev = vmlsq_lane_f32(rb, wb, more, 1);
-			a2 = vaddq_f32(a, a2);
-			a1 = vmulq_lane_f32(a1, h, 1);
-			a1 = vmlaq_lane_f32(a1, a2, h, 0);
-			s += 8;
-			float32x4_t b2 = vextq_f32(a, prev, 2);
-			float32x4_t b1 = vextq_f32(a, prev, 3);
-			p += 8;
-			b2 = vaddq_f32(prev, b2);
-			b1 = vmulq_lane_f32(b1, h, 1);
-			b1 = vmlaq_lane_f32(b1, b2, h, 0);
-			vst1q_f32(u, a1);
-			vst1q_f32(sw, wa);
-			vst1q_f32(sw + 4, wb);
-			vst1q_f32(u + 4, b1);
-			u += 8;
-			sw += 8;
+		else if constexpr (kSamples == 16 && kStretched && !kInput) {
+			const float32x4_t t0b = vld1q_f32(p + 4);
+			const float32x4_t t0d = vld1q_f32(p + 12);
+			const float32x4_t t2d = vld1q_f32(p + 14);
+			const float32x4_t t0a = vld1q_f32(p + 0);
+			const float32x4_t t1d = vld1q_f32(p + 13);
+			const float32x4_t t2b = vld1q_f32(p + 6);
+			const float32x4_t t1a = vld1q_f32(p + 1);
+			const float32x4_t t0c = vld1q_f32(p + 8);
+			float32x4_t rc = vld1q_f32(s + 8);
+			const float32x4_t t1b = vld1q_f32(p + 5);
+			const float32x4_t t2a = vld1q_f32(p + 2);
+			const float32x4_t t3c = vld1q_f32(p + 11);
+			float32x4_t sa = vmulq_lane_f32(t0a, k01, 0);
+			float32x4_t sb = vmulq_lane_f32(t0b, k01, 0);
+			const float32x4_t t3a = vld1q_f32(p + 3);
+			const float32x4_t t1c = vld1q_f32(p + 9);
+			sb = vmlaq_lane_f32(sb, t1b, k01, 1);
+			float32x4_t sd = vmulq_lane_f32(t0d, k01, 0);
+			float32x4_t sc = vmulq_lane_f32(t0c, k01, 0);
+			sa = vmlaq_lane_f32(sa, t1a, k01, 1);
+			sc = vmlaq_lane_f32(sc, t1c, k01, 1);
+			const float32x4_t t2c = vld1q_f32(p + 10);
+			sb = vmlaq_lane_f32(sb, t2b, k23, 0);
+			float32x4_t ra = vld1q_f32(s + 0);
+			sc = vmlaq_lane_f32(sc, t2c, k23, 0);
+			const float32x4_t t3b = vld1q_f32(p + 7);
+			sd = vmlaq_lane_f32(sd, t1d, k01, 1);
+			float32x4_t rb = vld1q_f32(s + 4);
+			sa = vmlaq_lane_f32(sa, t2a, k23, 0);
+			sc = vmlaq_lane_f32(sc, t3c, k23, 1);
+			sd = vmlaq_lane_f32(sd, t2d, k23, 0);
+			sa = vmlaq_lane_f32(sa, t3a, k23, 1);
+			sc = vmlaq_lane_f32(sc, rc, more, 1);
+			sb = vmlaq_lane_f32(sb, t3b, k23, 1);
+			const float32x4_t t3d = vld1q_f32(p + 15);
+			float32x4_t rd = vld1q_f32(s + 12);
+			sb = vmlaq_lane_f32(sb, rb, more, 1);
+			sd = vmlaq_lane_f32(sd, t3d, k23, 1);
+			sa = vmlaq_lane_f32(sa, ra, more, 1);
+			rc = vmlsq_lane_f32(rc, sc, more, 1);
+			p += 16;
+			sd = vmlaq_lane_f32(sd, rd, more, 1);
+			rb = vmlsq_lane_f32(rb, sb, more, 1);
+			vst1q_f32(sw + 4, sb);
+			ra = vmlsq_lane_f32(ra, sa, more, 1);
+			vst1q_f32(sw + 0, sa);
+			vst1q_f32(sw + 12, sd);
+			rd = vmlsq_lane_f32(rd, sd, more, 1);
+			vst1q_f32(sw + 8, sc);
+			s += 16;
+			vst1q_f32(u + 4, rb);
+			vst1q_f32(u + 8, rc);
+			vst1q_f32(u + 0, ra);
+			vst1q_f32(u + 12, rd);
+			sw += 16;
+			u += 16;
 		}
-		else {
-			const float32x4_t t0 = vld1q_f32(p);
-			const float32x4_t t1 = vld1q_f32(p + 1);
-			const float32x4_t t4 = vld1q_f32(p + 4);
-			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
-			const float32x4_t t2 = vld1q_f32(p + 2);
-			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
-			a = vmlaq_lane_f32(a, t1, k01, 1);
-			const float32x4_t t5 = vld1q_f32(p + 5);
-			const float32x4_t t3 = vld1q_f32(p + 3);
-			a = vmlaq_lane_f32(a, t2, k23, 0);
-			const float32x4_t ra = vld1q_f32(s);
-			const float32x4_t t6 = vld1q_f32(p + 6);
-			a = vmlaq_lane_f32(a, t3, k23, 1);
-			b = vmlaq_lane_f32(b, t5, k01, 1);
-			const float32x4_t t7 = vld1q_f32(p + 7);
-			const float32x4_t wa = vmlaq_lane_f32(a, ra, more, 1);
-			b = vmlaq_lane_f32(b, t6, k23, 0);
-			const float32x4_t rb = vld1q_f32(s + 4);
-			const float32x4_t xa = vld1q_f32(x);
-			b = vmlaq_lane_f32(b, t7, k23, 1);
-			a = vmlsq_lane_f32(ra, wa, more, 1);
-			p += 8;
-			const float32x4_t wb = vmlaq_lane_f32(b, rb, more, 1);
-			a = vmlaq_lane_f32(a, xa, more, 0);
+		else if constexpr (kSamples == 16 && kStretched && kInput) {
+			const float32x4_t t0b = vld1q_f32(p + 4);
+			const float32x4_t t0d = vld1q_f32(p + 12);
+			float32x4_t rb = vld1q_f32(s + 4);
+			const float32x4_t t2d = vld1q_f32(p + 14);
+			const float32x4_t t2c = vld1q_f32(p + 10);
+			const float32x4_t t1a = vld1q_f32(p + 1);
+			const float32x4_t t0a = vld1q_f32(p + 0);
+			const float32x4_t t3d = vld1q_f32(p + 15);
+			const float32x4_t t2a = vld1q_f32(p + 2);
+			const float32x4_t t1c = vld1q_f32(p + 9);
+			const float32x4_t t0c = vld1q_f32(p + 8);
+			float32x4_t sa = vmulq_lane_f32(t0a, k01, 0);
+			sa = vmlaq_lane_f32(sa, t1a, k01, 1);
+			float32x4_t sc = vmulq_lane_f32(t0c, k01, 0);
+			const float32x4_t t1b = vld1q_f32(p + 5);
+			sa = vmlaq_lane_f32(sa, t2a, k23, 0);
+			const float32x4_t xa = vld1q_f32(x + 0);
+			const float32x4_t t1d = vld1q_f32(p + 13);
+			const float32x4_t t3a = vld1q_f32(p + 3);
+			float32x4_t sd = vmulq_lane_f32(t0d, k01, 0);
+			sd = vmlaq_lane_f32(sd, t1d, k01, 1);
+			sa = vmlaq_lane_f32(sa, t3a, k23, 1);
+			float32x4_t rc = vld1q_f32(s + 8);
+			sc = vmlaq_lane_f32(sc, t1c, k01, 1);
+			float32x4_t sb = vmulq_lane_f32(t0b, k01, 0);
+			sd = vmlaq_lane_f32(sd, t2d, k23, 0);
+			const float32x4_t t3c = vld1q_f32(p + 11);
+			sc = vmlaq_lane_f32(sc, t2c, k23, 0);
+			float32x4_t ra = vld1q_f32(s + 0);
+			sb = vmlaq_lane_f32(sb, t1b, k01, 1);
+			sc = vmlaq_lane_f32(sc, t3c, k23, 1);
+			sd = vmlaq_lane_f32(sd, t3d, k23, 1);
+			const float32x4_t t2b = vld1q_f32(p + 6);
+			sa = vmlaq_lane_f32(sa, ra, more, 1);
+			const float32x4_t t3b = vld1q_f32(p + 7);
+			sb = vmlaq_lane_f32(sb, t2b, k23, 0);
+			sc = vmlaq_lane_f32(sc, rc, more, 1);
+			const float32x4_t xd = vld1q_f32(x + 12);
+			vst1q_f32(sw + 0, sa);
+			sb = vmlaq_lane_f32(sb, t3b, k23, 1);
+			ra = vmlsq_lane_f32(ra, sa, more, 1);
+			float32x4_t rd = vld1q_f32(s + 12);
+			p += 16;
+			sb = vmlaq_lane_f32(sb, rb, more, 1);
+			rc = vmlsq_lane_f32(rc, sc, more, 1);
+			sd = vmlaq_lane_f32(sd, rd, more, 1);
+			vst1q_f32(sw + 8, sc);
+			const float32x4_t xc = vld1q_f32(x + 8);
+			rb = vmlsq_lane_f32(rb, sb, more, 1);
 			const float32x4_t xb = vld1q_f32(x + 4);
-			vst1q_f32(sw, wa);
-			b = vmlsq_lane_f32(rb, wb, more, 1);
-			float32x4_t a1 = vextq_f32(prev, a, 3);
-			float32x4_t a2 = vextq_f32(prev, a, 2);
-			prev = vmlaq_lane_f32(b, xb, more, 0);
-			a2 = vaddq_f32(a, a2);
-			a1 = vmulq_lane_f32(a1, h, 1);
-			a1 = vmlaq_lane_f32(a1, a2, h, 0);
-			float32x4_t b2 = vextq_f32(a, prev, 2);
-			x += 8;
-			float32x4_t b1 = vextq_f32(a, prev, 3);
-			b2 = vaddq_f32(prev, b2);
-			b1 = vmulq_lane_f32(b1, h, 1);
-			b1 = vmlaq_lane_f32(b1, b2, h, 0);
-			vst1q_f32(u, a1);
-			vst1q_f32(sw + 4, wb);
-			vst1q_f32(u + 4, b1);
+			rd = vmlsq_lane_f32(rd, sd, more, 1);
+			rc = vaddq_f32(rc, xc);
+			x += 16;
+			vst1q_f32(sw + 12, sd);
+			vst1q_f32(u + 8, rc);
+			ra = vaddq_f32(ra, xa);
+			rd = vaddq_f32(rd, xd);
+			s += 16;
+			rb = vaddq_f32(rb, xb);
+			vst1q_f32(u + 12, rd);
+			vst1q_f32(u + 0, ra);
+			vst1q_f32(sw + 4, sb);
+			vst1q_f32(u + 4, rb);
+			u += 16;
+			sw += 16;
+		}
+		else if constexpr (kSamples == 8 && !kStretched && !kInput) {
+			const float32x4_t t3a = vld1q_f32(p + 3);
+			const float32x4_t t2b = vld1q_f32(p + 6);
+			const float32x4_t t0b = vld1q_f32(p + 4);
+			const float32x4_t t0a = vld1q_f32(p + 0);
+			const float32x4_t t1b = vld1q_f32(p + 5);
+			const float32x4_t t1a = vld1q_f32(p + 1);
+			float32x4_t sb = vmulq_lane_f32(t0b, k01, 0);
+			float32x4_t sa = vmulq_lane_f32(t0a, k01, 0);
+			sa = vmlaq_lane_f32(sa, t1a, k01, 1);
+			sb = vmlaq_lane_f32(sb, t1b, k01, 1);
+			const float32x4_t t2a = vld1q_f32(p + 2);
+			const float32x4_t t3b = vld1q_f32(p + 7);
+			sb = vmlaq_lane_f32(sb, t2b, k23, 0);
+			p += 8;
+			sa = vmlaq_lane_f32(sa, t2a, k23, 0);
+			sb = vmlaq_lane_f32(sb, t3b, k23, 1);
+			sa = vmlaq_lane_f32(sa, t3a, k23, 1);
+			vst1q_f32(u + 4, sb);
+			vst1q_f32(u + 0, sa);
 			u += 8;
+		}
+		else if constexpr (kSamples == 8 && !kStretched && kInput) {
+			const float32x4_t xa = vld1q_f32(x + 0);
+			const float32x4_t t1b = vld1q_f32(p + 5);
+			const float32x4_t t0b = vld1q_f32(p + 4);
+			const float32x4_t t2b = vld1q_f32(p + 6);
+			const float32x4_t t0a = vld1q_f32(p + 0);
+			const float32x4_t t3a = vld1q_f32(p + 3);
+			const float32x4_t t1a = vld1q_f32(p + 1);
+			const float32x4_t t2a = vld1q_f32(p + 2);
+			float32x4_t sa = vmulq_lane_f32(t0a, k01, 0);
+			float32x4_t sb = vmulq_lane_f32(t0b, k01, 0);
+			sb = vmlaq_lane_f32(sb, t1b, k01, 1);
+			sa = vmlaq_lane_f32(sa, t1a, k01, 1);
+			const float32x4_t t3b = vld1q_f32(p + 7);
+			sb = vmlaq_lane_f32(sb, t2b, k23, 0);
+			sa = vmlaq_lane_f32(sa, t2a, k23, 0);
+			const float32x4_t xb = vld1q_f32(x + 4);
+			sb = vmlaq_lane_f32(sb, t3b, k23, 1);
+			sa = vmlaq_lane_f32(sa, t3a, k23, 1);
+			sb = vmlaq_lane_f32(sb, xb, more, 0);
+			sa = vmlaq_lane_f32(sa, xa, more, 0);
+			p += 8;
+			vst1q_f32(u + 4, sb);
+			vst1q_f32(u + 0, sa);
+			x += 8;
+			u += 8;
+		}
+		else if constexpr (kSamples == 8 && kStretched && !kInput) {
+			const float32x4_t t1a = vld1q_f32(p + 1);
+			const float32x4_t t0a = vld1q_f32(p + 0);
+			const float32x4_t t3b = vld1q_f32(p + 7);
+			const float32x4_t t1b = vld1q_f32(p + 5);
+			const float32x4_t t0b = vld1q_f32(p + 4);
+			float32x4_t sa = vmulq_lane_f32(t0a, k01, 0);
+			const float32x4_t t3a = vld1q_f32(p + 3);
+			const float32x4_t t2b = vld1q_f32(p + 6);
+			float32x4_t sb = vmulq_lane_f32(t0b, k01, 0);
+			sb = vmlaq_lane_f32(sb, t1b, k01, 1);
+			const float32x4_t t2a = vld1q_f32(p + 2);
+			sa = vmlaq_lane_f32(sa, t1a, k01, 1);
+			float32x4_t ra = vld1q_f32(s + 0);
+			sb = vmlaq_lane_f32(sb, t2b, k23, 0);
+			sa = vmlaq_lane_f32(sa, t2a, k23, 0);
+			float32x4_t rb = vld1q_f32(s + 4);
+			sb = vmlaq_lane_f32(sb, t3b, k23, 1);
+			s += 8;
+			sa = vmlaq_lane_f32(sa, t3a, k23, 1);
+			sb = vmlaq_lane_f32(sb, rb, more, 1);
+			sa = vmlaq_lane_f32(sa, ra, more, 1);
+			rb = vmlsq_lane_f32(rb, sb, more, 1);
+			ra = vmlsq_lane_f32(ra, sa, more, 1);
+			p += 8;
+			vst1q_f32(sw + 0, sa);
+			vst1q_f32(sw + 4, sb);
+			vst1q_f32(u + 4, rb);
+			vst1q_f32(u + 0, ra);
 			sw += 8;
+			u += 8;
+		}
+		else if constexpr (kSamples == 8 && kStretched && kInput) {
+			const float32x4_t t3b = vld1q_f32(p + 7);
+			const float32x4_t t2a = vld1q_f32(p + 2);
+			const float32x4_t t1a = vld1q_f32(p + 1);
+			const float32x4_t t1b = vld1q_f32(p + 5);
+			const float32x4_t t3a = vld1q_f32(p + 3);
+			const float32x4_t t0a = vld1q_f32(p + 0);
+			const float32x4_t t0b = vld1q_f32(p + 4);
+			const float32x4_t t2b = vld1q_f32(p + 6);
+			float32x4_t sa = vmulq_lane_f32(t0a, k01, 0);
+			sa = vmlaq_lane_f32(sa, t1a, k01, 1);
+			float32x4_t sb = vmulq_lane_f32(t0b, k01, 0);
+			sb = vmlaq_lane_f32(sb, t1b, k01, 1);
+			float32x4_t ra = vld1q_f32(s + 0);
+			sa = vmlaq_lane_f32(sa, t2a, k23, 0);
+			sb = vmlaq_lane_f32(sb, t2b, k23, 0);
+			float32x4_t rb = vld1q_f32(s + 4);
+			sa = vmlaq_lane_f32(sa, t3a, k23, 1);
+			p += 8;
+			sb = vmlaq_lane_f32(sb, t3b, k23, 1);
+			sa = vmlaq_lane_f32(sa, ra, more, 1);
+			sb = vmlaq_lane_f32(sb, rb, more, 1);
+			const float32x4_t xa = vld1q_f32(x + 0);
+			const float32x4_t xb = vld1q_f32(x + 4);
+			ra = vmlsq_lane_f32(ra, sa, more, 1);
+			rb = vmlsq_lane_f32(rb, sb, more, 1);
+			vst1q_f32(sw + 0, sa);
+			vst1q_f32(sw + 4, sb);
+			ra = vaddq_f32(ra, xa);
+			sw += 8;
+			rb = vaddq_f32(rb, xb);
+			vst1q_f32(u + 0, ra);
+			x += 8;
+			vst1q_f32(u + 4, rb);
+			u += 8;
 			s += 8;
 		}
-		n -= 8;
+		n -= kSamples;
 	} while (n > 0);
-	last = prev;
+}
+
+/// The last four samples into the damping's FIR, which a string that holds still does without
+[[gnu::noinline]] void catchUp(Voice& v, int32_t l) {
+	v.heldLast[l] = false;
+	const float* const p = v.line[l] + ((v.wp - v.heldDelay[l] - 6) & kLineMask);
+	const float32x4_t k = vld1q_f32(v.hermite[l]);
+	float32x4_t s = vmulq_lane_f32(vld1q_f32(p), vget_low_f32(k), 0);
+	s = vmlaq_lane_f32(s, vld1q_f32(p + 1), vget_low_f32(k), 1);
+	s = vmlaq_lane_f32(s, vld1q_f32(p + 2), vget_high_f32(k), 0);
+	s = vmlaq_lane_f32(s, vld1q_f32(p + 3), vget_high_f32(k), 1);
+	vst1q_f32(v.firPrev[l], s);
 }
 
 /// The same while the string (or its all pass) hasn't sounded for as long as they reach back
-[[gnu::noinline]] void holdFresh(Voice& v, const Held& held, int32_t from, int32_t di, int32_t apDelay,
-                                 float32x4_t& prev, float* u, int32_t n) {
+RINGS_SELDOM void holdFresh(Voice& v, int32_t l, const Held& held, int32_t from, int32_t di, int32_t apDelay, float* u,
+                            int32_t n) {
+	if (v.heldLast[l]) {
+		catchUp(v, l);
+	}
+	const float32x4_t k = vld1q_f32(v.hermite[l]);
+	float32x4_t prev = vld1q_f32(v.firPrev[l]);
 	for (int32_t i = 0; i < n; i += 4) {
-		const float* const p = held.p + i;
-		float32x4_t a = vmulq_lane_f32(vld1q_f32(p), vget_low_f32(held.taps), 0);
-		a = vmlaq_lane_f32(a, vld1q_f32(p + 1), vget_low_f32(held.taps), 1);
-		a = vmlaq_lane_f32(a, vld1q_f32(p + 2), vget_high_f32(held.taps), 0);
-		a = vmlaq_lane_f32(a, vld1q_f32(p + 3), vget_high_f32(held.taps), 1);
-		a = masked(a, written(v.valid + from + i, di + 2));
+		const float* const p = held.p + 1 + i;
+		float32x4_t a = vmulq_lane_f32(vld1q_f32(p), vget_low_f32(k), 0);
+		a = vmlaq_lane_f32(a, vld1q_f32(p + 1), vget_low_f32(k), 1);
+		a = vmlaq_lane_f32(a, vld1q_f32(p + 2), vget_high_f32(k), 0);
+		a = vmlaq_lane_f32(a, vld1q_f32(p + 3), vget_high_f32(k), 1);
+		a = dampFir(masked(a, written(v.valid + from + i, di + 2)), prev, v.laneH[l][1], v.laneH[l][0]);
 		if (apDelay != 0) {
 			const float32x4_t r = masked(vld1q_f32(held.s + i), written(v.valid + from + i, apDelay));
 			const float32x4_t w = vmlaq_lane_f32(a, r, held.more, 1);
@@ -1997,341 +2420,112 @@ template <bool kStretched, bool kInput>
 		if (held.x != nullptr) {
 			a = vmlaq_lane_f32(a, vld1q_f32(held.x + i), held.more, 0);
 		}
-		vst1q_f32(u + i, dampFir(a, prev, vget_lane_f32(held.h, 1), vget_lane_f32(held.h, 0)));
+		vst1q_f32(u + i, a);
 	}
+	vst1q_f32(v.firPrev[l], prev);
 }
 
 /// A run in as many pieces as it takes: the string is short, or hasn't sounded for long, or its all pass comes round
 RINGS_IN_ORDER void holdPieces(Voice& v, int32_t l, StringIn in, int32_t di, int32_t apDelay) {
 	// As much at once as the string (and the all pass) wrote before
 	const bool wraps = apDelay != 0 && (v.wp & kStretchMask) == 0;
-	const int32_t reach = wraps ? std::min(di - 1, apDelay) : di - 1;
-	const int32_t segment = (reach >= kRun) ? kRun : (reach >= 32) ? 32 : (reach >= 16) ? 16 : 8;
-	float32x4_t prev = vld1q_f32(v.firPrev[l]);
+	// A fresh one reads a sample nearer
 	const bool fresh = v.valid < di + 4;
-	alignas(16) float u[kRun];
+	const int32_t reach = wraps ? std::min(di - fresh, apDelay) : di - fresh;
+	const int32_t segment = (reach >= kRun) ? kRun : (reach >= 32) ? 32 : (reach >= 16) ? 16 : 8;
+	alignas(16) float u[kRun + 8];
 	int32_t from = 0;
 	float* const line = v.line[l];
 	do {
 		const uint32_t w = v.wp + from;
-		const Held held{line + ((w - di - 4) & kLineMask) + 2,
-		                v.stretch + ((w - apDelay) & kStretchMask),
-		                v.stretch + (w & kStretchMask),
-		                (in.x != nullptr) ? in.x + from : nullptr,
-		                vld1q_f32(v.hermite[l]),
-		                vld1_f32(v.laneH[l]),
-		                {in.gain, v.dispersion.apGain}};
+		const Held held{line + ((w - di - 3) & kLineMask), v.stretch + ((w - apDelay) & kStretchMask),
+		                v.stretch + (w & kStretchMask),    (in.x != nullptr) ? in.x + from : nullptr,
+		                vld1q_f32(v.heldTaps[l]),          {in.gain, v.dispersion.apGain}};
 		if (fresh) [[unlikely]] {
-			holdFresh(v, held, from, di, apDelay, prev, u, segment);
+			holdFresh(v, l, held, from, di, apDelay, u, segment);
 		}
 		else if (apDelay == 0) {
-			(in.x != nullptr) ? holdSamples<false, true>(held, prev, u, segment)
-			: (segment >= 16) ? holdAlone(held, prev, u, segment)
-			                  : holdSamples<false, false>(held, prev, u, segment);
+			(in.x != nullptr) ? holdSamples<false, true, 8>(held, u, segment)
+			                  : holdSamples<false, false, 8>(held, u, segment);
 		}
 		else {
-			(in.x != nullptr) ? holdSamples<true, true>(held, prev, u, segment)
-			                  : holdSamples<true, false>(held, prev, u, segment);
+			(in.x != nullptr) ? holdSamples<true, true, 8>(held, u, segment)
+			                  : holdSamples<true, false, 8>(held, u, segment);
 		}
-		if (apDelay != 0 && (w & kStretchMask) < kRun) [[unlikely]] {
+		if (apDelay != 0 && (w & kStretchMask) < kLongRun) [[unlikely]] {
 			std::memcpy(held.sw + kStretchSize, held.sw, segment * sizeof(float));
 		}
-		v.damping[l].run(v.lpState[l], u, line + w, segment);
+		v.damping[l].run<false>(v.lpState[l], u, v.damping[l].gain, line + w, segment);
 		guardLine(line, w, segment);
 		from += segment;
-	} while (from < kRun);
-	vst1q_f32(v.firPrev[l], prev);
-}
-
-/// The same sixteen at a time (n a multiple of that, the all pass as long), the FIR's history swapping places
-template <bool kStretched, bool kInput>
-[[gnu::always_inline]] inline void holdLong(const Held& held, float32x4_t& last, float* u, int32_t n) {
-	const float* p = held.p;
-	const float* s = held.s;
-	const float* x = held.x;
-	float* sw = held.sw;
-	const float32x2_t k01 = vget_low_f32(held.taps), k23 = vget_high_f32(held.taps), h = held.h, more = held.more;
-	float32x4_t prev = last;
-	do {
-		if constexpr (!kStretched) {
-			const float32x4_t t1 = vld1q_f32(p + 1);
-			const float32x4_t t5z = vld1q_f32(p + 13);
-			const float32x4_t t0z = vld1q_f32(p + 8);
-			const float32x4_t t2 = vld1q_f32(p + 2);
-			const float32x4_t t4 = vld1q_f32(p + 4);
-			float32x4_t az = vmulq_lane_f32(t0z, k01, 0);
-			const float32x4_t t4z = vld1q_f32(p + 12);
-			const float32x4_t xbz = vld1q_f32(x + 12);
-			const float32x4_t t6 = vld1q_f32(p + 6);
-			const float32x4_t t7 = vld1q_f32(p + 7);
-			const float32x4_t t5 = vld1q_f32(p + 5);
-			float32x4_t bz = vmulq_lane_f32(t4z, k01, 0);
-			bz = vmlaq_lane_f32(bz, t5z, k01, 1);
-			const float32x4_t t1z = vld1q_f32(p + 9);
-			const float32x4_t t0 = vld1q_f32(p);
-			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
-			az = vmlaq_lane_f32(az, t1z, k01, 1);
-			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
-			a = vmlaq_lane_f32(a, t1, k01, 1);
-			const float32x4_t t6z = vld1q_f32(p + 14);
-			const float32x4_t t2z = vld1q_f32(p + 10);
-			a = vmlaq_lane_f32(a, t2, k23, 0);
-			b = vmlaq_lane_f32(b, t5, k01, 1);
-			bz = vmlaq_lane_f32(bz, t6z, k23, 0);
-			const float32x4_t t3 = vld1q_f32(p + 3);
-			const float32x4_t xa = vld1q_f32(x);
-			b = vmlaq_lane_f32(b, t6, k23, 0);
-			a = vmlaq_lane_f32(a, t3, k23, 1);
-			const float32x4_t t7z = vld1q_f32(p + 15);
-			b = vmlaq_lane_f32(b, t7, k23, 1);
-			const float32x4_t xb = vld1q_f32(x + 4);
-			a = vmlaq_lane_f32(a, xa, more, 0);
-			const float32x4_t t3z = vld1q_f32(p + 11);
-			az = vmlaq_lane_f32(az, t2z, k23, 0);
-			const float32x4_t xaz = vld1q_f32(x + 8);
-			const float32x4_t mid = vmlaq_lane_f32(b, xb, more, 0);
-			az = vmlaq_lane_f32(az, t3z, k23, 1);
-			float32x4_t a1 = vextq_f32(prev, a, 3);
-			bz = vmlaq_lane_f32(bz, t7z, k23, 1);
-			x += 16;
-			az = vmlaq_lane_f32(az, xaz, more, 0);
-			float32x4_t b1 = vextq_f32(a, mid, 3);
-			float32x4_t a2 = vextq_f32(prev, a, 2);
-			prev = vmlaq_lane_f32(bz, xbz, more, 0);
-			a2 = vaddq_f32(a, a2);
-			float32x4_t a2z = vextq_f32(mid, az, 2);
-			float32x4_t a1z = vextq_f32(mid, az, 3);
-			float32x4_t b2 = vextq_f32(a, mid, 2);
-			float32x4_t b2z = vextq_f32(az, prev, 2);
-			float32x4_t b1z = vextq_f32(az, prev, 3);
-			b1 = vmulq_lane_f32(b1, h, 1);
-			b2z = vaddq_f32(prev, b2z);
-			a1 = vmulq_lane_f32(a1, h, 1);
-			a1z = vmulq_lane_f32(a1z, h, 1);
-			b1z = vmulq_lane_f32(b1z, h, 1);
-			p += 16;
-			a1 = vmlaq_lane_f32(a1, a2, h, 0);
-			b1z = vmlaq_lane_f32(b1z, b2z, h, 0);
-			b2 = vaddq_f32(mid, b2);
-			a2z = vaddq_f32(az, a2z);
-			b1 = vmlaq_lane_f32(b1, b2, h, 0);
-			a1z = vmlaq_lane_f32(a1z, a2z, h, 0);
-			vst1q_f32(u, a1);
-			vst1q_f32(u + 12, b1z);
-			vst1q_f32(u + 4, b1);
-			vst1q_f32(u + 8, a1z);
-			u += 16;
-		}
-		else if constexpr (!kInput) {
-			const float32x4_t t1 = vld1q_f32(p + 1);
-			const float32x4_t t7 = vld1q_f32(p + 7);
-			const float32x4_t t3 = vld1q_f32(p + 3);
-			const float32x4_t t2 = vld1q_f32(p + 2);
-			const float32x4_t t4z = vld1q_f32(p + 12);
-			const float32x4_t t4 = vld1q_f32(p + 4);
-			const float32x4_t t0 = vld1q_f32(p);
-			const float32x4_t t6z = vld1q_f32(p + 14);
-			const float32x4_t t5 = vld1q_f32(p + 5);
-			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
-			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
-			b = vmlaq_lane_f32(b, t5, k01, 1);
-			float32x4_t bz = vmulq_lane_f32(t4z, k01, 0);
-			a = vmlaq_lane_f32(a, t1, k01, 1);
-			const float32x4_t t6 = vld1q_f32(p + 6);
-			const float32x4_t t5z = vld1q_f32(p + 13);
-			a = vmlaq_lane_f32(a, t2, k23, 0);
-			const float32x4_t rb = vld1q_f32(s + 4);
-			b = vmlaq_lane_f32(b, t6, k23, 0);
-			const float32x4_t ra = vld1q_f32(s);
-			a = vmlaq_lane_f32(a, t3, k23, 1);
-			bz = vmlaq_lane_f32(bz, t5z, k01, 1);
-			b = vmlaq_lane_f32(b, t7, k23, 1);
-			const float32x4_t t0z = vld1q_f32(p + 8);
-			const float32x4_t wa = vmlaq_lane_f32(a, ra, more, 1);
-			const float32x4_t wb = vmlaq_lane_f32(b, rb, more, 1);
-			const float32x4_t t1z = vld1q_f32(p + 9);
-			bz = vmlaq_lane_f32(bz, t6z, k23, 0);
-			float32x4_t az = vmulq_lane_f32(t0z, k01, 0);
-			az = vmlaq_lane_f32(az, t1z, k01, 1);
-			a = vmlsq_lane_f32(ra, wa, more, 1);
-			const float32x4_t t7z = vld1q_f32(p + 15);
-			const float32x4_t t2z = vld1q_f32(p + 10);
-			vst1q_f32(sw, wa);
-			const float32x4_t rbz = vld1q_f32(s + 12);
-			az = vmlaq_lane_f32(az, t2z, k23, 0);
-			const float32x4_t mid = vmlsq_lane_f32(rb, wb, more, 1);
-			const float32x4_t raz = vld1q_f32(s + 8);
-			const float32x4_t t3z = vld1q_f32(p + 11);
-			vst1q_f32(sw + 4, wb);
-			float32x4_t a1 = vextq_f32(prev, a, 3);
-			az = vmlaq_lane_f32(az, t3z, k23, 1);
-			float32x4_t a2 = vextq_f32(prev, a, 2);
-			bz = vmlaq_lane_f32(bz, t7z, k23, 1);
-			float32x4_t b1 = vextq_f32(a, mid, 3);
-			s += 16;
-			const float32x4_t waz = vmlaq_lane_f32(az, raz, more, 1);
-			a2 = vaddq_f32(a, a2);
-			a1 = vmulq_lane_f32(a1, h, 1);
-			float32x4_t b2 = vextq_f32(a, mid, 2);
-			const float32x4_t wbz = vmlaq_lane_f32(bz, rbz, more, 1);
-			a1 = vmlaq_lane_f32(a1, a2, h, 0);
-			az = vmlsq_lane_f32(raz, waz, more, 1);
-			p += 16;
-			b2 = vaddq_f32(mid, b2);
-			vst1q_f32(sw + 8, waz);
-			b1 = vmulq_lane_f32(b1, h, 1);
-			prev = vmlsq_lane_f32(rbz, wbz, more, 1);
-			b1 = vmlaq_lane_f32(b1, b2, h, 0);
-			float32x4_t a2z = vextq_f32(mid, az, 2);
-			float32x4_t a1z = vextq_f32(mid, az, 3);
-			a2z = vaddq_f32(az, a2z);
-			a1z = vmulq_lane_f32(a1z, h, 1);
-			float32x4_t b2z = vextq_f32(az, prev, 2);
-			a1z = vmlaq_lane_f32(a1z, a2z, h, 0);
-			float32x4_t b1z = vextq_f32(az, prev, 3);
-			b2z = vaddq_f32(prev, b2z);
-			b1z = vmulq_lane_f32(b1z, h, 1);
-			b1z = vmlaq_lane_f32(b1z, b2z, h, 0);
-			vst1q_f32(u + 4, b1);
-			vst1q_f32(u, a1);
-			vst1q_f32(u + 8, a1z);
-			vst1q_f32(sw + 12, wbz);
-			vst1q_f32(u + 12, b1z);
-			u += 16;
-			sw += 16;
-		}
-		else {
-			const float32x4_t t5z = vld1q_f32(p + 13);
-			const float32x4_t t4 = vld1q_f32(p + 4);
-			const float32x4_t t5 = vld1q_f32(p + 5);
-			const float32x4_t t2z = vld1q_f32(p + 10);
-			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
-			const float32x4_t t1 = vld1q_f32(p + 1);
-			const float32x4_t t0z = vld1q_f32(p + 8);
-			const float32x4_t t0 = vld1q_f32(p);
-			const float32x4_t t6 = vld1q_f32(p + 6);
-			b = vmlaq_lane_f32(b, t5, k01, 1);
-			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
-			a = vmlaq_lane_f32(a, t1, k01, 1);
-			const float32x4_t t2 = vld1q_f32(p + 2);
-			const float32x4_t t4z = vld1q_f32(p + 12);
-			const float32x4_t t7 = vld1q_f32(p + 7);
-			a = vmlaq_lane_f32(a, t2, k23, 0);
-			b = vmlaq_lane_f32(b, t6, k23, 0);
-			const float32x4_t t1z = vld1q_f32(p + 9);
-			float32x4_t az = vmulq_lane_f32(t0z, k01, 0);
-			float32x4_t bz = vmulq_lane_f32(t4z, k01, 0);
-			const float32x4_t t3 = vld1q_f32(p + 3);
-			az = vmlaq_lane_f32(az, t1z, k01, 1);
-			const float32x4_t t6z = vld1q_f32(p + 14);
-			b = vmlaq_lane_f32(b, t7, k23, 1);
-			bz = vmlaq_lane_f32(bz, t5z, k01, 1);
-			const float32x4_t rb = vld1q_f32(s + 4);
-			const float32x4_t t7z = vld1q_f32(p + 15);
-			bz = vmlaq_lane_f32(bz, t6z, k23, 0);
-			const float32x4_t wb = vmlaq_lane_f32(b, rb, more, 1);
-			az = vmlaq_lane_f32(az, t2z, k23, 0);
-			const float32x4_t t3z = vld1q_f32(p + 11);
-			a = vmlaq_lane_f32(a, t3, k23, 1);
-			bz = vmlaq_lane_f32(bz, t7z, k23, 1);
-			b = vmlsq_lane_f32(rb, wb, more, 1);
-			vst1q_f32(sw + 4, wb);
-			const float32x4_t ra = vld1q_f32(s);
-			az = vmlaq_lane_f32(az, t3z, k23, 1);
-			const float32x4_t xb = vld1q_f32(x + 4);
-			const float32x4_t wa = vmlaq_lane_f32(a, ra, more, 1);
-			const float32x4_t xa = vld1q_f32(x);
-			const float32x4_t raz = vld1q_f32(s + 8);
-			const float32x4_t mid = vmlaq_lane_f32(b, xb, more, 0);
-			const float32x4_t rbz = vld1q_f32(s + 12);
-			a = vmlsq_lane_f32(ra, wa, more, 1);
-			const float32x4_t waz = vmlaq_lane_f32(az, raz, more, 1);
-			vst1q_f32(sw, wa);
-			const float32x4_t wbz = vmlaq_lane_f32(bz, rbz, more, 1);
-			a = vmlaq_lane_f32(a, xa, more, 0);
-			const float32x4_t xaz = vld1q_f32(x + 8);
-			vst1q_f32(sw + 8, waz);
-			az = vmlsq_lane_f32(raz, waz, more, 1);
-			bz = vmlsq_lane_f32(rbz, wbz, more, 1);
-			const float32x4_t xbz = vld1q_f32(x + 12);
-			float32x4_t a2 = vextq_f32(prev, a, 2);
-			az = vmlaq_lane_f32(az, xaz, more, 0);
-			a2 = vaddq_f32(a, a2);
-			float32x4_t a1 = vextq_f32(prev, a, 3);
-			float32x4_t b1 = vextq_f32(a, mid, 3);
-			prev = vmlaq_lane_f32(bz, xbz, more, 0);
-			float32x4_t a1z = vextq_f32(mid, az, 3);
-			float32x4_t a2z = vextq_f32(mid, az, 2);
-			float32x4_t b2 = vextq_f32(a, mid, 2);
-			a1 = vmulq_lane_f32(a1, h, 1);
-			a1 = vmlaq_lane_f32(a1, a2, h, 0);
-			b1 = vmulq_lane_f32(b1, h, 1);
-			float32x4_t b2z = vextq_f32(az, prev, 2);
-			a2z = vaddq_f32(az, a2z);
-			float32x4_t b1z = vextq_f32(az, prev, 3);
-			a1z = vmulq_lane_f32(a1z, h, 1);
-			b2 = vaddq_f32(mid, b2);
-			a1z = vmlaq_lane_f32(a1z, a2z, h, 0);
-			b2z = vaddq_f32(prev, b2z);
-			b1 = vmlaq_lane_f32(b1, b2, h, 0);
-			b1z = vmulq_lane_f32(b1z, h, 1);
-			b1z = vmlaq_lane_f32(b1z, b2z, h, 0);
-			vst1q_f32(sw + 12, wbz);
-			s += 16;
-			x += 16;
-			vst1q_f32(u, a1);
-			vst1q_f32(u + 8, a1z);
-			vst1q_f32(u + 4, b1);
-			vst1q_f32(u + 12, b1z);
-			u += 16;
-			p += 16;
-			sw += 16;
-		}
-		n -= 16;
-	} while (n > 0);
-	last = prev;
+	} while (from < v.run);
+	v.heldLast[l] = !fresh;
 }
 
 /// A run that can be read from the line all at once
-template <bool kStretched, bool kInput, bool kShort = false>
-RINGS_IN_ORDER void holdRun(Voice& v, int32_t l, const float* x, float gain, int32_t di, int32_t apDelay) {
-	alignas(16) float u[kRun];
+template <bool kStretched, bool kInput>
+RINGS_IN_ORDER void holdRun(Voice& v, int32_t l, const float* x, float gain, int32_t di, int32_t apDelay, uint32_t w,
+                            int32_t n) {
+	alignas(16) float u[kLongRun + 8];
 	float* const line = v.line[l];
-	const uint32_t w = v.wp;
-	float* const firPrev = v.firPrev[l];
 	Held held;
-	held.p = line + ((w - di - 4) & kLineMask) + 2;
-	held.taps = vld1q_f32(v.hermite[l]);
-	held.h = vld1_f32(v.laneH[l]);
+	held.p = line + ((w - di - 3) & kLineMask);
+	held.taps = vld1q_f32(v.heldTaps[l]);
+	const float lowPassGain = v.damping[l].gain;
+	if constexpr (!kStretched) {
+		held.taps = vmulq_n_f32(held.taps, lowPassGain); // Ready for the low pass
+	}
 	if constexpr (kInput) {
 		held.x = x;
 	}
 	if constexpr (kStretched) {
 		held.s = v.stretch + ((w - apDelay) & kStretchMask);
 		held.sw = v.stretch + (w & kStretchMask);
-		held.more = vset_lane_f32(v.dispersion.apGain, vdup_n_f32(gain), 1);
+		held.more = vdup_n_f32(v.dispersion.apGain);
 	}
 	else if constexpr (kInput) {
-		held.more = vdup_n_f32(gain);
+		held.more = vdup_n_f32(gain * lowPassGain);
 	}
-	float32x4_t prev = vld1q_f32(firPrev);
-	if constexpr (kShort) {
-		holdSamples<kStretched, kInput>(held, prev, u, kRun);
-	}
-	else if constexpr (kStretched || kInput) {
-		holdLong<kStretched, kInput>(held, prev, u, kRun);
-	}
-	else {
-		holdAlone(held, prev, u, kRun);
-	}
-	vst1q_f32(firPrev, prev);
-	v.damping[l].run(v.lpState[l], u, line + w, kRun);
-	guardLine(line, w, kRun);
+	v.heldLast[l] = true;
+	holdSamples<kStretched, kInput, 16>(held, u, n);
+	v.damping[l].run<!kStretched>(v.lpState[l], u, lowPassGain, line + w, n);
+	guardLine(line, w, n);
 }
 
-/// A run of a string whose delay (9 or more) holds still. in.x is null for no input, apDelay 0 (or 8 or more) for no
-/// all pass.
-void holdString(Voice& v, int32_t l, StringIn in, float delay, int32_t apDelay) {
+/// A run of a string whose delay holds still, its interpolation worked out: di whole samples, 8 or more. in.x is null
+/// for no input, apDelay 0 (or 8 or more) for no all pass.
+[[gnu::always_inline]] inline void holdWhole(Voice& v, int32_t l, StringIn in, int32_t di, int32_t apDelay) {
+	// The long loops look sixteen samples ahead, all pass and all
+	if (di < kRun || v.valid < di + 4
+	    || (apDelay != 0 && (apDelay < 16 || (apDelay < kRun && (v.wp & kStretchMask) == 0)))) [[unlikely]] {
+		holdPieces(v, l, in, di, apDelay);
+	}
+	else {
+		// A long run in two if it reads what its first half writes
+		const int32_t n = (di >= v.run && (apDelay == 0 || apDelay >= v.run)) ? v.run : kRun;
+		uint32_t w = v.wp;
+		const uint32_t end = w + v.run;
+		do {
+			if (apDelay == 0) {
+				(in.x != nullptr) ? holdRun<false, true>(v, l, in.x, in.gain, di, 0, w, n)
+				                  : holdRun<false, false>(v, l, nullptr, 0.f, di, 0, w, n);
+			}
+			else {
+				(in.x != nullptr) ? holdRun<true, true>(v, l, in.x, in.gain, di, apDelay, w, n)
+				                  : holdRun<true, false>(v, l, nullptr, 0.f, di, apDelay, w, n);
+				const uint32_t at = w & kStretchMask;
+				if (at < kLongRun) [[unlikely]] {
+					std::memcpy(v.stretch + at + kStretchSize, v.stretch + at, n * sizeof(float));
+				}
+			}
+			w += n;
+			in.x = (in.x != nullptr) ? in.x + n : nullptr;
+		} while (w != end);
+	}
+}
+
+/// The first run of one that has come to hold still
+RINGS_SELDOM void holdString(Voice& v, int32_t l, StringIn in, float delay, int32_t apDelay) {
 	const auto di = static_cast<int32_t>(delay);
 	if (delay != v.hermiteAt[l]) {
 		v.hermiteAt[l] = delay;
@@ -2343,28 +2537,19 @@ void holdString(Voice& v, int32_t l, StringIn in, float delay, int32_t apDelay) 
 		k = vmlaq_n_f32(c, k, f);
 		vst1q_f32(v.hermite[l], vmlaq_n_f32(d, k, f));
 	}
-	if (di <= kRun || v.valid < di + 4 || (apDelay != 0 && apDelay < kRun && (v.wp & kStretchMask) == 0)) [[unlikely]] {
-		holdPieces(v, l, in, di, apDelay);
-	}
-	else if (apDelay == 0) {
-		(in.x != nullptr) ? holdRun<false, true>(v, l, in.x, in.gain, di, 0)
-		                  : holdRun<false, false>(v, l, nullptr, 0.f, di, 0);
-	}
-	else {
-		// The long loop looks sixteen samples ahead, all pass and all
-		if (in.x != nullptr) {
-			(apDelay >= 16) ? holdRun<true, true>(v, l, in.x, in.gain, di, apDelay)
-			                : holdRun<true, true, true>(v, l, in.x, in.gain, di, apDelay);
-		}
-		else {
-			(apDelay >= 16) ? holdRun<true, false>(v, l, nullptr, 0.f, di, apDelay)
-			                : holdRun<true, false, true>(v, l, nullptr, 0.f, di, apDelay);
-		}
-		const uint32_t w = v.wp & kStretchMask;
-		if (w == 0) [[unlikely]] {
-			std::memcpy(v.stretch + kStretchSize, v.stretch, kRun * sizeof(float));
-		}
-	}
+	// The damping's FIR over them makes six. The outer two are next to nothing: as much on the four between as keeps
+	// their sum's value and first three slopes at 0 Hz, which is within a thousandth up to 6 kHz.
+	const float32x4_t zero = vdupq_n_f32(0.f), k = vld1q_f32(v.hermite[l]);
+	const float outer = v.laneH[l][0], middle = v.laneH[l][1];
+	float32x4_t taps = vmulq_n_f32(k, middle);
+	taps = vmlaq_n_f32(taps, vaddq_f32(vextq_f32(k, zero, 1), vextq_f32(zero, k, 3)), outer);
+	constexpr float32x4_t kOldest = {4.f, -6.f, 4.f, -1.f}, kNewest = {-1.f, 4.f, -6.f, 4.f};
+	taps = vmlaq_n_f32(taps, kOldest, outer * vgetq_lane_f32(k, 0));
+	taps = vmlaq_n_f32(taps, kNewest, outer * vgetq_lane_f32(k, 3));
+	vst1q_f32(v.heldTaps[l], taps);
+	v.heldDelay[l] = di;
+	v.heldAllPass = apDelay;
+	holdWhole(v, l, in, di, apDelay);
 }
 
 /// Hermite between four taps of four samples (newest tap first), at a fraction a lane
@@ -2386,6 +2571,9 @@ void slideString(Voice& v, int32_t l, StringIn in, float start, float end, float
 	const float laneStep = (std::fabs(mainStep) < 0.2f) ? mainStep : 0.f;
 	const float32x4_t spread = {-1.5f * laneStep, -0.5f * laneStep, 0.5f * laneStep, 1.5f * laneStep};
 	const float h0 = v.laneH[l][1], h1 = v.laneH[l][0];
+	if (v.heldLast[l]) {
+		catchUp(v, l);
+	}
 	float32x4_t prev = vld1q_f32(v.firPrev[l]);
 	const uint32_t w = v.wp;
 	alignas(16) float u[4];
@@ -2400,13 +2588,14 @@ void slideString(Voice& v, int32_t l, StringIn in, float start, float end, float
 		if (v.valid + i < di + 2) [[unlikely]] {
 			sv = masked(sv, written(v.valid + i, di + 2));
 		}
+		sv = dampFir(sv, prev, h0, h1);
 		if (stretchPoint != 0.f) {
 			sv = allPass(v, sv, w + i, apDelay, v.dispersion.apGain);
 		}
 		if (in.x != nullptr) {
 			sv = vmlaq_n_f32(sv, vld1q_f32(in.x + i), in.gain);
 		}
-		vst1q_f32(u, dampFir(sv, prev, h0, h1));
+		vst1q_f32(u, sv);
 		writeString(v, l, u, w + i);
 	}
 	vst1q_f32(v.firPrev[l], prev);
@@ -2426,6 +2615,9 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 	const float32x4_t steps = {step, 2.f * step, 3.f * step, 4.f * step};
 	const float h0 = v.laneH[0][1], h1 = v.laneH[0][0];
 	const Dispersion& d = v.dispersion;
+	if (v.heldLast[0]) {
+		catchUp(v, 0);
+	}
 	float32x4_t prev = vld1q_f32(v.firPrev[0]);
 	float32x4_t curved = vld1q_f32(v.curvedLast);
 	const uint32_t w = v.wp;
@@ -2488,6 +2680,9 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 		if (v.valid < kLineSize - 1) {
 			sv = masked(sv, vcgeq_s32(behind, vaddq_s32(di, vdupq_n_s32(2))));
 		}
+		if constexpr (kNoise) {
+			sv = dampFir(sv, prev, h0, h1);
+		}
 		if (kNoise && stretchPoint != 0.f) {
 			// The all pass, its length a sample's own
 			alignas(16) int32_t a[4];
@@ -2501,7 +2696,7 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 			const float32x4_t write = vmlaq_n_f32(sv, read, d.apGain);
 			const uint32_t sw = (w + i) & kStretchMask;
 			vst1q_f32(v.stretch + sw, write);
-			if (sw < kRun) {
+			if (sw < kLongRun) {
 				vst1q_f32(v.stretch + sw + kStretchSize, write);
 			}
 			sv = vmlsq_n_f32(read, write, d.apGain);
@@ -2516,11 +2711,12 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 			v.sdc += move;
 			sv = vmlsq_n_f32(sv, low, d.acBlocking);
 			curved = bridge(sv);
+			sv = dampFir(sv, prev, h0, h1);
 		}
 		if (in.x != nullptr) {
 			sv = vmlaq_n_f32(sv, vld1q_f32(in.x + i), in.gain);
 		}
-		vst1q_f32(u, dampFir(sv, prev, h0, h1));
+		vst1q_f32(u, sv);
 		writeString(v, 0, u, w + i);
 	}
 	vst1q_f32(v.curvedLast, curved);
@@ -2528,10 +2724,13 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 }
 
 /// A run of a string shorter than the vectors can follow (over about 7 kHz), a sample at a time
-[[gnu::noinline]] void shortString(Voice& v, int32_t l, StringIn in, float delay) {
+RINGS_SELDOM void shortString(Voice& v, int32_t l, StringIn in, float delay) {
 	const LowPass& c = v.damping[l];
+	if (v.heldLast[l]) {
+		catchUp(v, l);
+	}
 	float x1 = v.firPrev[l][3], x2 = v.firPrev[l][2];
-	float s1 = v.lpState[l][0], s2 = v.lpState[l][1];
+	float in2 = v.lpState[l][0], in1 = v.lpState[l][1], out2 = v.lpState[l][2], out1 = v.lpState[l][3];
 	float* const line = v.line[l];
 	delay = std::max(delay, 2.f);
 	const auto di = static_cast<int32_t>(delay);
@@ -2544,17 +2743,18 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 		if (v.valid + i < di + 2) {
 			sv = 0.f;
 		}
-		if (in.x != nullptr) {
-			sv += in.x[i] * in.gain;
-		}
-		const float fir = v.laneH[l][1] * x1 + v.laneH[l][0] * (sv + x2);
+		float fir = v.laneH[l][1] * x1 + v.laneH[l][0] * (sv + x2);
 		x2 = x1;
 		x1 = sv;
-		const float hp = (fir - c.rg * s1 - s2) * c.h;
-		const float bp = c.g * hp + s1;
-		s1 = c.g * hp + bp;
-		const float lp = c.g * bp + s2;
-		s2 = c.g * bp + lp;
+		if (in.x != nullptr) {
+			fir += in.x[i] * in.gain;
+		}
+		fir *= c.gain;
+		const float lp = fir + c.middle * in1 + in2 + c.one * out1 + c.two * out2;
+		in2 = in1;
+		in1 = fir;
+		out2 = out1;
+		out1 = lp;
 		line[v.wp + i] = lp;
 		if (v.wp < kLineGuard) {
 			line[v.wp + i + kLineSize] = lp;
@@ -2562,157 +2762,260 @@ void bendString(Voice& v, StringIn in, float start, float end, float stretchPoin
 	}
 	v.firPrev[l][3] = x1;
 	v.firPrev[l][2] = x2;
-	v.lpState[l][0] = s1;
-	v.lpState[l][1] = s2;
+	v.lpState[l][0] = in2;
+	v.lpState[l][1] = in1;
+	v.lpState[l][2] = out2;
+	v.lpState[l][3] = out1;
 }
 
 /// What a string sends out this run: itself less its pickup, a second, linear read of its line. The pickup's place
-/// moves evenly from start to end. Added to out, or starting it; on its own in alone too, if that's given.
-template <bool kFirst, bool kAlone, bool kFresh, int32_t kLength>
-[[gnu::always_inline]] inline void pickUpPart(Voice& v, int32_t l, int32_t start, int32_t step, int32_t from,
-                                              float* out, float* alone) {
-	const int32_t laneStep = (std::abs(step) < (kPlace * 6) / 100) ? step : 0;
-	const int32_t middle = (kLength - 1) / 2; // and a half
-	const auto delay = static_cast<int32_t>(start + step * static_cast<int64_t>(from + middle + 1) + (step >> 1));
-	const int32_t ci = delay >> kPlaceBits;
-	const int32_t first = (delay & (kPlace - 1)) - laneStep * middle - (laneStep >> 1);
-	const float* p = v.line[l] + ((v.wp + from - ci) & kLineMask);
-	const float* now = v.line[l] + v.wp + from;
-	const int32x4_t firsts = vmlaq_n_s32(vdupq_n_s32(first), int32x4_t{0, 1, 2, 3}, laneStep);
-	const float32x4_t half = vcvtq_n_f32_s32(vdupq_n_s32(4 * laneStep), kPlaceBits);
-	float32x4_t f = vcvtq_n_f32_s32(firsts, kPlaceBits);
-	const float32x4_t ahead = vaddq_f32(half, half);
-	float32x4_t g = vaddq_f32(f, half);
-	float* o = out + from;
-	float* own = kAlone ? alone + from : nullptr;
-	for (int32_t i = from; i < from + kLength; i += 8) {
-		if constexpr (kFresh) {
-			const float32x4_t na = vld1q_f32(p + 1), nb = vld1q_f32(p + 5);
-			const float32x4_t la = vld1q_f32(now), lb = vld1q_f32(now + 4);
-			float32x4_t a = vmlaq_f32(vsubq_f32(la, na), vsubq_f32(na, vld1q_f32(p)), f);
-			float32x4_t b = vmlaq_f32(vsubq_f32(lb, nb), vsubq_f32(nb, vld1q_f32(p + 4)), g);
-			a = vbslq_f32(written(v.valid + i, ci), a, la);
-			b = vbslq_f32(written(v.valid + i + 4, ci), b, lb);
-			f = vaddq_f32(f, ahead);
-			g = vaddq_f32(g, ahead);
-			p += 8;
-			now += 8;
-			if constexpr (kAlone) {
-				vst1q_f32(own, a);
-				vst1q_f32(own + 4, b);
-				own += 8;
-			}
-			if constexpr (!kFirst) {
-				a = vaddq_f32(a, vld1q_f32(o));
-				b = vaddq_f32(b, vld1q_f32(o + 4));
-			}
-			vst1q_f32(o, a);
-			vst1q_f32(o + 4, b);
-			o += 8;
-		}
-		else if constexpr (!kFirst) {
-			const float32x4_t na = vld1q_f32(p + 1);
+/// moves from start by step a sample, in eights: all of them share a place in the line, and the fractions run on past
+/// it. Added to from, where that's given; the highest of each eight samples in peaks, where that is.
+template <bool kAdd, bool kPeaks>
+RINGS_IN_ORDER void pickUpRun(Voice& v, int32_t l, int32_t start, int32_t step, const float* from, float* out,
+                              float* peaks) {
+	const int32_t n = v.run;
+	const int32_t ci = (start + step * (n / 2)) >> kPlaceBits;
+	const float* p = v.line[l] + ((v.wp - ci) & kLineMask);
+	const float* now = v.line[l] + v.wp;
+	// Each eight samples' shares of the one place and the other
+	alignas(16) float shares[2 * kLongRun / 8];
+	const int32_t first = start - ci * kPlace + 4 * step + (step >> 1);
+	int32x4_t places = vmlaq_n_s32(vdupq_n_s32(first), int32x4_t{0, 8, 16, 24}, step);
+	const int32x4_t further = vdupq_n_s32(32 * step);
+	const float32x4_t one = vdupq_n_f32(1.f);
+	float* const sharesEnd = shares + n / 4;
+	for (float* to = shares; to != sharesEnd; to += 8) {
+		float32x4x2_t f;
+		f.val[1] = vcvtq_n_f32_s32(places, kPlaceBits);
+		places = vaddq_s32(places, further);
+		f.val[0] = vsubq_f32(one, f.val[1]);
+		vst2q_f32(to, f);
+	}
+	const float* c = shares;
+	const float* const end = now + n;
+	do {
+		if constexpr (!kAdd && !kPeaks) {
+			const float32x2_t cb = vld1_f32(c + 2);
+			const float32x4_t ta = vld1q_f32(p + 0);
+			const float32x4_t tb = vld1q_f32(p + 4);
 			float32x4_t lb = vld1q_f32(now + 4);
-			float32x4_t ta = vld1q_f32(p);
-			float32x4_t tb = vld1q_f32(p + 4);
-			const float32x4_t nb = vld1q_f32(p + 5);
-			float32x4_t la = vld1q_f32(now);
-			p += 8;
-			ta = vsubq_f32(na, ta);
-			tb = vsubq_f32(nb, tb);
-			la = vsubq_f32(la, na);
-			now += 8;
-			float32x4_t a = vmlaq_f32(la, ta, f);
-			lb = vsubq_f32(lb, nb);
-			float32x4_t b = vmlaq_f32(lb, tb, g);
-			const float32x4_t oa = vld1q_f32(o);
-			const float32x4_t ob = vld1q_f32(o + 4);
-			f = vaddq_f32(f, ahead);
-			a = vaddq_f32(a, oa);
-			b = vaddq_f32(b, ob);
-			vst1q_f32(o, a);
-			vst1q_f32(o + 4, b);
-			o += 8;
-			g = vaddq_f32(g, ahead);
-		}
-		else if constexpr (kAlone) {
-			float32x4_t la = vld1q_f32(now);
+			float32x4_t la = vld1q_f32(now + 0);
 			const float32x4_t na = vld1q_f32(p + 1);
-			float32x4_t tb = vld1q_f32(p + 4);
-			float32x4_t ta = vld1q_f32(p);
+			const float32x4_t td = vld1q_f32(p + 12);
 			const float32x4_t nb = vld1q_f32(p + 5);
-			float32x4_t lb = vld1q_f32(now + 4);
-			ta = vsubq_f32(na, ta);
-			tb = vsubq_f32(nb, tb);
-			la = vsubq_f32(la, na);
-			const float32x4_t a = vmlaq_f32(la, ta, f);
-			lb = vsubq_f32(lb, nb);
-			const float32x4_t b = vmlaq_f32(lb, tb, g);
-			f = vaddq_f32(f, ahead);
-			g = vaddq_f32(g, ahead);
-			p += 8;
-			vst1q_f32(own, a);
-			vst1q_f32(o, a);
-			vst1q_f32(o + 4, b);
-			vst1q_f32(own + 4, b);
-			own += 8;
-			now += 8;
-			o += 8;
+			const float32x2_t ca = vld1_f32(c);
+			const float32x4_t nc = vld1q_f32(p + 9);
+			const float32x4_t tc = vld1q_f32(p + 8);
+			float32x4_t ld = vld1q_f32(now + 12);
+			const float32x4_t nd = vld1q_f32(p + 13);
+			la = vmlsq_lane_f32(la, na, ca, 0);
+			float32x4_t lc = vld1q_f32(now + 8);
+			lb = vmlsq_lane_f32(lb, nb, ca, 0);
+			lc = vmlsq_lane_f32(lc, nc, cb, 0);
+			ld = vmlsq_lane_f32(ld, nd, cb, 0);
+			la = vmlsq_lane_f32(la, ta, ca, 1);
+			lc = vmlsq_lane_f32(lc, tc, cb, 1);
+			ld = vmlsq_lane_f32(ld, td, cb, 1);
+			lb = vmlsq_lane_f32(lb, tb, ca, 1);
+			vst1q_f32(out + 0, la);
+			vst1q_f32(out + 8, lc);
+			vst1q_f32(out + 12, ld);
+			vst1q_f32(out + 4, lb);
+			p += 16;
+			out += 16;
+			c += 4;
+			now += 16;
 		}
-		else {
-			const float32x4_t nb = vld1q_f32(p + 5);
+		else if constexpr (!kAdd && kPeaks) {
 			const float32x4_t na = vld1q_f32(p + 1);
-			float32x4_t ta = vld1q_f32(p);
-			float32x4_t tb = vld1q_f32(p + 4);
-			p += 8;
-			float32x4_t la = vld1q_f32(now);
-			ta = vsubq_f32(na, ta);
+			const float32x4_t tc = vld1q_f32(p + 8);
+			float32x4_t ld = vld1q_f32(now + 12);
+			const float32x2_t ca = vld1_f32(c);
+			const float32x4_t nc = vld1q_f32(p + 9);
+			float32x4_t la = vld1q_f32(now + 0);
+			const float32x4_t ta = vld1q_f32(p + 0);
+			const float32x4_t nd = vld1q_f32(p + 13);
+			la = vmlsq_lane_f32(la, na, ca, 0);
+			const float32x4_t nb = vld1q_f32(p + 5);
+			const float32x2_t cb = vld1_f32(c + 2);
+			const float32x4_t tb = vld1q_f32(p + 4);
+			la = vmlsq_lane_f32(la, ta, ca, 1);
+			float32x4_t lc = vld1q_f32(now + 8);
+			ld = vmlsq_lane_f32(ld, nd, cb, 0);
 			float32x4_t lb = vld1q_f32(now + 4);
-			tb = vsubq_f32(nb, tb);
-			now += 8;
-			la = vsubq_f32(la, na);
-			lb = vsubq_f32(lb, nb);
-			const float32x4_t a = vmlaq_f32(la, ta, f);
-			const float32x4_t b = vmlaq_f32(lb, tb, g);
-			f = vaddq_f32(f, ahead);
-			g = vaddq_f32(g, ahead);
-			vst1q_f32(o, a);
-			vst1q_f32(o + 4, b);
-			o += 8;
+			lb = vmlsq_lane_f32(lb, nb, ca, 0);
+			lc = vmlsq_lane_f32(lc, nc, cb, 0);
+			const float32x4_t td = vld1q_f32(p + 12);
+			now += 16;
+			lb = vmlsq_lane_f32(lb, tb, ca, 1);
+			lc = vmlsq_lane_f32(lc, tc, cb, 1);
+			ld = vmlsq_lane_f32(ld, td, cb, 1);
+			p += 16;
+			float32x4_t ma = vabsq_f32(la);
+			vst1q_f32(out + 0, la);
+			vst1q_f32(out + 4, lb);
+			float32x4_t mb = vabsq_f32(lb);
+			float32x4_t mc = vabsq_f32(lc);
+			float32x4_t md = vabsq_f32(ld);
+			ma = vmaxq_f32(ma, mb);
+			mc = vmaxq_f32(mc, md);
+			const float32x2_t ga = vpmax_f32(vget_low_f32(ma), vget_high_f32(ma));
+			c += 4;
+			const float32x2_t gc = vpmax_f32(vget_low_f32(mc), vget_high_f32(mc));
+			vst1q_f32(out + 8, lc);
+			const float32x2_t most = vpmax_f32(ga, gc);
+			vst1q_f32(out + 12, ld);
+			vst1_f32(peaks, most);
+			out += 16;
+			peaks += 2;
 		}
+		else if constexpr (kAdd && !kPeaks) {
+			const float32x4_t nb = vld1q_f32(p + 5);
+			const float32x4_t oc = vld1q_f32(from + 8);
+			float32x4_t lb = vld1q_f32(now + 4);
+			const float32x4_t na = vld1q_f32(p + 1);
+			const float32x4_t nc = vld1q_f32(p + 9);
+			float32x4_t la = vld1q_f32(now + 0);
+			const float32x4_t nd = vld1q_f32(p + 13);
+			const float32x4_t ta = vld1q_f32(p + 0);
+			const float32x2_t cb = vld1_f32(c + 2);
+			const float32x2_t ca = vld1_f32(c);
+			const float32x4_t td = vld1q_f32(p + 12);
+			const float32x4_t tc = vld1q_f32(p + 8);
+			const float32x4_t tb = vld1q_f32(p + 4);
+			const float32x4_t ob = vld1q_f32(from + 4);
+			la = vmlsq_lane_f32(la, na, ca, 0);
+			float32x4_t ld = vld1q_f32(now + 12);
+			float32x4_t lc = vld1q_f32(now + 8);
+			ld = vmlsq_lane_f32(ld, nd, cb, 0);
+			p += 16;
+			lc = vmlsq_lane_f32(lc, nc, cb, 0);
+			la = vmlsq_lane_f32(la, ta, ca, 1);
+			lb = vmlsq_lane_f32(lb, nb, ca, 0);
+			const float32x4_t oa = vld1q_f32(from + 0);
+			lc = vmlsq_lane_f32(lc, tc, cb, 1);
+			lb = vmlsq_lane_f32(lb, tb, ca, 1);
+			ld = vmlsq_lane_f32(ld, td, cb, 1);
+			la = vaddq_f32(la, oa);
+			const float32x4_t od = vld1q_f32(from + 12);
+			vst1q_f32(out + 0, la);
+			lb = vaddq_f32(lb, ob);
+			lc = vaddq_f32(lc, oc);
+			from += 16;
+			ld = vaddq_f32(ld, od);
+			vst1q_f32(out + 4, lb);
+			c += 4;
+			vst1q_f32(out + 12, ld);
+			vst1q_f32(out + 8, lc);
+			out += 16;
+			now += 16;
+		}
+		else if constexpr (kAdd && kPeaks) {
+			float32x4_t ld = vld1q_f32(now + 12);
+			float32x4_t lb = vld1q_f32(now + 4);
+			const float32x2_t cb = vld1_f32(c + 2);
+			const float32x4_t nd = vld1q_f32(p + 13);
+			const float32x4_t ob = vld1q_f32(from + 4);
+			const float32x4_t nc = vld1q_f32(p + 9);
+			const float32x2_t ca = vld1_f32(c);
+			const float32x4_t td = vld1q_f32(p + 12);
+			const float32x4_t oa = vld1q_f32(from + 0);
+			float32x4_t la = vld1q_f32(now + 0);
+			const float32x4_t tc = vld1q_f32(p + 8);
+			ld = vmlsq_lane_f32(ld, nd, cb, 0);
+			const float32x4_t nb = vld1q_f32(p + 5);
+			float32x4_t lc = vld1q_f32(now + 8);
+			const float32x4_t na = vld1q_f32(p + 1);
+			lb = vmlsq_lane_f32(lb, nb, ca, 0);
+			const float32x4_t ta = vld1q_f32(p + 0);
+			lc = vmlsq_lane_f32(lc, nc, cb, 0);
+			const float32x4_t tb = vld1q_f32(p + 4);
+			la = vmlsq_lane_f32(la, na, ca, 0);
+			lc = vmlsq_lane_f32(lc, tc, cb, 1);
+			lb = vmlsq_lane_f32(lb, tb, ca, 1);
+			const float32x4_t oc = vld1q_f32(from + 8);
+			ld = vmlsq_lane_f32(ld, td, cb, 1);
+			la = vmlsq_lane_f32(la, ta, ca, 1);
+			const float32x4_t od = vld1q_f32(from + 12);
+			lb = vaddq_f32(lb, ob);
+			lc = vaddq_f32(lc, oc);
+			ld = vaddq_f32(ld, od);
+			float32x4_t mb = vabsq_f32(lb);
+			float32x4_t mc = vabsq_f32(lc);
+			float32x4_t md = vabsq_f32(ld);
+			la = vaddq_f32(la, oa);
+			mc = vmaxq_f32(mc, md);
+			float32x4_t ma = vabsq_f32(la);
+			vst1q_f32(out + 0, la);
+			ma = vmaxq_f32(ma, mb);
+			p += 16;
+			vst1q_f32(out + 12, ld);
+			const float32x2_t gc = vpmax_f32(vget_low_f32(mc), vget_high_f32(mc));
+			from += 16;
+			const float32x2_t ga = vpmax_f32(vget_low_f32(ma), vget_high_f32(ma));
+			vst1q_f32(out + 4, lb);
+			now += 16;
+			const float32x2_t most = vpmax_f32(ga, gc);
+			vst1q_f32(out + 8, lc);
+			vst1_f32(peaks, most);
+			peaks += 2;
+			out += 16;
+			c += 4;
+		}
+	} while (now != end);
+}
+
+/// Each eight samples' highest
+void findPeaks(const float* x, float* peaks, int32_t n) {
+	for (int32_t k = 0; k < n / 8; k += 2, x += 16) {
+		const float32x4_t a = vmaxq_f32(vabsq_f32(vld1q_f32(x)), vabsq_f32(vld1q_f32(x + 4)));
+		const float32x4_t c = vmaxq_f32(vabsq_f32(vld1q_f32(x + 8)), vabsq_f32(vld1q_f32(x + 12)));
+		vst1_f32(peaks + k,
+		         vpmax_f32(vmax_f32(vget_low_f32(a), vget_high_f32(a)), vmax_f32(vget_low_f32(c), vget_high_f32(c))));
 	}
 }
 
-template <bool kFirst, bool kAlone>
-RINGS_IN_ORDER void pickUpRun(Voice& v, int32_t l, int32_t start, int32_t step, float* out, float* alone) {
-	pickUpPart<kFirst, kAlone, false, kRun>(v, l, start, step, 0, out, alone);
-}
-
-template <bool kFirst, bool kAlone>
-[[gnu::noinline]] void pickUpPieces(Voice& v, int32_t l, int32_t start, int32_t step, float* out, float* alone) {
-	for (int32_t from = 0; from < kRun; from += 8) {
-		pickUpPart<kFirst, kAlone, true, 8>(v, l, start, step, from, out, alone);
+/// The same where the string hasn't sounded for that long, or the pickup moves fast
+RINGS_SELDOM void pickUpPieces(Voice& v, int32_t l, int32_t start, int32_t step, const float* from, float* out,
+                               float* peaks) {
+	const float* const line = v.line[l];
+	for (int32_t i = 0; i < v.run; i += 4) {
+		const int32_t delay = start + step * (i + 2) + (step >> 1);
+		const int32_t ci = delay >> kPlaceBits;
+		const auto f = static_cast<float>(delay & (kPlace - 1)) * (1.f / kPlace);
+		const float* const p = line + ((v.wp + i - ci) & kLineMask);
+		const float32x4_t near = vld1q_f32(p + 1);
+		const float32x4_t past = vmlaq_n_f32(near, vsubq_f32(vld1q_f32(p), near), f);
+		float32x4_t y = vsubq_f32(vld1q_f32(line + v.wp + i), masked(past, written(v.valid + i, ci)));
+		if (from != nullptr) {
+			y = vaddq_f32(y, vld1q_f32(from + i));
+		}
+		vst1q_f32(out + i, y);
+	}
+	if (peaks != nullptr) {
+		findPeaks(out, peaks, v.run);
 	}
 }
 
-template <bool kFirst, bool kAlone>
-[[gnu::always_inline]] inline void pickUp(Voice& v, int32_t l, int32_t end, float* out, float* alone) {
+template <bool kAdd, bool kPeaks>
+[[gnu::always_inline]] inline void pickUp(Voice& v, int32_t l, int32_t end, const float* from, float* out,
+                                          float* peaks) {
 	const int32_t start = v.stringsFresh ? end : v.sComb[l];
 	v.sComb[l] = end;
-	const int32_t step = (end - start) >> kRunBits;
-	// The run shares a place in the line, and the fractions run on past it; eight samples do if it moves fast
-	if (std::abs(step) < (kPlace / 2) / kRun && v.valid > (std::max(start, end) >> kPlaceBits)) [[likely]] {
-		pickUpRun<kFirst, kAlone>(v, l, start, step, out, alone);
+	const int32_t step = (end - start) >> ((v.run == kRun) ? kRunBits : kRunBits + 1);
+	if (std::abs(step) < (kPlace / 2) / kLongRun && v.valid > (std::max(start, end) >> kPlaceBits)) [[likely]] {
+		pickUpRun<kAdd, kPeaks>(v, l, start, step, from, out, peaks);
 	}
 	else {
-		pickUpPieces<kFirst, kAlone>(v, l, start, step, out, alone);
+		pickUpPieces(v, l, start, step, kAdd ? from : nullptr, out, kPeaks ? peaks : nullptr);
 	}
 }
 
 /// The run is in the lines
 void advanceStrings(Voice& v) {
-	v.wp = (v.wp + kRun) & kLineMask;
-	v.valid = std::min(v.valid + kRun, kLineSize - 1);
+	v.wp = (v.wp + v.run) & kLineMask;
+	v.valid = std::min(v.valid + v.run, kLineSize - 1);
 	v.stringsFresh = false;
 }
 
@@ -2724,13 +3027,10 @@ void advanceStrings(Voice& v) {
 }
 
 /// Sympathetic strings and chords: four strings a voice (Rings at 2-voice polyphony) or two (at 4-voice)
-[[gnu::noinline]] void renderSympathetic(Voice& v, const Settings& s, float f0, bool strike, float* out) {
+[[gnu::noinline]] void renderSympathetic(Voice& v, const Settings& s, float f0, bool strike, float* out, float* peaks) {
 	const int32_t numStrings = (s.strings >= 4) ? 4 : 2;
-	alignas(16) float x[kRun];
+	alignas(16) float x[kLongRun + 8];
 	const bool hasInput = stringInput(v, s, f0, strike, numStrings, x);
-	if (v.moved || !v.settled) {
-		setupStrings(v, s, f0, numStrings);
-	}
 	alignas(16) int32_t pickup[4];
 	movePickups(v, s, numStrings, pickup);
 	if (numStrings != v.strung) [[unlikely]] {
@@ -2744,40 +3044,51 @@ void advanceStrings(Voice& v) {
 		}
 		v.strung = numStrings;
 	}
-	// The struck string hears the input, the others it, a sample late
-	alignas(16) float struck[4 + kRun];
-	struck[3] = v.sympPrev;
+	// The struck string hears the input, the others it, a sample late, and another for their damping's FIR, which is
+	// over 20 dB down and goes without the top's share
+	alignas(16) float struck[4 + kLongRun];
+	struck[2] = v.sympPrev[0];
+	struck[3] = v.sympPrev[1];
 	StringIn in{hasInput ? x : nullptr, 1.f};
+	const bool steady = v.steady && !v.moved;
+	bool holds = true;
 	for (int32_t l = 0; l < numStrings; l++) {
-		const float start = startDelay(v, l);
-		const float end = v.laneEff[l];
-		if (std::min(start, end) < 9.f) {
-			shortString(v, l, in, end);
-		}
-		else if (start != end) {
-			slideString(v, l, in, start, end, 0.f);
+		if (steady) [[likely]] {
+			holdWhole(v, l, in, v.heldDelay[l], 0);
 		}
 		else {
-			holdString(v, l, in, end, 0);
+			const float start = startDelay(v, l);
+			const float end = v.laneEff[l];
+			holds = holds && start == end && end >= 9.f;
+			if (std::min(start, end) < 9.f) {
+				shortString(v, l, in, end);
+			}
+			else if (start != end) {
+				slideString(v, l, in, start, end, 0.f);
+			}
+			else {
+				holdString(v, l, in, end, 0);
+			}
 		}
-		(l == 0) ? pickUp<true, true>(v, l, pickup[l], out, struck + 4)
-		         : pickUp<false, false>(v, l, pickup[l], out, nullptr);
-		in = {struck + 3, 0.2f / static_cast<float>(numStrings)};
+		if (l == 0) {
+			pickUp<false, false>(v, 0, pickup[0], nullptr, struck + 4, nullptr);
+		}
+		else {
+			const float* const from = (l == 1) ? struck + 4 : out;
+			(l == numStrings - 1) ? pickUp<true, true>(v, l, pickup[l], from, out, peaks)
+			                      : pickUp<true, false>(v, l, pickup[l], from, out, nullptr);
+		}
+		const int32_t next = (l + 1) & 3;
+		in = {struck + 2, 0.2f / static_cast<float>(numStrings) * (v.laneH[next][1] + 2.f * v.laneH[next][0])};
 	}
-	v.sympPrev = struck[3 + kRun];
+	v.steady = holds && v.settled;
+	v.sympPrev[0] = struck[2 + v.run];
+	v.sympPrev[1] = struck[3 + v.run];
 	advanceStrings(v);
 }
 
-/// The inharmonic string: one string with dispersion, as Rings' String::ProcessInternal<true>, on line 0
-[[gnu::noinline]] void renderString(Voice& v, const Settings& s, float f0, bool strike, float* out) {
-	alignas(16) float x[kRun];
-	const bool hasInput = stringInput(v, s, f0, strike, 1, x);
-	if (v.moved || !v.settled) {
-		setupStrings(v, s, f0, 1);
-	}
-	alignas(16) int32_t pickup[4];
-	movePickups(v, s, 1, pickup);
-
+/// A run of the inharmonic string while something about it moves, or won't hold still
+[[gnu::noinline]] void moveString(Voice& v, const Settings& s, StringIn in) {
 	const float structure = s.structure;
 	const float dispersion = (structure < 0.24f)   ? (structure - 0.24f) * 4.166f
 	                         : (structure > 0.26f) ? (structure - 0.26f) * 1.35135f
@@ -2793,14 +3104,13 @@ void advanceStrings(Voice& v) {
 	const float ap = shortest * d.stretchPoint;
 	const float stretchPoint = (ap >= 4.f && shortest - ap >= 5.f) ? d.stretchPoint : 0.f;
 	if (stretchPoint == 0.f) {
-		// The all pass's line rests: silence for when it's back
-		const uint32_t w = v.wp & kStretchMask;
-		std::memset(v.stretch + w, 0, kRun * sizeof(float));
-		if (w == 0) {
-			std::memset(v.stretch + kStretchSize, 0, kRun * sizeof(float));
-		}
+		v.stretchRests = true;
 	}
-	const StringIn in{hasInput ? x : nullptr, 1.f};
+	else if (v.stretchRests) {
+		v.stretchRests = false;
+		std::memset(v.stretch, 0, sizeof(v.stretch)); // It starts again from silence
+	}
+	v.steady = false;
 	if (shortest < 9.f) {
 		shortString(v, 0, in, end);
 	}
@@ -2825,12 +3135,35 @@ void advanceStrings(Voice& v) {
 		}
 		else {
 			holdString(v, 0, in, end - apDelay, static_cast<int32_t>(apDelay));
+			v.steady = v.settled;
 		}
 	}
 	if (!d.curved) {
 		std::memset(v.curvedLast, 0, sizeof(v.curvedLast)); // The bridge rests
 	}
-	pickUp<true, false>(v, 0, pickup[0], out, nullptr);
+}
+
+/// The inharmonic string: one string with dispersion, as Rings' String::ProcessInternal<true>, on line 0
+[[gnu::noinline]] void renderString(Voice& v, const Settings& s, float f0, bool strike, float* out, float* peaks) {
+	alignas(16) float x[kLongRun + 8];
+	alignas(16) int32_t pickup[4];
+	const bool hasInput = stringInput(v, s, f0, strike, 1, x);
+	const bool steady = v.steady && !v.moved;
+	if (s.position != v.pickedAt || !steady) {
+		v.pickedAt = s.position;
+		movePickups(v, s, 1, pickup);
+	}
+	else {
+		pickup[0] = v.sComb[0];
+	}
+	const StringIn in{hasInput ? x : nullptr, 1.f};
+	if (steady) [[likely]] {
+		holdWhole(v, 0, in, v.heldDelay[0], v.heldAllPass);
+	}
+	else {
+		moveString(v, s, in);
+	}
+	pickUp<false, true>(v, 0, pickup[0], nullptr, out, peaks);
 	advanceStrings(v);
 }
 
@@ -3111,200 +3444,278 @@ constexpr int32_t levelOf(float level) {
 	return static_cast<int32_t>(level * (1.25f * kUnityLevel));
 }
 
-/// Rings' limiter (gain into a peak follower, 0.8 of full scale, soft limit), eight samples a step, then the drive.
-/// Returns the run's peak, before the clipper, at kUnityLevel.
-RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, float* out, float preGain, float drive) {
-	// Each eight samples' peak
-	constexpr int32_t kEights = kRun / 8;
-	alignas(16) float peaks[kEights];
-	const float* p = x;
-	for (int32_t k = 0; k < kEights; k += 2) {
-		float32x4_t a = vld1q_f32(p);
-		float32x4_t b = vld1q_f32(p + 4);
-		float32x4_t c = vld1q_f32(p + 8);
-		float32x4_t d = vld1q_f32(p + 12);
-		p += 16;
-		a = vabsq_f32(a);
-		b = vabsq_f32(b);
-		c = vabsq_f32(c);
-		d = vabsq_f32(d);
-		a = vmaxq_f32(a, b);
-		c = vmaxq_f32(c, d);
-		vst1_f32(peaks + k,
-		         vpmax_f32(vmax_f32(vget_low_f32(a), vget_high_f32(a)), vmax_f32(vget_low_f32(c), vget_high_f32(c))));
+/// The clipper's x (27 + x^2) / (27 + 9 x^2) as x (first + second x^2) for each highest x, in sixteenths: 60 dB below
+/// it at the most
+constexpr int32_t kBends = 14; // To 0.875
+alignas(8) constexpr std::array<std::array<float, 2>, kBends> kBend = [] {
+	std::array<std::array<float, 2>, kBends> table{};
+	for (int32_t i = 0; i < kBends; i++) {
+		const float top = static_cast<float>(i + 1) / 16.f, x2 = top * top;
+		table[i] = {1.f - x2 * x2 * (0.03035f - 0.01156f * x2), -0.2963f + x2 * (0.1221f - 0.0341f * x2)};
 	}
-	static_assert(kEights == 8);
-	const int32x4_t m = vcvtq_n_s32_f32(vmulq_n_f32(vld1q_f32(peaks), preGain), kLevelBits);
-	const int32x4_t mb = vcvtq_n_s32_f32(vmulq_n_f32(vld1q_f32(peaks + 4), preGain), kLevelBits);
+	return table;
+}();
+
+/// The same as x' (second - x'^2), x' = first x: a multiplication less
+alignas(8) constexpr std::array<std::array<float, 2>, kBends> kBendAlone = [] {
+	std::array<std::array<float, 2>, kBends> table{};
+	for (int32_t i = 0; i < kBends; i++) {
+		float root = 0.6f;
+		for (int32_t k = 0; k < 8; k++) {
+			root -= (root * root * root + kBend[i][1]) / (3.f * root * root);
+		}
+		table[i] = {root, kBend[i][0] / root};
+	}
+	return table;
+}();
+
+/// Rings' limiter (gain into a peak follower, 0.8 of full scale, soft limit), eight samples a step, then the drive.
+/// peaks has the highest of each eight. Returns the run's peak, before the clipper, at kUnityLevel.
+RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks, float* out, float preGain,
+                                   float drive) {
+	int32_t n = v.run, highest = 0;
 	const float driveGain = 0.8f * (1.f + drive * drive * 15.f);
 	const float makeup = 1.f + drive * 1.5f; // The drive's level back down
 	const float scale = driveGain * preGain;
-	const int32x4_t higher = vmaxq_s32(m, mb);
-	const int32x2_t m2 = vpmax_s32(vget_low_s32(higher), vget_high_s32(higher));
-	const int32_t level = vget_lane_s32(vpmax_s32(m2, m2), 0);
-	alignas(16) float gains[kEights]; // Each eight samples', the drive's in it
-	float most;                       // The highest that goes into the clipper
-	// Rings' follower moves 0.05 up / 0.00002 down a sample
+	const float back = (drive == 0.f) ? 1.f : reciprocal(makeup);
 	constexpr float kTurn = 4294967296.f;
-	int32_t followed = v.limiterPeak;
-	if (std::max(followed, level) <= kUnityLevel) {
-		// The limiter rests, so all that matters of its follower is where it gets to: a step for the run's peak
-		const int32_t e = level - followed;
-		constexpr float kUpLeft = 0.0375260f, kDown = 0.00127920f; // 0.95^64, 1 - (1 - 0.00002)^64
-		v.limiterPeak = followed
-		                + ((e > 0) ? e - multiply_32x32_rshift32(e, static_cast<int32_t>(kUpLeft * kTurn))
-		                           : multiply_32x32_rshift32(e, static_cast<int32_t>(kDown * kTurn)));
-		vst1q_f32(gains, vdupq_n_f32(scale));
-		vst1q_f32(gains + 4, vdupq_n_f32(scale));
-		most = static_cast<float>(level) * (driveGain / kUnityLevel);
+	// Most of the time the limiter rests and there's no drive
+	float32x4_t top = vld1q_f32(peaks), topB = vld1q_f32(peaks + 4);
+	if (n != kRun) {
+		top = vmaxq_f32(top, vld1q_f32(peaks + 8));
+		topB = vmaxq_f32(topB, vld1q_f32(peaks + 12));
 	}
-	else {
-		alignas(16) int32_t p[kEights], after[kEights];
-		vst1q_s32(p, m);
-		vst1q_s32(p + 4, mb);
-		for (int32_t h = 0; h < kEights; h++) {
-			const int32_t e = p[h] - followed;
-			// 1 - 0.95^8, 1 - (1 - 0.00002)^8
-			constexpr auto kUp = static_cast<int32_t>(0.33657776f * kTurn),
-			               kDown = static_cast<int32_t>(1.59981e-4f * kTurn);
-			followed += multiply_32x32_rshift32(e, (e > 0) ? kUp : kDown);
-			after[h] = followed;
-		}
-		v.limiterPeak = followed;
-		// Gain 1 up to a peak of 1, 1 / peak above
-		const float32x4_t one = vdupq_n_f32(1.f);
-		const float32x4_t limit = vminq_f32(reciprocal(vcvtq_n_f32_s32(vld1q_s32(after), kLevelBits)), one);
-		const float32x4_t limitB = vminq_f32(reciprocal(vcvtq_n_f32_s32(vld1q_s32(after + 4), kLevelBits)), one);
-		vst1q_f32(gains, vmulq_n_f32(limit, scale));
-		vst1q_f32(gains + 4, vmulq_n_f32(limitB, scale));
-		const float32x4_t f = vmaxq_f32(vmulq_f32(vcvtq_n_f32_s32(m, kLevelBits), limit),
-		                                vmulq_f32(vcvtq_n_f32_s32(mb, kLevelBits), limitB));
-		const float32x2_t f2 = vpmax_f32(vget_low_f32(f), vget_high_f32(f));
-		most = vget_lane_f32(vpmax_f32(f2, f2), 0) * driveGain;
-	}
-	if (most <= 0.85f) {
-		// The clipper only bends: x (27 + x^2) / (27 + 9 x^2) as a polynomial, to 1e-4
-		const float back = (drive == 0.f) ? 1.f : reciprocal(makeup);
-		const float32x4_t k0 = vdupq_n_f32(0.99914341f * back), k1 = vdupq_n_f32(-0.28614117f * back);
-		const float32x2_t k2 = vdup_n_f32(0.06740856f * back);
-		for (int32_t k = 0; k < kEights; k += 2) {
-			const float32x2_t gain = vld1_f32(gains + k);
-			float32x4_t c = vld1q_f32(x + 8);
+	top = vmaxq_f32(top, topB);
+	const float32x2_t top2 = vpmax_f32(vget_low_f32(top), vget_high_f32(top));
+	const float most = vget_lane_f32(vpmax_f32(top2, top2), 0) * preGain;
+	if (drive == 0.f && most <= 1.f && v.limiterPeak <= kUnityLevel) [[likely]] {
+		const auto level = static_cast<int32_t>(most * kUnityLevel);
+		const int32_t e = level - v.limiterPeak;
+		// All that matters of the follower is where it gets to: a step for the run's peak, 0.05 up / 0.00002 down a
+		// sample
+		const bool isLong = n != kRun;
+		constexpr auto kUpLeft = static_cast<int32_t>(0.0375260f * kTurn), // 0.95^64
+		    kUpLeftLong = static_cast<int32_t>(0.0014082f * kTurn),
+		               kDown = static_cast<int32_t>(0.00127920f * kTurn), // 1 - (1 - 0.00002)^64
+		    kDownLong = static_cast<int32_t>(0.00255676f * kTurn);
+		v.limiterPeak += (e > 0) ? e - multiply_32x32_rshift32(e, isLong ? kUpLeftLong : kUpLeft)
+		                         : multiply_32x32_rshift32(e, isLong ? kDownLong : kDown);
+		// 0.8 at most: the clipper only bends
+		const float32x2_t bend = vld1_f32(kBendAlone[static_cast<int32_t>(most * (0.8f * 16.f))].data());
+		const float32x2_t gain = vmul_n_f32(bend, scale);
+		const float32x4_t k = vdupq_lane_f32(bend, 1);
+		const float* const end = x + n;
+		do {
+			float32x4_t a = vld1q_f32(x + 0);
 			float32x4_t d = vld1q_f32(x + 12);
-			float32x4_t a = vld1q_f32(x);
 			float32x4_t b = vld1q_f32(x + 4);
-			d = vmulq_lane_f32(d, gain, 1);
+			float32x4_t c = vld1q_f32(x + 8);
+			d = vmulq_lane_f32(d, gain, 0);
 			a = vmulq_lane_f32(a, gain, 0);
-			c = vmulq_lane_f32(c, gain, 1);
-			const float32x4_t ud = vmulq_f32(d, d);
+			c = vmulq_lane_f32(c, gain, 0);
 			b = vmulq_lane_f32(b, gain, 0);
-			const float32x4_t uc = vmulq_f32(c, c);
-			float32x4_t pd = vmlaq_lane_f32(k1, ud, k2, 0);
-			const float32x4_t ub = vmulq_f32(b, b);
-			const float32x4_t ua = vmulq_f32(a, a);
-			float32x4_t pc = vmlaq_lane_f32(k1, uc, k2, 0);
+			float32x4_t ud = vmulq_f32(d, d);
+			float32x4_t uc = vmulq_f32(c, c);
+			float32x4_t ub = vmulq_f32(b, b);
+			float32x4_t ua = vmulq_f32(a, a);
+			ud = vsubq_f32(k, ud);
+			uc = vsubq_f32(k, uc);
+			d = vmulq_f32(d, ud);
+			ub = vsubq_f32(k, ub);
+			c = vmulq_f32(c, uc);
 			x += 16;
-			float32x4_t pb = vmlaq_lane_f32(k1, ub, k2, 0);
-			pd = vmlaq_f32(k0, ud, pd);
-			float32x4_t pa = vmlaq_lane_f32(k1, ua, k2, 0);
-			pc = vmlaq_f32(k0, uc, pc);
-			pb = vmlaq_f32(k0, ub, pb);
-			d = vmulq_f32(d, pd);
-			pa = vmlaq_f32(k0, ua, pa);
-			c = vmulq_f32(c, pc);
-			b = vmulq_f32(b, pb);
-			vst1q_f32(out + 12, d);
-			a = vmulq_f32(a, pa);
-			vst1q_f32(out + 4, b);
+			ua = vsubq_f32(k, ua);
+			b = vmulq_f32(b, ub);
+			a = vmulq_f32(a, ua);
 			vst1q_f32(out + 8, c);
-			vst1q_f32(out, a);
+			vst1q_f32(out + 4, b);
+			vst1q_f32(out + 12, d);
+			vst1q_f32(out + 0, a);
 			out += 16;
-		}
+		} while (x != end);
 		return level;
 	}
-	const float32x4_t den27 = vdupq_n_f32(27.f * makeup), den9 = vdupq_n_f32(9.f * makeup);
-	const float32x4_t top = vdupq_n_f32(3.f), bottom = vdupq_n_f32(-3.f), c27 = vdupq_n_f32(27.f);
-	for (const float& g : gains) {
-		const float32x2_t gain = vld1_dup_f32(&g);
-		float32x4_t a = vld1q_f32(x);
-		float32x4_t b = vld1q_f32(x + 4);
-		a = vmulq_lane_f32(a, gain, 0);
-		b = vmulq_lane_f32(b, gain, 0);
-		a = vminq_f32(a, top);
-		b = vminq_f32(b, top);
-		a = vmaxq_f32(a, bottom);
-		b = vmaxq_f32(b, bottom);
-		const float32x4_t u = vmulq_f32(a, a);
-		const float32x4_t w = vmulq_f32(b, b);
-		float32x4_t da = vmlaq_f32(den27, u, den9);
-		float32x4_t nb = vaddq_f32(c27, w);
-		float32x4_t db = vmlaq_f32(den27, w, den9);
-		nb = vmulq_f32(nb, b);
-		float32x4_t na = vaddq_f32(c27, u);
-		const float32x4_t ra = vrecpeq_f32(da);
-		na = vmulq_f32(na, a);
-		da = vrecpsq_f32(da, ra);
-		const float32x4_t rb = vrecpeq_f32(db);
-		na = vmulq_f32(na, ra);
-		nb = vmulq_f32(nb, rb);
-		db = vrecpsq_f32(db, rb);
-		na = vmulq_f32(na, da);
-		nb = vmulq_f32(nb, db);
-		vst1q_f32(out, na);
-		vst1q_f32(out + 4, nb);
-		x += 8;
-		out += 8;
-	}
-	return level;
+	do {
+		constexpr int32_t kEights = kRun / 8;
+		static_assert(kEights == 8);
+		const int32x4_t m = vcvtq_n_s32_f32(vmulq_n_f32(vld1q_f32(peaks), preGain), kLevelBits);
+		const int32x4_t mb = vcvtq_n_s32_f32(vmulq_n_f32(vld1q_f32(peaks + 4), preGain), kLevelBits);
+		const int32x4_t higher = vmaxq_s32(m, mb);
+		const int32x2_t m2 = vpmax_s32(vget_low_s32(higher), vget_high_s32(higher));
+		const int32_t level = vget_lane_s32(vpmax_s32(m2, m2), 0);
+		highest = std::max(highest, level);
+		peaks += kEights;
+		alignas(16) float steps[kEights]; // Each eight samples' gain, the drive's in it
+		float most;                       // The highest that goes into the clipper
+		// Rings' follower moves 0.05 up / 0.00002 down a sample
+		int32_t followed = v.limiterPeak;
+		if (std::max(followed, level) <= kUnityLevel) {
+			// The limiter rests, so all that matters of its follower is where it gets to: a step for the run's peak
+			const int32_t e = level - followed;
+			constexpr float kUpLeft = 0.0375260f, kDown = 0.00127920f; // 0.95^64, 1 - (1 - 0.00002)^64
+			v.limiterPeak = followed
+			                + ((e > 0) ? e - multiply_32x32_rshift32(e, static_cast<int32_t>(kUpLeft * kTurn))
+			                           : multiply_32x32_rshift32(e, static_cast<int32_t>(kDown * kTurn)));
+			vst1q_f32(steps, vdupq_n_f32(scale));
+			vst1q_f32(steps + 4, vdupq_n_f32(scale));
+			most = static_cast<float>(level) * (driveGain / kUnityLevel);
+		}
+		else {
+			alignas(16) int32_t p[kEights], after[kEights];
+			vst1q_s32(p, m);
+			vst1q_s32(p + 4, mb);
+			for (int32_t h = 0; h < kEights; h++) {
+				const int32_t e = p[h] - followed;
+				// 1 - 0.95^8, 1 - (1 - 0.00002)^8
+				constexpr auto kUp = static_cast<int32_t>(0.33657776f * kTurn),
+				               kDown = static_cast<int32_t>(1.59981e-4f * kTurn);
+				followed += multiply_32x32_rshift32(e, (e > 0) ? kUp : kDown);
+				after[h] = followed;
+			}
+			v.limiterPeak = followed;
+			// Gain 1 up to a peak of 1, 1 / peak above
+			const float32x4_t one = vdupq_n_f32(1.f);
+			const float32x4_t limit = vminq_f32(reciprocal(vcvtq_n_f32_s32(vld1q_s32(after), kLevelBits)), one);
+			const float32x4_t limitB = vminq_f32(reciprocal(vcvtq_n_f32_s32(vld1q_s32(after + 4), kLevelBits)), one);
+			vst1q_f32(steps, vmulq_n_f32(limit, scale));
+			vst1q_f32(steps + 4, vmulq_n_f32(limitB, scale));
+			const float32x4_t f = vmaxq_f32(vmulq_f32(vcvtq_n_f32_s32(m, kLevelBits), limit),
+			                                vmulq_f32(vcvtq_n_f32_s32(mb, kLevelBits), limitB));
+			const float32x2_t f2 = vpmax_f32(vget_low_f32(f), vget_high_f32(f));
+			most = vget_lane_f32(vpmax_f32(f2, f2), 0) * driveGain;
+		}
+		if (most < 0.875f) {
+			// The clipper only bends
+			const float32x2_t bend = vmul_n_f32(vld1_f32(kBend[static_cast<int32_t>(most * 16.f)].data()), back);
+			const float32x4_t k0 = vdupq_lane_f32(bend, 0), k1 = vdupq_lane_f32(bend, 1);
+			const float* const end = x + kRun;
+			const float* gains = steps;
+			do {
+				const float32x2_t gain = vld1_f32(gains);
+				float32x4_t d = vld1q_f32(x + 12);
+				float32x4_t b = vld1q_f32(x + 4);
+				float32x4_t a = vld1q_f32(x + 0);
+				d = vmulq_lane_f32(d, gain, 1);
+				gains += 2;
+				b = vmulq_lane_f32(b, gain, 0);
+				float32x4_t c = vld1q_f32(x + 8);
+				a = vmulq_lane_f32(a, gain, 0);
+				const float32x4_t ub = vmulq_f32(b, b);
+				const float32x4_t ud = vmulq_f32(d, d);
+				c = vmulq_lane_f32(c, gain, 1);
+				const float32x4_t ua = vmulq_f32(a, a);
+				x += 16;
+				const float32x4_t vd = vmlaq_f32(k0, ud, k1);
+				const float32x4_t uc = vmulq_f32(c, c);
+				const float32x4_t vb = vmlaq_f32(k0, ub, k1);
+				const float32x4_t va = vmlaq_f32(k0, ua, k1);
+				const float32x4_t vc = vmlaq_f32(k0, uc, k1);
+				d = vmulq_f32(d, vd);
+				b = vmulq_f32(b, vb);
+				a = vmulq_f32(a, va);
+				c = vmulq_f32(c, vc);
+				vst1q_f32(out + 4, b);
+				vst1q_f32(out + 0, a);
+				vst1q_f32(out + 8, c);
+				vst1q_f32(out + 12, d);
+				out += 16;
+			} while (x != end);
+		}
+		else {
+			const float32x4_t den27 = vdupq_n_f32(27.f * makeup), den9 = vdupq_n_f32(9.f * makeup);
+			const float32x4_t top = vdupq_n_f32(3.f), bottom = vdupq_n_f32(-3.f), c27 = vdupq_n_f32(27.f);
+			for (const float& g : steps) {
+				const float32x2_t gain = vld1_dup_f32(&g);
+				float32x4_t a = vld1q_f32(x);
+				float32x4_t b = vld1q_f32(x + 4);
+				a = vmulq_lane_f32(a, gain, 0);
+				b = vmulq_lane_f32(b, gain, 0);
+				a = vminq_f32(a, top);
+				b = vminq_f32(b, top);
+				a = vmaxq_f32(a, bottom);
+				b = vmaxq_f32(b, bottom);
+				const float32x4_t u = vmulq_f32(a, a);
+				const float32x4_t w = vmulq_f32(b, b);
+				float32x4_t da = vmlaq_f32(den27, u, den9);
+				float32x4_t nb = vaddq_f32(c27, w);
+				float32x4_t db = vmlaq_f32(den27, w, den9);
+				nb = vmulq_f32(nb, b);
+				float32x4_t na = vaddq_f32(c27, u);
+				const float32x4_t ra = vrecpeq_f32(da);
+				na = vmulq_f32(na, a);
+				da = vrecpsq_f32(da, ra);
+				const float32x4_t rb = vrecpeq_f32(db);
+				na = vmulq_f32(na, ra);
+				nb = vmulq_f32(nb, rb);
+				db = vrecpsq_f32(db, rb);
+				na = vmulq_f32(na, da);
+				nb = vmulq_f32(nb, db);
+				vst1q_f32(out, na);
+				vst1q_f32(out + 4, nb);
+				x += 8;
+				out += 8;
+			}
+		}
+		n -= kRun;
+	} while (n != 0);
+	return highest;
 }
 
-/// Adds the next count samples of a run to out, at a level that moves evenly. Reads and leaves as they are up to seven
-/// past the end of out, to a whole eight.
-RINGS_IN_ORDER void mixRun(const float* from, int32_t* out, int32_t count, int32_t amplitude,
-                           int32_t amplitudeIncrement) {
-	alignas(16) static constexpr float kPlaces[8] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
+/// Adds the next count samples of a run to out, at a level that moves evenly. In whole eights: what's up to seven past
+/// the end of out ends up as anything (it's in the buffer still, whose length is a multiple of eight).
+[[gnu::always_inline]] inline void mixRun(const float* from, int32_t* out, int32_t count, int32_t amplitude,
+                                          int32_t amplitudeIncrement) {
+	// A level for each four samples
+	alignas(16) static constexpr float kPlaces[4] = {2.5f, 6.5f, 10.5f, 14.5f};
 	const float32x2_t line = vcvt_f32_s32(vset_lane_s32(amplitudeIncrement, vdup_n_s32(amplitude), 1));
-	const float32x4_t start = vdupq_lane_f32(line, 0);
-	const float32x4_t step = vmulq_n_f32(vdupq_lane_f32(line, 1), 8.f);
-	float32x4_t g = vmlaq_lane_f32(start, vld1q_f32(kPlaces), line, 1);
-	float32x4_t h = vmlaq_lane_f32(start, vld1q_f32(kPlaces + 4), line, 1);
-	for (; count >= 8; count -= 8) {
-		float32x4_t a = vld1q_f32(from);
-		float32x4_t b = vld1q_f32(from + 4);
-		const int32x4_t oa = vld1q_s32(out);
-		a = vmulq_f32(a, g);
-		b = vmulq_f32(b, h);
-		const int32x4_t ob = vld1q_s32(out + 4);
+	const float32x4_t places = vld1q_f32(kPlaces);
+	float32x4_t a = vld1q_f32(from);
+	float32x4_t b = vld1q_f32(from + 4);
+	float32x4_t g = vdupq_lane_f32(line, 0);
+	const float32x4_t step = vmulq_lane_f32(vdupq_n_f32(16.f), line, 1);
+	int32x4_t oa = vld1q_s32(out);
+	int32x4_t ob = vld1q_s32(out + 4);
+	g = vmlaq_lane_f32(g, places, line, 1);
+	for (; count > 8; count -= 16) {
+		const float32x2_t gh = vget_high_f32(g);
+		const float32x2_t gl = vget_low_f32(g);
+		float32x4_t c = vld1q_f32(from + 8);
+		const int32x4_t od = vld1q_s32(out + 12);
+		b = vmulq_lane_f32(b, gl, 1);
+		c = vmulq_lane_f32(c, gh, 0);
+		const int32x4_t oc = vld1q_s32(out + 8);
+		a = vmulq_lane_f32(a, gl, 0);
+		float32x4_t d = vld1q_f32(from + 12);
+		int32x4_t ib = vcvtq_s32_f32(b);
+		g = vaddq_f32(g, step);
 		int32x4_t ia = vcvtq_s32_f32(a);
-		h = vaddq_f32(h, step);
+		ib = vaddq_s32(ib, ob);
+		d = vmulq_lane_f32(d, gh, 1);
+		from += 16;
+		int32x4_t ic = vcvtq_s32_f32(c);
+		ia = vaddq_s32(ia, oa);
+		int32x4_t id = vcvtq_s32_f32(d);
+		vst1q_s32(out + 0, ia);
+		ic = vaddq_s32(ic, oc);
+		id = vaddq_s32(id, od);
+		vst1q_s32(out + 4, ib);
+		vst1q_s32(out + 8, ic);
+		vst1q_s32(out + 12, id);
+		out += 16;
+		b = vld1q_f32(from + 4);
+		ob = vld1q_s32(out + 4);
+		oa = vld1q_s32(out);
+		a = vld1q_f32(from);
+	}
+	if (count > 0) {
+		a = vmulq_lane_f32(a, vget_low_f32(g), 0);
+		b = vmulq_lane_f32(b, vget_low_f32(g), 1);
+		int32x4_t ia = vcvtq_s32_f32(a);
 		int32x4_t ib = vcvtq_s32_f32(b);
 		ia = vaddq_s32(ia, oa);
-		g = vaddq_f32(g, step);
 		ib = vaddq_s32(ib, ob);
 		vst1q_s32(out, ia);
 		vst1q_s32(out + 4, ib);
-		from += 8;
-		out += 8;
-	}
-	if (count > 0) {
-		alignas(16) static constexpr int32_t kUpTo[16] = {-1, -1, -1, -1, -1, -1, -1, -1};
-		const int32_t* const m = kUpTo + 8 - count;
-		float32x4_t a = vld1q_f32(from);
-		const int32x4_t mkb = vld1q_s32(m + 4);
-		float32x4_t b = vld1q_f32(from + 4);
-		a = vmulq_f32(a, g);
-		const int32x4_t mka = vld1q_s32(m);
-		b = vmulq_f32(b, h);
-		int32x4_t ia = vcvtq_s32_f32(a);
-		int32x4_t oa = vld1q_s32(out);
-		ia = vandq_s32(ia, mka);
-		int32x4_t ib = vcvtq_s32_f32(b);
-		int32x4_t ob = vld1q_s32(out + 4);
-		oa = vaddq_s32(oa, ia);
-		ib = vandq_s32(ib, mkb);
-		ob = vaddq_s32(ob, ib);
-		vst1q_s32(out, oa);
-		vst1q_s32(out + 4, ob);
 	}
 }
 
@@ -3364,32 +3775,50 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 	}
 	v.silent = false;
 
-	const float f0 = std::clamp(static_cast<float>(basePhaseIncrement) * (1.f / 4294967296.f), 1.f / kLineSize, 0.45f);
-	v.moved = v.moved || f0 != v.lastNote;
-	v.lastNote = f0;
-	alignas(16) float x[kRun];
+	if (basePhaseIncrement != v.lastNote) {
+		v.lastNote = basePhaseIncrement;
+		v.note = std::clamp(static_cast<float>(basePhaseIncrement) * (1.f / 4294967296.f), 1.f / kLineSize, 0.45f);
+		v.moved = true;
+	}
+	const float f0 = v.note;
+	// A string or two that hold still can do two runs in one, from an even one on: their lines' ends don't come up in
+	// it
+	const bool isStrings = s.model == Model::STRING || s.model == Model::SYMPATHETIC || s.model == Model::CHORD;
+	v.run = (isStrings && v.steady && !v.moved && !strike && !v.plActive && (v.wp & kRun) == 0) ? kLongRun : kRun;
+	alignas(16) float x[kLongRun];
+	alignas(16) float peaks[kLongRun / 8];
 	switch (s.model) {
 	case Model::MODAL:
 		renderModal(v, s, f0, strike, x);
+		findPeaks(x, peaks, kRun);
 		break;
 	case Model::SYMPATHETIC:
 	case Model::CHORD:
-		renderSympathetic(v, s, f0, strike, x);
+		renderSympathetic(v, s, f0, strike, x, peaks);
 		break;
 	case Model::STRING:
-		renderString(v, s, f0, strike, x);
+		renderString(v, s, f0, strike, x, peaks);
 		break;
 	default:
 		renderFm(v, s, f0, strike, x);
+		findPeaks(x, peaks, kRun);
 		break;
 	}
 	v.moved = false;
-	const int32_t peak = outputStage(v, x, v.made + kRun, kModelGain[static_cast<size_t>(s.model)], s.drive);
+	// What's left of the last goes ahead of it
+	const float* const madeEnd = v.made + Voice::kMadeEnd;
+	for (int32_t i = -((v.madeLeft + 7) & ~7); i < 0; i += 8) {
+		const float32x4_t a = vld1q_f32(madeEnd + i), b = vld1q_f32(madeEnd + i + 4);
+		vst1q_f32(v.made + Voice::kMadeEnd - v.run + i, a);
+		vst1q_f32(v.made + Voice::kMadeEnd - v.run + i + 4, b);
+	}
+	const int32_t peak =
+	    outputStage(v, x, peaks, v.made + Voice::kMadeEnd - v.run, kModelGain[static_cast<size_t>(s.model)], s.drive);
 
 	// Level: the run's peak, falling by half each run without one
-	v.levelValue = std::max(peak, v.levelValue >> (kRun / 32));
+	v.levelValue = std::max(peak, v.levelValue >> (v.run / 32));
 	if (v.holdoff > 0) {
-		v.holdoff -= kRun;
+		v.holdoff -= v.run;
 	}
 	else {
 		v.ended = v.levelValue < levelOf(kEndLevel) && s.bow <= 0.f;
@@ -3411,6 +3840,8 @@ void reset(Voice& v) {
 	gSeed = gSeed * 2891336453u + 0x9E3779B9u;
 	v.madeLeft = 0;
 	v.controlsValid = false;
+	v.lastNote = ~0u;
+	v.note = 0.45f;
 	v.settings = Settings{};
 	v.chord = 0;
 	v.holdoff = 0;
@@ -3426,44 +3857,56 @@ void trigger(Voice& v) {
 }
 
 namespace {
-[[gnu::always_inline]] inline void play(Voice& v, int32_t* out, int32_t n, int32_t amplitude,
-                                        int32_t amplitudeIncrement) {
-	mixRun(v.made + 2 * kRun - v.madeLeft, out, n, amplitude, amplitudeIncrement);
+RINGS_IN_ORDER void play(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+	mixRun(v.made + Voice::kMadeEnd - v.madeLeft, out, n, amplitude, amplitudeIncrement);
 	v.madeLeft -= n;
 }
 } // namespace
 
-bool renderMade(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+RINGS_IN_ORDER bool renderMade(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
 	if (v.madeLeft < n) {
 		return false;
 	}
-	play(v, out, n, amplitude, amplitudeIncrement);
+	mixRun(v.made + Voice::kMadeEnd - v.madeLeft, out, n, amplitude, amplitudeIncrement);
+	v.madeLeft -= n;
 	return true;
 }
 
 bool render(Voice& v, const Controls& controls, uint32_t basePhaseIncrement, int32_t* out, int32_t n, int32_t amplitude,
             int32_t amplitudeIncrement) {
+	if (v.pendingStrike && v.madeLeft > 0) [[unlikely]] {
+		// Struck while it sounds: at once, not after what's made. What rang skips that far ahead, so how far off its
+		// level and slope are there is let go along a curve over the run, which leaves the strike as it is.
+		const float* const old = v.made + Voice::kMadeEnd - v.madeLeft;
+		const float level = old[0], slope = (v.madeLeft > 1) ? old[1] - old[0] : 0.f;
+		v.madeLeft = 0;
+		if (!makeRun(v, controls, basePhaseIncrement)) {
+			return true;
+		}
+		v.madeLeft = v.run;
+		float* const made = v.made + Voice::kMadeEnd - v.run;
+		const float off = level - made[0], turn = (slope - (made[1] - made[0])) * static_cast<float>(kRun);
+		for (int32_t i = 0; i < kRun; i++) {
+			const float t = static_cast<float>(i) * (1.f / kRun), left = 1.f - t;
+			made[i] += left * left * (off + t * (2.f * off + turn));
+		}
+	}
 	while (n > 0) {
 		int32_t count = std::min(n, v.madeLeft);
 		if (count < n && v.madeLeft <= kRun) {
 			// The next run goes after what's left of the last
 			const int32_t left = v.madeLeft;
-			if (left > 0) {
-				float* const end = v.made + kRun;
-				for (int32_t i = -((left + 7) & ~7); i < 0; i += 8) {
-					const float32x4_t a = vld1q_f32(end + kRun + i), b = vld1q_f32(end + kRun + i + 4);
-					vst1q_f32(end + i, a);
-					vst1q_f32(end + i + 4, b);
-				}
-			}
 			if (!makeRun(v, controls, basePhaseIncrement)) {
 				if (left > 0) {
 					play(v, out, count, amplitude, amplitudeIncrement);
 				}
 				return true;
 			}
-			v.madeLeft = left + kRun;
+			v.madeLeft = left + v.run;
 			count = std::min(n, v.madeLeft);
+		}
+		if (count < n) {
+			count &= ~7; // More to come: up to there in whole eights
 		}
 		play(v, out, count, amplitude, amplitudeIncrement);
 		amplitude += amplitudeIncrement * count;

@@ -1170,6 +1170,7 @@ void Voice::updateSettings(const Patch& patch, const DrumControls& controls) {
 void Voice::trigger(const Patch& patch) {
 	(void)patch;
 	pendingTrigger_ = true;
+	ringsPlays_ = false;
 	xiaFinished_ = false;
 }
 
@@ -1438,12 +1439,6 @@ void Voice::renderMetal(int32_t* __restrict out, int32_t n) {
 
 void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
                    uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
-	// RINGS works 64 samples at a time and only looks at its settings then: what's worked out already just plays
-	if (isRings(settings_.engine) && settingsValid_ && !pendingTrigger_ && ringsReady_ && rings_ != nullptr
-	    && patch.bytes()[Patch::ENGINE] == rawPatch_[Patch::ENGINE]
-	    && rings::renderMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement)) {
-		return;
-	}
 	updateSettings(patch, controls);
 	if (isBrophet(settings_.engine)) {
 		renderBrophet(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
@@ -1997,6 +1992,7 @@ void Voice::renderRings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 		pendingTrigger_ = false;
 		rings::trigger(*rings_);
 	}
+	ringsPlays_ = true;
 	using S = DrumControls;
 	const rings::Controls now{controls.values[S::RINGS_STRUCTURE],
 	                          controls.values[S::RINGS_BRIGHTNESS],
