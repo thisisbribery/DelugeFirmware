@@ -583,9 +583,9 @@ constexpr uint32_t kNoiseRunStep = [] {
 class alignas(32) Voice {
 public:
 	// What the last run left for the next buffer
-	alignas(
-	    16) float made[2 * kRun + 8]; ///< The end of the one before, the run, and room to read a whole eight from any
-	int32_t madeLeft;                 ///< The last samples there that haven't been played yet
+	alignas(16) float made[2 * kRun
+	                       + 16]; ///< The end of the one before, the run, and room to read on two whole eights from any
+	int32_t madeLeft;             ///< The last samples there that haven't been played yet
 	Controls controls;
 	Settings settings;
 	bool controlsValid;
@@ -3342,54 +3342,40 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, float* out, float p
 	return level;
 }
 
-/// Adds the next count samples of a run to out, at a level that moves evenly. Reads and leaves as they are up to seven
-/// past the end of out, to a whole eight.
+/// Adds the next count samples of a run to out, at a level that moves evenly. In whole eights: what's up to seven past
+/// the end of out ends up as anything (it's in the buffer still, whose length is a multiple of eight).
 RINGS_IN_ORDER void mixRun(const float* from, int32_t* out, int32_t count, int32_t amplitude,
                            int32_t amplitudeIncrement) {
 	alignas(16) static constexpr float kPlaces[8] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
 	const float32x2_t line = vcvt_f32_s32(vset_lane_s32(amplitudeIncrement, vdup_n_s32(amplitude), 1));
-	const float32x4_t start = vdupq_lane_f32(line, 0);
-	const float32x4_t step = vmulq_n_f32(vdupq_lane_f32(line, 1), 8.f);
-	float32x4_t g = vmlaq_lane_f32(start, vld1q_f32(kPlaces), line, 1);
-	float32x4_t h = vmlaq_lane_f32(start, vld1q_f32(kPlaces + 4), line, 1);
-	for (; count >= 8; count -= 8) {
-		float32x4_t a = vld1q_f32(from);
-		float32x4_t b = vld1q_f32(from + 4);
-		const int32x4_t oa = vld1q_s32(out);
+	const float32x4_t places = vld1q_f32(kPlaces);
+	const float32x4_t placesB = vld1q_f32(kPlaces + 4);
+	float32x4_t g = vdupq_lane_f32(line, 0);
+	float32x4_t h = vdupq_lane_f32(line, 0);
+	float32x4_t a = vld1q_f32(from);
+	float32x4_t b = vld1q_f32(from + 4);
+	const float32x4_t step = vmulq_lane_f32(vdupq_n_f32(8.f), line, 1);
+	g = vmlaq_lane_f32(g, places, line, 1);
+	h = vmlaq_lane_f32(h, placesB, line, 1);
+	do {
+		from += 8;
 		a = vmulq_f32(a, g);
+		const int32x4_t oa = vld1q_s32(out);
 		b = vmulq_f32(b, h);
 		const int32x4_t ob = vld1q_s32(out + 4);
-		int32x4_t ia = vcvtq_s32_f32(a);
-		h = vaddq_f32(h, step);
-		int32x4_t ib = vcvtq_s32_f32(b);
-		ia = vaddq_s32(ia, oa);
 		g = vaddq_f32(g, step);
+		h = vaddq_f32(h, step);
+		int32x4_t ia = vcvtq_s32_f32(a);
+		a = vld1q_f32(from);
+		int32x4_t ib = vcvtq_s32_f32(b);
+		b = vld1q_f32(from + 4);
+		ia = vaddq_s32(ia, oa);
 		ib = vaddq_s32(ib, ob);
 		vst1q_s32(out, ia);
 		vst1q_s32(out + 4, ib);
-		from += 8;
 		out += 8;
-	}
-	if (count > 0) {
-		alignas(16) static constexpr int32_t kUpTo[16] = {-1, -1, -1, -1, -1, -1, -1, -1};
-		const int32_t* const m = kUpTo + 8 - count;
-		float32x4_t a = vld1q_f32(from);
-		const int32x4_t mkb = vld1q_s32(m + 4);
-		float32x4_t b = vld1q_f32(from + 4);
-		a = vmulq_f32(a, g);
-		const int32x4_t mka = vld1q_s32(m);
-		b = vmulq_f32(b, h);
-		int32x4_t ia = vcvtq_s32_f32(a);
-		int32x4_t oa = vld1q_s32(out);
-		ia = vandq_s32(ia, mka);
-		int32x4_t ib = vcvtq_s32_f32(b);
-		int32x4_t ob = vld1q_s32(out + 4);
-		oa = vaddq_s32(oa, ia);
-		ib = vandq_s32(ib, mkb);
-		ob = vaddq_s32(ob, ib);
-		vst1q_s32(out, oa);
-		vst1q_s32(out + 4, ob);
-	}
+		count -= 8;
+	} while (count > 0);
 }
 
 /// A knob, 0 to 1, at the controls' full 8.8 resolution so automation and cables move it smoothly
@@ -3553,6 +3539,9 @@ bool render(Voice& v, const Controls& controls, uint32_t basePhaseIncrement, int
 			}
 			v.madeLeft = left + kRun;
 			count = std::min(n, v.madeLeft);
+		}
+		if (count < n) {
+			count &= ~7; // More to come: up to there in whole eights
 		}
 		play(v, out, count, amplitude, amplitudeIncrement);
 		amplitude += amplitudeIncrement * count;
