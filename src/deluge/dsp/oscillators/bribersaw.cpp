@@ -46,6 +46,7 @@ constexpr int32_t kTimeBits = 24;
 /// While a note holds, times are in 2^20ths, up to 4096 samples, and worked out again before this many
 constexpr int32_t kHeldBits = 20;
 constexpr int32_t kHeldFor = 2048;
+constexpr int32_t kHeldMoving = 96; ///< And while its pitch drifts
 
 /// One over the pitch of a saw that isn't there: its next wrap never comes
 constexpr float kNever = 1e30f;
@@ -273,8 +274,16 @@ void Bribersaw::prepare(const Settings& settings) {
 		cacheWaveIndex_ = settings.waveIndex;
 	}
 	if (cacheShift_ != settings.shift) {
-		ratio_ = static_cast<float>(static_cast<uint32_t>(shiftRatio(settings.shift) * 65536.f)) * (1.f / 65536.f);
-		inverseRatio_ = 1.f / ratio_;
+		// shiftRatio() to a 65536th, and one over it. (A sweep comes by here every render, and moving floats to core
+		// registers one by one is what costs.)
+		float32x4_t r = vmulq_n_f32(vcvtq_f32_s32(vdupq_n_s32(settings.shift)), 3.f / kShiftFull);
+		r = pow2(vminq_f32(vmaxq_f32(r, vdupq_n_f32(0.f)), vdupq_n_f32(3.f)));
+		r = vcvtq_n_f32_u32(vcvtq_n_u32_f32(r, 16), 16);
+		float32x4_t inverse = vrecpeq_f32(r);
+		inverse = vmulq_f32(inverse, vrecpsq_f32(r, inverse));
+		inverse = vmulq_f32(inverse, vrecpsq_f32(r, inverse));
+		vst1q_lane_f32(&ratio_, r, 0);
+		vst1q_lane_f32(&inverseRatio_, inverse, 0);
 		cacheShift_ = settings.shift;
 	}
 	if (sawsMoved || cacheWidth_ != settings.width) {
@@ -709,8 +718,13 @@ template <typename Out>
 	Pass p;
 	p.shape = (shape < (1 << 21)) ? 0 : shape;
 	p.increment = increment;
+	// Vibrato, drift or a slow glide moves the pitch a hair every render. A hold rides through that for a couple of
+	// milliseconds, never more than 1.7 cents out, then starts again at the pitch of the moment.
+	auto apart = [](uint32_t a, uint32_t b) { return (a > b) ? a - b : b - a; };
 	if (heldPitch_ != 0
-	    && (moved || increment != heldPitch_ || p.shape != 0 || stereo != heldStereo_
+	    && (moved || p.shape != 0 || stereo != heldStereo_
+	        || (increment != heldPitch_
+	            && (heldSamples_ >= kHeldMoving || apart(increment, heldPitch_) > (heldPitch_ >> 10)))
 	        || std::clamp<int32_t>(settings.subLevel, 0, kMaxSub) * (kFull / kMaxSub) != heldSub_
 	        || settings.subSquare != heldSquare_ || heldSamples_ >= kHeldFor)) [[unlikely]] {
 		letGo();
@@ -718,8 +732,10 @@ template <typename Out>
 	if (moved) {
 		prepare(settings);
 	}
-	const bool holds = increment == lastPitch_ && !moved && p.shape == 0 && ratio_ <= 1.002f && increment >= (1u << 22)
-	                   && increment < (1u << 30);
+	// (moving faster than that a hold wouldn't last long enough to pay for itself)
+	const bool holds = heldPitch_ != 0
+	                   || (apart(increment, lastPitch_) <= (lastPitch_ >> 12) && !moved && p.shape == 0
+	                       && ratio_ <= 1.002f && increment >= (1u << 22) && increment < (1u << 30));
 	lastPitch_ = increment;
 	for (int32_t done = 0; done < numSamples; done += kChunk) {
 		p.samples = std::min(kChunk, numSamples - done);
