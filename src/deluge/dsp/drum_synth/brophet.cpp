@@ -428,7 +428,7 @@ void bend(const int32_t* sawB, const int32_t* pulseB, int32_t n, const Bend& k, 
 /// All of that at once, when nothing but osc B and the envelope moves osc A and it stays under half the sample rate:
 /// its pitch and width, phases, waves, flags, and osc B in the mix. kTwo: osc B is sawB and pulseB, or only sawB
 /// (k.depth being negative for a pulse or triangle).
-template <bool kFreq, bool kWidth, bool kPulse, bool kTwo>
+template <bool kFreq, bool kWidth, bool kSaw, bool kPulse, bool kTwo>
 void bentAtOnce(const Bent& b, const int32_t* sawB, const int32_t* pulseB, const Bend& k, int32_t mixB, uint32_t step,
                 uint8_t* flags) {
 	constexpr float kMod = 33554432.f, kFm = 0.4f;
@@ -510,7 +510,11 @@ void bentAtOnce(const Bent& b, const int32_t* sawB, const int32_t* pulseB, const
 		vst1q_u32(b.phase + i, ph);
 		vst1q_u32(b.phase + i + 4, ph2);
 		const int32x4_t sph = vreinterpretq_s32_u32(ph), sph2 = vreinterpretq_s32_u32(ph2);
-		int32x4_t x = vqrdmulhq_s32(sph, gs), y = vqrdmulhq_s32(sph2, gs);
+		int32x4_t x = vreinterpretq_s32_u32(zero), y = x;
+		if constexpr (kSaw) {
+			x = vqrdmulhq_s32(sph, gs);
+			y = vqrdmulhq_s32(sph2, gs);
+		}
 		// (flags negative until they're bytes)
 		uint32x4_t flag = vcltq_s32(sph, vreinterpretq_s32_u32(vextq_u32(last, ph, 3)));
 		uint32x4_t flag2 = vcltq_s32(sph2, vreinterpretq_s32_u32(vextq_u32(ph, ph2, 3)));
@@ -520,14 +524,12 @@ void bentAtOnce(const Bent& b, const int32_t* sawB, const int32_t* pulseB, const
 			vst1q_u32(b.width + i + 4, w2);
 			const int32x4_t over = vreinterpretq_s32_u32(vcltq_s32(sph, vreinterpretq_s32_u32(w)));
 			const int32x4_t over2 = vreinterpretq_s32_u32(vcltq_s32(sph2, vreinterpretq_s32_u32(w2)));
-			// 0 < phase - width < inc
-			uint32x4_t rise = vsubq_u32(vsubq_u32(ph, w), one), rise2 = vsubq_u32(vsubq_u32(ph2, w2), one);
-			rise = vcltq_u32(rise, vsubq_u32(inc, one));
-			rise2 = vcltq_u32(rise2, vsubq_u32(inc2, one));
+			// phase - width < inc
+			const uint32x4_t rise = vcltq_u32(vsubq_u32(ph, w), inc), rise2 = vcltq_u32(vsubq_u32(ph2, w2), inc2);
 			flag = vaddq_u32(flag, vaddq_u32(rise, rise));
 			flag2 = vaddq_u32(flag2, vaddq_u32(rise2, rise2));
-			x = vaddq_s32(x, veorq_s32(gp, over));
-			y = vaddq_s32(y, veorq_s32(gp, over2));
+			x = kSaw ? vaddq_s32(x, veorq_s32(gp, over)) : veorq_s32(gp, over);
+			y = kSaw ? vaddq_s32(y, veorq_s32(gp, over2)) : veorq_s32(gp, over2);
 			if constexpr (!kWidth) {
 				w = vaddq_u32(w2, dW);
 			}
@@ -668,26 +670,35 @@ void useSettings(Voice& v, const Settings& s) {
 	const Bend k{s.depthB, static_cast<int32_t>(std::min(rest, 40.f) * 33554432.f), s.pmFreq ? v.incA : incA,
 	             static_cast<int32_t>(s.pwA) >> 6};
 	int32_t dc = 0;
+	// The loop for these waves
+	auto run = [&]<bool kFreq, bool kWidth>(uint32_t step) __attribute__((always_inline)) {
+		if (two) {
+			bentAtOnce<kFreq, kWidth, true, true, true>(b, first, second, k, s.mixB, step, flags);
+		}
+		else if (s.sawA != 0) {
+			bentAtOnce<kFreq, kWidth, true, true, false>(b, first, second, k, s.mixB, step, flags);
+		}
+		else {
+			bentAtOnce<kFreq, kWidth, false, true, false>(b, first, second, k, s.mixB, step, flags);
+		}
+	};
 	if (s.pmWidth) {
 		if (s.pmFreq) {
-			(two ? bentAtOnce<true, true, true, true> : bentAtOnce<true, true, true, false>)(b, first, second, k,
-			                                                                                 s.mixB, 0, flags);
+			run.template operator()<true, true>(0);
 		}
 		else {
 			fillRamp(inc, n, incA, 0);
-			(two ? bentAtOnce<false, true, true, true> : bentAtOnce<false, true, true, false>)(b, first, second, k,
-			                                                                                   s.mixB, 0, flags);
+			run.template operator()<false, true>(0);
 		}
 	}
 	else if (s.pulseA != 0) {
 		const int32_t step = (pwTarget != v.pwA) ? rampStep(0, static_cast<int32_t>(pwTarget - v.pwA), n) : 0;
 		fillRamp(width, 4, v.pwA + static_cast<uint32_t>(step), static_cast<uint32_t>(step));
-		(two ? bentAtOnce<true, false, true, true>
-		     : bentAtOnce<true, false, true, false>)(b, first, second, k, s.mixB, static_cast<uint32_t>(step), flags);
+		run.template operator()<true, false>(static_cast<uint32_t>(step));
 	}
 	else {
-		(two ? bentAtOnce<true, false, false, true> : bentAtOnce<true, false, false, false>)(b, first, second, k,
-		                                                                                     s.mixB, 0, flags);
+		(two ? bentAtOnce<true, false, true, false, true>
+		     : bentAtOnce<true, false, true, false, false>)(b, first, second, k, s.mixB, 0, flags);
 	}
 	if (s.pulseA != 0) {
 		// The pulse's DC, by its knob
