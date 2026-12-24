@@ -1625,7 +1625,7 @@ skipAutoRelease: {}
 						    .subLevel = source.bsSub,
 						    .subSquare = source.bsSubSquare,
 						};
-						bribersaw->render(sourceBuffer, nullptr, numSamples, settings, 0, 0, false);
+						bribersaw->renderPlain(sourceBuffer, numSamples, settings);
 						// Written at about 2^29 for a full saw: up to a stock saw's ring mod level
 						amplitudeForRingMod <<= 2;
 						continue;
@@ -3043,24 +3043,12 @@ dontUseCache: {}
 			};
 
 			if (!stereoBuffer) {
-				bribersaw->render(oscBuffer, nullptr, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
+				bribersaw->renderMono(oscBuffer, numSamples, settings, sourceAmplitude, amplitudeIncrement);
 			}
 			else {
-				// WIDTH: its own left and right, else one channel panned like the other oscs
-				int32_t* renderL = spareRenderingBuffer[2];
-				int32_t* renderR = (source.bsWidth != 0) ? spareRenderingBuffer[3] : nullptr;
-				memset(renderL, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
-				if (renderR != nullptr) {
-					memset(renderR, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
-				}
-				bribersaw->render(renderL, renderR, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
-				if (renderR == nullptr) {
-					renderR = renderL;
-				}
-				for (int32_t i = 0; i < numSamples; i++) {
-					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderL[i], amplitudeL) << 2;
-					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderR[i], amplitudeR) << 2;
-				}
+				// Its own left and right, spread by WIDTH
+				bribersaw->renderStereo(oscBuffer, numSamples, settings, sourceAmplitude, amplitudeIncrement,
+				                        amplitudeL, amplitudeR);
 			}
 
 			// Or CHIP
