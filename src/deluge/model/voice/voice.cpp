@@ -1494,6 +1494,8 @@ skipAutoRelease: {}
 			}
 		}
 
+		deluge::dsp::Bribersaw::finish(oscBuffer, numSamples, false);
+
 		// If any sources need rendering in stereo
 		if (sourcesToRenderInStereo) {
 
@@ -1528,6 +1530,7 @@ skipAutoRelease: {}
 				}
 			}
 
+			deluge::dsp::Bribersaw::finish(oscBuffer, numSamples, true);
 			didStereoTempBuffer = true;
 		}
 
