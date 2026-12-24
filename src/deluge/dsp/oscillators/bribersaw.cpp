@@ -40,9 +40,11 @@ constexpr int8_t kSawInLane[8] = {1, 4, 5, 8, 2, 3, 6, 7};
 /// Its detune relative to the outer pair's, asymmetric so the beating never lines up into one obvious period
 constexpr float kOffsets[8] = {-0.236f, 0.441f, -0.741f, 0.966f, 0.214f, -0.471f, 0.709f, -1.f};
 
-/// Samples per pass. Times in a pass are in samples with 24 bits below the point, so 64 leaves room to add a period
+/// Samples per pass. Times are in samples with 22 bits below the point: up to 1024
 constexpr int32_t kChunk = 64;
-constexpr int32_t kTimeBits = 24;
+constexpr int32_t kTimeBits = 22;
+/// A wrap this near a pass's end is worked out again, so its step and its ramp agree on which side it is
+constexpr uint32_t kNear = 1u << 6;
 
 /// One over the pitch of a saw that isn't there: its next wrap never comes
 constexpr float kNever = 1e30f;
@@ -74,6 +76,17 @@ float pow2(float p) {
 	const float f = p - static_cast<float>(whole);    // 0 to 1
 	const float scale = std::bit_cast<float>(static_cast<uint32_t>(whole + 127) << 23);
 	return scale * (((0.0790204128f * f + 0.2241283727f) * f + 0.6968362422f) * f + kUnity);
+}
+
+/// The same for four, each from -126 to 126
+[[gnu::always_inline]] inline float32x4_t pow2(float32x4_t p) {
+	int32x4_t whole = vcvtq_s32_f32(p);
+	whole = vaddq_s32(whole, vreinterpretq_s32_u32(vcltq_f32(p, vcvtq_f32_s32(whole)))); // floor
+	const float32x4_t f = vsubq_f32(p, vcvtq_f32_s32(whole));
+	float32x4_t y = vmlaq_f32(vdupq_n_f32(0.2241283727f), f, vdupq_n_f32(0.0790204128f));
+	y = vmlaq_f32(vdupq_n_f32(0.6968362422f), y, f);
+	y = vmlaq_f32(vdupq_n_f32(kUnity), y, f);
+	return vmulq_f32(y, vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(whole, vdupq_n_s32(127)), 23)));
 }
 
 constexpr uint32_t kTop = 0x80000000u;
@@ -218,6 +231,7 @@ void Bribersaw::start(uint32_t retriggerPhase, bool cheap) {
 	phase_[kSub] = draw();
 	phase_[kSub + 1] = phase_[kSub + 2] = 0;
 	cacheSaws_ = 0; // So the saws DENSITY leaves out get theirs put to rest
+	wrapsFor_ = lastIncrement_ = 0;
 }
 
 /// The work that hangs on DETUNE, DENSITY, SHIFT and WIDTH alone, done again only when one of them moves: renders can
@@ -226,23 +240,35 @@ void Bribersaw::prepare(const Settings& settings) {
 	const int32_t numSaws = std::clamp<int32_t>(settings.density, 1, cheap_ ? 3 : kMaxSaws);
 	const bool sawsMoved = cacheSaws_ != numSaws;
 	if (sawsMoved || cacheWaveIndex_ != settings.waveIndex) {
-		const float semitones = detuneSemitones(settings.waveIndex);
-		for (int32_t j = 0; j < kCentre; j++) {
-			if (kSawInLane[j] < numSaws) {
-				if (cacheSaws_ != 0 && kSawInLane[j] >= cacheSaws_) {
+		const float octaves = detuneSemitones(settings.waveIndex) * (1.f / 12.f);
+		if (sawsMoved) {
+			for (int32_t j = 0; j < kCentre; j++) {
+				if (kSawInLane[j] >= numSaws) {
+					phase_[j] = 0; // At rest at the middle of its ramp, which is silence
+				}
+				else if (cacheSaws_ != 0 && kSawInLane[j] >= cacheSaws_) {
 					phase_[j] = nextRandom(); // Brought in while the note plays
 				}
-				const float octaves = kOffsets[j] * semitones * (1.f / 12.f);
-				pitch_[j] = pow2(octaves);
-				inverse_[j] = 1.f / pitch_[j];
-			}
-			else {
-				// At rest at the middle of its ramp, which is silence
-				phase_[j] = 0;
-				pitch_[j] = 0.f;
-				inverse_[j] = kNever;
 			}
 		}
+		const int32x4_t saws = vdupq_n_s32(numSaws);
+		const int16x8_t lanes = vmovl_s8(vld1_s8(kSawInLane));
+		const uint32x4_t here[2] = {vcltq_s32(vmovl_s16(vget_low_s16(lanes)), saws),
+		                            vcltq_s32(vmovl_s16(vget_high_s16(lanes)), saws)};
+		float32x4_t f[2] = {vmulq_n_f32(vld1q_f32(kOffsets), octaves), vmulq_n_f32(vld1q_f32(kOffsets + 4), octaves)};
+#pragma GCC unroll 2
+		for (int32_t q = 0; q < 2; q++) {
+			f[q] = pow2(f[q]);
+		}
+#pragma GCC unroll 2
+		for (int32_t q = 0; q < 2; q++) {
+			float32x4_t inverse = vrecpeq_f32(f[q]);
+			inverse = vmulq_f32(inverse, vrecpsq_f32(f[q], inverse));
+			inverse = vmulq_f32(inverse, vrecpsq_f32(f[q], inverse));
+			vst1q_f32(pitch_ + q * 4, vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f[q]), here[q])));
+			vst1q_f32(inverse_ + q * 4, vbslq_f32(here[q], inverse, vdupq_n_f32(kNever)));
+		}
+		wrapsFor_ = 0;
 		cacheWaveIndex_ = settings.waveIndex;
 	}
 	if (cacheShift_ != settings.shift) {
@@ -394,21 +420,40 @@ BRIBERSAW_IN_ORDER void Bribersaw::draw(Pass& p, const Settings& settings, bool 
 	const uint32x4_t y0 = vmlaq_lane_u32(x.val[0], by.val[0], count, 0),
 	                 y1 = vmlaq_lane_u32(x.val[1], by.val[1], count, 0),
 	                 y2 = vmlaq_lane_u32(x.val[2], by.val[2], count, 0);
-	const float32x4_t inverseF = vdupq_n_f32(1.f / static_cast<float>(increment | 1u));
-	const float32x4x3_t v = {vmulq_f32(inverseF, vld1q_f32(inverse)), vmulq_f32(inverseF, vld1q_f32(inverse + 4)),
-	                         vmulq_f32(inverseF, vld1q_f32(lastInverse))};
 	vst1q_u32(phase_, y0);
 	vst1q_u32(phase_ + 4, y1);
 	vst1q_u32(phase_ + 8, y2);
-	samplesFor(p.time, x, v);
-	if (((static_cast<uint64_t>(increment) * static_cast<uint32_t>(n)) >> 31) != 0) {
+	if (increment != lastIncrement_) {
+		inverseIncrement_ = 1.f / static_cast<float>(increment | 1u);
+	}
+	const float32x4_t inverseF = vdupq_n_f32(inverseIncrement_);
+	const bool once = ((static_cast<uint64_t>(increment) * static_cast<uint32_t>(n)) >> 31) == 0;
+	const bool kept = wrapsFor_ == increment && once;
+	// While the pitch holds, the wraps only come nearer. (Not for the deepest, which are too far off to count down to)
+	const bool keep = once && increment == lastIncrement_ && increment >= (settings.subLevel > 0 ? 1u << 24 : 1u << 23);
+	lastIncrement_ = increment;
+	wrapsFor_ = keep ? increment : 0;
+	float32x4x3_t v;
+	if (!kept || shifting || shape != 0) {
+		v = {vmulq_f32(inverseF, vld1q_f32(inverse)), vmulq_f32(inverseF, vld1q_f32(inverse + 4)),
+		     vmulq_f32(inverseF, vld1q_f32(lastInverse))};
+	}
+	if (kept) {
+		vst1q_u32(p.time, vld1q_u32(wrapIn_));
+		vst1q_u32(p.time + 4, vld1q_u32(wrapIn_ + 4));
+		vst1q_u32(p.time + 8, vld1q_u32(wrapIn_ + 8));
+	}
+	else {
+		samplesFor(p.time, x, v);
+	}
+	if (!once) {
 		periodsFor(p.period, v);
 	}
 	else {
-		const uint32x4_t once = vdupq_n_u32(0x7FFFFFFFu); // No saw can wrap twice in this pass
-		vst1q_u32(p.period, once);
-		vst1q_u32(p.period + 4, once);
-		vst1q_u32(p.period + 8, once);
+		const uint32x4_t never = vdupq_n_u32(0x7FFFFFFFu); // No saw can wrap twice in this pass
+		vst1q_u32(p.period, never);
+		vst1q_u32(p.period + 4, never);
+		vst1q_u32(p.period + 8, never);
 	}
 	vst1q_u32(p.from + 8, x.val[2]);
 
@@ -531,6 +576,23 @@ BRIBERSAW_IN_ORDER void Bribersaw::draw(Pass& p, const Settings& settings, bool 
 			if (settings.subSquare) {
 				const uint32x4_t half = samplesFor(vdupq_n_u32(p.from[kSub] ^ kTop), vaddq_f32(inverseF, inverseF));
 				wraps(steps, vgetq_lane_u32(half, 0), p.period + kSub, end, -sub);
+			}
+		}
+	}
+
+	if (keep) {
+		const uint32x4_t by4 = vdupq_n_u32(end), never = vdupq_n_u32(0xFFFFFFFFu);
+#pragma GCC unroll 3
+		for (int32_t q = 0; q < 12; q += 4) {
+			const uint32x4_t t = vld1q_u32(p.time + q);
+			vst1q_u32(wrapIn_ + q, vorrq_u32(vsubq_u32(t, by4), vceqq_u32(t, never)));
+		}
+		// Those that wrapped, or are about to, from where their ramps got to
+		for (int32_t k = 0; k <= kSub; k++) {
+			if (p.time[k] < end + kNear) [[unlikely]] {
+				const float room = static_cast<float>(phase_[k] ^ ~kTop);
+				const float each = (k < kCentre) ? inverse_[k] : kLastInverse[k - kCentre];
+				wrapIn_[k] = vget_lane_u32(vcvt_n_u32_f32(vdup_n_f32(room * inverseIncrement_ * each), kTimeBits), 0);
 			}
 		}
 	}

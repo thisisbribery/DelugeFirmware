@@ -112,7 +112,12 @@ private:
 	int32_t far_ = 0;      ///< and of the other one
 	int8_t cacheSaws_ = 0; ///< 0 = nothing kept
 	int8_t cacheWidth_ = -1;
-	bool cheap_ = false; ///< This note started with the CPU dire: 3 saws at most
+	/// When each saw next wraps, in samples from the next pass on, for as long as the pitch holds
+	uint32_t wrapIn_[kLanes];
+	uint32_t wrapsFor_ = 0;        ///< The pitch those are for, 0 = none
+	uint32_t lastIncrement_ = 0;   ///< The last pass's pitch
+	float inverseIncrement_ = 0.f; ///< One over it
+	bool cheap_ = false;           ///< This note started with the CPU dire: 3 saws at most
 };
 
 } // namespace deluge::dsp
