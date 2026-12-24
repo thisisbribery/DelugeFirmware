@@ -123,11 +123,11 @@ private:
 		uint32_t mode; ///< The model, macro and step, and a bit to say there is a plan
 
 		// All but the pitch
-		const void* wave;    ///< The WaveDef playing
-		float transpose;     ///< The macro's step, as a ratio
-		float wantedRatio;   ///< The SYNC osc's
-		uint32_t pulseStart; ///< The pulse is high from here to the end of the cycle
-		int32_t middle;      ///< The wave's mean, at its level
+		const void* wave;     ///< The WaveDef playing
+		float transpose;      ///< The macro's step, as a ratio
+		uint32_t wantedRatio; ///< The SYNC osc's, 1 = 2^28
+		uint32_t pulseStart;  ///< The pulse is high from here to the end of the cycle
+		int32_t middle;       ///< The wave's mean, at its level
 		// The pitch
 		uint32_t increment;  ///< The note's, after the macro
 		uint32_t synced;     ///< The SYNC osc's

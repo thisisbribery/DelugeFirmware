@@ -34,6 +34,7 @@ namespace {
 constexpr float kTwoTo31 = 2147483648.f;
 /// SYNC's FEEDBACK final value at the top of the knob (as BRIBERSAW's SHIFT): twice the param's neutral value
 constexpr float kSyncFull = 2.f * 5931642.f;
+constexpr uint32_t kNoSync = 1u << 28; // Its ratio, off
 constexpr int32_t kChunk = 32;
 constexpr int32_t kSampleRate = 44100;
 /// The level every wave is brought to (its RMS, a full wave being +-1): the stock saw's
@@ -493,6 +494,40 @@ void renderSaw(int32_t* y, int32_t n, const Part& v) {
 	*v.phase = m;
 }
 
+/// The same, synced: lines too, but for the sample in which the note's osc starts the synced one over
+void renderSyncedSaw(int32_t* y, int32_t n, const Part& v) {
+	uint32_t m = *v.phase;
+	const uint32_t increment = v.increment, synced = v.synced;
+	const uint32_t half = synced >> 1;
+	const Fraction fraction(synced, v.reciprocal);
+	uint32_t s = syncedPhase(m, v.ratio16);
+	do {
+		const uint32_t next = m + increment;
+		if (next < m) [[unlikely]] {
+			// The saw's integral is (f^2 - f) / 2, f its phase, and nothing over a whole cycle
+			auto integral = [](uint32_t phase) {
+				const float f = static_cast<float>(phase) * (1.f / 4294967296.f);
+				return f * f - f;
+			};
+			s = static_cast<uint32_t>((static_cast<uint64_t>(next) * v.ratio16) >> 16);
+			const float change = integral(v.ratio16 << 16)
+			                     - integral(static_cast<uint32_t>((static_cast<uint64_t>(m) * v.ratio16) >> 16))
+			                     + integral(s);
+			*y++ = static_cast<int32_t>(change * 2305843009213693952.f / static_cast<float>(synced));
+		}
+		else {
+			s += synced;
+			int32_t out = static_cast<int32_t>(s - half - 0x80000000u) >> 2;
+			if (s < synced) [[unlikely]] {
+				out = (static_cast<int32_t>(s - half) >> 2) + (1 << 29) - static_cast<int32_t>(fraction.of(s));
+			}
+			*y++ = out;
+		}
+		m = next;
+	} while (--n != 0);
+	*v.phase = m;
+}
+
 /// The triangle: two lines, but for the samples its corners fall in
 void renderTriangle(int32_t* y, int32_t n, const Part& v) {
 	uint32_t m = *v.phase - (v.increment >> 1);
@@ -635,25 +670,42 @@ void renderRing(int32_t* y, int32_t n, const Part& v) {
 	const uint32_t increment = v.increment, quarter = increment >> 2, first = *v.phase + (increment >> 3);
 	uint32x4_t point = {first, first + quarter, first + 2 * quarter, first + 3 * quarter};
 	const uint32x4_t step = vdupq_n_u32(increment);
-	const uint32x2_t ratio = vdup_n_u32(v.ratio16);
-	const bool synced = v.ratio16 != kUnsynced;
 	*v.phase += increment * static_cast<uint32_t>(n);
-	do {
-		uint32x4_t s = point;
-		if (synced) {
-			s = vcombine_u32(vshrn_n_u64(vmull_u32(vget_low_u32(point), ratio), 16),
-			                 vshrn_n_u64(vmull_u32(vget_high_u32(point), ratio), 16));
-		}
-		// Flipped over in its second half, and that the other way up in the note's first
-		const int32x4_t side = vshrq_n_s32(vmvnq_s32(vreinterpretq_s32_u32(veorq_u32(s, point))), 31);
-		const uint32x4_t folded = vandq_u32(veorq_u32(s, vreinterpretq_u32_s32(side)), vdupq_n_u32(0x7FFFFFFFu));
-		// Each an eighth of it, 2^28 at most: they add up to twice the average, 2^30 at most
-		const uint32x4_t eighth = vshrq_n_u32(folded, 3);
-		uint32x2_t sum = vadd_u32(vget_low_u32(eighth), vget_high_u32(eighth));
-		sum = vpadd_u32(sum, sum);
-		vst1_lane_s32(y++, vsub_s32(vreinterpret_s32_u32(sum), vdup_n_s32(1 << 29)), 0);
+	/// Half the four points, averaged two and two, s being where the synced osc is: the triangle, |s|, is a quarter
+	/// cycle from its middle at 2^30, and the other way up in the note's first half
+	const int32x4_t middle = vdupq_n_s32(1 << 30);
+	auto halves = [&](uint32x4_t at, uint32x4_t s) __attribute__((always_inline)) -> int32x2_t {
+		const int32x4_t flip = vshrq_n_s32(vreinterpretq_s32_u32(at), 31);
+		const int32x4_t half = veorq_s32(vhsubq_s32(middle, vqabsq_s32(vreinterpretq_s32_u32(s))), flip);
+		return vhadd_s32(vget_low_s32(half), vget_high_s32(half));
+	};
+	const bool isSynced = v.ratio16 != kUnsynced;
+	uint32x4_t s = point;
+	if (isSynced) {
+		const uint32x2_t ratio = vdup_n_u32(v.ratio16);
+		s = vcombine_u32(vshrn_n_u64(vmull_u32(vget_low_u32(point), ratio), 16),
+		                 vshrn_n_u64(vmull_u32(vget_high_u32(point), ratio), 16));
+	}
+	const uint32x4_t synced = vdupq_n_u32(v.synced);
+	// The same, in the sample where the note's osc starts it over
+	const uint32x4_t restarted = vdupq_n_u32(v.synced - (isSynced ? v.ratio16 << 16 : 0u));
+	/// To the next sample's points
+	auto move = [&]() __attribute__((always_inline)) {
 		point = vaddq_u32(point, step);
-	} while (--n != 0);
+		s = vaddq_u32(s, vbslq_u32(vcltq_u32(point, step), restarted, synced));
+	};
+	for (; n > 1; n -= 2) { // Two at a time, as each has a lot to wait for
+		const int32x2_t first = halves(point, s);
+		move();
+		const int32x2_t second = halves(point, s);
+		move();
+		vst1_s32(y, vshr_n_s32(vpadd_s32(first, second), 1));
+		y += 2;
+	}
+	if (n != 0) {
+		const int32x2_t last = halves(point, s);
+		vst1_lane_s32(y, vshr_n_s32(vpadd_s32(last, last), 1), 0);
+	}
 }
 
 /// BUZZ's SQSW: the envelope's saw where the SYNC osc's square is high. Four points a sample, averaged
@@ -828,28 +880,47 @@ void Chip::renderNoise(int32_t* y, int32_t n) {
 	clockFrac_ = position;
 }
 
+/// Chip::syncRatio in whole numbers: SYNC can move every buffer. 1 = 2^28
+uint32_t syncRatio28(int32_t sync) {
+	constexpr auto kPerStep = static_cast<uint32_t>(3. * 9007199254740992. / static_cast<double>(kSyncFull)); // 2^53
+	const uint64_t octaves =
+	    static_cast<uint64_t>(static_cast<uint32_t>(std::clamp<int32_t>(sync, 0, static_cast<int32_t>(kSyncFull))))
+	    * kPerStep;
+	const auto whole = static_cast<uint32_t>(octaves >> 53);
+	const auto f = static_cast<uint32_t>(octaves >> 21);
+	constexpr auto k = [](double x) { return static_cast<uint32_t>(x * 1073741824.); };
+	const uint32_t ratio =
+	    k(0.9998124567) + mulHighU(k(0.6968362422) + mulHighU(k(0.2241283727) + mulHighU(k(0.0790204128), f), f), f);
+	return std::max((ratio >> 2) << whole, kNoSync);
+}
+
 /// All that doesn't follow the pitch
 void Chip::planWave(const Settings& settings, uint32_t mode) {
+	const uint32_t newMode = mode ^ plan_.mode;
+	const uint32_t newWave = newMode | static_cast<uint32_t>(settings.waveIndex ^ plan_.waveIndex);
+	if ((newMode | static_cast<uint32_t>(settings.sync ^ plan_.sync)) != 0) {
+		plan_.sync = settings.sync;
+		plan_.wantedRatio = settings.sync <= 0 ? kNoSync : syncRatio28(settings.sync);
+	}
+	if ((newWave | (settings.pulseWidth ^ plan_.pulseWidth)) == 0) {
+		return;
+	}
 	const auto model = static_cast<Model>(mode & 0xFFu);
-	const MacroDef& macro = kMacros[(mode >> 8) & 0xFFu];
 	const uint32_t step = (mode >> 16) & 0xFFu;
-	if (((mode ^ plan_.mode) | static_cast<uint32_t>(settings.waveIndex ^ plan_.waveIndex)) != 0) {
+	const MacroDef& macro = kMacros[(mode >> 8) & 0xFFu];
+	if (newMode != 0) {
+		plan_.mode = mode;
+		plan_.transpose =
+		    macro.semitones[step] != 0 ? pow2(static_cast<float>(macro.semitones[step]) * (1.f / 12.f)) : 1.f;
+	}
+	if (newWave != 0) {
+		plan_.waveIndex = settings.waveIndex;
 		const ModelDef& modelDef = kModels[static_cast<int32_t>(model)];
 		plan_.wave =
 		    &modelDef.waves[((macro.noise >> step) & 1u) ? modelDef.noise : waveFor(model, settings.waveIndex)];
 	}
-	if (mode != plan_.mode) {
-		plan_.transpose =
-		    macro.semitones[step] != 0 ? pow2(static_cast<float>(macro.semitones[step]) * (1.f / 12.f)) : 1.f;
-	}
-	if (mode != plan_.mode || settings.sync != plan_.sync) {
-		plan_.wantedRatio = settings.sync <= 0 ? 1.f : std::max(syncRatio(settings.sync), 1.f);
-	}
 	const WaveDef& wave = *static_cast<const WaveDef*>(plan_.wave);
 	plan_.pulseWidth = settings.pulseWidth;
-	plan_.waveIndex = settings.waveIndex;
-	plan_.sync = settings.sync;
-	plan_.mode = mode;
 	const uint32_t p = pulseStart(settings.pulseWidth, model == Model::STEP);
 	plan_.pulseStart = p;
 	if (wave.kind == Kind::PULSE) {
@@ -886,12 +957,17 @@ void Chip::planPitch(uint32_t phaseIncrement) {
 	uint32_t ratio16 = kUnsynced;
 	uint32_t synced = increment;
 	uint32_t clocked = increment; // What noise and POLY go by: to the last bit, as POLY's timbre hangs on it
-	if (notOne(plan_.wantedRatio)) {
-		const float pitch = static_cast<float>(increment);
-		const float ratio = std::max(1.f, std::min(plan_.wantedRatio, static_cast<float>(kMaxIncrement) / pitch));
-		clocked = static_cast<uint32_t>(pitch * ratio);
-		if (ratio >= 1.002f) {
-			ratio16 = static_cast<uint32_t>(ratio * 65536.f);
+	uint32_t ratio28 = plan_.wantedRatio;
+	if (ratio28 != kNoSync) {
+		// Held under Nyquist. Up to an eighth of it not even all three octaves get there
+		if (increment > (kMaxIncrement >> 3) && ((static_cast<uint64_t>(increment) * ratio28) >> 28) > kMaxIncrement)
+		    [[unlikely]] {
+			ratio28 = std::max(kNoSync, static_cast<uint32_t>(static_cast<float>(kMaxIncrement) * 268435456.f
+			                                                  / static_cast<float>(increment)));
+		}
+		clocked = static_cast<uint32_t>((static_cast<uint64_t>(increment) * ratio28) >> 28);
+		if (ratio28 >= 268972327u) { // 1.002
+			ratio16 = ratio28 >> 12;
 			synced = static_cast<uint32_t>((static_cast<uint64_t>(increment) * ratio16) >> 16);
 		}
 	}
@@ -917,10 +993,10 @@ void Chip::planPitch(uint32_t phaseIncrement) {
 		}
 		return;
 	}
-	if (ratio16 == kUnsynced
-	    && (wave.kind == Kind::PULSE
-	        || (wave.kind == Kind::TABLE && (wave.param == T_SID_SAW || wave.param == T_SID_TRI)))) {
-		plan_.reciprocal = reciprocalOf(increment);
+	if ((wave.kind == Kind::TABLE && wave.param == T_SID_SAW)
+	    || (ratio16 == kUnsynced
+	        && (wave.kind == Kind::PULSE || (wave.kind == Kind::TABLE && wave.param == T_SID_TRI)))) {
+		plan_.reciprocal = reciprocalOf(synced);
 	}
 	else if (wave.kind == Kind::PULSE) {
 		plan_.scale = reciprocalOf(synced) >> 1;
@@ -966,8 +1042,8 @@ void Chip::render(int32_t* out, int32_t numSamples, const Settings& settings, in
 		int32_t* const y = applyAmplitude ? chunk : out;
 		switch (wave.kind) {
 		case Kind::TABLE:
-			if (wave.param == T_SID_SAW && !synced) {
-				renderSaw(y, n, v);
+			if (wave.param == T_SID_SAW) {
+				synced ? renderSyncedSaw(y, n, v) : renderSaw(y, n, v);
 			}
 			else if (wave.param == T_SID_TRI && !synced) {
 				renderTriangle(y, n, v);
