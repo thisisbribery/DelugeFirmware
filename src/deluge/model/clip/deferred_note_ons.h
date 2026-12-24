@@ -95,6 +95,10 @@ void forgetNote(Sound const* sound, int32_t noteCodePostArp);
 /// Nothing queued for this Sound may start any more: all its notes are cut, choked, or it's going away
 void forgetSound(Sound const* sound);
 
+/// While true, voices start at once whatever the budget says: for a note whose Sound is only set up for it (autofill's
+/// pitched hits) while its note-on is sent
+void setStartAtOnce(bool on);
+
 /// Playback stopped: sequenced notes still waiting mustn't start, nor any that have ended (voice starts from
 /// auditioning or MIDI input that's still held stay)
 void playbackStopped();

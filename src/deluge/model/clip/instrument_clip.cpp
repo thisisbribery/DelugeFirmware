@@ -1010,6 +1010,7 @@ void InstrumentClip::playAutofillHit(ModelStackWithTimelineCounter* modelStack, 
 	if (soundDrum) {
 		oldTranspose = soundDrum->transpose;
 		soundDrum->transpose = std::clamp<int32_t>(oldTranspose + semitones, -96, 96);
+		DeferredNoteOns::setStartAtOnce(true); // Held back, it would start at the row's own pitch
 	}
 	// A MIDI row sends its note shifted instead
 	if (semitones && noteRow->drum->type == DrumType::MIDI) {
@@ -1018,6 +1019,7 @@ void InstrumentClip::playAutofillHit(ModelStackWithTimelineCounter* modelStack, 
 	sendPendingNoteOn(modelStack, &pendingNoteOn);
 	if (soundDrum) {
 		soundDrum->transpose = oldTranspose;
+		DeferredNoteOns::setStartAtOnce(false);
 	}
 }
 

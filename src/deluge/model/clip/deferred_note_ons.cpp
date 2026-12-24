@@ -98,6 +98,8 @@ DeferredNoteOn& push() {
 // While sendWhatCanStart() sends one, so that what it sends isn't queued again behind the Sound's later notes
 bool sending = false;
 
+bool startAtOnce = false; // See setStartAtOnce()
+
 // While the note-off of a note that ended before it started is sent: it's for that one, not any still waiting
 bool endingNote = false;
 
@@ -325,7 +327,7 @@ void startVoice(ModelStackWithSoundFlags* modelStack, Sound& sound, VoiceStart c
 		                            start.fromMIDIChannel);
 		return;
 	}
-	if (!mustWait(&sound) || numDeferred() >= kMaxDeferred) {
+	if (startAtOnce || !mustWait(&sound) || numDeferred() >= kMaxDeferred) {
 		startVoiceNow(modelStack, sound, start);
 		return;
 	}
@@ -345,6 +347,10 @@ void startVoice(ModelStackWithSoundFlags* modelStack, Sound& sound, VoiceStart c
 	d.sampleSyncLength = start.sampleSyncLength;
 	d.ticksLate = start.ticksLate;
 	d.swungTickQueued = playbackHandler.lastSwungTickActioned;
+}
+
+void setStartAtOnce(bool on) {
+	startAtOnce = on;
 }
 
 bool tryDefer(InstrumentClip* clip, PendingNoteOn const& note) {
