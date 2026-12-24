@@ -178,51 +178,124 @@ Turn responseOf(float gain, Turn late) {
 }
 
 /// Works out a string's half rate loop from its full rate one: six taps that make each of its partials that count die
-/// as fast and sit as high as they did, the ones that ring the longest above all. False if they'd be off by more than
-/// kMostOff before they're 30 dB down, or in three seconds, or if anything would grow.
-RINGS_SELDOM bool halveString(Voice& v, int32_t l, HalfString& to) {
-	const LowPass& damping = v.damping[l];
-	const int32_t delay = v.heldDelay[l], allPass = (v.model == Model::STRING) ? v.heldAllPass : 0;
-	const float by = v.dispersion.apGain;
-	// The two pole low pass, q 1/2, is (1 / (1 + j x))^2 with x = tan(w / 2) / g. At twice the w a sample, twice the g
-	// has the same x, up to where the tangent bends.
-	const float sum = std::max(damping.gain + 0.5f * damping.one, 1e-5f); // h, of g^2 h and (1 - g^2) h
-	to.damping.set(2.f * std::sqrt(std::max(damping.gain * reciprocal(sum), 1e-6f)), 2.f);
-	to.allPass = allPass >> 1;
-	const float w = v.sFreq[l] * (2.f * kPi);
-	constexpr float kPerHz = 2.f * kPi / kSampleRate;
-	// One turn of the loop is what's left of a partial, and how far it's round: at the full rate, and at half without
-	// taps
-	auto fullLoop = [&](float at) {
-		const Turn z = turned(-at);
-		const float* const h = v.heldTaps[l];
-		const Turn taps = ((z * h[0] + h[1]) * z + h[2]) * z + h[3];
-		const Turn once = taps * turned(-at * static_cast<float>(delay)) * responseOf(damping, z);
-		return (allPass != 0) ? once * responseOf(by, turned(-at * static_cast<float>(allPass))) : once;
-	};
-	auto bareLoop = [&](float at, Turn z) {
-		const Turn y = responseOf(to.damping, z);
-		return (to.allPass != 0) ? y * responseOf(by, turned(-2.f * at * static_cast<float>(to.allPass))) : y;
-	};
-	// The first partial's says how long the taps are to be, in half samples
-	const Turn first = fullLoop(w) / bareLoop(w, turned(-2.f * w));
-	const float further =
-	    std::remainder(-std::atan2(first.im, first.re) - w * static_cast<float>(delay + allPass), 2.f * kPi);
-	to.delay = static_cast<int32_t>(0.5f * (static_cast<float>(delay + allPass) + further / w)) - 2; // The newest tap's
-	if (to.delay < 8) {
-		return false;
+/// as fast and sit as high as they did, the ones that ring the longest above all. It fails if they'd be off by more
+/// than kMostOff before they're 30 dB down, or in three seconds, or if anything would grow.
+///
+/// It takes as long as a whole render has, so it's done a step at a time, each a fraction of a voice's run, by
+/// whichever voice comes along. It keeps all it needs, for the string may be gone by then.
+class Halver {
+public:
+	const Voice* voice = nullptr; ///< Whose string it is, or was
+	int32_t string = 0;
+	enum class State : uint8_t { AT_WORK, DONE, FAILED } state = State::AT_WORK;
+	HalfString to;
+
+	RINGS_SELDOM void begin(const Voice& v, int32_t l) {
+		voice = &v;
+		string = l;
+		state = State::AT_WORK;
+		damping = v.damping[l];
+		std::copy_n(v.heldTaps[l], 4, h);
+		delay = v.heldDelay[l];
+		allPass = (v.model == Model::STRING) ? v.heldAllPass : 0;
+		by = v.dispersion.apGain;
+		// The two pole low pass, q 1/2, is (1 / (1 + j x))^2 with x = tan(w / 2) / g. At twice the w a sample, twice
+		// the g has the same x, up to where the tangent bends.
+		const float sum = std::max(damping.gain + 0.5f * damping.one, 1e-5f); // h, of g^2 h and (1 - g^2) h
+		to.damping.set(2.f * std::sqrt(std::max(damping.gain * reciprocal(sum), 1e-6f)), 2.f);
+		to.allPass = allPass >> 1;
+		to.taps[6] = to.taps[7] = 0.f;
+		w = v.sFreq[l] * (2.f * kPi);
+		// The first partial's says how long the taps are to be, in half samples
+		const Turn first = fullLoop(w) / bareLoop(w, turned(-2.f * w));
+		const float further =
+		    std::remainder(-std::atan2(first.im, first.re) - w * static_cast<float>(delay + allPass), 2.f * kPi);
+		// The newest tap's
+		to.delay = static_cast<int32_t>(0.5f * (static_cast<float>(delay + allPass) + further / w)) - 2;
+		if (to.delay < 8) {
+			state = State::FAILED;
+		}
+		std::memset(sums, 0, sizeof(sums));
+		numPoints = others = tries = numGrid = 0;
+		partial = 1.f;
 	}
 
-	// Least squares, each partial by how long it rings
-	constexpr int32_t kTaps = 6;
-	double sums[kTaps][kTaps + 1] = {};
+	/// The next step
+	RINGS_SELDOM void step() {
+		constexpr int32_t kPointsAStep = 4;
+		if (partial * w < 6000.f * kPerHz && numPoints < kMostPoints) {
+			for (int32_t i = 0; i < kPointsAStep && partial * w < 6000.f * kPerHz && numPoints < kMostPoints; i++) {
+				points[numPoints] = look(partial * w, 0.f);
+				want(points[numPoints++], 1.f);
+				partial = std::max(partial + 1.f, std::floor(partial * 1.15f));
+			}
+		}
+		else if (others < 7) {
+			for (int32_t i = 0; i < kPointsAStep && others < 7; i++, others++) {
+				if (others == 0) {
+					want(look(0.f, 0.f), 1.f); // No partial, but it goes round like one
+				}
+				else if (others == 1) {
+					want(look(0.5f * w, 1.f), 1.f);
+				}
+				else {
+					want(look((0.95f + 0.15f * static_cast<float>(others - 2)), 0.03f), 1.f);
+				}
+			}
+		}
+		else if (numGrid < kGrid) {
+			// What the low pass does to all there is, for nothing may grow
+			const Turn onward = turned(-2.f * 0.0385f);
+			Turn at = (numGrid == 0) ? turned(-2.f * 0.02f) : gridZ[numGrid - 1] * onward;
+			for (int32_t i = 0; i < kGrid / 2; i++, numGrid++) {
+				gridZ[numGrid] = at;
+				gridBare[numGrid] = responseOf(to.damping, at).power();
+				at = at * onward;
+			}
+		}
+		else if (tryTaps()) {
+			state = State::DONE;
+		}
+		else if (++tries == 8) {
+			state = State::FAILED;
+		}
+	}
+
+private:
+	static constexpr float kPerHz = 2.f * kPi / kSampleRate;
+	static constexpr int32_t kTaps = 6;
+	static constexpr int32_t kMostPoints = 40;
+	static constexpr int32_t kGrid = 40;
 	struct Point {
 		float at, weight; ///< No weight: by how long it rings
 		Turn y;           ///< What the taps are to do to it,
 		Turn z;           ///< half a sample's turn back,
 		float bare, was;  ///< and what the rest does and all of it did, squared
 	};
-	auto look = [&](float at, float weight) {
+	LowPass damping;
+	float h[4];
+	int32_t delay, allPass;
+	float by, w;
+	float partial;
+	int32_t numPoints, others, numGrid, tries;
+	double sums[kTaps][kTaps + 1];
+	Point points[kMostPoints];
+	Turn gridZ[kGrid];
+	float gridBare[kGrid];
+
+	// One turn of the loop is what's left of a partial, and how far it's round: at the full rate, and at half without
+	// taps
+	[[gnu::noinline]] Turn fullLoop(float at) const {
+		const Turn z = turned(-at);
+		const Turn taps = ((z * h[0] + h[1]) * z + h[2]) * z + h[3];
+		const Turn once = taps * turned(-at * static_cast<float>(delay)) * responseOf(damping, z);
+		return (allPass != 0) ? once * responseOf(by, turned(-at * static_cast<float>(allPass))) : once;
+	}
+	[[gnu::noinline]] Turn bareLoop(float at, Turn z) const {
+		const Turn y = responseOf(to.damping, z);
+		return (to.allPass != 0) ? y * responseOf(by, turned(-2.f * at * static_cast<float>(to.allPass))) : y;
+	}
+	[[gnu::noinline]] Point look(float at, float weight) const {
 		Point p{at, weight, fullLoop(at), turned(-2.f * at), 0.f, 0.f};
 		const Turn bare = bareLoop(at, p.z);
 		p.was = p.y.power();
@@ -235,8 +308,9 @@ RINGS_SELDOM bool halveString(Voice& v, int32_t l, HalfString& to) {
 		}
 		p.y = p.y / bare * turned(2.f * at * static_cast<float>(to.delay));
 		return p;
-	};
-	auto want = [&](const Point& p, float times) {
+	}
+	/// Least squares, each partial by how long it rings
+	[[gnu::noinline]] void want(const Point& p, float times) {
 		const float weight = p.weight * p.bare * times; // It's what goes round that is to be right
 		Turn taps[kTaps];
 		taps[kTaps - 1] = {1.f, 0.f};
@@ -250,41 +324,16 @@ RINGS_SELDOM bool halveString(Voice& v, int32_t l, HalfString& to) {
 			}
 			sums[i][kTaps] += static_cast<double>(t.re * p.y.re + t.im * p.y.im);
 		}
-	};
-	constexpr int32_t kMostPoints = 40;
-	Point points[kMostPoints];
-	int32_t numPoints = 0;
-	for (float n = 1.f; n * w < 6000.f * kPerHz && numPoints < kMostPoints;
-	     n = std::max(n + 1.f, std::floor(n * 1.15f))) {
-		points[numPoints] = look(n * w, 0.f);
-		want(points[numPoints++], 1.f);
 	}
-	want(look(0.f, 0.f), 1.f); // No partial, but it goes round like one
-	want(look(0.5f * w, 1.f), 1.f);
-	for (const float at : {0.95f, 1.1f, 1.25f, 1.4f, 1.55f}) {
-		want(look(at, 0.03f), 1.f);
-	}
-	// What the low pass does to all there is, for nothing may grow
-	constexpr int32_t kGrid = 40;
-	Turn gridZ[kGrid];
-	float gridBare[kGrid];
-	const Turn step = turned(-2.f * 0.0385f);
-	Turn at = turned(-2.f * 0.02f);
-	for (int32_t i = 0; i < kGrid; i++) {
-		gridZ[i] = at;
-		gridBare[i] = responseOf(to.damping, at).power();
-		at = at * step;
-	}
-
-	to.taps[6] = to.taps[7] = 0.f;
-	auto passes = [&to](Turn z) { // Squared
+	[[nodiscard]] float passes(Turn z) const { // Squared
 		Turn y{to.taps[0], 0.f};
 		for (int32_t i = 1; i < kTaps; i++) {
 			y = y * z + to.taps[i];
 		}
 		return y.power();
-	};
-	for (int32_t tries = 0; tries < 8; tries++) {
+	}
+	/// The taps that do best by the sums. False if they won't do, with more weight on what was off
+	RINGS_SELDOM bool tryTaps() {
 		double m[kTaps][kTaps + 1];
 		std::memcpy(m, sums, sizeof(m));
 		for (int32_t i = 0; i < kTaps; i++) { // It's symmetric and positive: half of it will do, and no pivots
@@ -316,7 +365,7 @@ RINGS_SELDOM bool halveString(Voice& v, int32_t l, HalfString& to) {
 			Point p = look(0.02f + 0.0385f * static_cast<float>(where), 0.f);
 			p.y = p.y * std::min(0.999f * reciprocal(std::sqrt(p.was)), 1.f);
 			want(p, 1.f);
-			continue;
+			return false;
 		}
 		bool right = true;
 		for (int32_t i = 0; i < numPoints && points[i].at < 3500.f * kPerHz; i++) {
@@ -329,11 +378,17 @@ RINGS_SELDOM bool halveString(Voice& v, int32_t l, HalfString& to) {
 				want(p, std::min(off * (1.f / kMostOff), 8.f));
 			}
 		}
-		if (right) {
-			return true;
-		}
+		return right;
 	}
-	return false;
+};
+PLACE_SDRAM_BSS Halver halver; // Cleared before anything else, which is how it starts
+
+/// Something moved: whatever was worked out for it is no longer so
+void restartHalf(Voice& v) {
+	v.halfWait = v.halfReady = 0;
+	if (halver.voice == &v) {
+		halver.voice = nullptr;
+	}
 }
 
 /// What the damping's low pass had in and out last, from the line (at either rate): the string's taps, count of them,
@@ -350,7 +405,7 @@ RINGS_SELDOM void recallDamping(Voice& v, int32_t l, const float* taps, int32_t 
 		float in = 0.f;
 		if (slow != 0.f) {
 			// 1 / (1 + D / g)^2 the other way round, D the slope over two
-			auto y = [&](int32_t k) { return line[(w - k) & kLineMask]; };
+			auto y = [&](int32_t k) { return line[(w - k) & v.lineMask]; };
 			auto slope = [&](int32_t k) { return 3.f * y(k) - 4.f * y(k + 1) + y(k + 2); };
 			in = y(0) + slow * (2.f * slope(0) + slow * (3.f * slope(0) - 4.f * slope(1) + slope(2)));
 		}
@@ -359,18 +414,18 @@ RINGS_SELDOM void recallDamping(Voice& v, int32_t l, const float* taps, int32_t 
 		}
 		else {
 			for (int32_t k = 0; k < count; k++) {
-				in += taps[k] * line[(w - newest - (count - 1) + k) & kLineMask];
+				in += taps[k] * line[(w - newest - (count - 1) + k) & v.lineMask];
 			}
 		}
 		v.lpState[l][i] = in * v.damping[l].gain;
-		v.lpState[l][2 + i] = line[w & kLineMask];
+		v.lpState[l][2 + i] = line[w & v.lineMask];
 	}
 }
 
 /// What its start is again after its end, for reads across it
 void guardStrings(Voice& v, int32_t numStrings) {
 	for (int32_t l = 0; l < numStrings; l++) {
-		std::memcpy(v.line[l] + kLineSize, v.line[l], kLineGuard * sizeof(float));
+		std::memcpy(v.line[l] + v.lineMask + 1, v.line[l], kLineGuard * sizeof(float));
 	}
 	std::memcpy(v.stretch + kStretchSize, v.stretch, kLongRun * sizeof(float));
 }
@@ -388,6 +443,11 @@ bool longEnough(const Voice& v) {
 	return (allPass == 0 || allPass >= 32) && v.valid >= longest + allPass + 48;
 }
 
+/// As much of the lines as every second sample can come from
+[[gnu::always_inline]] inline int32_t halfLine(const Voice& v) {
+	return static_cast<int32_t>((v.lineMask + 1) / 2) - 16;
+}
+
 /// Takes the strings to half rate. Every one holds still, and is worked out.
 RINGS_SELDOM void halveStrings(Voice& v) {
 	const int32_t numStrings = stringsOf(v);
@@ -395,9 +455,9 @@ RINGS_SELDOM void halveStrings(Voice& v) {
 	h.allPass = (v.model == Model::STRING) ? v.heldAllPass : 0;
 	const int32_t longest = *std::max_element(v.heldDelay, v.heldDelay + numStrings);
 	// Room for an octave down when it goes back
-	const int32_t k = std::min({longest + (longest >> 4) + 48, kLineSize / 2 - 16, v.valid >> 1}) & ~3;
+	const int32_t k = std::min({longest + (longest >> 4) + 48, halfLine(v), v.valid >> 1}) & ~3;
 	for (int32_t l = 0; l < numStrings; l++) {
-		halveLine(v.line[l], v.wp, kLineMask, k);
+		halveLine(v.line[l], v.wp, v.lineMask, k);
 		v.sComb[l] = (v.sComb[l] + kPlace) >> 1; // A sample less than that is what it reads back
 		v.heldLast[l] = false;
 		v.damping[l] = h.strings[l].damping;
@@ -417,9 +477,9 @@ RINGS_SELDOM void halveStrings(Voice& v) {
 /// And back
 RINGS_SELDOM void doubleStrings(Voice& v) {
 	const int32_t numStrings = stringsOf(v);
-	const int32_t k = std::min((v.valid - kHalfAhead - 4) & ~3, kLineSize / 2 - 16);
+	const int32_t k = std::min((v.valid - kHalfAhead - 4) & ~3, halfLine(v));
 	for (int32_t l = 0; l < numStrings; l++) {
-		doubleLine(v.line[l], v.wp, kLineMask, k);
+		doubleLine(v.line[l], v.wp, v.lineMask, k);
 		v.sComb[l] = 2 * v.sComb[l] - kPlace;
 	}
 	if (halfRate(v).allPass != 0) {
@@ -438,8 +498,8 @@ RINGS_SELDOM void doubleStrings(Voice& v) {
 	const float f = static_cast<float>(v.sComb[0] & (kPlace - 1)) * (1.f / kPlace);
 	for (int32_t i = 0; i < 2; i++) {
 		const uint32_t w = v.wp - 2 + i;
-		const float past = v.line[0][(w - ci) & kLineMask], near = v.line[0][(w - ci + 1) & kLineMask];
-		v.sympPrev[i] = v.line[0][w & kLineMask] - near - f * (past - near);
+		const float past = v.line[0][(w - ci) & v.lineMask], near = v.line[0][(w - ci + 1) & v.lineMask];
+		v.sympPrev[i] = v.line[0][w & v.lineMask] - near - f * (past - near);
 	}
 	v.steady = false;
 	v.stringsNote = -1.f;
@@ -719,11 +779,12 @@ void holdHalf(Voice& v, int32_t l, StringIn in) {
 	uint32_t w = v.wp;
 	const uint32_t end = w + kRun;
 	do {
-		const float* const p = line + ((w - di - 5) & kLineMask);
+		const uint32_t to = w & v.lineMask;
+		const float* const p = line + ((w - di - 5) & v.lineMask);
 		if (allPass == 0) {
 			(in.x != nullptr) ? holdSix<false, true>(p, taps, in.gain * gain, in.x, nullptr, nullptr, u, n)
 			                  : holdSix<false, false>(p, taps, 0.f, nullptr, nullptr, nullptr, u, n);
-			damping.run<true>(v.lpState[l], u, gain, line + w, n);
+			damping.run<true>(v.lpState[l], u, gain, line + to, n);
 		}
 		else {
 			const uint32_t at = w & kStretchMask;
@@ -734,9 +795,9 @@ void holdHalf(Voice& v, int32_t l, StringIn in) {
 			if (at < kLongRun) [[unlikely]] {
 				std::memcpy(sw + kStretchSize, sw, n * sizeof(float));
 			}
-			damping.run<false>(v.lpState[l], u, gain, line + w, n);
+			damping.run<false>(v.lpState[l], u, gain, line + to, n);
 		}
-		guardLine(line, w, n);
+		guardLine(line, v.lineMask, to, n);
 		in.x = (in.x != nullptr) ? in.x + n : nullptr;
 		w += n;
 	} while (w != end);
@@ -851,11 +912,12 @@ RINGS_SELDOM void doubleModes(Voice& v) {
 	}
 }
 
-constexpr int32_t kHalfBetween = 4096;
-int32_t halfSince = kHalfBetween; ///< Samples all the voices have made since a string was worked out
+constexpr int32_t kStepBetween = 256;  ///< Samples all the voices make between two steps of working a string out
+constexpr int32_t kHalfGivenUp = 8192; ///< and before it's given up that the voice it's for comes for it
+int32_t halfSince = kStepBetween;      ///< Samples all the voices have made since the last step
 
 /// Takes the voice over to half rate if what it has just played (x, n samples) would miss nothing by it. The strings
-/// are worked out one a run, as that takes a while.
+/// are worked out first, a step at a time.
 RINGS_SELDOM void toHalf(Voice& v, const Settings& s, float f0, const float* x, int32_t n) {
 	if (v.model == Model::MODAL) {
 		if ((v.halfWait & 3) != 0 || wouldMiss(x, n, kModesMiss)) {
@@ -866,16 +928,30 @@ RINGS_SELDOM void toHalf(Voice& v, const Settings& s, float f0, const float* x, 
 	else {
 		int32_t& ready = v.halfReady;
 		if (ready != stringsOf(v)) {
-			// It takes as long as a voice's next few runs, so whatever plays, only one in so many samples made does it
-			if (halfSince < kHalfBetween) {
-				return;
+			const bool mine = halver.voice == &v && halver.string == ready;
+			if (halver.voice != nullptr && halver.state == Halver::State::AT_WORK) {
+				if (halfSince >= kStepBetween) { // A step is a part of a run's work, so whatever plays they're apart
+					halfSince = 0;
+					halver.step();
+				}
 			}
-			halfSince = 0;
-			if (longEnough(v) && halveString(v, ready, halfRate(v).strings[ready])) {
-				ready++;
+			else if (mine) {
+				if (halver.state == Halver::State::DONE) {
+					halfRate(v).strings[ready++] = halver.to;
+				}
+				else {
+					v.halfWait = -1000; // Before it's worth another look
+				}
+				halver.voice = nullptr;
 			}
-			else {
-				v.halfWait = -1000; // Before it's worth another look
+			else if (halver.voice == nullptr || halfSince >= kHalfGivenUp) {
+				if (longEnough(v)) {
+					halver.begin(v, ready);
+					halfSince = 0;
+				}
+				else {
+					v.halfWait = -1000;
+				}
 			}
 			return;
 		}
@@ -897,7 +973,7 @@ RINGS_SELDOM void toHalf(Voice& v, const Settings& s, float f0, const float* x, 
 RINGS_SELDOM void toFull(Voice& v) {
 	(v.model == Model::MODAL) ? doubleModes(v) : doubleStrings(v);
 	v.half = false;
-	v.halfWait = v.halfReady = 0;
+	restartHalf(v);
 	v.excNote = -1.f;
 	v.moved = true;
 	std::memset(v.plComb, 0, sizeof(HalfRate));

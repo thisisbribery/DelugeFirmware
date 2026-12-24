@@ -913,6 +913,12 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 }
 
 namespace {
+/// Whether a source's level is up: Sound::isSourceActiveCurrently() for one that isn't a sample, in a sound that's
+/// subtractive
+[[gnu::always_inline]] inline bool isTurnedUp(const Sound& sound, int32_t s, ParamManager& paramManager) {
+	return sound.getSmoothedPatchedParamValue(params::LOCAL_OSC_A_VOLUME + s, paramManager) != -2147483648;
+}
+
 /// Puts the samples a drum synth engine that works ahead (BRINGS) has made already in the buffer, if it has as many:
 /// all there is to do for it in most renders, with nothing worked out about pitch or controls. False, and nothing done,
 /// if not.
@@ -922,7 +928,10 @@ namespace {
 	if (!part.active || part.ringsVoice == nullptr || part.drumVoice == nullptr) {
 		return false;
 	}
-	deluge::cpu_meter::probeStep(0);
+	const bool probing = deluge::cpu_meter::probing();
+	if (probing) [[unlikely]] {
+		deluge::cpu_meter::probe.mark(0);
+	}
 	const bool timing = deluge::cpu_meter::timingDrumVoice();
 	const uint32_t startTicks = timing ? getSystemTicks() : 0;
 	if (!part.drumVoice->putAhead(source.drumPatch(), buffer, numSamples, amplitude, amplitudeIncrement)) {
@@ -931,7 +940,9 @@ namespace {
 	if (timing) {
 		deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), numSamples);
 	}
-	deluge::cpu_meter::probeStep(1);
+	if (probing) [[unlikely]] {
+		deluge::cpu_meter::probe.mark(1);
+	}
 	return true;
 }
 } // namespace
@@ -1048,14 +1059,14 @@ namespace {
 	expressionSourcesFinalValueChanged.reset();
 
 	// Patch all the sources to their parameters
+	// Nothing but FM reads what goes to its modulators' params: a drum synth's controls are there, which sum their
+	// cables themselves, from the sources as they are then (modulatedDrumControls())
+	if (sourcesChanged != 0u && sound.getSynthMode() != SynthMode::FM) {
+		sourcesChanged &= ~paramManager->getPatchCableSet()->sourcesPatchedToModulatorsOnly;
+	}
 	if (sourcesChanged) {
 		for (int32_t s = 0; s < util::to_underlying(kFirstLocalSource); s++) {
 			sourceValues[s] = sound.globalSourceValues[s];
-		}
-		// Nothing but FM reads what goes to its modulators' params: a drum synth's controls are there, which sum their
-		// cables themselves (modulatedDrumControls())
-		if (sound.getSynthMode() != SynthMode::FM) {
-			sourcesChanged &= ~paramManager->getPatchCableSet()->sourcesPatchedToModulatorsOnly;
 		}
 		patcher.performPatching(sourcesChanged, sound, *paramManager);
 	}
@@ -1458,7 +1469,7 @@ skipAutoRelease: {}
 
 	// Otherwise, it starts with what's been made ahead for the first source, if that's an engine that does
 	else if (synthMode == SynthMode::SUBTRACTIVE && sound.sources[0].oscType == OscType::DRUM_SYNTH
-	         && sound.numUnison == 1 && !doingOscSync && sound.isSourceActiveCurrently(0, paramManager)
+	         && sound.numUnison == 1 && !doingOscSync && isTurnedUp(sound, 0, *paramManager)
 	         && putMadeAhead(unisonParts[0].sources[0], sound.sources[0], oscBuffer, numSamples, sourceAmplitudesNow[0],
 	                         sourceAmplitudeIncrements[0])) {
 		madeAhead = true;
@@ -1493,7 +1504,9 @@ skipAutoRelease: {}
 		uint32_t oscSyncPhaseIncrement[kMaxNumVoicesUnison];
 
 		// First, render any mono sources, and note whether there are any stereo ones
-		for (int32_t s = madeAhead ? 1 : 0; s < kNumSources; s++) {
+		// (With the first there already, there's mostly nothing more to do)
+		const int32_t firstSource = !madeAhead ? 0 : isTurnedUp(sound, 1, *paramManager) ? 1 : kNumSources;
+		for (int32_t s = firstSource; s < kNumSources; s++) {
 
 			uint32_t* getPhaseIncrements = nullptr;
 			bool getOutAfterGettingPhaseIncrements = false;
@@ -3117,6 +3130,10 @@ dontUseCache: {}
 			drumVoice->setPolyModEnvelope(sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)]);
 			if (!drumVoice->renderAhead(sound.sources[s].drumPatch(), renderBuffer, numSamples, sourceAmplitude,
 			                            amplitudeIncrement)) {
+				// Those of the whole sound may have moved with nothing here to patch
+				for (int32_t source = 0; source < util::to_underlying(kFirstLocalSource); source++) {
+					sourceValues[source] = sound.globalSourceValues[source];
+				}
 				drumVoice->render(sound.sources[s].drumPatch(), modulatedDrumControls(*paramManager, sourceValues),
 				                  renderBuffer, numSamples, phaseIncrement, sourceAmplitude, amplitudeIncrement);
 			}
