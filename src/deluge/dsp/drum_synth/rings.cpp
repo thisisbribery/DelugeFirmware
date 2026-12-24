@@ -391,7 +391,8 @@ struct Dispersion {
 		stretchPoint = (d <= 0.f) ? 0.f : d * (2.f - d) * 0.475f;
 		const float noise = (d > 0.75f) ? 4.f * (d - 0.75f) : 0.f;
 		noiseAmount = noise * noise * 0.025f;
-		const float curving = (d < 0.f) ? -d : 0.f;
+		// The first hundredth of the knob's way into it moves the delay by under a hundred thousandth: straight
+		const float curving = (d < -0.03f) ? -d : 0.f;
 		acBlocking = curving;
 		bridgeCurving = curving * curving * 0.01f;
 		apGain = -0.618f * d / (0.15f + std::fabs(d));
