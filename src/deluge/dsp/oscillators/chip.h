@@ -141,7 +141,6 @@ private:
 	void planWave(const Settings& settings, uint32_t mode);
 	void planPitch(uint32_t phaseIncrement);
 	void renderNoise(int32_t* y, int32_t n);
-	uint32_t clockNoise(uint32_t kind);
 	uint32_t clockPoly(uint32_t kind);
 };
 

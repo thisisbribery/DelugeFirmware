@@ -120,30 +120,49 @@ void fill(int32_t* out, int32_t n, const Ramps& r, Gains g, Gains d) {
 	}
 	// The triangle (|phase| - 1/2) sits half a sample late, as Pro-54's
 	const int32x4_t late = vdupq_n_s32(-static_cast<int32_t>(r.inc >> 2)), middle = vdupq_n_s32(1 << 29);
-	auto four = [&]() __attribute__((always_inline)) {
+	// Eight at a time, each step for both fours, as every one waits on the step before
+	for (int32_t i = 0; i < n; i += 8) {
 		const int32x4_t ph = vreinterpretq_s32_u32(a);
-		int32x4_t x = vqrdmulhq_s32(ph, gr);
 		a = vaddq_u32(a, a4);
+		const int32x4_t ph2 = vreinterpretq_s32_u32(a);
+		a = vaddq_u32(a, a4);
+		int32x4_t x = vqrdmulhq_s32(ph, gr);
+		if constexpr (kMoving) {
+			gr = vaddq_s32(gr, dr);
+		}
+		int32x4_t y = vqrdmulhq_s32(ph2, gr);
 		if constexpr (kPulse) {
-			x = vsubq_s32(x, vqrdmulhq_s32(vreinterpretq_s32_u32(b), gp));
+			int32x4_t p = vreinterpretq_s32_u32(b);
 			b = vaddq_u32(b, b4);
+			int32x4_t p2 = vreinterpretq_s32_u32(b);
+			b = vaddq_u32(b, b4);
+			p = vqrdmulhq_s32(p, gp);
+			if constexpr (kMoving) {
+				gp = vaddq_s32(gp, dp);
+			}
+			p2 = vqrdmulhq_s32(p2, gp);
+			x = vsubq_s32(x, p);
+			y = vsubq_s32(y, p2);
 		}
 		if constexpr (kTri) {
-			const int32x4_t sign = vshrq_n_s32(ph, 31);
+			const int32x4_t sign = vshrq_n_s32(ph, 31), sign2 = vshrq_n_s32(ph2, 31);
 			// (in halves, so its top has room)
-			const int32x4_t t = vaddq_s32(vshrq_n_s32(veorq_s32(ph, sign), 1), veorq_s32(late, sign));
-			x = vaddq_s32(x, vqrdmulhq_s32(vsubq_s32(t, middle), gt));
+			int32x4_t t = vshrq_n_s32(veorq_s32(ph, sign), 1), t2 = vshrq_n_s32(veorq_s32(ph2, sign2), 1);
+			t = vaddq_s32(t, vsubq_s32(veorq_s32(late, sign), middle));
+			t2 = vaddq_s32(t2, vsubq_s32(veorq_s32(late, sign2), middle));
+			t = vqrdmulhq_s32(t, gt);
+			if constexpr (kMoving) {
+				gt = vaddq_s32(gt, dt);
+			}
+			t2 = vqrdmulhq_s32(t2, gt);
+			x = vaddq_s32(x, t);
+			y = vaddq_s32(y, t2);
 		}
 		if constexpr (kMoving) {
 			gr = vaddq_s32(gr, dr);
 			gp = vaddq_s32(gp, dp);
 			gt = vaddq_s32(gt, dt);
 		}
-		return x;
-	};
-	for (int32_t i = 0; i < n; i += 8) {
-		int32x4_t x = four();
-		int32x4_t y = four();
 		if constexpr (kAdd) {
 			x = vaddq_s32(x, vld1q_s32(out + i));
 			y = vaddq_s32(y, vld1q_s32(out + i + 4));
@@ -599,12 +618,14 @@ void bentAtOnce(const Bent& b, const int32_t* sawB, const int32_t* pulseB, const
 }
 
 void bentEdges(const Bent& b, const uint8_t* flags) {
-	for (int32_t i = 0; i < b.n; i += 4) {
-		uint32_t four = *reinterpret_cast<const uint32_t*>(flags + i);
-		if (four == 0) [[likely]] {
+	for (int32_t i = 0; i < b.n; i += 8) {
+		const auto* const fours = reinterpret_cast<const uint32_t*>(flags + i);
+		if ((fours[0] | fours[1]) == 0) [[likely]] {
 			continue;
 		}
-		for (int32_t k = i; four != 0 && k < b.n; k++, four >>= 8) {
+		uint64_t eight = fours[0] | (static_cast<uint64_t>(fours[1]) << 32);
+		for (int32_t k = i; eight != 0 && k < b.n; k++, eight >>= 8) {
+			const auto four = static_cast<uint32_t>(eight);
 			if ((four & 1) != 0) {
 				addEdge(b.mix, k, past(b.phase[k] - kHalfCycle, b.inc[k]), b.saw + b.pulse);
 			}
@@ -683,6 +704,33 @@ void useSettings(Voice& v, const Settings& s) {
 	v.still = false;
 	v.ratioB = exp2f((s.semitonesB + v.driftB) * (1.f / 12.f));
 	v.baseFor = 0;
+}
+
+/// Both oscillators' phase steps for a pitch, and one over them, together: vibrato or a glide comes by here every
+/// buffer
+[[gnu::always_inline]] inline void usePitch(Voice& v, uint32_t baseIncrement) {
+	v.baseFor = baseIncrement;
+	const float32x2_t ratios = vld1_lane_f32(&v.ratioB, vld1_dup_f32(&v.ratioA), 1);
+	float32x2_t base = vcvt_f32_u32(vdup_n_u32(baseIncrement));
+	if (!v.settings.keysB) {
+		base = vset_lane_f32(kMiddleCIncrement, base, 1);
+	}
+	const float32x2_t top = vdup_n_f32(2147483520.f);
+	const float32x2_t f = vmul_f32(base, ratios);
+	uint32x2_t inc = vmax_u32(vcvt_u32_f32(vmin_f32(f, top)), uint32x2_t{0, 4});
+	// At or past the sample rate's half osc B stops
+	inc = vbic_u32(inc, vand_u32(vcge_f32(f, top), uint32x2_t{0, 0xFFFFFFFFu}));
+	// recipFor(), for both
+	const float32x2_t scaled = vcvt_f32_u32(vshl_u32(inc, vreinterpret_s32_u32(vclz_u32(inc))));
+	float32x2_t recip = vrecpe_f32(scaled);
+	recip = vmul_f32(recip, vrecps_f32(scaled, recip));
+	recip = vmul_f32(recip, vrecps_f32(scaled, recip));
+	const uint32x2_t recips = vcvt_u32_f32(vmul_n_f32(recip, 4611686018427387904.f));
+	vst1_lane_u32(&v.incA, inc, 0);
+	vst1_lane_u32(&v.recipAFor, inc, 0);
+	vst1_lane_u32(&v.incB, inc, 1);
+	vst1_lane_u32(&v.recipA, recips, 0);
+	vst1_lane_u32(&v.recipB, recips, 1);
 }
 
 /// render() when no knob moves and nothing bends osc A inside the buffer, as most of the time: straight runs, from sync
@@ -867,13 +915,7 @@ void useSettings(Voice& v, const Settings& s) {
 		return;
 	}
 	if (baseIncrement != v.baseFor) {
-		v.baseFor = baseIncrement;
-		const float base = static_cast<float>(baseIncrement);
-		v.incA = static_cast<uint32_t>(std::min(base * v.ratioA, 2147483520.f));
-		// At or past the sample rate's half it stops
-		const float b = (s.keysB ? base : kMiddleCIncrement) * v.ratioB;
-		v.incB = (b < 2147483520.f) ? std::max<uint32_t>(static_cast<uint32_t>(b), 4) : 0;
-		v.recipB = (v.incB != 0) ? recipFor(v.incB) : 0;
+		usePitch(v, baseIncrement);
 	}
 
 	// Poly mod from the envelope: once a buffer

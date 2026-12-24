@@ -758,46 +758,36 @@ float Chip::speedHz(int32_t speed) {
 	return 6.25f * exp2f(static_cast<float>(std::clamp<int32_t>(speed, 0, kMaxSpeed)) * (6.f / kMaxSpeed));
 }
 
-/// Moves the noise's shift register on a clock: its value, 0 to 4095
-inline uint32_t Chip::clockNoise(uint32_t kind) {
-	uint32_t reg = lfsr_;
-	uint32_t value;
-	switch (static_cast<Noise>(kind)) {
-	case N_SID: {
+/// One clock of a noise register, and whether its output is high (SID: its 12 bits)
+template <Noise kKind>
+[[gnu::always_inline]] inline uint32_t clockNoise(uint32_t& reg) {
+	if constexpr (kKind == N_SID) {
 		reg = ((reg << 1) | (((reg >> 22) ^ (reg >> 17)) & 1u)) & 0x7FFFFFu;
-		value = (((reg >> 22) & 1u) << 11) | (((reg >> 20) & 1u) << 10) | (((reg >> 16) & 1u) << 9)
-		        | (((reg >> 13) & 1u) << 8) | (((reg >> 11) & 1u) << 7) | (((reg >> 7) & 1u) << 6)
-		        | (((reg >> 4) & 1u) << 5) | (((reg >> 2) & 1u) << 4);
-		break;
+		return (((reg >> 22) & 1u) << 11) | (((reg >> 20) & 1u) << 10) | (((reg >> 16) & 1u) << 9)
+		       | (((reg >> 13) & 1u) << 8) | (((reg >> 11) & 1u) << 7) | (((reg >> 7) & 1u) << 6)
+		       | (((reg >> 4) & 1u) << 5) | (((reg >> 2) & 1u) << 4);
 	}
-	case N_NES_SHORT:
-		reg &= 0x7FFFu;
+	else if constexpr (kKind == N_NES_SHORT) {
 		reg = (reg >> 1) | (((reg ^ (reg >> 6)) & 1u) << 14);
-		value = (reg & 1u) ? 0u : 4095u;
-		break;
-	case N_GB_SHORT: {
-		reg &= 0x7FFFu;
+		return ~reg & 1u;
+	}
+	else if constexpr (kKind == N_GB_SHORT) {
 		const uint32_t feedback = (reg ^ (reg >> 1)) & 1u;
 		reg = (((reg >> 1) | (feedback << 14)) & ~0x40u) | (feedback << 6);
-		value = (reg & 1u) ? 0u : 4095u;
-		break;
+		const uint32_t high = ~reg & 1u;
+		if (reg == 0) [[unlikely]] {
+			reg = 1; // A register stuck at zero stays silent: start it again
+		}
+		return high;
 	}
-	case N_AY:
-		reg &= 0x1FFFFu;
+	else if constexpr (kKind == N_AY) {
 		reg = (reg >> 1) | (((reg ^ (reg >> 3)) & 1u) << 16);
-		value = (reg & 1u) ? 4095u : 0u;
-		break;
-	default: // N_NES_LONG
-		reg &= 0x7FFFu;
+		return reg & 1u;
+	}
+	else { // N_NES_LONG
 		reg = (reg >> 1) | (((reg ^ (reg >> 1)) & 1u) << 14);
-		value = (reg & 1u) ? 0u : 4095u;
-		break;
+		return ~reg & 1u;
 	}
-	if (reg == 0) {
-		reg = 1; // A register stuck at zero stays silent: start it again
-	}
-	lfsr_ = reg;
-	return value;
 }
 
 /// The same for POLY's counters
@@ -848,36 +838,81 @@ void Chip::renderNoise(int32_t* y, int32_t n) {
 	phase_ += plan_.synced * static_cast<uint32_t>(n);
 	const float gain = poly ? 0.7f : kNoises[kind].gain;
 	const int32_t scale = static_cast<int32_t>(gain * (2.f / 4095.f) * k2p29);
-	const int32_t middle = static_cast<int32_t>(gain * k2p29);
-	auto clock = [&]() -> int32_t {
-		noiseValue_ = static_cast<uint16_t>(poly ? clockPoly(kind) : clockNoise(kind));
-		return static_cast<int32_t>(noiseValue_) * scale - middle;
-	};
-	int32_t value = static_cast<int32_t>(noiseValue_) * scale - middle;
+	const int32_t low = -static_cast<int32_t>(gain * k2p29);
+	const int32_t high = 4095 * scale + low;
+	int32_t value = static_cast<int32_t>(noiseValue_) * scale + low;
 	constexpr uint32_t kClock = 1u << 28;
 	const uint32_t clocks = plan_.clocks;
-	if (clocks > 4 * kClock) {
-		// Faster than this, one new value a sample sounds the same and keeps the cost bounded
+	const Fraction fraction(clocks, plan_.reciprocal);
+	// clock(): the next value
+	auto run = [&](auto&& clock) __attribute__((always_inline)) {
+		if (clocks > 4 * kClock) {
+			// Faster than this, one new value a sample sounds the same and keeps the cost bounded
+			do {
+				value = clock();
+				*y++ = value;
+			} while (--n != 0);
+			return;
+		}
+		uint32_t position = clockFrac_;
 		do {
-			*y++ = clock();
+			position += clocks;
+			int32_t out = value;
+			while (position >= kClock) {
+				position -= kClock;
+				const int32_t next = clock();
+				// What's left of the sample has the new value
+				out += multiply_32x32_rshift32(next - value, static_cast<int32_t>(fraction.of(position))) << 2;
+				value = next;
+			}
+			*y++ = out;
 		} while (--n != 0);
+		clockFrac_ = position;
+	};
+	auto settle = [&] {
+		// (it's neither until the first clock)
+		noiseValue_ = (value == high) ? 4095 : (value == low) ? 0 : noiseValue_;
+	};
+	if (poly) {
+		run([&] { return (clockPoly(kind) != 0) ? high : low; });
+		settle();
 		return;
 	}
-	uint32_t position = clockFrac_;
-	const Fraction fraction(clocks, plan_.reciprocal);
-	do {
-		position += clocks;
-		int32_t out = value;
-		while (position >= kClock) {
-			position -= kClock;
-			const int32_t next = clock();
-			// What's left of the sample has the new value
-			out += multiply_32x32_rshift32(next - value, static_cast<int32_t>(fraction.of(position))) << 2;
-			value = next;
+	// The register stays in a register, and each kind has its own loop: at high notes this clocks four times a sample
+	const uint32_t bits = (kind == N_SID) ? 0x7FFFFFu : (kind == N_AY) ? 0x1FFFFu : 0x7FFFu;
+	uint32_t reg = lfsr_ & bits;
+	if (reg == 0) [[unlikely]] {
+		reg = 1; // Stuck at zero it would stay silent
+	}
+	if (kind == N_SID) {
+		uint32_t bits12 = noiseValue_;
+		run([&] {
+			bits12 = clockNoise<N_SID>(reg);
+			return static_cast<int32_t>(bits12) * scale + low;
+		});
+		noiseValue_ = static_cast<uint16_t>(bits12);
+	}
+	else {
+		auto binary = [&]<Noise kKind>() __attribute__((always_inline)) {
+			run([&] { return (clockNoise<kKind>(reg) != 0) ? high : low; });
+		};
+		switch (static_cast<Noise>(kind)) {
+		case N_NES_SHORT:
+			binary.template operator()<N_NES_SHORT>();
+			break;
+		case N_GB_SHORT:
+			binary.template operator()<N_GB_SHORT>();
+			break;
+		case N_AY:
+			binary.template operator()<N_AY>();
+			break;
+		default:
+			binary.template operator()<N_NES_LONG>();
+			break;
 		}
-		*y++ = out;
-	} while (--n != 0);
-	clockFrac_ = position;
+		settle();
+	}
+	lfsr_ = reg;
 }
 
 /// Chip::syncRatio in whole numbers: SYNC can move every buffer. 1 = 2^28
