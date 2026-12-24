@@ -3874,18 +3874,20 @@ RINGS_IN_ORDER bool renderMade(Voice& v, int32_t* out, int32_t n, int32_t amplit
 bool render(Voice& v, const Controls& controls, uint32_t basePhaseIncrement, int32_t* out, int32_t n, int32_t amplitude,
             int32_t amplitudeIncrement) {
 	if (v.pendingStrike && v.madeLeft > 0) [[unlikely]] {
-		// Struck while it sounds: at once, not after what's made. What rang skips that far ahead, so the step there is
-		// taken out and let go over 32 samples, which leaves the strike as it is.
-		const float next = v.made[Voice::kMadeEnd - v.madeLeft];
+		// Struck while it sounds: at once, not after what's made. What rang skips that far ahead, so how far off its
+		// level and slope are there is let go along a curve over the run, which leaves the strike as it is.
+		const float* const old = v.made + Voice::kMadeEnd - v.madeLeft;
+		const float level = old[0], slope = (v.madeLeft > 1) ? old[1] - old[0] : 0.f;
 		v.madeLeft = 0;
 		if (!makeRun(v, controls, basePhaseIncrement)) {
 			return true;
 		}
 		v.madeLeft = v.run;
 		float* const made = v.made + Voice::kMadeEnd - v.run;
-		const float step = (next - made[0]) * (1.f / 32.f);
-		for (int32_t i = 0; i < 32; i++) {
-			made[i] += step * static_cast<float>(32 - i);
+		const float off = level - made[0], turn = (slope - (made[1] - made[0])) * static_cast<float>(kRun);
+		for (int32_t i = 0; i < kRun; i++) {
+			const float t = static_cast<float>(i) * (1.f / kRun), left = 1.f - t;
+			made[i] += left * left * (off + t * (2.f * off + turn));
 		}
 	}
 	while (n > 0) {
