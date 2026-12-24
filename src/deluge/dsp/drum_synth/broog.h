@@ -7,9 +7,9 @@
  * Deluge integration and the Bribe mods (sync, 3 > 1 FM, slop) Copyright © 2026 the Deluge community.
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * This is a modified version: three band-limited oscillators, noise and the modulation section at 1x, in float, with
- * the Deluge's own envelopes, glide, LFOs and the BROOG ladder (dsp/filter/broog.h, in the Deluge's filter list)
- * around it. Not affiliated with or endorsed by Idle Foundry or Moog Music.
+ * This is a modified version: three band-limited oscillators, noise and the modulation section at 1x, with the Deluge's
+ * own envelopes, glide, LFOs and the BROOG ladder (dsp/filter/broog.h, in the Deluge's filter list) around it. Not
+ * affiliated with or endorsed by Idle Foundry or Moog Music.
  */
 
 #pragma once
@@ -30,59 +30,74 @@ enum class Range : uint8_t { LO, R32, R16, R8, R4, R2, NUM };
 /// serves them all; the first unison part to render fills it, the ladder empties it.
 struct FilterFm {
 	static constexpr int32_t kMaxSamples = 128;
-	std::array<float, kMaxSamples> octaves;
+	alignas(16) std::array<float, kMaxSamples> octaves;
 	int32_t numSamples = 0; ///< 0 = nothing waiting
+	bool held = false;      ///< The modulation is slow: the first is for the whole buffer
 };
 extern FilterFm filterFm;
 
-/// Everything a render needs, worked out from the patch and controls once per buffer
-struct Settings {
-	std::array<Wave, 3> wave;
-	std::array<float, 3> semitones; ///< Each oscillator from the key: range, FREQUENCY (2 and 3), as the laws
-	std::array<float, 3> gain;      ///< Each oscillator's mixer channel
-	float noise;                    ///< Noise channel
-	bool pink;                      ///< The noise switch on pink
-	bool osc3Keys;                  ///< OSC 3 CONTROL: oscillator 3 follows the keys
-	float osc3FreeSemis;            ///< With it off: oscillator 3's pitch from A4, semitones
-	bool oscMod;                    ///< OSCILLATOR MODULATION switch
-	bool filterMod;                 ///< FILTER MODULATION switch
-	float modMix;                   ///< MODULATION MIX, 0 = oscillator 3, 1 = noise
-	float modDepth;                 ///< The wheel's depth, 0 to 1, after its law
-	bool sync;                      ///< Bribe mod: oscillator 2 hard synced to oscillator 1
-	float fm;                       ///< Bribe mod: oscillator 3 frequency modulating oscillator 1 (linear), 0 to 1
+/// The patch's switches, in the patch's order (Patch::BROOG_WAVE1 on)
+struct Switches {
+	uint8_t wave[3];
+	uint8_t range[3];
+	uint8_t osc3Keys; ///< OSC 3 CONTROL: oscillator 3 follows the keys
+	uint8_t oscMod;
+	uint8_t filterMod;
+	uint8_t pink;
+	uint8_t sync; ///< Bribe mod: oscillator 2 hard synced to oscillator 1
+	uint8_t decay;
+	uint8_t mixOff; ///< A bit for each source switched off
 };
+/// The controls, in the drum controls' order (DrumControls::BROOG_OSC2_FREQ on)
+enum Knob : uint8_t { OSC2_FREQ, OSC3_FREQ, MIX1, MIX2, MIX3, NOISE, MOD_MIX, MOD_AMOUNT, SLOP, FM, NUM_KNOBS };
 
-/// One oscillator's running state
-struct Osc {
-	uint32_t phase;
-	float drift;  ///< Slop's slow wander, semitones
-	float detune; ///< Slop's fixed offset for this note, semitones
-};
-
-/// One voice's running state. All zeros, then trigger(), is a valid start.
+/// One voice's settings and running state. All zeros, then trigger(), is a valid start.
 struct Voice {
+	struct Osc {
+		uint32_t phase;
+		uint32_t ratio; ///< Its pitch against the key's (or A4's), 1 = 2^29
+		int32_t drift;  ///< Slop's slow wander, a share of the pitch, 1 = 2^31
+		float detune;   ///< Slop's fixed offset for this note, semitones
+	};
 	std::array<Osc, 3> osc;
-	std::array<float, 3> gain; ///< Where the last buffer ended, to ramp from
-	float noiseGain;
-	float osc3;     ///< Oscillator 3's last sample (the modulation's source)
-	float syncHeld; ///< With sync on, oscillator 2's sample waiting to be heard (it plays a sample late)
-	float hp;       ///< The output's coupling (13 Hz)
-	std::array<float, 3> pink;
-	float red;
-	float band; ///< The noise's band limiting (low pass)
-	float bandHp;
-	float slop;
-	uint32_t seed;
+
+	// The settings, worked out when what they came from moves
+	std::array<int32_t, NUM_KNOBS> raw; ///< The controls as they were
+	Switches switches;
+	bool set;   ///< The settings have been worked out
+	bool plain; ///< No noise, modulation or sync: just the oscillators
 	bool started;
+	std::array<int32_t, 4> target; ///< The mixer: the oscillators and the noise, 1 = 2^28
+	float mix;                     ///< MODULATION MIX, 0 = oscillator 3, 1 = noise
+	float depth;                   ///< The wheel's depth, 0 to 1, after its law
+	float fm;                      ///< Bribe mod: oscillator 3 frequency modulating oscillator 1 (linear), 0 to 1
+
+	std::array<int32_t, 4> gain; ///< Where the last buffer left the mixer
+	int32_t wander;              ///< How far slop's wander steps
+	uint32_t turn;               ///< Which oscillator wanders next
+	int32_t low;                 ///< The output's coupling (13 Hz): what it's taking off, 1 = 2^28
+	int32_t osc3;                ///< Oscillator 3's last sample (the modulation's source), 1 = 2^28
+	int32_t spill[2][2];         ///< What their last edges have left to add, modulated
+	int32_t late;                ///< Oscillator 2's last sample while it's synced
+
+	uint32_t seed;
+	uint32_t white[4]; ///< The noise: four samples' generators and the last three
+	int32_t tail[4];
+	int32_t pink[3], red, band; ///< 1 = 2^26
+	int32_t noiseLow;           ///< Its high pass: what that's taking off, 1 = 2^30
 };
 
 /// A new note. slop (0 to 1) spreads each oscillator's tuning and lets it wander as real ones do; seed varies per note.
 void trigger(Voice& v, float slop, uint32_t seed);
 
-/// Render n samples into out (overwriting), a full sawtooth at VOLUME 10 being 1. baseIncrement is the Deluge's pitch
-/// for the note, a cycle being 2^32. fm, when not null, takes the filter's modulation (octaves a sample) while FILTER
-/// MOD is on and the wheel forward; it is left alone otherwise.
-void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int32_t n, float* fm);
+/// Work out what has moved since the last buffer. raw: the ten controls; switches: the patch's.
+void configure(Voice& v, const int32_t* raw, const uint8_t* switches);
+
+/// Render n samples (up to 128), added into out, a full sawtooth at VOLUME 10 reaching the amplitude (which steps by
+/// amplitudeIncrement a sample). baseIncrement is the Deluge's pitch for the note, a cycle being 2^32. filterFm, when
+/// not null, takes the filter's modulation while FILTER MOD is on and the wheel forward.
+void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement,
+            FilterFm* filterFm);
 
 /// A mixer VOLUME knob (0 to 1) as its channel's gain for a waveform, the loaded pots' law
 float channel(float volume, Wave wave);

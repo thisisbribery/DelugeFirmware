@@ -654,9 +654,6 @@ brash101::Settings brash101Settings(const std::array<uint8_t, Patch::NUM_PARAMS>
 /// BRASH101's starting knobs: the saw up, square width, the rest down, a little slop
 DrumControls brash101ControlsFor();
 
-/// BROOG's settings from its controls and patch
-broog::Settings broogSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
-
 /// BROOG's starting knobs: oscillators 1 and 2 full, 2 a hair sharp, oscillator 3 off, a little slop
 DrumControls broogControlsFor();
 
