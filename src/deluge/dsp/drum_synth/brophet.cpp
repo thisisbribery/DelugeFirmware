@@ -310,8 +310,8 @@ struct Bent {
 }
 
 /// Osc B wrapped x of a sample before sample k, so osc A starts over there. Its new phase back.
-uint32_t syncAt(const Bent& b, uint32_t before, int32_t k, int32_t x) {
-	const uint32_t inc = b.inc[k], width = b.width[k];
+uint32_t syncAt(int32_t* mix, int32_t sawLevel, int32_t pulseLevel, uint32_t inc, uint32_t width, uint32_t before,
+                int32_t k, int32_t x) {
 	const uint32_t since = mulHigh(inc, static_cast<uint32_t>(x)) << 2;
 	const uint32_t would = before + inc; // where it would be by now
 	const uint32_t then = would - since; // and was when osc B wrapped
@@ -319,19 +319,19 @@ uint32_t syncAt(const Bent& b, uint32_t before, int32_t k, int32_t x) {
 	auto below = [](uint32_t p, uint32_t q) { return static_cast<int32_t>(p) < static_cast<int32_t>(q); };
 	if (below(then, before)) {
 		// It wrapped by itself just before
-		addEdge(b.mix, k, past(would - kHalfCycle, inc), b.saw + b.pulse);
+		addEdge(mix, k, past(would - kHalfCycle, inc), sawLevel + pulseLevel);
 	}
 	const int32_t drop = (static_cast<int32_t>(would) >> 1) - (static_cast<int32_t>(now) >> 1);
-	addEdge(b.mix, k, x, multiply_32x32_rshift32(b.saw, drop) << 1);
-	if (b.pulse != 0) {
+	addEdge(mix, k, x, multiply_32x32_rshift32(sawLevel, drop) << 1);
+	if (pulseLevel != 0) {
 		if (would - width < inc && would - width > since) {
-			addEdge(b.mix, k, past(would - width, inc), -b.pulse); // up, before
+			addEdge(mix, k, past(would - width, inc), -pulseLevel); // up, before
 		}
 		if (!below(then, width)) {
-			addEdge(b.mix, k, x, b.pulse); // down, on the sync
+			addEdge(mix, k, x, pulseLevel); // down, on the sync
 		}
 		if (!below(now, width)) {
-			addEdge(b.mix, k, past(std::min(now - width, inc), inc), -b.pulse); // and up again already
+			addEdge(mix, k, past(std::min(now - width, inc), inc), -pulseLevel); // and up again already
 		}
 	}
 	return now;
@@ -639,6 +639,79 @@ void useSettings(Voice& v, const Settings& s) {
 	v.baseFor = 0;
 }
 
+/// render() when osc B restarts osc A in this buffer and nothing else moves inside it: straight runs from sync to sync
+[[gnu::hot, gnu::noinline]] static void renderSynced(Voice& v, uint32_t incA, uint32_t pwTarget, int32_t dPwA,
+                                                     int32_t* out, int32_t n, int32_t amplitude,
+                                                     int32_t amplitudeIncrement) {
+	const Settings& s = v.settings;
+	alignas(16) int32_t mix[kRoom];
+	if (incA != v.recipAFor) {
+		v.recipAFor = incA;
+		v.recipA = recipFor(incA);
+	}
+	const Ramps rampsB{v.phaseB, v.incB, v.phaseB - v.pwB + kHalfCycle, v.incB};
+	const Gains toA{s.sawA + s.pulseA, s.pulseA, 0};
+	auto widthAt = [&](int32_t k) { return v.pwA + static_cast<uint32_t>(dPwA) * static_cast<uint32_t>(k + 1); };
+	// Osc A from sample k on, phase being the sample before's
+	auto rampsFrom = [&](uint32_t phase, int32_t k) {
+		return Ramps{phase, incA, phase - widthAt(k - 1) + kHalfCycle, incA - static_cast<uint32_t>(dPwA)};
+	};
+
+	struct Restart {
+		int32_t k, x;
+		uint32_t before, now;
+	};
+	std::array<Restart, kMaxRampSamples> restarts;
+	int32_t num = 0, at = 0;
+	uint32_t phase = v.phaseA; // the sample before at's
+	forEachWrap(rampsB.phase ^ kHalfCycle, rampsB.inc, v.recipB, n, [&](int32_t k, int32_t x) {
+		const uint32_t before = phase + incA * static_cast<uint32_t>(k - at);
+		const uint32_t now = kHalfCycle + (mulHigh(incA, static_cast<uint32_t>(x)) << 2);
+		restarts[num++] = {k, x, before, now};
+		phase = now - incA;
+		at = k;
+	});
+	// The waves: each run over the end of the one before
+	fillFor<false>(mix, (num != 0) ? restarts[0].k : n, rampsFrom(v.phaseA, 0), toA, {});
+	for (int32_t i = 0; i < num; i++) {
+		const Restart& r = restarts[i];
+		const int32_t end = (i + 1 < num) ? restarts[i + 1].k : n;
+		fillFor<false>(mix + r.k, end - r.k, rampsFrom(r.now - incA, r.k), toA, {});
+	}
+	mix[0] += v.tail;
+	if ((v.tailSaw | v.tailPulse) != 0) {
+		mix[0] += multiply_32x32_rshift32((v.tailSaw + v.tailPulse) << 2, s.mixB) << 2; // Osc B's last edge
+		v.tailSaw = v.tailPulse = 0;
+	}
+	mix[n] = 0;
+	if (s.mixB != 0) {
+		const Gains toB{s.sawB + s.pulseB, s.pulseB, s.triB};
+		fillFor<true>(mix, n, rampsB, toB, {});
+		mix[n] = 0;
+		addEdges(mix, n, rampsB, v.recipB, toB);
+	}
+	// Osc A's edges, by itself and restarted
+	uint32_t from = v.phaseA;
+	int32_t start = 0;
+	for (int32_t i = 0; i < num; i++) {
+		const Restart& r = restarts[i];
+		addEdges(mix + start, r.k - start, rampsFrom(from, start), v.recipA, toA);
+		from = syncAt(mix, s.sawA, s.pulseA, incA, widthAt(r.k), r.before, r.k, r.x);
+		start = r.k + 1;
+	}
+	addEdges(mix + start, n - start, rampsFrom(from, start), v.recipA, toA);
+	v.phaseA = from + incA * static_cast<uint32_t>(n - start);
+	v.tail = mix[n];
+
+	// (as render()'s)
+	int32_t dc = multiply_32x32_rshift32(s.sawA, static_cast<int32_t>(incA)) << 1;
+	dc += multiply_32x32_rshift32(s.sawB, static_cast<int32_t>(v.incB)) << 1;
+	dc -= multiply_32x32_rshift32(dc, static_cast<int32_t>(kEq * 2147483648.f)) << 1;
+	(s.noise != 0 ? finish<true> : finish<false>)(v, mix, n, dc, 0, s.noise, out, amplitude, amplitudeIncrement);
+	v.phaseB += v.incB * static_cast<uint32_t>(n);
+	v.pwA = pwTarget;
+}
+
 /// render() when osc B bends osc A sample by sample and no knob moves
 [[gnu::hot, gnu::noinline]] static void renderBent(Voice& v, uint32_t incA, uint32_t pwTarget, float rest, int32_t* out,
                                                    int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
@@ -784,6 +857,12 @@ void useSettings(Voice& v, const Settings& s) {
 	    && static_cast<uint64_t>(v.phaseB ^ kHalfCycle) + static_cast<uint64_t>(v.incB) * n > 0xFFFFFFFFull;
 	if (bends && !sync && v.still && v.pwB == s.pwB && v.incA < s.steadyTo) {
 		return renderBent(v, incA, pwTarget, rest, out, n, amplitude, amplitudeIncrement);
+	}
+	if (sync && !bends && v.still && v.pwB == s.pwB && incA < 0x70000000u) {
+		const int32_t dPwA = (pwTarget != v.pwA) ? rampStep(0, static_cast<int32_t>(pwTarget - v.pwA), n) : 0;
+		if (s.pulseA == 0 || static_cast<uint32_t>(std::abs(dPwA)) <= (incA >> 2)) {
+			return renderSynced(v, incA, pwTarget, dPwA, out, n, amplitude, amplitudeIncrement);
+		}
 	}
 
 	const std::array<int32_t, 5> to = {s.sawA, s.pulseA, s.sawB, s.pulseB, s.triB};
@@ -960,7 +1039,7 @@ void useSettings(Voice& v, const Settings& s) {
 			if (sync) {
 				forEachWrap(rampsB.phase ^ kHalfCycle, rampsB.inc, v.recipB, n, [&](int32_t k, int32_t x) {
 					p = runPhases(b, p, done, k);
-					p = syncAt(b, p, k, x);
+					p = syncAt(mix, b.saw, b.pulse, inc[k], usePulseA ? width[k] : 0, p, k, x);
 					phase[k] = p;
 					done = k + 1;
 					syncs[numSyncs++] = static_cast<uint8_t>(k);
