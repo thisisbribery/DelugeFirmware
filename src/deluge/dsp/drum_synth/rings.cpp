@@ -1851,9 +1851,16 @@ RINGS_SELDOM void stopRinging(Voice& v) {
 	v.rings = false;
 }
 
+/// Nothing goes in and nothing moves, nor waits to: the modes do nothing but ring
+[[gnu::always_inline]] inline bool onlyRings(const Voice& v, const Settings& s, float f0) {
+	return v.rings && s.bow <= 0.f && s.position == v.lastPosition && f0 == v.modalFrequency
+	       && s.structure == v.modalKey[0] && s.brightness * s.brightness == v.modalKey[1]
+	       && s.damping == v.modalKey[2];
+}
+
 /// A run of modes that only ring
 void ring(Voice& v, float* out) {
-	int32_t n = kRun;
+	int32_t n = v.run;
 	if (!v.rings) {
 		startRinging(v, out);
 		out += 8;
@@ -4150,15 +4157,17 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 	}
 	const float f0 = v.note;
 	// A string or two that hold still can do two runs in one, from an even one on: their lines' ends don't come up in
-	// it
+	// it. Nor do modes that only ring have anything to look at in between.
 	const bool isStrings = s.model == Model::STRING || s.model == Model::SYMPATHETIC || s.model == Model::CHORD;
-	v.run = (isStrings && v.steady && !v.moved && !strike && !v.plActive && (v.wp & kRun) == 0) ? kLongRun : kRun;
+	const bool still = !v.moved && !strike;
+	const bool ringing = s.model == Model::MODAL && still && onlyRings(v, s, f0);
+	v.run = (ringing || (isStrings && v.steady && still && !v.plActive && (v.wp & kRun) == 0)) ? kLongRun : kRun;
 	alignas(16) float x[kLongRun];
 	alignas(16) float peaks[kLongRun / 8];
 	switch (s.model) {
 	case Model::MODAL:
-		renderModal(v, s, f0, strike, x);
-		findPeaks(x, peaks, kRun);
+		ringing ? ring(v, x) : renderModal(v, s, f0, strike, x);
+		findPeaks(x, peaks, v.run);
 		break;
 	case Model::SYMPATHETIC:
 	case Model::CHORD:
