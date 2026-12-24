@@ -2428,9 +2428,10 @@ RINGS_SELDOM void holdFresh(Voice& v, int32_t l, const Held& held, int32_t from,
 RINGS_IN_ORDER void holdPieces(Voice& v, int32_t l, StringIn in, int32_t di, int32_t apDelay) {
 	// As much at once as the string (and the all pass) wrote before
 	const bool wraps = apDelay != 0 && (v.wp & kStretchMask) == 0;
-	const int32_t reach = wraps ? std::min(di, apDelay) : di;
-	const int32_t segment = (reach >= kRun) ? kRun : (reach >= 32) ? 32 : (reach >= 16) ? 16 : 8;
+	// A fresh one reads a sample nearer
 	const bool fresh = v.valid < di + 4;
+	const int32_t reach = wraps ? std::min(di - fresh, apDelay) : di - fresh;
+	const int32_t segment = (reach >= kRun) ? kRun : (reach >= 32) ? 32 : (reach >= 16) ? 16 : 8;
 	alignas(16) float u[kRun + 8];
 	int32_t from = 0;
 	float* const line = v.line[l];
