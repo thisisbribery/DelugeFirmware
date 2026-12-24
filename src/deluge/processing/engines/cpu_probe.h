@@ -16,20 +16,27 @@ inline constexpr uint8_t kProbeEvent[kProbeSets][kProbeEvents] = {
     {0x62, 0x80, 0x10, 0x01, 0x74, 0x73}, ///< Stalled on the TLB, on prefetches; branches mispredicted; code lines fetched; NEON, float instructions
 };
 constexpr int32_t kProbeSteps = 4;
+/// Where the oscillator step's cycles go in BRINGS: getting to it, adding made samples, and in making a run its set-up,
+/// what goes into the model (bow, pluck, exciter), the model, and the limiter and drive
+enum ProbePart : int32_t { kPartWrapper, kPartAdd, kPartSetup, kPartInput, kPartModel, kPartOutput, kProbeParts };
 struct Probe {
 	uint32_t counted[kProbeSets][1 + kProbeEvents]; ///< Cycles, then the events
 	uint32_t samples[kProbeSets];
 	/// Cycles up to the oscillators, in them, in the filter, and after it
 	uint32_t steps[kProbeSteps];
+	uint32_t parts[kProbeParts];
 	uint32_t last;
+	uint32_t lastPart;
 	uint32_t from[1 + kProbeEvents];
 	uint32_t renders;
 	int32_t set;
 	bool ready;
 
 	[[gnu::always_inline]] static uint32_t cycles() {
-		uint32_t c;
+		uint32_t c = 0;
+#if defined(__arm__)
 		asm volatile("isb\n mrc p15, 0, %0, c9, c13, 0" : "=r"(c));
+#endif
 		return c;
 	}
 	[[gnu::always_inline]] static uint32_t event(uint32_t i) {
@@ -64,8 +71,17 @@ struct Probe {
 	}
 	[[gnu::noinline]] void mark(int32_t step) {
 		const uint32_t c = cycles();
+		if (step == 1) {
+			parts[kPartWrapper] += c - lastPart;
+		}
 		steps[step] += c - last;
-		last = c;
+		last = lastPart = c;
+	}
+	/// Inside the oscillator step: what's gone since the last of these was this part's
+	[[gnu::noinline]] void markPart(int32_t part) {
+		const uint32_t c = cycles();
+		parts[part] += c - lastPart;
+		lastPart = c;
 	}
 	[[gnu::noinline]] void end(uint32_t numSamples) {
 		const uint32_t c = cycles();
@@ -85,6 +101,12 @@ inline Probe probe{};
 [[gnu::always_inline]] inline void probeStep(int32_t step) {
 	if (probing()) [[unlikely]] {
 		probe.mark(step);
+	}
+}
+/// At the end of a part of the oscillator step
+[[gnu::always_inline]] inline void probePart(int32_t part) {
+	if (probing()) [[unlikely]] {
+		probe.markPart(part);
 	}
 }
 } // namespace deluge::cpu_meter

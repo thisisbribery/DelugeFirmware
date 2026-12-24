@@ -5938,7 +5938,7 @@ bool runPendingMenu() {
 // subscription above: building the companion screen's state costs CPU, which would show up in what's measured.
 constexpr uint8_t kCpuHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x59};
 constexpr uint8_t kCpuVersion = 2;
-constexpr int32_t kCpuBodyMax = 272 + deluge::cpu_meter::kNumKinds * 18 + deluge::cpu_meter::kNumSections * 9;
+constexpr int32_t kCpuBodyMax = 328 + deluge::cpu_meter::kNumKinds * 18 + deluge::cpu_meter::kNumSections * 9;
 MIDICable* cpuCable = nullptr;
 uint32_t cpuUntil = 0;
 int32_t cpuPeriodMs = 100;
@@ -6035,7 +6035,7 @@ int32_t buildCpu(uint8_t* out) {
 		i += put28(out + i, c.samples);
 	}
 	if (cpu::probing()) { // TEST ONLY
-		out[i++] = cpu::kProbeSets + 1;
+		out[i++] = cpu::kProbeSets + 2;
 		out[i++] = 1 + cpu::kProbeEvents;
 		for (int32_t set = 0; set < cpu::kProbeSets; set++) {
 			for (const uint32_t c : cpu::probe.counted[set]) {
@@ -6045,6 +6045,10 @@ int32_t buildCpu(uint8_t* out) {
 		}
 		for (int32_t step = 0; step < 1 + cpu::kProbeEvents; step++) {
 			i += put28(out + i, (step < cpu::kProbeSteps) ? cpu::probe.steps[step] : 0);
+			i += put28(out + i, cpu::probe.samples[0] + cpu::probe.samples[1]);
+		}
+		for (int32_t part = 0; part < 1 + cpu::kProbeEvents; part++) {
+			i += put28(out + i, (part < cpu::kProbeParts) ? cpu::probe.parts[part] : 0);
 			i += put28(out + i, cpu::probe.samples[0] + cpu::probe.samples[1]);
 		}
 	}

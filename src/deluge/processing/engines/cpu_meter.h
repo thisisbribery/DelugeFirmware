@@ -124,6 +124,17 @@ inline void clearPeak() {
 [[nodiscard]] inline bool timingVoices() {
 	return rendersToTimeVoices > 0;
 }
+/// Whether to time this drum synth oscillator: one in eight, evenly over any number of voices. The timer is a peripheral
+/// the core waits for, and only these oscillators would pay for it.
+constexpr uint32_t kDrumTimedIn = 8;
+inline uint32_t drumTurn = 0;
+[[nodiscard]] inline bool timingDrumVoice() {
+	return timingVoices() && (drumTurn += 0x9E3779B9u) < 0xFFFFFFFFu / kDrumTimedIn;
+}
+inline void addDrumVoice(uint32_t startTicks, uint32_t endTicks, uint32_t numSamples) {
+	drumSynth.ticks += (endTicks - startTicks) * kDrumTimedIn;
+	drumSynth.samples += numSamples * kDrumTimedIn;
+}
 /// Enough renders to last until the menu's next refresh, even at the smallest buffers
 constexpr int32_t kRendersPerRefresh = 8192;
 

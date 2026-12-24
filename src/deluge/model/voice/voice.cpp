@@ -912,6 +912,29 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 	return sound.getSyncedLFOPhaseIncrement(config);
 }
 
+namespace {
+/// Puts the samples a drum synth engine that works ahead (BRINGS) has made already in the buffer, if it has as many: all
+/// there is to do for it in most renders, with nothing worked out about pitch or controls. False, and nothing done, if not.
+[[gnu::always_inline]] inline bool putMadeAhead(const VoiceUnisonPartSource& part, const Source& source,
+                                                int32_t* buffer, int32_t numSamples, int32_t amplitude,
+                                                int32_t amplitudeIncrement) {
+	if (!part.active || part.ringsVoice == nullptr || part.drumVoice == nullptr) {
+		return false;
+	}
+	deluge::cpu_meter::probeStep(0);
+	const bool timing = deluge::cpu_meter::timingDrumVoice();
+	const uint32_t startTicks = timing ? getSystemTicks() : 0;
+	if (!part.drumVoice->putAhead(source.drumPatch(), buffer, numSamples, amplitude, amplitudeIncrement)) {
+		return false;
+	}
+	if (timing) {
+		deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), numSamples);
+	}
+	deluge::cpu_meter::probeStep(1);
+	return true;
+}
+} // namespace
+
 // Before calling this, you must set the filterSetConfig's doLPF and doHPF to default values
 
 // Returns false if became inactive and needs unassigning
@@ -1030,6 +1053,11 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 	if (sourcesChanged) {
 		for (int32_t s = 0; s < util::to_underlying(kFirstLocalSource); s++) {
 			sourceValues[s] = sound.globalSourceValues[s];
+		}
+		// Nothing but FM reads what goes to its modulators' params: a drum synth's controls are there, which sum their
+		// cables themselves (modulatedDrumControls())
+		if (sound.getSynthMode() != SynthMode::FM) {
+			sourcesChanged &= ~paramManager->getPatchCableSet()->sourcesPatchedToModulatorsOnly;
 		}
 		patcher.performPatching(sourcesChanged, sound, *paramManager);
 	}
@@ -1405,6 +1433,8 @@ skipAutoRelease: {}
 
 	int32_t const* const oscBufferEnd = oscBuffer + numSamples * channels;
 
+	bool madeAhead = false;
+
 	// If any noise, do that. By cutting a corner here, we do it just once for all "unison", rather than for each
 	// unison. Increasing number of unison cuts the volume of the oscillators
 	if (paramFinalValues[params::LOCAL_NOISE_VOLUME] != 0 && synthMode != SynthMode::FM) [[unlikely]] {
@@ -1430,7 +1460,16 @@ skipAutoRelease: {}
 		anythingInOscBuffer = true;
 	}
 
-	// Otherwise, clear the buffer
+	// Otherwise, it starts with what's been made ahead for the first source, if that's an engine that does
+	else if (synthMode == SynthMode::SUBTRACTIVE && sound.sources[0].oscType == OscType::DRUM_SYNTH
+	         && sound.numUnison == 1 && !doingOscSync && sound.isSourceActiveCurrently(0, paramManager)
+	         && putMadeAhead(unisonParts[0].sources[0], sound.sources[0], oscBuffer, numSamples, sourceAmplitudesNow[0],
+	                         sourceAmplitudeIncrements[0])) {
+		madeAhead = true;
+		anythingInOscBuffer = true;
+	}
+
+	// Or clear the buffer
 	else {
 		memset(oscBuffer, 0, channels * numSamples * sizeof(int32_t));
 	}
@@ -1458,7 +1497,7 @@ skipAutoRelease: {}
 		uint32_t oscSyncPhaseIncrement[kMaxNumVoicesUnison];
 
 		// First, render any mono sources, and note whether there are any stereo ones
-		for (int32_t s = 0; s < kNumSources; s++) {
+		for (int32_t s = madeAhead ? 1 : 0; s < kNumSources; s++) {
 
 			uint32_t* getPhaseIncrements = nullptr;
 			bool getOutAfterGettingPhaseIncrements = false;
@@ -3008,7 +3047,7 @@ dontUseCache: {}
 			if (drumVoice == nullptr) {
 				goto instantUnassign;
 			}
-			const bool timing = deluge::cpu_meter::timingVoices();
+			const bool timing = deluge::cpu_meter::timingDrumVoice();
 			uint32_t startTicks = timing ? getSystemTicks() : 0;
 
 			int32_t* renderBuffer = oscBuffer;
@@ -3032,7 +3071,7 @@ dontUseCache: {}
 			}
 
 			if (timing) {
-				deluge::cpu_meter::drumSynth.add(startTicks, getSystemTicks(), numSamples);
+				deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), numSamples);
 			}
 
 			// The XIA engines have their own amp envelope: once it's done, so is this part of the voice

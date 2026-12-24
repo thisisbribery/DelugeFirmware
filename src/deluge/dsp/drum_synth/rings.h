@@ -90,6 +90,8 @@ bool render(Voice& voice, const Controls& controls, uint32_t basePhaseIncrement,
 /// The same where the voice has n samples worked out already, with nothing to look at but its level. False (and
 /// nothing done) if it hasn't.
 bool renderMade(Voice& voice, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement);
+/// And that instead of what's in out, not added to it
+bool putMade(Voice& voice, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement);
 /// Output level, 1 = full scale, tracked over the last renders, for culling and ending the voice
 [[nodiscard]] float level(const Voice& voice);
 

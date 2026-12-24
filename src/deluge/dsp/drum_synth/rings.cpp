@@ -41,11 +41,13 @@
 #include "dsp/drum_synth/drum_synth.h"
 #include "dsp/drum_synth/rings.h"
 #include "dsp/drum_synth/sine_q31.h"
+#include "processing/engines/cpu_probe.h"
 #include "util/fixedpoint.h"
 
 #include <algorithm>
 #include <arm_neon.h>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <type_traits>
@@ -357,6 +359,27 @@ inline float32x4_t tanAccurate(float32x4_t f) {
 }
 
 /// max(x, 0), without a compare
+/// A float that's never under 0 (nor -0), to compare as a whole number: from memory that leaves the FPU out of it, which
+/// the core otherwise waits for until all it was given is done
+[[gnu::always_inline]] inline int32_t bitsOf(const float& x) {
+	int32_t bits;
+	std::memcpy(&bits, &x, sizeof(bits));
+	return bits;
+}
+constexpr int32_t kBits0_9 = 0x3F666666, kBits0_5 = 0x3F000000, kBits1em6 = 0x358637BD;
+
+/// The lower and the higher, without the core hearing which
+[[gnu::always_inline]] inline float lower(float a, float b) {
+	return vget_lane_f32(vmin_f32(vdup_n_f32(a), vdup_n_f32(b)), 0);
+}
+[[gnu::always_inline]] inline float higher(float a, float b) {
+	return vget_lane_f32(vmax_f32(vdup_n_f32(a), vdup_n_f32(b)), 0);
+}
+/// up where a > b, else down
+[[gnu::always_inline]] inline float byWay(float a, float b, float up, float down) {
+	return vget_lane_f32(vbsl_f32(vcgt_f32(vdup_n_f32(a), vdup_n_f32(b)), vdup_n_f32(up), vdup_n_f32(down)), 0);
+}
+
 [[gnu::always_inline]] inline float positivePart(float x) {
 	return 0.5f * (x + std::fabs(x));
 }
@@ -1068,7 +1091,7 @@ RINGS_SELDOM void tuneExciter(Voice& v, float f0, float brightness, Entry entry)
 RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
 	const float* in = x;
 	float gain = v.exciter.gain;
-	if (level > 0.f) {
+	if (bitsOf(level) > 0) {
 		// The noise goes in as it is, and the filter's gain has the level in it
 		gain *= level;
 		v.rng = v.rng * 1664525u + 1013904223u;
@@ -1079,6 +1102,9 @@ RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
 			x[0] += pulse / level;
 			in = x;
 		}
+	}
+	else if (pulse == 0.f && (bitsOf(v.excState[0]) | bitsOf(v.excState[1]) | bitsOf(v.excState[2]) | bitsOf(v.excState[3])) == 0) {
+		return false; // At rest
 	}
 	else if (pulse == 0.f && std::fabs(v.excState[2]) + std::fabs(v.excState[3]) < 1e-7f) {
 		std::memset(v.excState, 0, sizeof(v.excState));
@@ -2321,6 +2347,7 @@ bool stringInput(Voice& v, const Settings& s, float f0, bool strike, int32_t num
 	if (hasInput && v.entryApart) {
 		enter(v, x);
 	}
+	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartInput);
 	return hasInput;
 }
 
@@ -3433,6 +3460,7 @@ void advanceStrings(Voice& v) {
 	StringIn in{hasInput ? x : nullptr, 1.f};
 	const bool steady = v.steady && !v.moved;
 	bool holds = true;
+	const float share = (numStrings == 4) ? 0.2f / 4.f : 0.2f / 2.f;
 	for (int32_t l = 0; l < numStrings; l++) {
 		if (steady) [[likely]] {
 			holdWhole(v, l, in, v.heldDelay[l], 0);
@@ -3460,7 +3488,7 @@ void advanceStrings(Voice& v) {
 			                      : pickUp<true, false>(v, l, pickup[l], from, out, nullptr);
 		}
 		const int32_t next = (l + 1) & 3;
-		in = {struck + 2, 0.2f / static_cast<float>(numStrings) * (v.laneH[next][1] + 2.f * v.laneH[next][0])};
+		in = {struck + 2, share * (v.laneH[next][1] + 2.f * v.laneH[next][0])};
 	}
 	v.steady = holds && v.settled;
 	v.sympPrev[0] = struck[2 + v.run];
@@ -3530,7 +3558,7 @@ void advanceStrings(Voice& v) {
 	alignas(16) int32_t pickup[4];
 	const bool hasInput = stringInput(v, s, f0, strike, 1, x);
 	const bool steady = v.steady && !v.moved;
-	if (s.position != v.pickedAt || !steady) {
+	if (bitsOf(s.position) != bitsOf(v.pickedAt) || !steady) {
 		v.pickedAt = s.position;
 		movePickups(v, s, 1, pickup);
 	}
@@ -3601,6 +3629,7 @@ struct FmRun {
 	uint32_t carrierInc, modInc;
 	int32_t amount, amountStep; ///< 2^28 a cycle; the step is two samples'
 	int32_t feedback;           ///< Cycles at full scale, 2^32 a cycle
+	float off;                  ///< How far off the pairs' guess would leave the carrier
 };
 
 /// A tenth of the way from prev to a carrier, given at half its level
@@ -3678,8 +3707,9 @@ template <bool kToPitch, bool kPairs, int32_t kSamples>
 	v.fmLast = last;
 }
 
-/// The run as floats, at a level that moves by its step before each sample
-RINGS_IN_ORDER void fmLevel(const int32_t* y, float* out, int32_t samples, float level, float levelStep) {
+/// The run as floats, at a level that moves by its step before each sample, and each eight samples' highest
+RINGS_IN_ORDER void fmLevel(const int32_t* y, float* out, float* peaks, int32_t samples, float level,
+                            float levelStep) {
 	const float32x4_t half = vdupq_n_f32(4.f * levelStep);
 	float32x4_t gainA = vmlaq_n_f32(vdupq_n_f32(level), float32x4_t{1.f, 2.f, 3.f, 4.f}, levelStep);
 	float32x4_t gainB = vaddq_f32(gainA, half);
@@ -3695,9 +3725,16 @@ RINGS_IN_ORDER void fmLevel(const int32_t* y, float* out, int32_t samples, float
 		b = vmulq_f32(b, gainB);
 		gainA = vaddq_f32(gainA, step);
 		gainB = vaddq_f32(gainB, step);
+		float32x4_t ma = vabsq_f32(a);
 		vst1q_f32(out, a);
+		const float32x4_t mb = vabsq_f32(b);
 		vst1q_f32(out + 4, b);
+		ma = vmaxq_f32(ma, mb);
 		out += 8;
+		float32x2_t most = vpmax_f32(vget_low_f32(ma), vget_high_f32(ma));
+		most = vpmax_f32(most, most);
+		vst1_lane_f32(peaks, most, 0);
+		peaks++;
 	} while (y != end);
 }
 
@@ -3705,14 +3742,15 @@ struct FmPart {
 	float f0, modulatorPitch, feedback;
 	float target, slew; ///< Where the FM amount is going, and the most it moves a sample
 	float level;        ///< Where the level is
+	bool toPitch;       ///< The feedback is on the modulator's pitch
 };
 
 /// Some of a run (all of it, or eighths), over which the FM amount and the level each move in a line
 template <int32_t kSamples>
-[[gnu::always_inline]] inline void fmPart(Voice& v, const FmPart& p, float* out) {
+[[gnu::always_inline]] inline void fmPart(Voice& v, const FmPart& p, float* out, float* peaks) {
 	const float reach = p.slew * kSamples;
 	const float amountFrom = v.fmAmount;
-	const float amountTo = amountFrom + std::clamp(p.target - amountFrom, -reach, reach);
+	const float amountTo = amountFrom + higher(lower(p.target - amountFrom, reach), -reach);
 	v.fmAmount = amountTo;
 	// The level, following its envelope faster the more FM there is
 	const float gainFrom = v.fmGain;
@@ -3728,34 +3766,37 @@ template <int32_t kSamples>
 	// modulator's pitch, over it onto its phase
 	const float amountStep = (amountTo - amountFrom) * (2.f / kSamples);
 	constexpr float kAmount = 268435456.f;
-	FmRun r{static_cast<uint32_t>(p.f0 * kCycle), static_cast<uint32_t>(p.modulatorPitch * kCycle),
-	        static_cast<int32_t>((amountFrom - 0.25f * amountStep) * kAmount),
-	        static_cast<int32_t>(amountStep * kAmount), 0};
 	alignas(16) int32_t y[kSamples];
-	const bool toPitch = p.feedback < 0.f;
-	const float fed = 0.25f * p.feedback * p.feedback * (toPitch ? 2.f * p.modulatorPitch : 1.f);
-	r.feedback = static_cast<int32_t>(fed * kCycle);
+	const float fed = 0.25f * p.feedback * p.feedback * (p.toPitch ? 2.f * p.modulatorPitch : 1.f);
 	// How far off the pairs' guess leaves the carrier goes with the feedback, the amount and how fast the carrier turns
-	const float most = std::max(amountFrom, amountTo);
-	const bool pairs =
-	    kSamples == kRun && fed * most * std::min(p.f0 + 6.28f * most * p.modulatorPitch, 0.5f) < kFmGuess;
-	if (toPitch) {
+	const float most = higher(amountFrom, amountTo);
+	FmRun r;
+	// All through memory at once: a number at a time, the core would wait for the FPU at each
+	const float32x2_t pitches = vmul_n_f32(vset_lane_f32(p.modulatorPitch, vdup_n_f32(p.f0), 1), kCycle);
+	float32x2_t amounts = vset_lane_f32(amountStep, vdup_n_f32(amountFrom - 0.25f * amountStep), 1);
+	amounts = vmul_n_f32(amounts, kAmount);
+	r.off = fed * most * lower(p.f0 + 6.28f * most * p.modulatorPitch, 0.5f);
+	vst1_u32(&r.carrierInc, vcvt_u32_f32(pitches));
+	vst1_s32(&r.amount, vcvt_s32_f32(amounts));
+	vst1_lane_s32(&r.feedback, vcvt_s32_f32(vdup_n_f32(fed * kCycle)), 0);
+	const bool pairs = kSamples == kRun && std::bit_cast<float>(bitsOf(r.off)) < kFmGuess;
+	if (p.toPitch) {
 		pairs ? fmRun<true, true, kRun>(v, r, y) : fmRun<true, false, kSamples>(v, r, y);
 	}
 	else {
 		pairs ? fmRun<false, true, kRun>(v, r, y) : fmRun<false, false, kSamples>(v, r, y);
 	}
 	// Mono: Rings' out minus aux leaves the carrier
-	fmLevel(y, out, kSamples, gainFrom * (1.f / 2147483648.f), (gainTo - gainFrom) * (1.f / 2147483648.f / kSamples));
+	fmLevel(y, out, peaks, kSamples, gainFrom * (1.f / 2147483648.f), (gainTo - gainFrom) * (1.f / 2147483648.f / kSamples));
 }
 
-[[gnu::noinline]] void renderFm(Voice& v, const Settings& s, float f0, bool strike, float* out) {
+[[gnu::noinline]] void renderFm(Voice& v, const Settings& s, float f0, bool strike, float* out, float* peaks) {
 	if (strike) {
 		v.fmAmpEnv = 1.f; // FMVoice::TriggerInternalEnvelope
 		v.fmBrightEnv = 1.f;
 	}
 	const float damping = s.damping;
-	if (damping != v.fmKey[0] || s.structure != v.fmKey[1]) {
+	if (((bitsOf(s.damping) ^ bitsOf(v.fmKey[0])) | (bitsOf(s.structure) ^ bitsOf(v.fmKey[1]))) != 0) {
 		v.fmKey[0] = damping;
 		v.fmKey[1] = s.structure;
 		// What 0.001^(1 / rt60) leaves over a run
@@ -3763,14 +3804,14 @@ template <int32_t kSamples>
 		v.fmBrightKeep = exp2Fast(kRun * -9.965784f / (0.1f * semitonesToRatio(damping * 84.f) * kSampleRate));
 		v.fmRatio = semitonesToRatio(lookup(kFmQuantizer, s.structure * 128.f));
 	}
-	const float envelopeAmount = (damping < 0.9f) ? 1.f : (1.f - damping) * 10.f;
-	const float modulatorPitch = std::min(f0 * v.fmRatio, 0.5f);
+	const float envelopeAmount = (bitsOf(s.damping) < kBits0_9) ? 1.f : (1.f - damping) * 10.f;
+	const float modulatorPitch = lower(f0 * v.fmRatio, 0.5f);
 
 	// Rings' envelope follower (three band detectors and their centroid) on the bow. The bow is white noise, which the
 	// follower reads, once settled, as an envelope of 1.16 times its level and a centroid of 0.906 (measured on Rings'
 	// own Follower): so it is followed a run at a time, at the detectors' and centroid's own rates.
-	const bool bowed = s.bow > 0.f;
-	if (bowed || v.flEnvelope > 1e-6f) {
+	const bool bowed = bitsOf(s.bow) > 0;
+	if (bowed || bitsOf(v.flEnvelope) > kBits1em6) {
 		constexpr float kWhiteEnvelope = 1.16031f;
 		constexpr float kWhiteCentroid = 0.90646f;
 		constexpr float kRise = inRun(0.167636f);          // 1 - (1 - 0.0114)^16: the middle detector's attack
@@ -3778,16 +3819,16 @@ template <int32_t kSamples>
 		constexpr float kCentroidRise = inRun(0.559873f);  // 1 - (1 - 0.05)^16
 		constexpr float kCentroidFall = inRun(0.0158806f); // 1 - (1 - 0.001)^16
 		const float target = bowed ? kWhiteEnvelope * bowGain(s.bow) : 0.f;
-		v.flEnvelope += (target - v.flEnvelope) * ((target > v.flEnvelope) ? kRise : kFall);
+		v.flEnvelope += (target - v.flEnvelope) * byWay(target, v.flEnvelope, kRise, kFall);
 		const float centroid = bowed ? kWhiteCentroid : 0.f;
-		v.flCentroid += (centroid - v.flCentroid) * ((centroid > v.flCentroid) ? kCentroidRise : kCentroidFall);
+		v.flCentroid += (centroid - v.flCentroid) * byWay(centroid, v.flCentroid, kCentroidRise, kCentroidFall);
 		// SLOPE: fast up, slow down
 		const float a = v.flEnvelope;
 		const float b = v.flCentroid * 2.f * a * (2.f - a);
 		constexpr float kAmpRise = inRun(0.559873f);    // as kCentroidRise
 		constexpr float kBrightRise = inRun(0.148542f); // 1 - (1 - 0.01)^16
-		v.fmAmpEnv += (a - v.fmAmpEnv) * ((a > v.fmAmpEnv) ? kAmpRise : 1.f - v.fmAmpKeep);
-		v.fmBrightEnv += (b - v.fmBrightEnv) * ((b > v.fmBrightEnv) ? kBrightRise : 1.f - v.fmBrightKeep);
+		v.fmAmpEnv += (a - v.fmAmpEnv) * byWay(a, v.fmAmpEnv, kAmpRise, 1.f - v.fmAmpKeep);
+		v.fmBrightEnv += (b - v.fmBrightEnv) * byWay(b, v.fmBrightEnv, kBrightRise, 1.f - v.fmBrightKeep);
 	}
 	else {
 		// No input: the envelopes only fall
@@ -3798,20 +3839,20 @@ template <int32_t kSamples>
 	// The FM amount: its range from brightness^2, slewed by at most d a sample
 	const float b = s.brightness * s.brightness;
 	const float lo = positivePart(b * 2.f - 1.f);
-	const float hi = std::min(2.f * b, 1.f);
+	const float hi = lower(2.f * b, 1.f);
 	const float target = (lo + hi * (0.5f + envelopeAmount * (v.fmBrightEnv - 0.5f))) * 2.f;
 	const float slew = 0.005f + hi * 0.015f;
 	const float level = 1.f + envelopeAmount * (v.fmAmpEnv - 1.f);
-	FmPart part{f0, modulatorPitch, (s.position - 0.5f) * 2.f, target, slew, level};
+	FmPart part{f0, modulatorPitch, (s.position - 0.5f) * 2.f, target, slew, level, bitsOf(s.position) < kBits0_5};
 	// Both bend on their way there, which a note's start needs drawn in shorter lines
 	if (strike || std::fabs(level - v.fmGain) > 0.05f) {
 		constexpr int32_t kPart = 8;
 		for (int32_t i = 0; i < kRun; i += kPart) {
-			fmPart<kPart>(v, part, out + i);
+			fmPart<kPart>(v, part, out + i, peaks + i / 8);
 		}
 	}
 	else {
-		fmPart<kRun>(v, part, out);
+		fmPart<kRun>(v, part, out, peaks);
 	}
 }
 
@@ -3852,13 +3893,9 @@ alignas(8) constexpr std::array<std::array<float, 2>, kBends> kBendAlone = [] {
 
 /// Rings' limiter (gain into a peak follower, 0.8 of full scale, soft limit), eight samples a step, then the drive.
 /// peaks has the highest of each eight. Returns the run's peak, before the clipper, at kUnityLevel.
-RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks, float* out, float preGain,
-                                   float drive) {
+RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks, float* out, const float& preGain,
+                                   const float& driveKnob) {
 	int32_t n = v.run, highest = 0;
-	const float driveGain = 0.8f * (1.f + drive * drive * 15.f);
-	const float makeup = 1.f + drive * 1.5f; // The drive's level back down
-	const float scale = driveGain * preGain;
-	const float back = (drive == 0.f) ? 1.f : reciprocal(makeup);
 	constexpr float kTurn = 4294967296.f;
 	// Most of the time the limiter rests and there's no drive
 	float32x4_t top = vld1q_f32(peaks), topB = vld1q_f32(peaks + 4);
@@ -3868,9 +3905,12 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 	}
 	top = vmaxq_f32(top, topB);
 	const float32x2_t top2 = vpmax_f32(vget_low_f32(top), vget_high_f32(top));
-	const float most = vget_lane_f32(vpmax_f32(top2, top2), 0) * preGain;
-	if (drive == 0.f && most <= 1.f && v.limiterPeak <= kUnityLevel) [[likely]] {
-		const auto level = static_cast<int32_t>(most * kUnityLevel);
+	const float32x2_t most2 = vmul_f32(vpmax_f32(top2, top2), vld1_dup_f32(&preGain));
+	// The highest as a level, and where the clipper's bends have it: both to the core at once, which waits for them
+	constexpr float32x2_t kScales = {static_cast<float>(kUnityLevel), 0.8f * 16.f};
+	const uint64_t both = vget_lane_u64(vreinterpret_u64_s32(vcvt_s32_f32(vmul_f32(most2, kScales))), 0);
+	const auto level = static_cast<int32_t>(both);
+	if (bitsOf(driveKnob) == 0 && level <= kUnityLevel && v.limiterPeak <= kUnityLevel) [[likely]] {
 		const int32_t e = level - v.limiterPeak;
 		// All that matters of the follower is where it gets to: a step for the run's peak, 0.05 up / 0.00002 down a
 		// sample
@@ -3882,8 +3922,9 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 		v.limiterPeak += (e > 0) ? e - multiply_32x32_rshift32(e, isLong ? kUpLeftLong : kUpLeft)
 		                         : multiply_32x32_rshift32(e, isLong ? kDownLong : kDown);
 		// 0.8 at most: the clipper only bends
-		const float32x2_t bend = vld1_f32(kBendAlone[static_cast<int32_t>(most * (0.8f * 16.f))].data());
-		const float32x2_t gain = vmul_n_f32(bend, scale);
+		const float32x2_t bend = vld1_f32(kBendAlone[static_cast<int32_t>(both >> 32)].data());
+		constexpr float kGain = 0.8f;
+		const float32x2_t gain = vmul_f32(vmul_f32(bend, vld1_dup_f32(&preGain)), vdup_n_f32(kGain));
 		const float32x4_t k = vdupq_lane_f32(bend, 1);
 		const float* const end = x + n;
 		do {
@@ -3916,6 +3957,11 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 		} while (x != end);
 		return level;
 	}
+	const float drive = driveKnob;
+	const float driveGain = 0.8f * (1.f + drive * drive * 15.f);
+	const float makeup = 1.f + drive * 1.5f; // The drive's level back down
+	const float scale = driveGain * preGain;
+	const float back = (drive == 0.f) ? 1.f : reciprocal(makeup);
 	do {
 		constexpr int32_t kEights = kRun / 8;
 		static_assert(kEights == 8);
@@ -3927,7 +3973,7 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 		highest = std::max(highest, level);
 		peaks += kEights;
 		alignas(16) float steps[kEights]; // Each eight samples' gain, the drive's in it
-		float most;                       // The highest that goes into the clipper
+		float32x2_t most;                 // The highest that goes into the clipper
 		// Rings' follower moves 0.05 up / 0.00002 down a sample
 		int32_t followed = v.limiterPeak;
 		if (std::max(followed, level) <= kUnityLevel) {
@@ -3939,7 +3985,7 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 			                           : multiply_32x32_rshift32(e, static_cast<int32_t>(kDown * kTurn)));
 			vst1q_f32(steps, vdupq_n_f32(scale));
 			vst1q_f32(steps + 4, vdupq_n_f32(scale));
-			most = static_cast<float>(level) * (driveGain / kUnityLevel);
+			most = vmul_n_f32(vcvt_f32_s32(vpmax_s32(m2, m2)), driveGain / kUnityLevel);
 		}
 		else {
 			alignas(16) int32_t p[kEights], after[kEights];
@@ -3963,11 +4009,13 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 			const float32x4_t f = vmaxq_f32(vmulq_f32(vcvtq_n_f32_s32(m, kLevelBits), limit),
 			                                vmulq_f32(vcvtq_n_f32_s32(mb, kLevelBits), limitB));
 			const float32x2_t f2 = vpmax_f32(vget_low_f32(f), vget_high_f32(f));
-			most = vget_lane_f32(vpmax_f32(f2, f2), 0) * driveGain;
+			most = vmul_n_f32(vpmax_f32(f2, f2), driveGain);
 		}
-		if (most < 0.875f) {
+		static_assert(kBends == 14); // To 0.875
+		const int32_t place = vget_lane_s32(vcvt_s32_f32(vmul_n_f32(most, 16.f)), 0);
+		if (place < kBends) {
 			// The clipper only bends
-			const float32x2_t bend = vmul_n_f32(vld1_f32(kBend[static_cast<int32_t>(most * 16.f)].data()), back);
+			const float32x2_t bend = vmul_n_f32(vld1_f32(kBend[place].data()), back);
 			const float32x4_t k0 = vdupq_lane_f32(bend, 0), k1 = vdupq_lane_f32(bend, 1);
 			const float* const end = x + kRun;
 			const float* gains = steps;
@@ -4042,59 +4090,68 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 	return highest;
 }
 
-/// Adds the next count samples of a run to out, at a level that moves evenly. In whole eights: what's up to seven past
-/// the end of out ends up as anything (it's in the buffer still, whose length is a multiple of eight).
+/// Adds the next count samples of a run to out, or puts them there, at a level that moves evenly. In whole eights: what's
+/// up to seven past the end of out ends up as anything (it's in the buffer still, whose length is a multiple of eight).
+template <bool kAdd>
 [[gnu::always_inline]] inline void mixRun(const float* from, int32_t* out, int32_t count, int32_t amplitude,
                                           int32_t amplitudeIncrement) {
 	// A level for each four samples
 	alignas(16) static constexpr float kPlaces[4] = {2.5f, 6.5f, 10.5f, 14.5f};
-	const float32x2_t line = vcvt_f32_s32(vset_lane_s32(amplitudeIncrement, vdup_n_s32(amplitude), 1));
+	int32x2_t both;
+#if defined(__arm__)
+	asm("vmov %P0, %1, %2" : "=w"(both) : "r"(amplitude), "r"(amplitudeIncrement)); // (The compiler goes by the stack)
+#else
+	both = vset_lane_s32(amplitudeIncrement, vdup_n_s32(amplitude), 1);
+#endif
+	const float32x2_t line = vcvt_f32_s32(both);
 	const float32x4_t places = vld1q_f32(kPlaces);
-	float32x4_t a = vld1q_f32(from);
-	float32x4_t b = vld1q_f32(from + 4);
 	float32x4_t g = vdupq_lane_f32(line, 0);
 	const float32x4_t step = vmulq_lane_f32(vdupq_n_f32(16.f), line, 1);
-	int32x4_t oa = vld1q_s32(out);
-	int32x4_t ob = vld1q_s32(out + 4);
 	g = vmlaq_lane_f32(g, places, line, 1);
 	for (; count > 8; count -= 16) {
-		const float32x2_t gh = vget_high_f32(g);
-		const float32x2_t gl = vget_low_f32(g);
+		float32x4_t a = vld1q_f32(from);
+		float32x4_t b = vld1q_f32(from + 4);
 		float32x4_t c = vld1q_f32(from + 8);
-		const int32x4_t od = vld1q_s32(out + 12);
+		float32x4_t d = vld1q_f32(from + 12);
+		from += 16;
+		const float32x2_t gl = vget_low_f32(g);
+		const float32x2_t gh = vget_high_f32(g);
+		a = vmulq_lane_f32(a, gl, 0);
 		b = vmulq_lane_f32(b, gl, 1);
 		c = vmulq_lane_f32(c, gh, 0);
-		const int32x4_t oc = vld1q_s32(out + 8);
-		a = vmulq_lane_f32(a, gl, 0);
-		float32x4_t d = vld1q_f32(from + 12);
-		int32x4_t ib = vcvtq_s32_f32(b);
+		d = vmulq_lane_f32(d, gh, 1);
 		g = vaddq_f32(g, step);
 		int32x4_t ia = vcvtq_s32_f32(a);
-		ib = vaddq_s32(ib, ob);
-		d = vmulq_lane_f32(d, gh, 1);
-		from += 16;
+		int32x4_t ib = vcvtq_s32_f32(b);
 		int32x4_t ic = vcvtq_s32_f32(c);
-		ia = vaddq_s32(ia, oa);
 		int32x4_t id = vcvtq_s32_f32(d);
-		vst1q_s32(out + 0, ia);
-		ic = vaddq_s32(ic, oc);
-		id = vaddq_s32(id, od);
+		if constexpr (kAdd) {
+			const int32x4_t oa = vld1q_s32(out);
+			const int32x4_t ob = vld1q_s32(out + 4);
+			const int32x4_t oc = vld1q_s32(out + 8);
+			const int32x4_t od = vld1q_s32(out + 12);
+			ia = vaddq_s32(ia, oa);
+			ib = vaddq_s32(ib, ob);
+			ic = vaddq_s32(ic, oc);
+			id = vaddq_s32(id, od);
+		}
+		vst1q_s32(out, ia);
 		vst1q_s32(out + 4, ib);
 		vst1q_s32(out + 8, ic);
 		vst1q_s32(out + 12, id);
 		out += 16;
-		b = vld1q_f32(from + 4);
-		ob = vld1q_s32(out + 4);
-		oa = vld1q_s32(out);
-		a = vld1q_f32(from);
 	}
 	if (count > 0) {
+		float32x4_t a = vld1q_f32(from);
+		float32x4_t b = vld1q_f32(from + 4);
 		a = vmulq_lane_f32(a, vget_low_f32(g), 0);
 		b = vmulq_lane_f32(b, vget_low_f32(g), 1);
 		int32x4_t ia = vcvtq_s32_f32(a);
 		int32x4_t ib = vcvtq_s32_f32(b);
-		ia = vaddq_s32(ia, oa);
-		ib = vaddq_s32(ib, ob);
+		if constexpr (kAdd) {
+			ia = vaddq_s32(ia, vld1q_s32(out));
+			ib = vaddq_s32(ib, vld1q_s32(out + 4));
+		}
 		vst1q_s32(out, ia);
 		vst1q_s32(out + 4, ib);
 	}
@@ -4135,6 +4192,8 @@ RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, const float* peaks,
 
 /// Works out the voice's next run. False if it's silent and nothing wakes it.
 bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
+	using namespace deluge::cpu_meter;
+	probePart(kPartWrapper);
 	takeControls(v, controls);
 	const Settings& s = v.settings;
 	if (s.model != v.model) {
@@ -4149,7 +4208,8 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 		v.silent = false;
 	}
 	// Died away with nothing to wake it: nothing to work out
-	if (v.silent && s.bow <= 0.f) {
+	const bool bowed = bitsOf(s.bow) > 0;
+	if (v.silent && !bowed) {
 		v.levelValue = 0;
 		v.ended = true;
 		return false;
@@ -4162,12 +4222,16 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 		v.moved = true;
 	}
 	const float f0 = v.note;
+	probePart(kPartSetup);
 	// A string or two that hold still can do two runs in one, from an even one on: their lines' ends don't come up in
 	// it. Nor do modes that only ring have anything to look at in between.
 	const bool isStrings = s.model == Model::STRING || s.model == Model::SYMPATHETIC || s.model == Model::CHORD;
 	const bool still = !v.moved && !strike;
 	const bool ringing = s.model == Model::MODAL && still && onlyRings(v, s, f0);
-	v.run = (ringing || (isStrings && v.steady && still && !v.plActive && (v.wp & kRun) == 0)) ? kLongRun : kRun;
+	// The FM voice's runs are the same two at a time, unless the feedback (the position) moves between them
+	const bool steadyFm = s.model == Model::FM && still && bitsOf(s.position) == bitsOf(v.pickedAt)
+	                      && v.levelValue > 16 * levelOf(kEndLevel); // (Its end is looked for a run at a time)
+	v.run = (ringing || steadyFm || (isStrings && v.steady && still && !v.plActive && (v.wp & kRun) == 0)) ? kLongRun : kRun;
 	alignas(16) float x[kLongRun];
 	alignas(16) float peaks[kLongRun / 8];
 	switch (s.model) {
@@ -4192,8 +4256,11 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 		renderString(v, s, f0, strike, x, peaks);
 		break;
 	default:
-		renderFm(v, s, f0, strike, x);
-		findPeaks(x, peaks, kRun);
+		v.pickedAt = s.position;
+		renderFm(v, s, f0, strike, x, peaks);
+		if (steadyFm) {
+			renderFm(v, s, f0, false, x + kRun, peaks + kRun / 8);
+		}
 		break;
 	}
 	v.moved = false;
@@ -4204,17 +4271,19 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 		vst1q_f32(v.made + Voice::kMadeEnd - v.run + i, a);
 		vst1q_f32(v.made + Voice::kMadeEnd - v.run + i + 4, b);
 	}
+	probePart(kPartModel);
 	const int32_t peak =
 	    outputStage(v, x, peaks, v.made + Voice::kMadeEnd - v.run, kModelGain[static_cast<size_t>(s.model)], s.drive);
 
+	probePart(kPartOutput);
 	// Level: the run's peak, falling by half each run without one
 	v.levelValue = std::max(peak, v.levelValue >> (v.run / 32));
 	if (v.holdoff > 0) {
 		v.holdoff -= v.run;
 	}
 	else {
-		v.ended = v.levelValue < levelOf(kEndLevel) && s.bow <= 0.f;
-		v.silent = v.levelValue < levelOf(1e-6f) && s.bow <= 0.f;
+		v.ended = v.levelValue < levelOf(kEndLevel) && !bowed;
+		v.silent = v.levelValue < levelOf(1e-6f) && !bowed;
 	}
 	return true;
 }
@@ -4275,17 +4344,32 @@ void trigger(Voice& v) {
 
 namespace {
 RINGS_IN_ORDER void play(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
-	mixRun(v.made + Voice::kMadeEnd - v.madeLeft, out, n, amplitude, amplitudeIncrement);
+	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartSetup);
+	mixRun<true>(v.made + Voice::kMadeEnd - v.madeLeft, out, n, amplitude, amplitudeIncrement);
 	v.madeLeft -= n;
+	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartAdd);
 }
 } // namespace
 
-RINGS_IN_ORDER bool renderMade(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+bool renderMade(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
 	if (v.madeLeft < n) {
 		return false;
 	}
-	mixRun(v.made + Voice::kMadeEnd - v.madeLeft, out, n, amplitude, amplitudeIncrement);
-	v.madeLeft -= n;
+	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartWrapper);
+	play(v, out, n, amplitude, amplitudeIncrement);
+	return true;
+}
+
+RINGS_IN_ORDER bool putMade(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+	const int32_t left = v.madeLeft - n;
+	if (left < 0) {
+		return false;
+	}
+	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartWrapper);
+	const float* const from = v.made + Voice::kMadeEnd - n - left;
+	v.madeLeft = left;
+	mixRun<false>(from, out, n, amplitude, amplitudeIncrement);
+	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartAdd);
 	return true;
 }
 
