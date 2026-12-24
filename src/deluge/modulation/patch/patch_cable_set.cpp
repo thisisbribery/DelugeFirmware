@@ -127,7 +127,15 @@ Destination* PatchCableSet::getDestinationForParam(int32_t p) {
 	return nullptr;
 }
 
+/// Only the FM modulators read these: no oscillator or filter of the other synth modes does
+static bool onlyForModulators(int32_t p) {
+	return p == params::LOCAL_MODULATOR_0_VOLUME || p == params::LOCAL_MODULATOR_1_VOLUME
+	       || p == params::LOCAL_MODULATOR_0_FEEDBACK || p == params::LOCAL_MODULATOR_1_FEEDBACK
+	       || p == params::LOCAL_MODULATOR_0_PITCH_ADJUST || p == params::LOCAL_MODULATOR_1_PITCH_ADJUST;
+}
+
 void PatchCableSet::setupPatching(ModelStackWithParamCollection const* modelStack) {
+	sourcesPatchedToModulatorsOnly = 0;
 
 	// Deallocate any old memory
 	freeDestinationMemory(false);
@@ -324,6 +332,18 @@ goAgainWithoutIncrement:
 				i++;
 			}
 		}
+	}
+
+	if (destinations[GLOBALITY_LOCAL] != nullptr) {
+		uint32_t elsewhere = 0;
+		for (const Destination* d = destinations[GLOBALITY_LOCAL]; d->sources != 0u; d++) {
+			// (A cable to another cable's depth counts as elsewhere: that depth is worked out in the patcher)
+			if (!d->destinationParamDescriptor.isJustAParam()
+			    || !onlyForModulators(d->destinationParamDescriptor.getJustTheParam())) {
+				elsewhere |= d->sources;
+			}
+		}
+		sourcesPatchedToModulatorsOnly = sourcesPatchedToAnything[GLOBALITY_LOCAL] & ~elsewhere;
 	}
 
 	// Also, as we've just re-arranged patched cables, we need to check again whether any have interpolation active, or

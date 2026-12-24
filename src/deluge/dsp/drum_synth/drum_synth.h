@@ -710,6 +710,13 @@ public:
 		       && rings::renderMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement);
 	}
 
+	/// The same, but over what's in the buffer instead of added to it
+	[[nodiscard]] bool putAhead(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
+	                            int32_t amplitudeIncrement) {
+		return ringsPlays_ && isRings(static_cast<Engine>(patch.bytes()[Patch::ENGINE]))
+		       && rings::putMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement);
+	}
+
 	/// True once an XIA or Cyc engine's own envelope has finished, so the Deluge voice can be freed
 	[[nodiscard]] bool finished() const { return xiaFinished_; }
 	/// True once the engine's own decay has fallen 40 dB, so culling can treat the voice like a releasing one
