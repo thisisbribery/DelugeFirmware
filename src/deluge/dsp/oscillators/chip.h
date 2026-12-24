@@ -38,9 +38,11 @@
 // SPEED (the frame rate: 25, 50, 60 or 100 Hz) and VOL STEPS (the voice's level, envelope and all, steps once a frame,
 // 1.5 dB at a time: done by the voice, with stepLevel() and frameEndsWithin()).
 //
-// Anti-aliasing: the stepped waves are box filtered exactly, from a running sum of the wave (first-order
-// antiderivative anti-aliasing), so a stepped wave costs two table reads a sample whatever its step count. Noise and
-// the POLY counters are box filtered at their clock edges.
+// Anti-aliasing: every wave is box filtered exactly. The stepped ones from a running sum of the wave (first-order
+// antiderivative anti-aliasing), so a stepped wave costs one table read a sample whatever its step count. The plain
+// saw, triangle and pulse are straight lines, put right on the samples a step or corner falls in. Noise and the POLY
+// counters are box filtered at their clock edges. All in whole numbers, and what follows from the settings is only
+// worked out when they move.
 
 #pragma once
 
@@ -105,7 +107,7 @@ private:
 	uint32_t phase_;
 	uint32_t lfsr_;       ///< The noise's shift register
 	uint32_t poly17_;     ///< POLY's 17-bit counter
-	float clockFrac_;     ///< Noise and POLY: how far into the current clock, 0 to 1
+	uint32_t clockFrac_;  ///< Noise and POLY: how far into the current clock, 1 = 2^28
 	uint16_t noiseValue_; ///< Noise and POLY: the output now, 0 to 4095
 	uint16_t frameLeft_;  ///< Samples left in this frame (0: not started)
 	uint16_t pos4_;       ///< POLY's 4, 5 and 9-bit counters' places
@@ -113,6 +115,34 @@ private:
 	uint16_t pos9_;
 	uint8_t step_; ///< The macro's step
 	uint8_t pokeyOut_;
+
+	/// What the settings come to, worked out when one of them (or the macro's step) moves
+	struct Plan {
+		uint32_t phaseIncrement, pulseWidth; ///< What it was worked out for
+		int32_t waveIndex, sync;
+		uint32_t mode; ///< The model, macro and step, and a bit to say there is a plan
+
+		// All but the pitch
+		const void* wave;     ///< The WaveDef playing
+		float transpose;      ///< The macro's step, as a ratio
+		uint32_t wantedRatio; ///< The SYNC osc's, 1 = 2^28
+		uint32_t pulseStart;  ///< The pulse is high from here to the end of the cycle
+		int32_t middle;       ///< The wave's mean, at its level
+		// The pitch
+		uint32_t increment;  ///< The note's, after the macro
+		uint32_t synced;     ///< The SYNC osc's
+		uint32_t ratio16;    ///< Its ratio, held under Nyquist (65536: off)
+		uint32_t reciprocal; ///< 2^62 over a sample's worth of phase (noise and POLY: of clocks), shifted up to bit 31
+		uint32_t scale;      ///< The table waves: takes a sample's change in the integral to a level
+		uint32_t clocks;     ///< Noise and POLY: clocks a sample, 1 = 2^28
+		uint16_t d4, d5, d9; ///< POLY: how far each counter goes in a clock
+	};
+	Plan plan_;
+	void planWave(const Settings& settings, uint32_t mode);
+	void planPitch(uint32_t phaseIncrement);
+	void renderNoise(int32_t* y, int32_t n);
+	uint32_t clockNoise(uint32_t kind);
+	uint32_t clockPoly(uint32_t kind);
 };
 
 } // namespace deluge::dsp
