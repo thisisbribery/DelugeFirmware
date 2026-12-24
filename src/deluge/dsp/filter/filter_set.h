@@ -68,6 +68,18 @@ public:
 
 	// used to check whether the filter is used at all
 	inline bool isLPFOn() { return LPFOn; }
+	/// The LPF has just come in during a note, and the oscillators' level went from gainBefore to gainNow for it: keep
+	/// the dry signal it's fading in from at the level it was
+	void matchLPFDryLevel(q31_t gainBefore, q31_t gainNow) {
+		const float ratio = std::min(static_cast<float>(gainBefore) / static_cast<float>(gainNow), 3.99f);
+		const auto gain = static_cast<q31_t>(ratio * (1 << 29));
+		if (lpfMode_ == FilterMode::SVF_BAND || lpfMode_ == FilterMode::SVF_NOTCH) {
+			lpfilter.svf.dryGain = gain;
+		}
+		else if (lpfMode_ <= FilterMode::TRANSISTOR_24DB_DRIVE) {
+			lpfilter.ladder.dryGain = gain;
+		}
+	}
 	inline bool isHPFOn() { return HPFOn; }
 	inline bool isOn() { return HPFOn || LPFOn; }
 

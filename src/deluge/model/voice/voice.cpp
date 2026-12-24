@@ -485,6 +485,8 @@ activenessDetermined:
 			int32_t startOffsetParam = paramFinalValues[params::LOCAL_OSC_A_START_OFFSET + s];
 			lastAppliedStartOffset[s] = startOffsetParam;
 			startOffsetSettleSamples[s] = 0;
+			startOffsetSeekPending[s] = false;
+			startOffsetFadeLevel[s] = kStartOffsetFade;
 			// AUTOSLICE: on osc 1, the same param picks a slice instead
 			if (s == 0 && source->isSliced() && source->repeatMode != SampleRepeatMode::STRETCH) [[unlikely]] {
 				applySliceToGuide(guides[s], *source, startOffsetParam, sound);
@@ -1290,6 +1292,7 @@ skipAutoRelease: {}
 			lpfMode = FilterMode::OFF;
 		}
 	}
+	const bool lpfWasOn = filterSet.isLPFOn();
 	filterGain = filterSet.setConfig(
 	    paramFinalValues[params::LOCAL_LPF_FREQ], paramFinalValues[params::LOCAL_LPF_RESONANCE], lpfMode,
 	    paramFinalValues[params::LOCAL_LPF_MORPH], paramFinalValues[params::LOCAL_HPF_FREQ],
@@ -1361,6 +1364,10 @@ skipAutoRelease: {}
 			sourceAmplitudeIncrements[s] = (int32_t)(sourceAmplitudes[s] - sourceAmplitudesLastTime[s]) / numSamples;
 		}
 
+		if (synthMode != SynthMode::FM && doneFirstRender && !lpfWasOn && filterSet.isLPFOn() && filterGainLastTime > 0
+		    && filterGain > 0) {
+			filterSet.matchLPFDryLevel(filterGainLastTime, filterGain);
+		}
 		filterGainLastTime = filterGain;
 
 		// If FM, cache whether modulators are active
@@ -1920,6 +1927,7 @@ skipUnisonPart: {}
 
 		// No clipping
 		if (!sound.saturation.drive) {
+			saturatorChannels.fill({}); // So it doesn't come back in from an old sample
 
 			int32_t const* __restrict__ oscBufferPos = oscBuffer; // For traversal
 			StereoSample* __restrict__ outputSample = (StereoSample*)soundBuffer;
@@ -2037,6 +2045,7 @@ skipUnisonPart: {}
 
 		// No clipping
 		if (!sound.saturation.drive) {
+			saturatorChannels.fill({}); // So it doesn't come back in from an old sample
 			int32_t const* __restrict__ oscBufferPos = oscBuffer; // For traversal
 			int32_t* __restrict__ outputSample = soundBuffer;
 			int32_t overallOscAmplitudeNow = overallOscAmplitudeLastTime;
@@ -2540,8 +2549,12 @@ void Voice::renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManage
 		}
 		const int64_t offsetMoved = (int64_t)currentOffset - lastAppliedStartOffset[s];
 		const bool offsetGone = currentOffset == 0 && lastAppliedStartOffset[s] != 0;
-		if ((offsetGone || offsetMoved >= kReseekStep || offsetMoved <= -kReseekStep)
-		    && startOffsetSettleSamples[s] <= 0) {
+		const bool reseekDue = (offsetGone || offsetMoved >= kReseekStep || offsetMoved <= -kReseekStep)
+		                       && startOffsetSettleSamples[s] <= 0;
+		// The jump clicks, so fade out for it and back in after, 1.5 ms each
+		startOffsetSeekPending[s] = startOffsetSeekPending[s] || reseekDue;
+		if (startOffsetSeekPending[s] && startOffsetFadeLevel[s] == 0) {
+			startOffsetSeekPending[s] = false;
 			startOffsetSettleSamples[s] = kReseekInterval;
 			// Save old start position to compute the byte shift
 			uint32_t oldStartByte = guides[s].startPlaybackAtByte;
@@ -2615,6 +2628,16 @@ void Voice::renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManage
 				}
 			}
 			lastAppliedStartOffset[s] = currentOffset;
+		}
+		if (startOffsetSeekPending[s] || startOffsetFadeLevel[s] != kStartOffsetFade) {
+			const int32_t level = startOffsetFadeLevel[s];
+			const int32_t nextLevel = startOffsetSeekPending[s] ? std::max<int32_t>(level - numSamples, 0)
+			                                                    : std::min<int32_t>(level + numSamples, kStartOffsetFade);
+			const int32_t endAmplitude =
+			    ((sourceAmplitude + amplitudeIncrement * numSamples) / kStartOffsetFade) * nextLevel;
+			sourceAmplitude = (sourceAmplitude / kStartOffsetFade) * level;
+			amplitudeIncrement = (endAmplitude - sourceAmplitude) / numSamples;
+			startOffsetFadeLevel[s] = nextLevel;
 		}
 	}
 

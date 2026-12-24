@@ -85,6 +85,9 @@ public:
 	std::array<int32_t, kNumSources> lastAppliedStartOffset{};
 	// Samples until a moving start offset may re-seek this source again (it reloads every reader, so not every block)
 	std::array<int32_t, kNumSources> startOffsetSettleSamples{};
+	static constexpr int32_t kStartOffsetFade = 64;
+	std::array<bool, kNumSources> startOffsetSeekPending{};  // Fading out, to jump once silent
+	std::array<int32_t, kNumSources> startOffsetFadeLevel{}; // Up to kStartOffsetFade, which is full level
 
 	int32_t filterGainLastTime;
 	bool doneFirstRender;

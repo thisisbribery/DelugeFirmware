@@ -70,7 +70,8 @@ public:
 			q31_t* currentDrySample = blendBuffer;
 			do {
 				q31_t wet = multiply_32x32_rshift32(*currentSample, wetLevel);
-				*currentSample = multiply_accumulate_32x32_rshift32_rounded(wet, *currentDrySample, ONE_Q31 - wetLevel)
+				q31_t dry = multiply_32x32_rshift32(*currentDrySample, dryGain) << 3;
+				*currentSample = multiply_accumulate_32x32_rshift32_rounded(wet, dry, ONE_Q31 - wetLevel)
 				                 << 1;
 				currentSample += 1;
 				currentDrySample += 1;
@@ -96,7 +97,8 @@ public:
 			q31_t* currentDrySample = blendBuffer;
 			do {
 				q31_t wet = multiply_32x32_rshift32(*currentSample, wetLevel);
-				*currentSample = multiply_accumulate_32x32_rshift32_rounded(wet, *currentDrySample, ONE_Q31 - wetLevel)
+				q31_t dry = multiply_32x32_rshift32(*currentDrySample, dryGain) << 3;
+				*currentSample = multiply_accumulate_32x32_rshift32_rounded(wet, dry, ONE_Q31 - wetLevel)
 				                 << 1;
 				currentSample += 1;
 				currentDrySample += 1;
@@ -125,6 +127,7 @@ public:
 	 */
 	void reset(bool fade = false) {
 		static_cast<T*>(this)->resetFilter();
+		dryGain = kDryGainUnity;
 		if (fade) {
 			dryFade = 1;
 			wetLevel = 0;
@@ -152,6 +155,10 @@ public:
 	}
 	q31_t fc;
 	float dryFade = 1;
+	static constexpr q31_t kDryGainUnity = 1 << 29;
+	/// Level of the dry signal while fading in. The voice's oscillators drop by the filter's gain compensation as soon as
+	/// it comes in, so when that's in the middle of a note, this is what they dropped by
+	q31_t dryGain = kDryGainUnity;
 	q31_t wetLevel = ONE_Q31;
 	q31_t tannedFrequency;
 	q31_t divideBy1PlusTannedFrequency;

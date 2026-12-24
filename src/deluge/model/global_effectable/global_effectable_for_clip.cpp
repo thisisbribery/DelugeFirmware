@@ -159,6 +159,9 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 			                   global_effectable_audio.size(), saturatorChannels[0], saturatorChannels[1]);
 		}
 	}
+	else {
+		saturatorChannels.fill({}); // So it doesn't come back in from an old sample
+	}
 
 	if (renderedLastTime) {
 		// Render filters
