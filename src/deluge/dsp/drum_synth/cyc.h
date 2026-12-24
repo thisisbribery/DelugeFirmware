@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "dsp/drum_synth/whole.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -73,9 +74,16 @@ public:
 	void render(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
 	            int32_t numSamples);
 	/// The same, added into out at the Deluge's level rather than replacing it: each sample (1 = full scale) times
-	/// amplitude, which steps on by amplitudeIncrement before each sample. amplitude comes back moved on numSamples.
-	void renderAdd(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
-	               int32_t numSamples, int32_t& amplitude, int32_t amplitudeIncrement);
+	/// amplitude, which steps on by amplitudeIncrement before each sample.
+	void renderAdd(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples,
+	               int32_t amplitude, int32_t amplitudeIncrement);
+	/// What renderAdd() plays from here on. Only needs calling when something moved.
+	void use(const Settings& settings) {
+		settings_ = settings;
+		moved_ = true;
+	}
+	/// Whoever turns controls into settings keeps what they were made from here, to see when they move
+	std::array<int32_t, kNumMacros + 3> raw_;
 
 	/// True once the amp envelope has died away, so the Deluge voice can be freed
 	[[nodiscard]] bool finished() const { return finished_; }
@@ -86,70 +94,63 @@ public:
 	// Per-engine running state. Public for the engine functions in cyc.cpp; nothing else should touch them.
 	struct Common {
 		float amp;        ///< Amp envelope, at the next sample
-		float ampAnchor;  ///< The amp decay at the start of its current group of four (see runFill() in cyc.cpp)
-		float punchEnv;   ///< Punch's short boost, at the start of its current group of four
+		float punchEnv;   ///< Punch's short boost
 		float level;      ///< What level() reports, as of the end of the last render
 		uint32_t rng;     ///< Noise generator state
 		uint32_t ampHold; ///< Samples before the amp decay starts
 		uint32_t pos;     ///< Samples since the note started. Work is done in chunks of 64 counted from here
-		uint8_t ampLane;  ///< How far into its group of four the amp decay is
-		uint8_t punchLane;
-		bool ending; ///< Fading out over the current chunk, then finished
+		bool ending;      ///< Fading out over the current chunk, then finished
 	};
 	struct Osc {
 		uint32_t phase;
 		int32_t last; ///< Last output, q31, for feedback
 	};
-	struct Svf {
-		float ic1, ic2;
-	};
-	struct SvfCoefs {
-		float a1, a2, a3, k;
+	using Svf = whole::Svf;
+	using SvfCoefs = whole::SvfCoefs;
+	struct Sweep {
+		int32_t by, most;
 	};
 	struct KikState {
-		Osc body, harm;
-		float pitchEnv, clickEnv, fold;
-		Svf lp;
+		Osc body;
+		int32_t pitchEnv, clickEnv, fold;
 	};
 	struct SnrState {
-		Osc body, mod, rattle[3];
-		float pitchEnv, rattleEnv, noiseEnv, bodyEnv, attack;
-		Svf noiseBp, outHp;
+		Osc body, mod, rattle[1];
+		int32_t pitchEnv, rattleEnv, noiseEnv, bodyEnv, attack;
+		Svf noiseBp;
 	};
 	struct MetalState {
 		std::array<Osc, 6> osc;
-		float pitchEnv, brightEnv, lp;
+		int32_t pitchEnv, brightEnv, lp;
 		Svf hp, ring;
 	};
 	struct PercState {
 		Osc car, mod, mod2, sub;
-		float pitchEnv, indexEnv, clickEnv;
-		Svf hp;
+		int32_t pitchEnv, indexEnv;
 	};
 	struct ToneState {
 		Osc car, mod;
-		float pitchEnv, indexEnv;
-		Svf lp;
+		int32_t pitchEnv, indexEnv;
 	};
 	struct ChordState {
 		std::array<Osc, 4> osc;
 		std::array<Osc, 4> mod;
-		float sweepEnv;
-		Svf lp;
+		int32_t sweepEnv;
 	};
 	struct VsnrState {
 		Osc body, bodyMod;
 		std::array<Osc, 4> cluster;
-		float pitchEnv, modEnv, clusterEnv;
-		float sqrtAmp, invAmp; ///< sqrt(amp) and 1 / amp, followed sample by sample from the start of each chunk
+		int32_t pitchEnv, modEnv;
+		float clusterEnv;
+		float sqrtAmp; ///< sqrt(amp), followed from the start of each chunk
 		Svf noiseBp;
 	};
 	struct ClapState {
-		float burstEnv, tailEnv, bodyEnv;
+		int32_t burstEnv, tailEnv, bodyEnv;
 		int32_t burstIndex, samplesToBurst;
 		Svf bp1, bp2, hp;
 		uint32_t holdLeft; ///< Samples left on the held noise value
-		float held;        ///< That value
+		int32_t held;      ///< That value
 	};
 
 	Common common_;
@@ -167,47 +168,52 @@ public:
 	// What each engine's settings make, worked out again only when the settings or the note change. "rest" phase
 	// increments are the ones once the pitch sweep has died away.
 	struct KikCoefs {
-		float fEnd, depth, pitchCoef, incPerHz, maxHz;
-		float spikeAmount, spikeNorm, spikeNoise, drive, driveNorm, dry, knock, clickCoef;
 		uint32_t restInc;
+		Sweep sweep;
+		int32_t pitchFall, spikeAmount, spikeNoise, norm, knock, clickFall;
+		float drive, wet, dry;
 		bool spikes;  ///< Shape adds spikes (or noise on them) above -110 dB
 		bool colored; ///< Color is up at all
 	};
 	struct SnrCoefs {
-		float depth, pitchCoef, incPerHz, maxHz, index, noiseAmount, rattleCoef, bodyCoef, attackStep;
 		uint32_t modInc, carInc, restInc;
+		Sweep sweep;
+		int32_t pitchFall, index, noiseAmount, rattleFall, bodyFall, attackStep;
 		SvfCoefs hp;
 	};
 	struct MetalCoefs {
-		std::array<float, 6> inc;
 		std::array<uint32_t, 6> restInc;
+		std::array<Sweep, 6> sweep;
 		int32_t index, halfIndex; ///< Phase modulation depths, q29 cycles
-		float depth, pitchCoef, brightCoef, cutLo, cutHi;
+		int32_t pitchFall, brightFall, cutLo, cutBy;
 		SvfCoefs hp, ring;
 	};
 	struct PercCoefs {
-		float depth, pitchCoef, incPerHz, maxHz, levelB, ratioC, levelC, overtoneCoef;
+		int32_t pitchFall, levelB, levelC, overtoneFall;
 		int32_t index;                   ///< Phase modulation depth, q29 cycles
 		std::array<uint32_t, 4> restInc; ///< car, mod, mod2, sub
+		std::array<Sweep, 4> sweep;
 	};
 	struct ToneCoefs {
 		uint32_t carInc, modInc;
-		float index, indexCoef, burst, burstCoef;
+		int32_t index, indexFall, burst, burstFall;
 	};
 	struct ChordCoefs {
 		std::array<uint32_t, 4> inc, inc2;
-		float odd, fb, sweepCoef;
+		int32_t odd, fb, sweepFall;
 	};
 	struct VsnrCoefs {
-		float depth, pitchCoef, incPerHz, maxHz, ratio, modDepth, modCoef, clusterCoef, clusterLevel, roughness;
-		float sqrtAmpCoef, invAmpCoef, ampCoef64;
+		Sweep sweep, modSweep;
+		int32_t pitchFall, modDepth, modFall, roughness;
+		std::array<float, 4> clusterPow, sqrtAmpPow;
+		float clusterPow4, sqrtAmpPow4, clusterLevel, ampCoef64;
 		std::array<uint32_t, 4> modeInc;
 		uint32_t restInc, restModInc;
 		SvfCoefs bp;
 	};
 	struct ClapCoefs {
 		int32_t spacing, holdSamples;
-		float burstCoef, bodyGain, darkCoef, burstLevel, tailLevel, burstBright, tailFastCoef;
+		int32_t burstFall, bodyGain, darkFall, burstLevel, tailLevel, burstBright, tailFastFall;
 		SvfCoefs bp, bp2, body;
 	};
 	struct Prepared {
@@ -238,13 +244,14 @@ public:
 private:
 	void start(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate);
 	void prepare(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate);
-	[[nodiscard]] bool preparedFor(Kind kind, const Settings& settings, uint32_t phaseIncrement,
-	                               float sampleRate) const;
+	[[nodiscard]] bool preparedFor(Kind kind, uint32_t phaseIncrement, float sampleRate) const;
 
 	Kind kind_; ///< The engine s_ was started for
 	bool pendingTrigger_;
 	bool finished_;
 	bool prepared_; ///< p_ holds something
+	bool moved_;    ///< settings_ is newer than p_
+	Settings settings_;
 };
 
 } // namespace deluge::dsp::drum_synth::cyc

@@ -26,6 +26,7 @@
 #include "dsp/drum_synth/tribe.h"
 #include "dsp/drum_synth/ultrakik.h"
 #include "dsp/drum_synth/ultrakik_presets.h"
+#include "dsp/drum_synth/whole.h"
 #include "dsp/drum_synth/xia.h"
 #include <algorithm>
 #include <array>
@@ -694,9 +695,6 @@ const TribeRow& tribeRow(Engine engine, int32_t row = -1);
 /// TRIBE's accent: velocity to ATTACK, as a patch cable user value, on every TRIBE row a kit or SYNTH MODE sets up
 inline constexpr int32_t kTribeAccentCable = 20;
 
-/// TRIBE's settings from its controls and patch
-tribe::Settings tribeSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
-
 /// A TRIBE row's knobs, as controls
 DrumControls tribeControlsFor(const TribeRow& row);
 
@@ -747,8 +745,7 @@ private:
 		float noiseMix;
 		uint32_t noisePhaseIncrement;
 		NoiseFilter noiseFilter;
-		float filterG, filterK;
-		float filterA1, filterA2, filterA3; ///< The noise filter's coefficients, from filterG and filterK
+		whole::SvfCoefs filter; ///< The noise filter's coefficients
 		uint8_t transientMode;
 		float transientVolume, transientPitch;
 		uint32_t transientPhaseIncrement;
@@ -763,8 +760,8 @@ private:
 	void renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	               int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void startXia(Engine engine);
-	void renderLxrDriven(int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-	                     int32_t amplitudeIncrement, float driveKnob, int32_t decayKnob);
+	void renderLxr(int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
+	               int32_t amplitudeIncrement, int32_t driveKnob, int32_t decayKnob);
 	void renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
 	               int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
 	               int32_t amplitudeIncrement);
@@ -788,14 +785,16 @@ private:
 	void updateSettings(const Patch& patch, const DrumControls& controls);
 	void startLxr();
 	void controlTick(uint32_t basePhaseIncrement);
-	int32_t step(Wave w, Osc& osc, uint32_t phaseOffset = 0);
 	int32_t random();
-	int32_t filterNoise(int32_t input);
+	/// An oscillator into out, q31, its phase moved by offset(i)
+	template <typename Offset>
+	void play(Wave w, Osc& osc, int32_t* out, int32_t n, Offset offset);
 
-	void renderDrum(int32_t* out, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement);
-	void renderSnare(int32_t* out, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement);
-	void renderMetal(int32_t* out, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement);
-	int32_t transientSample();
+	// Each writes n samples, q30
+	void renderDrum(int32_t* out, int32_t n);
+	void renderSnare(int32_t* out, int32_t n);
+	void renderMetal(int32_t* out, int32_t n);
+	void addTransient(int32_t* out, int32_t n);
 
 	Settings settings_{};
 	std::array<uint8_t, Patch::NUM_PARAMS> settingsFrom_{}; ///< Effective bytes settings_ was built from
@@ -815,8 +814,8 @@ private:
 	int32_t transientLevel_ = 0; ///< q31
 	float pitchEnvelope_ = 0;
 	float snapEnvelope_ = 0;
-	float filterState1_ = 0;
-	float filterState2_ = 0;
+	whole::Svf filterState_{};
+	uint32_t tickBase_ = 0xFFFFFFFFu; ///< The pitch the last tick settled at, all ones while anything still moves
 	uint32_t random_ = 0x12345678;
 	int32_t samplesUntilTick_ = 0;
 
@@ -854,8 +853,8 @@ private:
 	bool ringsReady_ = false;             ///< rings_ has been reset since it was given
 	int32_t ringsAge_ = 0;                ///< Samples since RINGS was struck, up to 100 ms
 	float lxrLevel_ = 1.f;                ///< The LXR voices' decay
-	float lxrGain_ = 1.f;                 ///< The LXR voices' drive gain, last render
-	int32_t lxrDecayKnob_ = -1;           ///< The decay knob lxrDecayCoef_ was worked out for
+	float lxrGain_ = 1.f;                 ///< The LXR voices' drive gain
+	int32_t lxrKnobs_ = -1;               ///< The drive and decay knobs that and lxrDecayCoef_ were worked out for
 	float lxrDecayCoef_ = 1.f;
 	bool lxrQuiet_ = false; ///< The LXR voices' decay has fallen 40 dB
 	bool xiaTrigger_ = false;

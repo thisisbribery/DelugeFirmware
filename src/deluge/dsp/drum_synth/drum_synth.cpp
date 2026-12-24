@@ -1159,11 +1159,9 @@ void Voice::updateSettings(const Patch& patch, const DrumControls& controls) {
 	    static_cast<uint32_t>(effective[Patch::NOISE_PITCH] / 127.f * kNoiseMaxRate / kSampleRate * 4294967296.f);
 	s.noiseFilter = static_cast<NoiseFilter>(effective[Patch::NOISE_FILTER_TYPE]);
 	const float cutoff = kCutoffMin * powf(kCutoffMax / kCutoffMin, effective[Patch::NOISE_CUTOFF] / 127.f);
-	s.filterG = tanf(3.14159265f * std::min(cutoff, 0.45f * kSampleRate) / kSampleRate);
-	s.filterK = 2.f - 1.95f * (effective[Patch::NOISE_RESONANCE] / 127.f);
-	s.filterA1 = 1.f / (1.f + s.filterG * (s.filterG + s.filterK));
-	s.filterA2 = s.filterG * s.filterA1;
-	s.filterA3 = s.filterG * s.filterA2;
+	s.filter = whole::svfCoefsFrom(tanf(3.14159265f * std::min(cutoff, 0.45f * kSampleRate) / kSampleRate),
+	                               2.f - 1.95f * (effective[Patch::NOISE_RESONANCE] / 127.f));
+	tickBase_ = 0xFFFFFFFFu;
 
 	s.transientMode = effective[Patch::TRANS_MODE];
 	s.transientVolume = effective[Patch::TRANS_VOLUME] / 127.f;
@@ -1197,8 +1195,8 @@ void Voice::startLxr() {
 	transientPhase_ = 0;
 	pitchEnvelope_ = 1.f;
 	snapEnvelope_ = 1.f;
-	filterState1_ = 0;
-	filterState2_ = 0;
+	filterState_ = {};
+	tickBase_ = 0xFFFFFFFFu;
 	samplesUntilTick_ = 0;
 }
 
@@ -1209,36 +1207,55 @@ int32_t Voice::random() {
 	return static_cast<int32_t>(random_);
 }
 
-[[gnu::always_inline]] inline int32_t Voice::step(Wave w, Osc& osc, uint32_t phaseOffset) {
-	const uint32_t phase = osc.phase + phaseOffset;
-	const uint32_t next = osc.phase + osc.phaseIncrement;
-	int32_t value;
+/// Each wave has a loop of its own, so nothing is looked up twice
+template <typename Offset>
+[[gnu::always_inline]] inline void Voice::play(Wave w, Osc& osc, int32_t* __restrict out, int32_t n, Offset offset) {
+	uint32_t phase = osc.phase;
+	const uint32_t step = osc.phaseIncrement;
 	switch (w) {
 	case Wave::SINE:
-		value = sine(phase);
+		for (int32_t i = 0; i < n; i++, phase += step) {
+			out[i] = sine(phase + offset(i));
+		}
 		break;
 	case Wave::TRIANGLE:
-		value = triangle(phase);
+		for (int32_t i = 0; i < n; i++, phase += step) {
+			out[i] = triangle(phase + offset(i));
+		}
 		break;
 	case Wave::SAW:
-		value = static_cast<int32_t>(phase);
+		for (int32_t i = 0; i < n; i++, phase += step) {
+			out[i] = static_cast<int32_t>(phase + offset(i));
+		}
 		break;
 	case Wave::SQUARE:
-		value = (phase < 0x80000000u) ? std::numeric_limits<int32_t>::max() : std::numeric_limits<int32_t>::min();
-		break;
-	default:
-		// Sample-and-hold noise, a new value each cycle, so it can be tuned like the LXR's
-		if (next < osc.phase) {
-			osc.held = random();
+		for (int32_t i = 0; i < n; i++, phase += step) {
+			out[i] = (static_cast<int32_t>(phase + offset(i)) >> 31) ^ std::numeric_limits<int32_t>::max();
 		}
-		value = osc.held;
+		break;
+	default: {
+		// Sample-and-hold noise, a new value each cycle, so it can be tuned like the LXR's
+		int32_t held = osc.held;
+		for (int32_t i = 0; i < n; i++) {
+			const uint32_t next = phase + step;
+			if (next < phase) {
+				held = random();
+			}
+			out[i] = held;
+			phase = next;
+		}
+		osc.held = held;
 		break;
 	}
-	osc.phase = next;
-	return value;
+	}
+	osc.phase = phase;
 }
 
 void Voice::controlTick(uint32_t basePhaseIncrement) {
+	// Once the pitch envelopes are over, a tick at the same pitch and settings only comes to the same again
+	if (basePhaseIncrement == tickBase_) {
+		return;
+	}
 	const Settings& s = settings_;
 
 	// Pitch envelope: a linear decay bent by the slope curve (LXR DecayEg_calc). The metal engine has none.
@@ -1249,12 +1266,15 @@ void Voice::controlTick(uint32_t basePhaseIncrement) {
 		envelope = (1 + s.pitchSlope) * pitchEnvelope_ / std::max(1 + s.pitchSlope * pitchEnvelope_, 1e-6f);
 	}
 	float pitchMod = 1 + envelope * s.pitchAmount;
+	bool settled = envelope == 0.f;
 
 	// Snap: a very fast pitch spike instead of a transient sample (LXR SnapEg_calc)
 	if (s.transientMode == kTransientSnap && snapEnvelope_ > 0) {
 		pitchMod += snapEnvelope_ * snapEnvelope_ * kSnapMax * s.transientVolume;
 		snapEnvelope_ -= kSnapReduction * s.transientPitch * kTickScale;
+		settled = false;
 	}
+	tickBase_ = settled ? basePhaseIncrement : 0xFFFFFFFFu;
 
 	const float base = static_cast<float>(basePhaseIncrement);
 	main_.phaseIncrement = toPhaseIncrement(base * pitchMod);
@@ -1279,13 +1299,6 @@ void Voice::controlTick(uint32_t basePhaseIncrement) {
 		noise_.phaseIncrement = s.noisePhaseIncrement;
 		mainLevel_ = toQ31(1.f - s.noiseMix);
 		modLevel_ = toQ31(s.noiseMix * kNoiseGain);
-		// Let the filter state settle to true zero rather than drifting into denormals
-		if (std::abs(filterState1_) < 1e-15f) {
-			filterState1_ = 0;
-		}
-		if (std::abs(filterState2_) < 1e-15f) {
-			filterState2_ = 0;
-		}
 		break;
 
 	case Engine::METAL:
@@ -1302,108 +1315,127 @@ void Voice::controlTick(uint32_t basePhaseIncrement) {
 	transientLevel_ = toQ31(s.transientVolume);
 }
 
-[[gnu::always_inline]] inline int32_t Voice::transientSample() {
+void Voice::addTransient(int32_t* out, int32_t n) {
 	const uint8_t mode = settings_.transientMode;
-	if (mode < kTransientSampleFirst || transientPhase_ >= kTransientEnd) {
-		return 0;
+	if (mode < kTransientSampleFirst) {
+		return;
 	}
 	const int8_t* table = drumSynthTransientData[mode - kTransientSampleFirst];
-	const int32_t t = static_cast<int32_t>(table[transientPhase_ >> 20]) << 24;
-	transientPhase_ += settings_.transientPhaseIncrement;
-	return multiply_32x32_rshift32(t, transientLevel_); // q30
+	uint32_t phase = transientPhase_;
+	for (int32_t i = 0; i < n && phase < kTransientEnd; i++) {
+		const int32_t t = static_cast<int32_t>(table[phase >> 20]) << 24;
+		phase += settings_.transientPhaseIncrement;
+		out[i] = add_saturate(out[i], multiply_32x32_rshift32(t, transientLevel_)); // q30
+	}
+	transientPhase_ = phase;
 }
 
-[[gnu::always_inline]] inline int32_t Voice::filterNoise(int32_t input) {
+namespace {
+constexpr auto kNoOffset = [](int32_t) __attribute__((always_inline)) { return 0u; };
+} // namespace
+
+void Voice::renderDrum(int32_t* __restrict out, int32_t n) {
 	const Settings& s = settings_;
-	if (s.noiseFilter == NoiseFilter::OFF) {
-		return input;
+	std::array<int32_t, kTickSamples> mod;
+	if (s.mixMode) {
+		play(s.modWave, mod_, mod.data(), n, kNoOffset);
+		play(s.oscWave, main_, out, n, kNoOffset);
+		const int32_t mainLevel = mainLevel_;
+		const int32_t modLevel = modLevel_;
+		for (int32_t i = 0; i < n; i++) {
+			out[i] = multiply_32x32_rshift32(out[i], mainLevel) + multiply_32x32_rshift32(mod[i], modLevel);
+		}
 	}
-
-	// TPT state variable filter (Zavalishin, "The Art of VA Filter Design")
-	const float k = s.filterK;
-	const float a1 = s.filterA1;
-	const float a2 = s.filterA2;
-	const float a3 = s.filterA3;
-
-	const float x = input * (1.f / 2147483648.f);
-	const float v3 = x - filterState2_;
-	const float v1 = a1 * filterState1_ + a2 * v3;
-	const float v2 = filterState2_ + a2 * filterState1_ + a3 * v3;
-	filterState1_ = 2 * v1 - filterState1_;
-	filterState2_ = 2 * v2 - filterState2_;
-
-	float y;
-	switch (s.noiseFilter) {
-	case NoiseFilter::LOW_PASS:
-		y = v2;
-		break;
-	case NoiseFilter::HIGH_PASS:
-		y = x - k * v1 - v2;
-		break;
-	default:
-		y = v1;
-		break;
-	}
-	return toQ31(y);
-}
-
-void Voice::renderDrum(int32_t* out, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement) {
-	const Settings& s = settings_;
-	for (int32_t i = 0; i < n; i++) {
-		const int32_t mod = step(s.modWave, mod_);
-
-		int32_t sample; // q30, leaving headroom to add the transient
-		if (s.mixMode) {
-			sample =
-			    multiply_32x32_rshift32(step(s.oscWave, main_), mainLevel_) + multiply_32x32_rshift32(mod, modLevel_);
+	else {
+		if (fmDepth_ == 0) {
+			// The pitch envelope is over and the FM with it: the modulator only keeps time
+			mod_.phase += mod_.phaseIncrement * static_cast<uint32_t>(n);
+			play(s.oscWave, main_, out, n, kNoOffset);
 		}
 		else {
+			play(s.modWave, mod_, mod.data(), n, kNoOffset);
 			// fmDepth_ is index / 8, and a full-scale mod should move the phase by index cycles: x 2^5 here
-			const uint32_t phaseOffset = static_cast<uint32_t>(multiply_32x32_rshift32(mod, fmDepth_)) << 5;
-			sample = step(s.oscWave, main_, phaseOffset) >> 1;
+			const int32_t depth = fmDepth_;
+			play(s.oscWave, main_, out, n, [&](int32_t i) __attribute__((always_inline)) {
+				return static_cast<uint32_t>(multiply_32x32_rshift32(mod[i], depth)) << 5;
+			});
 		}
-
-		sample = add_saturate(sample, transientSample());
-		amplitude += amplitudeIncrement;
-		out[i] += multiply_32x32_rshift32(sample, amplitude) << 2;
+		for (int32_t i = 0; i < n; i++) {
+			out[i] >>= 1; // leaving headroom to add the transient
+		}
 	}
 }
 
-void Voice::renderSnare(int32_t* out, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement) {
+void Voice::renderSnare(int32_t* __restrict out, int32_t n) {
 	const Settings& s = settings_;
+	play(s.oscWave, main_, out, n, kNoOffset);
+	const int32_t mainLevel = mainLevel_;
 	// No noise in the mix: skip its osc and filter
-	const bool noisy = modLevel_ != 0;
-	for (int32_t i = 0; i < n; i++) {
-		const int32_t noise = noisy ? filterNoise(step(Wave::NOISE, noise_)) : 0;
-		const int32_t osc = step(s.oscWave, main_);
-
-		int32_t sample = multiply_32x32_rshift32(osc, mainLevel_) + multiply_32x32_rshift32(noise, modLevel_);
-		sample = add_saturate(sample, transientSample());
-		amplitude += amplitudeIncrement;
-		out[i] += multiply_32x32_rshift32(sample, amplitude) << 2;
+	if (modLevel_ == 0) {
+		for (int32_t i = 0; i < n; i++) {
+			out[i] = multiply_32x32_rshift32(out[i], mainLevel);
+		}
+		return;
+	}
+	std::array<int32_t, kTickSamples> noise;
+	play(Wave::NOISE, noise_, noise.data(), n, kNoOffset);
+	const int32_t noiseLevel = modLevel_;
+	auto mix = [&](auto filtered) __attribute__((always_inline)) {
+		whole::Svf state = filterState_;
+		const whole::SvfCoefs coefs = s.filter;
+		for (int32_t i = 0; i < n; i++) {
+			// The filter has room to ring to 32 times full scale, and clips at full scale on the way out
+			const whole::SvfOut y = whole::svf(state, coefs, noise[i] >> 5);
+			const int32_t x = signed_saturate<27>(filtered(y)) << 5;
+			out[i] = multiply_32x32_rshift32(out[i], mainLevel) + multiply_32x32_rshift32(x, noiseLevel);
+		}
+		filterState_ = state;
+	};
+	switch (s.noiseFilter) {
+	case NoiseFilter::OFF:
+		for (int32_t i = 0; i < n; i++) {
+			out[i] = multiply_32x32_rshift32(out[i], mainLevel) + multiply_32x32_rshift32(noise[i], noiseLevel);
+		}
+		break;
+	case NoiseFilter::LOW_PASS:
+		mix([](const whole::SvfOut& y) { return y.lp; });
+		break;
+	case NoiseFilter::HIGH_PASS:
+		mix([](const whole::SvfOut& y) { return y.hp; });
+		break;
+	default:
+		mix([](const whole::SvfOut& y) { return y.bp; });
+		break;
 	}
 }
 
-void Voice::renderMetal(int32_t* out, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement) {
+void Voice::renderMetal(int32_t* __restrict out, int32_t n) {
 	const Settings& s = settings_;
-	constexpr int32_t kOne = 1 << 30; // q30
-	// The second mod at zero adds nothing: skip its osc
-	const bool mod2On = mod2Level_ != 0;
+	std::array<int32_t, kTickSamples> mod;
+	play(s.modWave, mod_, mod.data(), n, kNoOffset);
+	const int32_t level = modLevel_;
+	const int32_t depth = fmDepth_;
+	// mod is q30 and fmDepth_ is index / 8: x 2^6 makes a full-scale mod move the phase by index cycles
+	if (mod2Level_ == 0) {
+		// The second mod at zero adds nothing: skip its osc
+		play(s.oscWave, main_, out, n, [&](int32_t i) __attribute__((always_inline)) {
+			const int32_t m = multiply_32x32_rshift32(mod[i], level);
+			return static_cast<uint32_t>(multiply_32x32_rshift32(m, depth)) << 6;
+		});
+	}
+	else {
+		std::array<int32_t, kTickSamples> mod2;
+		play(s.mod2Wave, mod2_, mod2.data(), n, kNoOffset);
+		const int32_t level2 = mod2Level_;
+		play(s.oscWave, main_, out, n, [&](int32_t i) __attribute__((always_inline)) {
+			// The two mods sum and clip like the LXR's saturating int16 add
+			const int32_t m =
+			    signed_saturate<31>(multiply_32x32_rshift32(mod[i], level) + multiply_32x32_rshift32(mod2[i], level2));
+			return static_cast<uint32_t>(multiply_32x32_rshift32(m, depth)) << 6;
+		});
+	}
 	for (int32_t i = 0; i < n; i++) {
-		// The two mods sum and clip like the LXR's saturating int16 add
-		int32_t mod = multiply_32x32_rshift32(step(s.modWave, mod_), modLevel_);
-		if (mod2On) {
-			mod += multiply_32x32_rshift32(step(s.mod2Wave, mod2_), mod2Level_);
-		}
-		mod = std::clamp(mod, -kOne, kOne);
-
-		// mod is q30 and fmDepth_ is index / 8: x 2^6 makes a full-scale mod move the phase by index cycles
-		const uint32_t phaseOffset = static_cast<uint32_t>(multiply_32x32_rshift32(mod, fmDepth_)) << 6;
-		int32_t sample = step(s.oscWave, main_, phaseOffset) >> 1;
-
-		sample = add_saturate(sample, transientSample());
-		amplitude += amplitudeIncrement;
-		out[i] += multiply_32x32_rshift32(sample, amplitude) << 2;
+		out[i] >>= 1;
 	}
 }
 
@@ -1525,94 +1557,70 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 	xiaFinished_ = false;
 	lxrQuiet_ = false;
 
-	// The LXR voices' drive and decay. Left at neutral (no drive, decay holding) they're skipped entirely.
-	const float driveKnob = static_cast<float>(controls.value(DrumControls::LXR_DRIVE)) / 127.f;
-	const int32_t decayKnob = controls.value(DrumControls::COMMON_DECAY);
-	if (driveKnob > 0.f || decayKnob < 127) {
-		renderLxrDriven(buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement, driveKnob, decayKnob);
-		return;
-	}
-
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		if (samplesUntilTick_ <= 0) {
-			controlTick(basePhaseIncrement);
-			samplesUntilTick_ = kTickSamples;
-		}
-		const int32_t n = std::min(remaining, samplesUntilTick_);
-		samplesUntilTick_ -= n;
-		remaining -= n;
-
-		switch (settings_.engine) {
-		case Engine::DRUM:
-			renderDrum(out, n, amplitude, amplitudeIncrement);
-			break;
-		case Engine::SNARE:
-			renderSnare(out, n, amplitude, amplitudeIncrement);
-			break;
-		default:
-			renderMetal(out, n, amplitude, amplitudeIncrement);
-			break;
-		}
-		out += n;
-	}
+	renderLxr(buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement,
+	          controls.value(DrumControls::LXR_DRIVE), controls.value(DrumControls::COMMON_DECAY));
 }
 
-void Voice::renderLxrDriven(int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-                            int32_t amplitudeIncrement, float driveKnob, int32_t decayKnob) {
-	// The voice renders at unity into a scratch buffer, then gets the decay and drive, then the Deluge's gain ramp.
-	// At unity amplitude the engines write their q30 samples unchanged.
-	constexpr int32_t kUnity = 1 << 30;
-	constexpr float kQ30 = 1073741824.f;
-	const float gain = cyc::driveGainFor(driveKnob);
-	// Decay: 30 ms to 12 s to fall 60 dB across the knob, 127 holds
-	if (decayKnob != lxrDecayKnob_) {
-		lxrDecayKnob_ = decayKnob;
+void Voice::renderLxr(int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
+                      int32_t amplitudeIncrement, int32_t driveKnob, int32_t decayKnob) {
+	const int32_t knobs = (driveKnob << 8) | decayKnob;
+	if (knobs != lxrKnobs_) {
+		lxrKnobs_ = knobs;
+		lxrGain_ = cyc::driveGainFor(static_cast<float>(driveKnob) / 127.f);
+		// Decay: 30 ms to 12 s to fall 60 dB across the knob, 127 holds
 		lxrDecayCoef_ =
 		    (decayKnob >= 127) ? 1.f : expf(-6.907755f / (0.03f * powf(400.f, decayKnob / 126.f) * kSampleRate));
 	}
 	const float coef = lxrDecayCoef_;
-	std::array<int32_t, 64> scratch;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		if (samplesUntilTick_ <= 0) {
-			controlTick(basePhaseIncrement);
-			samplesUntilTick_ = kTickSamples;
-		}
-		const int32_t n = std::min({remaining, samplesUntilTick_, static_cast<int32_t>(scratch.size())});
-		samplesUntilTick_ -= n;
-		remaining -= n;
-		std::fill(scratch.begin(), scratch.begin() + n, 0);
-		int32_t unity = kUnity;
-		switch (settings_.engine) {
-		case Engine::DRUM:
-			renderDrum(scratch.data(), n, unity, 0);
-			break;
-		case Engine::SNARE:
-			renderSnare(scratch.data(), n, unity, 0);
-			break;
-		default:
-			renderMetal(scratch.data(), n, unity, 0);
-			break;
-		}
-		for (int32_t i = 0; i < n; i++) {
-			float x = static_cast<float>(scratch[i]) * (1.f / kQ30) * lxrLevel_;
-			lxrLevel_ *= coef;
-			if (driveKnob > 0.f) {
-				x = cyc::driveCurve(x * gain);
+	const std::array<float, 4> powers{coef, coef * coef, coef * coef * coef, coef * coef * coef * coef};
+	const bool driven = driveKnob > 0;
+	// The voices run to twice full scale with their transient in, which only the drive takes down: half as much out,
+	// at twice the amplitude
+	const float scale = driven ? 1.f / (1 << 30) : 0.5f / (1 << 30);
+	const int32_t doubled = driven ? 0 : 1;
+	constexpr int32_t kMost = 64;
+	alignas(16) std::array<int32_t, kMost + 8> scratch;
+	while (numSamples > 0) {
+		const int32_t n = std::min(numSamples, kMost);
+		for (int32_t done = 0; done < n;) {
+			if (samplesUntilTick_ <= 0) {
+				controlTick(basePhaseIncrement);
+				samplesUntilTick_ = kTickSamples;
 			}
-			amplitude += amplitudeIncrement;
-			const int32_t sample = static_cast<int32_t>(std::clamp(x, -1.99f, 1.99f) * kQ30);
-			out[i] += multiply_32x32_rshift32(sample, amplitude) << 2;
+			const int32_t part = std::min(n - done, samplesUntilTick_);
+			samplesUntilTick_ -= part;
+			switch (settings_.engine) {
+			case Engine::DRUM:
+				renderDrum(&scratch[done], part);
+				break;
+			case Engine::SNARE:
+				renderSnare(&scratch[done], part);
+				break;
+			default:
+				renderMetal(&scratch[done], part);
+				break;
+			}
+			done += part;
 		}
-		out += n;
+		addTransient(scratch.data(), n);
+		for (int32_t i = n; (i & 7) != 0; i++) {
+			scratch[i] = 0; // the output stage runs eight at a time
+		}
+		(driven ? whole::output<true> : whole::output<false>)(scratch.data(), buffer, n, lxrLevel_ * scale, powers,
+		                                                      powers[3], lxrGain_, amplitude << doubled,
+		                                                      amplitudeIncrement << doubled);
+		amplitude += amplitudeIncrement * n;
+		buffer += n;
+		numSamples -= n;
+		for (int32_t left = n; left > 0; left -= 4) {
+			lxrLevel_ *= powers[std::min<int32_t>(left, 4) - 1];
+		}
 	}
-	// Once the decay has died away, so has the voice: 60 dB down, counting the drive's gain
-	const float level = lxrLevel_ * std::max(gain, 1.f);
-	xiaFinished_ = level < kEndLevel;
-	lxrQuiet_ = level < kQuietLevel;
+	// Once the decay has died away, so has the voice: 60 dB down, counting the drive's gain. Holding, it's never over.
+	const float level = lxrLevel_ * std::max(lxrGain_, 1.f);
+	const bool holding = !driven && decayKnob >= 127;
+	xiaFinished_ = !holding && level < kEndLevel;
+	lxrQuiet_ = !holding && level < kQuietLevel;
 }
 
 bool Voice::quiet() const {
@@ -1780,21 +1788,33 @@ void Voice::renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 void Voice::renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
                       int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                       int32_t amplitudeIncrement) {
-	cyc::Settings settings;
-	auto knob = [&](int32_t slot) {
-		return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00)) / 0x7F00;
-	};
-	for (int32_t i = 0; i < cyc::kNumMacros; i++) {
-		settings.macro[i] = knob(DrumControls::CYC_MACRO1 + i);
+	// The controls are converted when they move, which most buffers they don't
+	const std::array<int32_t, cyc::kNumMacros + 3> raw{controls.values[DrumControls::CYC_MACRO1],
+	                                                   controls.values[DrumControls::CYC_MACRO1 + 1],
+	                                                   controls.values[DrumControls::CYC_MACRO1 + 2],
+	                                                   controls.values[DrumControls::CYC_MACRO1 + 3],
+	                                                   controls.values[DrumControls::COMMON_DECAY],
+	                                                   controls.values[DrumControls::CYC_DRIVE],
+	                                                   (p[Patch::XIA_PUNCH] != 0) ? 1 : 2}; // (never a fresh voice's 0)
+	if (!sameWords(raw.data(), xia_.cyc.raw_.data(), sizeof(raw))) {
+		xia_.cyc.raw_ = raw;
+		auto knob = [&](size_t i) {
+			return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(raw[i]), 0, 0x7F00)) / 0x7F00;
+		};
+		cyc::Settings settings;
+		for (size_t i = 0; i < cyc::kNumMacros; i++) {
+			settings.macro[i] = knob(i);
+		}
+		settings.decay = knob(cyc::kNumMacros);
+		settings.drive = knob(cyc::kNumMacros + 1);
+		settings.punch = p[Patch::XIA_PUNCH] != 0;
+		xia_.cyc.use(settings);
 	}
-	settings.decay = knob(DrumControls::COMMON_DECAY);
-	settings.drive = knob(DrumControls::CYC_DRIVE);
-	settings.punch = p[Patch::XIA_PUNCH] != 0;
 
 	// Like the XIA engines: the Cycles' level halved, which leaves it q30 like the LXR engines'. Added straight into
 	// the buffer at the Deluge's amplitude, in the engine's own output pass.
-	xia_.cyc.renderAdd(cycKind(engine), settings, basePhaseIncrement, static_cast<float>(kSampleRate), buffer,
-	                   numSamples, amplitude, amplitudeIncrement);
+	xia_.cyc.renderAdd(cycKind(engine), basePhaseIncrement, static_cast<float>(kSampleRate), buffer, numSamples,
+	                   amplitude, amplitudeIncrement);
 	xiaFinished_ = xia_.cyc.finished();
 }
 
@@ -2334,23 +2354,6 @@ const TribeRow& tribeRow(Engine engine, int32_t row) {
 	return kit.rows[0];
 }
 
-tribe::Settings tribeSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
-	static_assert(static_cast<int32_t>(DrumControls::TR_MORPH) == tribe::MORPH
-	                  && static_cast<int32_t>(DrumControls::TR_DRIVE) == tribe::DRIVE
-	                  && static_cast<int32_t>(DrumControls::TR_DECAY) == tribe::DECAY
-	                  && static_cast<int32_t>(DrumControls::TR_CHARACTER) == tribe::CHARACTER,
-	              "TRIBE's knobs sit on the control slots in their own order");
-	tribe::Settings s;
-	for (int32_t i = 0; i < tribe::NUM_KNOBS; i++) {
-		// The controls' full 8.8 resolution, so automation and cables move them smoothly
-		s.knob[i] =
-		    static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[i]), 0, 0x7F00)) / 0x7F00;
-	}
-	s.crush = static_cast<float>(p[Patch::TR_CRUSH]) / 127.f;
-	s.punch = p[Patch::XIA_PUNCH] != 0;
-	return s;
-}
-
 DrumControls tribeControlsFor(const TribeRow& row) {
 	DrumControls c;
 	for (int32_t i = 0; i < tribe::NUM_KNOBS; i++) {
@@ -2373,19 +2376,31 @@ RowSetup rowSetupForTribe(const TribeRow& row) {
 void Voice::renderTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
                         int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                         int32_t amplitudeIncrement) {
-	const tribe::Settings s = tribeSettings(p, controls);
-	const tribe::Kind kind = tribeKind(static_cast<Engine>(p[Patch::ENGINE]));
-	constexpr int32_t kChunk = 64;
-	std::array<int32_t, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		xia_.tribe.render(kind, s, basePhaseIncrement, static_cast<float>(kSampleRate), chunk.data(), n);
-		addAtAmplitude(out, chunk.data(), n, amplitude, amplitudeIncrement);
-		out += n;
-		remaining -= n;
+	static_assert(static_cast<int32_t>(DrumControls::TR_MORPH) == tribe::MORPH
+	                  && static_cast<int32_t>(DrumControls::TR_DRIVE) == tribe::DRIVE
+	                  && static_cast<int32_t>(DrumControls::TR_DECAY) == tribe::DECAY
+	                  && static_cast<int32_t>(DrumControls::TR_CHARACTER) == tribe::CHARACTER,
+	              "TRIBE's knobs sit on the control slots in their own order");
+	// The controls are converted when they move, which most buffers they don't
+	auto& voice = xia_.tribe;
+	const int32_t switches =
+	    (p[Patch::TR_CRUSH] << 2) | ((p[Patch::XIA_PUNCH] != 0) ? 1 : 2); // (never a fresh voice's 0)
+	if (voice.raw_[tribe::NUM_KNOBS] != switches
+	    || !sameWords(controls.values.data(), voice.raw_.data(), tribe::NUM_KNOBS * sizeof(int32_t))) {
+		std::copy(controls.values.begin(), controls.values.begin() + tribe::NUM_KNOBS, voice.raw_.begin());
+		voice.raw_[tribe::NUM_KNOBS] = switches;
+		tribe::Settings s;
+		for (int32_t i = 0; i < tribe::NUM_KNOBS; i++) {
+			// The controls' full 8.8 resolution, so automation and cables move them smoothly
+			s.knob[i] =
+			    static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[i]), 0, 0x7F00)) / 0x7F00;
+		}
+		s.crush = static_cast<float>(p[Patch::TR_CRUSH]) / 127.f;
+		s.punch = p[Patch::XIA_PUNCH] != 0;
+		voice.use(s);
 	}
+	voice.renderAdd(tribeKind(static_cast<Engine>(p[Patch::ENGINE])), basePhaseIncrement,
+	                static_cast<float>(kSampleRate), buffer, numSamples, amplitude, amplitudeIncrement);
 	xiaFinished_ = xia_.tribe.finished();
 }
 
