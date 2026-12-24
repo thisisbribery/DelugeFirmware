@@ -73,8 +73,9 @@ inline float fastLog2(float x) {
 	                                        * (-0.324287262f
 	                                           + t * (0.1922947482f + t * (-0.0783470272f + t * 0.0152479581f))))));
 }
-/// a^b for a > 0
-inline float fastPow(float a, float b) {
+/// a^b for a > 0. This and the ones below that use it are only for prepare(), dozens of times: copies of them were 20
+/// KB of fast RAM.
+[[gnu::noinline]] float fastPow(float a, float b) {
 	return fastExp2(b * fastLog2(a));
 }
 inline float fastExp(float x) {
@@ -106,11 +107,11 @@ inline float amount(float knob, float top) {
 	return (v <= 64.f) ? v / 64.f : 1.f + (v - 64.f) / 63.f * (top - 1.f);
 }
 /// A time or frequency knob: range^-1 at 0, 1 at 64, range at 127
-inline float around(float knob, float range) {
+[[gnu::noinline]] float around(float knob, float range) {
 	return fastPow(range, centred(knob));
 }
 /// Morph a time or frequency (in log) and a level (in line)
-inline float geo(float a, float b, float m) {
+[[gnu::noinline]] float geo(float a, float b, float m) {
 	return a * fastPow(b / a, m);
 }
 inline float mix(float a, float b, float m) {
@@ -118,7 +119,7 @@ inline float mix(float a, float b, float m) {
 }
 
 /// Per sample multiplier falling 60 dB in t60 seconds
-inline float decayFor(float t60, float sr) {
+[[gnu::noinline]] float decayFor(float t60, float sr) {
 	return (t60 <= 0.f) ? 0.f : fastExp(-6.907755f / (t60 * sr));
 }
 /// Per sample multiplier with a time constant (falls to 1/e) of tau seconds
