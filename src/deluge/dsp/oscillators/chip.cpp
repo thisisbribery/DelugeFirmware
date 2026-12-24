@@ -17,7 +17,10 @@
 
 #include "dsp/oscillators/chip.h"
 #include "definitions.h"
+#include "util/fixedpoint.h"
 #include <algorithm>
+#include <arm_neon.h>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <iterator>
@@ -36,8 +39,8 @@ constexpr int32_t kSampleRate = 44100;
 /// The level every wave is brought to (its RMS, a full wave being +-1): the stock saw's
 constexpr float kTargetRms = 0.57735f;
 
-// ---- The running-sum tables: entry k is the sum of the wave's first k steps (12-bit values), so the wave's integral
-// up to any phase is one entry, plus the step it's in times how far in
+// ---- The running-sum tables. In step k (of value v) the wave's integral up to phase s is v s + c, a straight line:
+// both are in the entry, so it takes one read. All in 32 bits that may wrap, as only the change over a sample matters.
 
 enum Table : uint8_t {
 	// 4096 steps
@@ -48,7 +51,7 @@ enum Table : uint8_t {
 	T_SID_PS,
 	T_SID_PST,
 	kNumBigTables,
-	// 32 or 16 steps
+	// 32 steps
 	T_NES_TRI = kNumBigTables,
 	T_WAVE_0, // Eight in a row
 	T_AY_SAW = T_WAVE_0 + 8,
@@ -57,16 +60,19 @@ enum Table : uint8_t {
 	kNumTables,
 };
 constexpr int32_t kNumSmallTables = kNumTables - kNumBigTables;
-constexpr int32_t kSmallSize = 33;
 
-PLACE_SDRAM_BSS uint32_t bigSums[kNumBigTables][4097];
-PLACE_SDRAM_BSS uint32_t smallSums[kNumSmallTables][kSmallSize];
+struct Step {
+	uint32_t value; ///< 0 to 4095
+	uint32_t from;  ///< c, in steps
+};
+alignas(8) PLACE_SDRAM_BSS Step bigTables[kNumBigTables][4096];
+alignas(8) PLACE_SDRAM_BSS Step smallTables[kNumSmallTables][32];
 
 struct TableInfo {
-	const uint32_t* sums;
-	uint8_t shift; ///< 32 - log2(steps)
-	float mean;    ///< The mean value, 0 to 4095
-	float gain;    ///< Brings it to kTargetRms
+	const Step* steps;
+	uint32_t sum; ///< Of all its steps
+	float mean;   ///< The mean value, 0 to 4095
+	float gain;   ///< Brings it to kTargetRms
 };
 TableInfo tables[kNumTables];
 bool tablesBuilt = false;
@@ -83,14 +89,17 @@ uint32_t poly5Bits;
 uint32_t poly9Bits[16];
 
 PLACE_SDRAM_TEXT void buildTable(Table id, const uint16_t* values, int32_t steps) {
-	uint32_t* sums = id < kNumBigTables ? bigSums[id] : smallSums[id - kNumBigTables];
+	Step* table = id < kNumBigTables ? bigTables[id] : smallTables[id - kNumBigTables];
+	const int32_t repeats = id < kNumBigTables ? 1 : 32 / steps; // A 16-step wave has each of its steps twice
 	uint32_t sum = 0;
 	double sumSquares = 0;
-	for (int32_t k = 0; k < steps; k++) {
-		sums[k] = sum;
-		sum += values[k];
+	for (int32_t k = 0; k < steps * repeats; k++) {
+		const uint32_t value = values[k / repeats];
+		table[k] = {value, sum - static_cast<uint32_t>(k) * value};
+		sum += value;
 	}
-	sums[steps] = sum;
+	const uint32_t total = sum;
+	sum /= static_cast<uint32_t>(repeats);
 	const float mean = static_cast<float>(sum) / static_cast<float>(steps);
 	for (int32_t k = 0; k < steps; k++) {
 		const float v = (static_cast<float>(values[k]) - mean) * (2.f / 4095.f);
@@ -98,8 +107,8 @@ PLACE_SDRAM_TEXT void buildTable(Table id, const uint16_t* values, int32_t steps
 	}
 	const float rms = std::sqrt(static_cast<float>(sumSquares / steps));
 	TableInfo& info = tables[id];
-	info.sums = sums;
-	info.shift = static_cast<uint8_t>(32 - std::countr_zero(static_cast<uint32_t>(steps)));
+	info.steps = table;
+	info.sum = total;
 	info.mean = mean;
 	info.gain = std::clamp(rms > 0.f ? kTargetRms / rms : 1.f, 0.5f, 2.f);
 }
@@ -209,15 +218,15 @@ static_assert(std::size(kWave) <= Chip::kMaxWaves && std::size(kCombo) <= Chip::
 
 /// A noise's clocks per cycle of the osc (so it has pitch), and its level's gain
 struct NoiseDef {
-	float clocks;
+	uint32_t clocks;
 	float gain;
 };
 constexpr NoiseDef kNoises[] = {
-    {16.f, 1.2f},  // SID: clocked by accumulator bit 19, 16 times a cycle
-    {32.f, 0.6f},  // NES long
-    {93.f, 0.6f},  // NES short: one 93-step loop a cycle, so it plays the note
-    {127.f, 0.6f}, // Game Boy 7-bit: one 127-step loop a cycle
-    {32.f, 0.6f},  // AY
+    {16, 1.2f},  // SID: clocked by accumulator bit 19, 16 times a cycle
+    {32, 0.6f},  // NES long
+    {93, 0.6f},  // NES short: one 93-step loop a cycle, so it plays the note
+    {127, 0.6f}, // Game Boy 7-bit: one 127-step loop a cycle
+    {32, 0.6f},  // AY
 };
 
 // ---- Helpers
@@ -232,43 +241,25 @@ float pow2(float p) {
 	return scale * (((0.0790204128f * f + 0.2241283727f) * f + 0.6968362422f) * f + 0.9998124567f);
 }
 
-inline float toFloat(uint64_t x) {
-	return static_cast<float>(static_cast<uint32_t>(x >> 12)) * 4096.f
-	       + static_cast<float>(static_cast<uint32_t>(x) & 0xFFFu);
-}
-
 inline int32_t toInt(float x) {
 	return static_cast<int32_t>(std::clamp(x, -2147483520.f, 2147483520.f));
 }
 
-inline int32_t addSaturating(int32_t a, int32_t b) {
-	int32_t r;
-	if (__builtin_add_overflow(a, b, &r)) {
-		return b > 0 ? INT32_MAX : INT32_MIN;
-	}
-	return r;
+[[gnu::always_inline]] inline uint32_t mulHighU(uint32_t a, uint32_t b) {
+	return static_cast<uint32_t>((static_cast<uint64_t>(a) * b) >> 32);
 }
 
-/// The integral of a table's wave from phase 0 to s, in value x phase units
-inline uint64_t integral(const TableInfo& t, uint32_t s) {
-	const uint32_t k = s >> t.shift;
-	const uint32_t frac = s & ((1u << t.shift) - 1u);
-	const uint32_t below = t.sums[k];
-	return (static_cast<uint64_t>(below) << t.shift) + static_cast<uint64_t>(t.sums[k + 1] - below) * frac;
-}
-inline uint32_t valueAt(const TableInfo& t, uint32_t s) {
-	const uint32_t k = s >> t.shift;
-	return t.sums[k + 1] - t.sums[k];
-}
+/// SPEED's frames, in samples
+std::array<uint16_t, Chip::kMaxSpeed + 1> frameLengths;
 
 /// The pulse's switch point: high from P to the end of the cycle
 uint32_t pulseStart(uint32_t pulseWidth, bool nesDuties) {
-	const float d =
-	    std::min(std::abs(static_cast<float>(static_cast<int32_t>(pulseWidth))), kTwoTo31) * (1.f / kTwoTo31);
+	const auto width = static_cast<int32_t>(pulseWidth);
+	const uint32_t d = std::min<uint32_t>(width < 0 ? 0u - pulseWidth : pulseWidth, 0x7FFFFFFFu); // 1 = 2^31
 	if (nesDuties) {
-		return d < (1.f / 3.f) ? 0x80000000u : d < (2.f / 3.f) ? 0xC0000000u : 0xE0000000u; // 50, 25, 12.5%
+		return d < 715827883u ? 0x80000000u : d < 1431655766u ? 0xC0000000u : 0xE0000000u; // 50, 25, 12.5%
 	}
-	return 0x80000000u + static_cast<uint32_t>(d * (kTwoTo31 - 67108864.f)); // 50% to 1.6%
+	return 0x80000000u + d - (d >> 5); // 50% to 1.6%
 }
 
 } // namespace
@@ -361,6 +352,10 @@ PLACE_SDRAM_TEXT void Chip::initTables() {
 	}
 	buildTable(T_AY_TRI, values, 32);
 
+	for (int32_t speed = 0; speed <= kMaxSpeed; speed++) {
+		frameLengths[speed] = static_cast<uint16_t>(static_cast<float>(kSampleRate) / speedHz(speed));
+	}
+
 	// POLY's counters: x^4+x^3+1, x^5+x^3+1, x^9+x^5+1
 	poly4Bits = static_cast<uint16_t>(lfsrBits(4, 1, 15));
 	poly5Bits = lfsrBits(5, 2, 31);
@@ -434,7 +429,8 @@ void Chip::start(uint32_t retriggerPhase) {
 	}
 	lfsr_ = 0x7FFFF8u;
 	poly17_ = 0x1FFFFu;
-	clockFrac_ = 0.f;
+	clockFrac_ = 0;
+	plan_.mode = 0;
 	noiseValue_ = 2048;
 	frameLeft_ = 0;
 	pos4_ = 0;
@@ -446,87 +442,262 @@ void Chip::start(uint32_t retriggerPhase) {
 
 namespace {
 
+// Each of these writes n samples of a wave, a full one being +-2^29 here
+
 /// What one chunk plays
-struct Voice {
+struct Part {
 	uint32_t* phase;
-	uint32_t increment; ///< The note's (after the macro)
-	uint32_t ratio16;   ///< The SYNC osc's ratio, 16.16 (65536: off)
-	uint32_t pulseStart;
+	uint32_t increment;  ///< The note's (after the macro)
+	uint32_t synced;     ///< The SYNC osc's
+	uint32_t ratio16;    ///< The SYNC osc's ratio, 16.16 (65536: off)
+	uint32_t pulseStart; ///< High from here to the end of the cycle
+	uint32_t reciprocal; ///< See Chip::Plan
+	uint32_t scale;
+	int32_t middle;
 };
+constexpr uint32_t kUnsynced = 65536;
+constexpr float k2p29 = 536870912.f;
 
 inline uint32_t syncedPhase(uint32_t m, uint32_t ratio16) {
-	return ratio16 == 65536u ? m : static_cast<uint32_t>((static_cast<uint64_t>(m) * ratio16) >> 16);
+	return ratio16 == kUnsynced ? m : static_cast<uint32_t>((static_cast<uint64_t>(m) * ratio16) >> 16);
 }
 
-/// A table wave (optionally gated by the pulse), box filtered: the change in its running integral over each sample.
-/// With SYNC, the integral follows the synced osc, which starts again from 0 each time the note's osc does
-void renderTable(float* y, int32_t n, const Voice& v, const TableInfo& t, bool gated, bool constant) {
-	const uint32_t p = gated ? v.pulseStart : 0u;
-	auto f = [&](uint32_t s) -> uint64_t { return constant ? static_cast<uint64_t>(s) * 4095u : integral(t, s); };
-	const uint64_t fFull = constant ? (static_cast<uint64_t>(4095) << 32)
-	                                : (static_cast<uint64_t>(t.sums[1u << (32 - t.shift)]) << t.shift);
-	const uint64_t fStart = p != 0 ? f(p) : 0;
-	const uint64_t cycle = fFull - fStart; // The integral over one cycle of the synced osc
-	// The integral up to S, an unwrapped synced osc phase (cycles in the top word)
-	auto g = [&](uint64_t s) -> uint64_t {
-		const uint32_t low = static_cast<uint32_t>(s);
-		const uint64_t within = low >= p ? f(low) - fStart : 0u;
-		return within + cycle * static_cast<uint32_t>(s >> 32);
-	};
-	const uint32_t ratio16 = v.ratio16;
-	auto unwrapped = [&](uint32_t m) -> uint64_t {
-		return ratio16 == 65536u ? static_cast<uint64_t>(m) : (static_cast<uint64_t>(m) * ratio16) >> 16;
-	};
-	const uint64_t gEnd = g(static_cast<uint64_t>(ratio16) << 16); // At the end of the note's cycle
-	const float syncedIncrement = static_cast<float>(v.increment) * (static_cast<float>(ratio16) * (1.f / 65536.f));
-	const float mean = static_cast<float>(cycle) * (1.f / 4294967296.f);
-	const float gain = constant ? 1.f : t.gain;
-	const float a = gain * (2.f / 4095.f) / syncedIncrement;
-	const float b = gain * mean * (2.f / 4095.f);
+uint32_t reciprocalOf(uint32_t x) {
+	return static_cast<uint32_t>(4611686018427387904.f / static_cast<float>(x << std::countl_zero(x)));
+}
+/// How much of a sample a stretch of phase is
+struct Fraction {
+	uint32_t shift;
+	uint32_t reciprocal;
+	Fraction(uint32_t increment, uint32_t reciprocal)
+	    : shift(static_cast<uint32_t>(std::countl_zero(increment))), reciprocal(reciprocal) {}
+	/// The whole sample being 2^30
+	[[gnu::always_inline]] uint32_t of(uint32_t phase) const { return mulHighU(phase << shift, reciprocal); }
+};
 
+/// The saw: a line, but for the sample its step falls in
+void renderSaw(int32_t* y, int32_t n, const Part& v) {
 	uint32_t m = *v.phase;
 	const uint32_t increment = v.increment;
-	uint64_t gLast = g(unwrapped(m));
-	for (int32_t i = 0; i < n; i++) {
+	const uint32_t half = increment >> 1;
+	const Fraction fraction(increment, v.reciprocal);
+	do {
 		const uint32_t next = m + increment;
-		const uint64_t gNext = g(unwrapped(next));
-		const uint64_t change = next < m ? (gEnd - gLast) + gNext : gNext - gLast;
-		y[i] = toFloat(change) * a - b;
-		gLast = gNext;
+		int32_t out = static_cast<int32_t>(next - half - 0x80000000u) >> 2;
+		if (next < m) [[unlikely]] {
+			out = (static_cast<int32_t>(next - half) >> 2) + (1 << 29) - static_cast<int32_t>(fraction.of(next));
+		}
+		*y++ = out;
 		m = next;
-	}
+	} while (--n != 0);
 	*v.phase = m;
 }
 
-/// RING and BUZZ's SQSW: four points a sample, averaged
-void renderFour(float* y, int32_t n, const Voice& v, const TableInfo& t, bool ring) {
+/// The triangle: two lines, but for the samples its corners fall in
+void renderTriangle(int32_t* y, int32_t n, const Part& v) {
+	uint32_t m = *v.phase - (v.increment >> 1);
+	const uint32_t increment = v.increment;
+	const Fraction fraction(increment, v.reciprocal);
+	do {
+		m += increment; // The middle of this sample
+		const uint32_t folded = m ^ static_cast<uint32_t>(static_cast<int32_t>(m) >> 31);
+		int32_t out = static_cast<int32_t>(folded >> 1) - (1 << 29);
+		if ((m << 1) + increment < increment << 1) [[unlikely]] {
+			// 0 and half way are corners: how much of the sample is past it, squared, rounds it off
+			const int32_t past =
+			    static_cast<int32_t>(increment - static_cast<uint32_t>(std::abs(static_cast<int32_t>(m << 1))));
+			const int32_t round =
+			    multiply_32x32_rshift32(past, static_cast<int32_t>(fraction.of(static_cast<uint32_t>(past)))) >> 1;
+			out += (m + 0x40000000u) < 0x80000000u ? round : -round;
+		}
+		*y++ = out;
+	} while (--n != 0);
+	*v.phase = m + (increment >> 1);
+}
+
+/// The pulse: one of two levels, but for the samples its edges fall in
+void renderPulse(int32_t* y, int32_t n, const Part& v) {
 	uint32_t m = *v.phase;
 	const uint32_t increment = v.increment;
-	const uint32_t quarter = increment >> 2;
 	const uint32_t p = v.pulseStart;
-	// SQSW: the gate leaves about a quarter of the saw's power
-	const float gain = ring ? t.gain : t.gain * 2.5f;
-	const float mean = ring ? t.mean : t.mean * 0.5f;
-	const float a = gain * (2.f / 4095.f) * 0.25f;
-	const float b = gain * mean * (2.f / 4095.f);
-	for (int32_t i = 0; i < n; i++) {
-		uint32_t sum = 0;
-		uint32_t point = m + (increment >> 3);
-		for (int32_t j = 0; j < 4; j++) {
-			const uint32_t s = syncedPhase(point, v.ratio16);
-			if (ring) {
-				// SID ring mod: the triangle's top bit flipped where the note's osc is in its first half
-				sum += valueAt(t, s ^ ((point & 0x80000000u) ? 0u : 0x80000000u));
+	const int32_t low = -static_cast<int32_t>((0u - p) >> 2); // Its mean taken off
+	const int32_t high = low + (1 << 30);
+	const Fraction fraction(increment, v.reciprocal);
+	do {
+		const uint32_t next = m + increment;
+		if (m >= p && next >= m) {
+			*y++ = high;
+		}
+		else if (next >= m && next <= p) {
+			*y++ = low;
+		}
+		else [[unlikely]] {
+			const uint32_t from = std::max(m, p), to = std::max(next, p);
+			*y++ = low + static_cast<int32_t>(fraction.of(next < m ? to - p - from : to - from));
+		}
+		m = next;
+	} while (--n != 0);
+	*v.phase = m;
+}
+
+// The table waves' phases come down until a sample's change (up to 4095 of them) fits 32 bits, or if they move very
+// slowly the change goes up
+inline uint32_t phaseDown(uint32_t synced) {
+	return static_cast<uint32_t>(std::max(0, 12 - std::countl_zero(synced)));
+}
+inline uint32_t changeUp(uint32_t synced) {
+	return static_cast<uint32_t>(std::max(0, std::countl_zero(synced) - 12));
+}
+
+/// A table wave (optionally gated by the pulse, or just the pulse), box filtered: the change in its running integral
+/// over each sample. With SYNC, the integral follows the synced osc, which starts again from 0 each time the note's osc
+/// does
+template <bool kConstant, bool kGated, int32_t kShift>
+void renderIntegral(int32_t* y, int32_t n, const Part& v, const TableInfo* t) {
+	const uint32_t down = kConstant ? 0u : phaseDown(v.synced);
+	const uint32_t up = kConstant ? static_cast<uint32_t>(std::countl_zero(v.synced)) : changeUp(v.synced);
+	const uint32_t shiftFrom = static_cast<uint32_t>(kShift) - down;
+	const Step* const steps = kConstant ? nullptr : t->steps;
+	auto integral = [&](uint32_t s) __attribute__((always_inline)) -> uint32_t {
+		if constexpr (kConstant) {
+			return s;
+		}
+		const Step& step = steps[s >> kShift];
+		return step.value * (s >> down) + (step.from << shiftFrom);
+	};
+	const uint32_t p = kGated ? v.pulseStart : 0u;
+	const uint32_t atP = kGated ? integral(p) : 0u;
+	const uint32_t cycle = (kConstant ? 0u : t->sum << shiftFrom) - atP; // Over one cycle of the synced osc
+	auto gated = [&](uint32_t s) __attribute__((always_inline)) -> uint32_t {
+		if constexpr (kConstant) {
+			return std::max(s, p);
+		}
+		const uint32_t g = integral(s);
+		return (kGated && s < p) ? atP : g;
+	};
+	const uint32_t scale = v.scale;
+	const int32_t middle = v.middle;
+
+	uint32_t m = *v.phase;
+	const uint32_t increment = v.increment;
+	uint32_t s = syncedPhase(m, v.ratio16);
+	uint32_t last = gated(s);
+	auto put = [&](uint32_t change) __attribute__((always_inline)) {
+		*y++ = static_cast<int32_t>(mulHighU(change << up, scale) << 1) - middle;
+	};
+	if (v.ratio16 == kUnsynced) {
+		do {
+			const uint32_t next = s + increment;
+			if (next < s) {
+				last -= cycle;
 			}
-			else {
-				sum += s >= p ? valueAt(t, point) : 0u;
+			s = next;
+			const uint32_t now = gated(s);
+			put(now - last);
+			last = now;
+		} while (--n != 0);
+		*v.phase = s;
+		return;
+	}
+	const uint32_t synced = v.synced;
+	do {
+		const uint32_t next = m + increment;
+		if (next < m) [[unlikely]] {
+			// Out to where the synced osc is when the note's osc starts its cycle, then from 0 to where it is now
+			const uint64_t end = static_cast<uint64_t>(v.ratio16) << 16;
+			const uint64_t from = (static_cast<uint64_t>(m) * v.ratio16) >> 16;
+			const uint64_t to = (static_cast<uint64_t>(next) * v.ratio16) >> 16;
+			uint32_t change = gated(static_cast<uint32_t>(end)) - gated(static_cast<uint32_t>(from));
+			change += cycle * static_cast<uint32_t>((end >> 32) - (from >> 32));
+			s = static_cast<uint32_t>(to);
+			last = gated(s);
+			change += last - atP + cycle * static_cast<uint32_t>(to >> 32);
+			put(change);
+		}
+		else {
+			const uint32_t moved = s + synced;
+			if (moved < s) {
+				last -= cycle;
+			}
+			s = moved;
+			const uint32_t now = gated(s);
+			put(now - last);
+			last = now;
+		}
+		m = next;
+	} while (--n != 0);
+	*v.phase = m;
+}
+
+/// RING: the triangle, its top bit flipped where the note's osc is in its first half, as the SID does. Four points a
+/// sample, averaged
+void renderRing(int32_t* y, int32_t n, const Part& v) {
+	const uint32_t increment = v.increment, quarter = increment >> 2, first = *v.phase + (increment >> 3);
+	uint32x4_t point = {first, first + quarter, first + 2 * quarter, first + 3 * quarter};
+	const uint32x4_t step = vdupq_n_u32(increment);
+	const uint32x2_t ratio = vdup_n_u32(v.ratio16);
+	const bool synced = v.ratio16 != kUnsynced;
+	*v.phase += increment * static_cast<uint32_t>(n);
+	do {
+		uint32x4_t s = point;
+		if (synced) {
+			s = vcombine_u32(vshrn_n_u64(vmull_u32(vget_low_u32(point), ratio), 16),
+			                 vshrn_n_u64(vmull_u32(vget_high_u32(point), ratio), 16));
+		}
+		// Flipped over in its second half, and that the other way up in the note's first
+		const int32x4_t side = vshrq_n_s32(vmvnq_s32(vreinterpretq_s32_u32(veorq_u32(s, point))), 31);
+		const uint32x4_t folded = vandq_u32(veorq_u32(s, vreinterpretq_u32_s32(side)), vdupq_n_u32(0x7FFFFFFFu));
+		// Each an eighth of it, 2^28 at most: they add up to twice the average, 2^30 at most
+		const uint32x4_t eighth = vshrq_n_u32(folded, 3);
+		uint32x2_t sum = vadd_u32(vget_low_u32(eighth), vget_high_u32(eighth));
+		sum = vpadd_u32(sum, sum);
+		vst1_lane_s32(y++, vsub_s32(vreinterpret_s32_u32(sum), vdup_n_s32(1 << 29)), 0);
+		point = vaddq_u32(point, step);
+	} while (--n != 0);
+}
+
+/// BUZZ's SQSW: the envelope's saw where the SYNC osc's square is high. Four points a sample, averaged
+void renderBuzz(int32_t* y, int32_t n, const Part& v, const TableInfo& t) {
+	const uint32_t increment = v.increment, quarter = increment >> 2, p = v.pulseStart, ratio16 = v.ratio16;
+	uint32_t point = *v.phase + (increment >> 3);
+	*v.phase += increment * static_cast<uint32_t>(n);
+	// The gate leaves about a quarter of the saw's power
+	const float gain = t.gain * 2.5f;
+	const int32_t scale = static_cast<int32_t>(gain * (2.f / 4095.f) * 0.25f * k2p29);
+	const int32_t middle = static_cast<int32_t>(gain * (t.mean * 0.5f) * (2.f / 4095.f) * k2p29);
+	const Step* const steps = t.steps;
+	do {
+		int32_t sum = 0;
+#pragma GCC unroll 4
+		for (int32_t j = 0; j < 4; j++) {
+			if (syncedPhase(point, ratio16) >= p) {
+				sum += static_cast<int32_t>(steps[point >> 27].value);
 			}
 			point += quarter;
 		}
-		y[i] = static_cast<float>(sum) * a - b;
-		m += increment;
+		*y++ = sum * scale - middle;
+	} while (--n != 0);
+}
+
+/// Adds y at half the amplitude, which moves by amplitudeIncrement each sample
+void addAtLevel(int32_t* out, const int32_t* y, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+	const int32x4_t k1234 = {1, 2, 3, 4};
+	int32x4_t amp = vmlaq_n_s32(vdupq_n_s32(amplitude), k1234, amplitudeIncrement);
+	const int32x4_t step = vdupq_n_s32(static_cast<int32_t>(static_cast<uint32_t>(amplitudeIncrement) << 2));
+	while (n >= 4) {
+		const int32x4_t x = vqdmulhq_s32(vld1q_s32(y), amp);
+		amp = vaddq_s32(amp, step);
+		vst1q_s32(out, vqaddq_s32(vld1q_s32(out), vqaddq_s32(x, x)));
+		out += 4;
+		y += 4;
+		n -= 4;
 	}
-	*v.phase = m;
+	int32x2_t left = vget_low_s32(amp);
+	for (int32_t i = 0; i < n; i++) {
+		const int32x2_t x = vqdmulh_s32(vld1_dup_s32(y + i), left);
+		vst1_lane_s32(out + i, vqadd_s32(vld1_dup_s32(out + i), vqadd_s32(x, x)), 0);
+		left = vadd_s32(left, vdup_n_s32(amplitudeIncrement));
+	}
 }
 
 } // namespace
@@ -535,204 +706,303 @@ float Chip::speedHz(int32_t speed) {
 	return 6.25f * exp2f(static_cast<float>(std::clamp<int32_t>(speed, 0, kMaxSpeed)) * (6.f / kMaxSpeed));
 }
 
+/// Moves the noise's shift register on a clock: its value, 0 to 4095
+inline uint32_t Chip::clockNoise(uint32_t kind) {
+	uint32_t reg = lfsr_;
+	uint32_t value;
+	switch (static_cast<Noise>(kind)) {
+	case N_SID: {
+		reg = ((reg << 1) | (((reg >> 22) ^ (reg >> 17)) & 1u)) & 0x7FFFFFu;
+		value = (((reg >> 22) & 1u) << 11) | (((reg >> 20) & 1u) << 10) | (((reg >> 16) & 1u) << 9)
+		        | (((reg >> 13) & 1u) << 8) | (((reg >> 11) & 1u) << 7) | (((reg >> 7) & 1u) << 6)
+		        | (((reg >> 4) & 1u) << 5) | (((reg >> 2) & 1u) << 4);
+		break;
+	}
+	case N_NES_SHORT:
+		reg &= 0x7FFFu;
+		reg = (reg >> 1) | (((reg ^ (reg >> 6)) & 1u) << 14);
+		value = (reg & 1u) ? 0u : 4095u;
+		break;
+	case N_GB_SHORT: {
+		reg &= 0x7FFFu;
+		const uint32_t feedback = (reg ^ (reg >> 1)) & 1u;
+		reg = (((reg >> 1) | (feedback << 14)) & ~0x40u) | (feedback << 6);
+		value = (reg & 1u) ? 0u : 4095u;
+		break;
+	}
+	case N_AY:
+		reg &= 0x1FFFFu;
+		reg = (reg >> 1) | (((reg ^ (reg >> 3)) & 1u) << 16);
+		value = (reg & 1u) ? 4095u : 0u;
+		break;
+	default: // N_NES_LONG
+		reg &= 0x7FFFu;
+		reg = (reg >> 1) | (((reg ^ (reg >> 1)) & 1u) << 14);
+		value = (reg & 1u) ? 0u : 4095u;
+		break;
+	}
+	if (reg == 0) {
+		reg = 1; // A register stuck at zero stays silent: start it again
+	}
+	lfsr_ = reg;
+	return value;
+}
+
+/// The same for POLY's counters
+inline uint32_t Chip::clockPoly(uint32_t kind) {
+	const uint32_t d4 = plan_.d4, d5 = plan_.d5, d9 = plan_.d9;
+	pos4_ = static_cast<uint16_t>(pos4_ + d4 >= 15u ? pos4_ + d4 - 15u : pos4_ + d4);
+	pos5_ = static_cast<uint16_t>(pos5_ + d5 >= 31u ? pos5_ + d5 - 31u : pos5_ + d5);
+	pos9_ = static_cast<uint16_t>(pos9_ + d9 >= 511u ? pos9_ + d9 - 511u : pos9_ + d9);
+	const uint32_t p17 = poly17_;
+	poly17_ = (p17 >> 1) | (((p17 ^ (p17 >> 3)) & 1u) << 16);
+	const uint32_t b4 = (poly4Bits >> pos4_) & 1u;
+	const uint32_t b5 = (poly5Bits >> pos5_) & 1u;
+	const uint32_t b9 = (poly9Bits[pos9_ >> 5] >> (pos9_ & 31u)) & 1u;
+	const uint32_t b17 = poly17_ & 1u;
+	uint32_t o = pokeyOut_;
+	switch (static_cast<Poly>(kind)) {
+	case P_PURE:
+		o ^= 1u;
+		break;
+	case P_5:
+		o ^= b5;
+		break;
+	case P_4:
+		o = b4;
+		break;
+	case P_54:
+		o = b5 ? b4 : o;
+		break;
+	case P_9:
+		o = b9;
+		break;
+	case P_17:
+		o = b17;
+		break;
+	default: // P_517
+		o = b5 ? b17 : o;
+		break;
+	}
+	pokeyOut_ = static_cast<uint8_t>(o);
+	return o ? 4095u : 0u;
+}
+
+/// Noise and POLY: a value held from one clock to the next, box filtered on the samples clocks fall in
+void Chip::renderNoise(int32_t* y, int32_t n) {
+	const WaveDef& wave = *static_cast<const WaveDef*>(plan_.wave);
+	const bool poly = wave.kind == Kind::POLY;
+	const uint32_t kind = wave.param;
+	phase_ += plan_.synced * static_cast<uint32_t>(n);
+	const float gain = poly ? 0.7f : kNoises[kind].gain;
+	const int32_t scale = static_cast<int32_t>(gain * (2.f / 4095.f) * k2p29);
+	const int32_t middle = static_cast<int32_t>(gain * k2p29);
+	auto clock = [&]() -> int32_t {
+		noiseValue_ = static_cast<uint16_t>(poly ? clockPoly(kind) : clockNoise(kind));
+		return static_cast<int32_t>(noiseValue_) * scale - middle;
+	};
+	int32_t value = static_cast<int32_t>(noiseValue_) * scale - middle;
+	constexpr uint32_t kClock = 1u << 28;
+	const uint32_t clocks = plan_.clocks;
+	if (clocks > 4 * kClock) {
+		// Faster than this, one new value a sample sounds the same and keeps the cost bounded
+		do {
+			*y++ = clock();
+		} while (--n != 0);
+		return;
+	}
+	uint32_t position = clockFrac_;
+	const Fraction fraction(clocks, plan_.reciprocal);
+	do {
+		position += clocks;
+		int32_t out = value;
+		while (position >= kClock) {
+			position -= kClock;
+			const int32_t next = clock();
+			// What's left of the sample has the new value
+			out += multiply_32x32_rshift32(next - value, static_cast<int32_t>(fraction.of(position))) << 2;
+			value = next;
+		}
+		*y++ = out;
+	} while (--n != 0);
+	clockFrac_ = position;
+}
+
+/// All that doesn't follow the pitch
+void Chip::planWave(const Settings& settings, uint32_t mode) {
+	const auto model = static_cast<Model>(mode & 0xFFu);
+	const MacroDef& macro = kMacros[(mode >> 8) & 0xFFu];
+	const uint32_t step = (mode >> 16) & 0xFFu;
+	if (((mode ^ plan_.mode) | static_cast<uint32_t>(settings.waveIndex ^ plan_.waveIndex)) != 0) {
+		const ModelDef& modelDef = kModels[static_cast<int32_t>(model)];
+		plan_.wave =
+		    &modelDef.waves[((macro.noise >> step) & 1u) ? modelDef.noise : waveFor(model, settings.waveIndex)];
+	}
+	if (mode != plan_.mode) {
+		plan_.transpose =
+		    macro.semitones[step] != 0 ? pow2(static_cast<float>(macro.semitones[step]) * (1.f / 12.f)) : 1.f;
+	}
+	if (mode != plan_.mode || settings.sync != plan_.sync) {
+		plan_.wantedRatio = settings.sync <= 0 ? 1.f : std::max(syncRatio(settings.sync), 1.f);
+	}
+	const WaveDef& wave = *static_cast<const WaveDef*>(plan_.wave);
+	plan_.pulseWidth = settings.pulseWidth;
+	plan_.waveIndex = settings.waveIndex;
+	plan_.sync = settings.sync;
+	plan_.mode = mode;
+	const uint32_t p = pulseStart(settings.pulseWidth, model == Model::STEP);
+	plan_.pulseStart = p;
+	if (wave.kind == Kind::PULSE) {
+		plan_.middle = static_cast<int32_t>((0u - p) >> 2);
+	}
+	else if (wave.kind == Kind::TABLE || wave.kind == Kind::GATED) {
+		const TableInfo& t = tables[wave.param];
+		float mean = t.mean;
+		if (wave.kind == Kind::GATED) {
+			// What's left of the wave from P on
+			const Step& at = t.steps[p >> 20];
+			const float before = static_cast<float>(at.value) * static_cast<float>(p) * (1.f / 1048576.f)
+			                     + static_cast<float>(static_cast<int32_t>(at.from));
+			mean = (static_cast<float>(t.sum) - before) * (1.f / 4096.f);
+		}
+		plan_.middle = static_cast<int32_t>(t.gain * mean * (2.f / 4095.f) * k2p29);
+	}
+}
+
+/// x != 1 without the wait for the FPU's flags
+[[gnu::always_inline]] inline bool notOne(float x) {
+	return std::bit_cast<uint32_t>(x) != 0x3F800000u;
+}
+
+/// What does: each buffer, with vibrato
+void Chip::planPitch(uint32_t phaseIncrement) {
+	constexpr uint32_t kMaxIncrement = 2104533975u; // 0.49 of the sample rate
+	plan_.phaseIncrement = phaseIncrement;
+	uint32_t increment = std::clamp<uint32_t>(phaseIncrement, 1u, kMaxIncrement);
+	if (notOne(plan_.transpose)) {
+		increment = static_cast<uint32_t>(
+		    std::clamp(static_cast<float>(increment) * plan_.transpose, 1.f, static_cast<float>(kMaxIncrement)));
+	}
+	uint32_t ratio16 = kUnsynced;
+	uint32_t synced = increment;
+	uint32_t clocked = increment; // What noise and POLY go by: to the last bit, as POLY's timbre hangs on it
+	if (notOne(plan_.wantedRatio)) {
+		const float pitch = static_cast<float>(increment);
+		const float ratio = std::max(1.f, std::min(plan_.wantedRatio, static_cast<float>(kMaxIncrement) / pitch));
+		clocked = static_cast<uint32_t>(pitch * ratio);
+		if (ratio >= 1.002f) {
+			ratio16 = static_cast<uint32_t>(ratio * 65536.f);
+			synced = static_cast<uint32_t>((static_cast<uint64_t>(increment) * ratio16) >> 16);
+		}
+	}
+	plan_.increment = increment;
+	plan_.synced = synced;
+	plan_.ratio16 = ratio16;
+
+	const WaveDef& wave = *static_cast<const WaveDef*>(plan_.wave);
+	if (wave.kind == Kind::NOISE || wave.kind == Kind::POLY) {
+		// Clocked by the (synced) osc's pitch
+		const bool poly = wave.kind == Kind::POLY;
+		const uint64_t clocks = (static_cast<uint64_t>(clocked) * (poly ? 2u : kNoises[wave.param].clocks)) >> 4;
+		plan_.clocks = static_cast<uint32_t>(std::clamp<uint64_t>(clocks, 1u, 5u << 28));
+		plan_.reciprocal = reciprocalOf(plan_.clocks);
+		if (poly) {
+			// The chip clock's cycles between two edges, as each counter sees them
+			constexpr float kCycles = 1789773.f * 0.5f * 4294967296.f / kSampleRate;
+			const uint32_t cycles =
+			    static_cast<uint32_t>(kCycles / static_cast<float>(std::max<uint32_t>(clocked, 100u)));
+			plan_.d4 = static_cast<uint16_t>(cycles % 15u);
+			plan_.d5 = static_cast<uint16_t>(cycles % 31u);
+			plan_.d9 = static_cast<uint16_t>(cycles % 511u);
+		}
+		return;
+	}
+	if (ratio16 == kUnsynced
+	    && (wave.kind == Kind::PULSE
+	        || (wave.kind == Kind::TABLE && (wave.param == T_SID_SAW || wave.param == T_SID_TRI)))) {
+		plan_.reciprocal = reciprocalOf(increment);
+	}
+	else if (wave.kind == Kind::PULSE) {
+		plan_.scale = reciprocalOf(synced) >> 1;
+	}
+	else if (wave.kind == Kind::TABLE || wave.kind == Kind::GATED) {
+		const float change = static_cast<float>((synced >> phaseDown(synced)) << changeUp(synced)) * 4095.f;
+		plan_.scale = static_cast<uint32_t>(tables[wave.param].gain * 2305843009213693952.f / change);
+	}
+}
+
 void Chip::render(int32_t* out, int32_t numSamples, const Settings& settings, int32_t amplitude,
                   int32_t amplitudeIncrement, bool applyAmplitude) {
 	if (!tablesBuilt) {
 		initTables();
 	}
-	const Model model = static_cast<Model>(std::min<int32_t>(static_cast<int32_t>(settings.model), kNumModels - 1));
-	const ModelDef& modelDef = kModels[static_cast<int32_t>(model)];
-	const int32_t chosenWave = waveFor(model, settings.waveIndex);
-	const MacroDef& macro = kMacros[std::min<int32_t>(static_cast<int32_t>(settings.macro), kNumMacros - 1)];
-	const uint16_t frameLength = static_cast<uint16_t>(static_cast<float>(kSampleRate) / speedHz(settings.speed));
+	const uint32_t model = std::min<uint32_t>(static_cast<uint32_t>(settings.model), kNumModels - 1);
+	const uint32_t macroNumber = std::min<uint32_t>(static_cast<uint32_t>(settings.macro), kNumMacros - 1);
+	const MacroDef& macro = kMacros[macroNumber];
+	const uint16_t frameLength = frameLengths[std::min<int32_t>(settings.speed, kMaxSpeed)];
 	if (frameLeft_ == 0 || frameLeft_ > frameLength) {
 		frameLeft_ = frameLength;
 	}
-	const float ratio = syncRatio(settings.sync);
 
-	float amp = static_cast<float>(amplitude);
-	const float ampStep = static_cast<float>(amplitudeIncrement);
-
-	for (int32_t done = 0; done < numSamples;) {
-		const int32_t n = std::min<int32_t>({kChunk, numSamples - done, frameLeft_});
-		const int32_t stepNow = std::min<int32_t>(step_, macro.length - 1);
-		const bool noiseFrame = (macro.noise >> stepNow) & 1u;
-		const WaveDef& wave = modelDef.waves[noiseFrame ? modelDef.noise : chosenWave];
-
-		// The macro's pitch, held under Nyquist
-		float increment = static_cast<float>(settings.phaseIncrement);
-		if (macro.semitones[stepNow] != 0) {
-			increment *= pow2(static_cast<float>(macro.semitones[stepNow]) * (1.f / 12.f));
+	while (numSamples > 0) {
+		const int32_t n = std::min<int32_t>({kChunk, numSamples, frameLeft_});
+		const uint32_t stepNow = std::min<uint32_t>(step_, macro.length - 1u);
+		const uint32_t mode = model | (macroNumber << 8) | (stepNow << 16) | 0x80000000u;
+		const uint32_t moved = (mode ^ plan_.mode) | (settings.pulseWidth ^ plan_.pulseWidth)
+		                       | static_cast<uint32_t>(settings.waveIndex ^ plan_.waveIndex)
+		                       | static_cast<uint32_t>(settings.sync ^ plan_.sync);
+		if (moved != 0) {
+			planWave(settings, mode);
 		}
-		increment = std::clamp(increment, 1.f, 0.49f * 4294967296.f);
-		const float r = std::max(1.f, std::min(ratio, 0.49f * 4294967296.f / increment));
-		Voice v{
-		    .phase = &phase_,
-		    .increment = static_cast<uint32_t>(increment),
-		    .ratio16 = r < 1.002f ? 65536u : static_cast<uint32_t>(r * 65536.f),
-		    .pulseStart = pulseStart(settings.pulseWidth, model == Model::STEP),
-		};
+		if ((moved | (settings.phaseIncrement ^ plan_.phaseIncrement)) != 0) {
+			planPitch(settings.phaseIncrement);
+		}
+		const WaveDef& wave = *static_cast<const WaveDef*>(plan_.wave);
+		const Part v{&phase_,          plan_.increment,  plan_.synced, plan_.ratio16,
+		             plan_.pulseStart, plan_.reciprocal, plan_.scale,  plan_.middle};
+		const bool synced = plan_.ratio16 != kUnsynced;
 
-		alignas(16) float y[kChunk];
+		alignas(16) int32_t chunk[kChunk];
+		int32_t* const y = applyAmplitude ? chunk : out;
 		switch (wave.kind) {
 		case Kind::TABLE:
-			renderTable(y, n, v, tables[wave.param], false, false);
-			break;
-		case Kind::GATED:
-			renderTable(y, n, v, tables[wave.param], true, false);
-			break;
-		case Kind::PULSE:
-			renderTable(y, n, v, tables[0], true, true);
-			break;
-		case Kind::RING:
-			renderFour(y, n, v, tables[wave.param], true);
-			break;
-		case Kind::BUZZ:
-			renderFour(y, n, v, tables[wave.param], false);
-			break;
-		case Kind::NOISE:
-		case Kind::POLY: {
-			// Clocked by the (synced) osc's pitch, box filtered at each clock
-			const bool poly = wave.kind == Kind::POLY;
-			const NoiseDef& noise = poly ? NoiseDef{2.f, 0.7f} : kNoises[wave.param];
-			const float syncedIncrement = increment * r;
-			const float clocks = syncedIncrement * (1.f / 4294967296.f) * noise.clocks; // Per sample
-			phase_ += static_cast<uint32_t>(syncedIncrement) * static_cast<uint32_t>(n);
-			// POLY: the chip clock's cycles between two edges, as each counter sees them
-			uint32_t d4 = 0, d5 = 0, d9 = 0;
-			if (poly) {
-				const uint32_t cycles = static_cast<uint32_t>(
-				    std::min(1789773.f * 0.5f * 4294967296.f / kSampleRate / std::max(syncedIncrement, 1.f), 1e9f));
-				d4 = cycles % 15u;
-				d5 = cycles % 31u;
-				d9 = cycles % 511u;
+			if (wave.param == T_SID_SAW && !synced) {
+				renderSaw(y, n, v);
 			}
-			auto clock = [&]() -> uint32_t {
-				uint32_t reg = lfsr_;
-				uint32_t value;
-				if (poly) {
-					pos4_ = static_cast<uint16_t>(pos4_ + d4 >= 15u ? pos4_ + d4 - 15u : pos4_ + d4);
-					pos5_ = static_cast<uint16_t>(pos5_ + d5 >= 31u ? pos5_ + d5 - 31u : pos5_ + d5);
-					pos9_ = static_cast<uint16_t>(pos9_ + d9 >= 511u ? pos9_ + d9 - 511u : pos9_ + d9);
-					const uint32_t p17 = poly17_;
-					poly17_ = (p17 >> 1) | (((p17 ^ (p17 >> 3)) & 1u) << 16);
-					const uint32_t b4 = (poly4Bits >> pos4_) & 1u;
-					const uint32_t b5 = (poly5Bits >> pos5_) & 1u;
-					const uint32_t b9 = (poly9Bits[pos9_ >> 5] >> (pos9_ & 31u)) & 1u;
-					const uint32_t b17 = poly17_ & 1u;
-					uint32_t o = pokeyOut_;
-					switch (static_cast<Poly>(wave.param)) {
-					case P_PURE:
-						o ^= 1u;
-						break;
-					case P_5:
-						o ^= b5;
-						break;
-					case P_4:
-						o = b4;
-						break;
-					case P_54:
-						o = b5 ? b4 : o;
-						break;
-					case P_9:
-						o = b9;
-						break;
-					case P_17:
-						o = b17;
-						break;
-					default: // P_517
-						o = b5 ? b17 : o;
-						break;
-					}
-					pokeyOut_ = static_cast<uint8_t>(o);
-					return o ? 4095u : 0u;
-				}
-				switch (static_cast<Noise>(wave.param)) {
-				case N_SID: {
-					reg = ((reg << 1) | (((reg >> 22) ^ (reg >> 17)) & 1u)) & 0x7FFFFFu;
-					value = (((reg >> 22) & 1u) << 11) | (((reg >> 20) & 1u) << 10) | (((reg >> 16) & 1u) << 9)
-					        | (((reg >> 13) & 1u) << 8) | (((reg >> 11) & 1u) << 7) | (((reg >> 7) & 1u) << 6)
-					        | (((reg >> 4) & 1u) << 5) | (((reg >> 2) & 1u) << 4);
-					break;
-				}
-				case N_NES_SHORT:
-					reg &= 0x7FFFu;
-					reg = (reg >> 1) | (((reg ^ (reg >> 6)) & 1u) << 14);
-					value = (reg & 1u) ? 0u : 4095u;
-					break;
-				case N_GB_SHORT: {
-					reg &= 0x7FFFu;
-					const uint32_t feedback = (reg ^ (reg >> 1)) & 1u;
-					reg = (((reg >> 1) | (feedback << 14)) & ~0x40u) | (feedback << 6);
-					value = (reg & 1u) ? 0u : 4095u;
-					break;
-				}
-				case N_AY:
-					reg &= 0x1FFFFu;
-					reg = (reg >> 1) | (((reg ^ (reg >> 3)) & 1u) << 16);
-					value = (reg & 1u) ? 4095u : 0u;
-					break;
-				default: // N_NES_LONG
-					reg &= 0x7FFFu;
-					reg = (reg >> 1) | (((reg ^ (reg >> 1)) & 1u) << 14);
-					value = (reg & 1u) ? 0u : 4095u;
-					break;
-				}
-				if (reg == 0) {
-					reg = 1; // A register stuck at zero stays silent: start it again
-				}
-				lfsr_ = reg;
-				return value;
-			};
-			const float a = noise.gain * (2.f / 4095.f);
-			const float b = noise.gain;
-			float value = noiseValue_;
-			float position = clockFrac_;
-			if (clocks > 4.f) {
-				// Faster than this, one new value a sample sounds the same and keeps the cost bounded
-				for (int32_t i = 0; i < n; i++) {
-					value = static_cast<float>(clock());
-					y[i] = value * a - b;
-				}
+			else if (wave.param == T_SID_TRI && !synced) {
+				renderTriangle(y, n, v);
+			}
+			else if (wave.param < kNumBigTables) {
+				renderIntegral<false, false, 20>(y, n, v, &tables[wave.param]);
 			}
 			else {
-				const float perClock = 1.f / clocks;
-				for (int32_t i = 0; i < n; i++) {
-					float left = clocks;
-					float sum = 0.f;
-					while (position + left >= 1.f) {
-						const float part = 1.f - position;
-						sum += value * part;
-						left -= part;
-						position = 0.f;
-						value = static_cast<float>(clock());
-					}
-					sum += value * left;
-					position += left;
-					y[i] = sum * perClock * a - b;
-				}
+				renderIntegral<false, false, 27>(y, n, v, &tables[wave.param]);
 			}
-			noiseValue_ = static_cast<uint16_t>(value);
-			clockFrac_ = position;
+			break;
+		case Kind::GATED:
+			renderIntegral<false, true, 20>(y, n, v, &tables[wave.param]);
+			break;
+		case Kind::PULSE:
+			synced ? renderIntegral<true, true, 20>(y, n, v, nullptr) : renderPulse(y, n, v);
+			break;
+		case Kind::RING:
+			renderRing(y, n, v);
+			break;
+		case Kind::BUZZ:
+			renderBuzz(y, n, v, tables[wave.param]);
+			break;
+		case Kind::NOISE:
+		case Kind::POLY:
+			renderNoise(y, n);
 			break;
 		}
+		if (applyAmplitude) {
+			addAtLevel(out, chunk, n, amplitude, amplitudeIncrement);
+			amplitude += amplitudeIncrement * n;
 		}
 
-		// Out
-		int32_t* o = out + done;
-		if (!applyAmplitude) {
-			for (int32_t i = 0; i < n; i++) {
-				o[i] = toInt(y[i] * 536870912.f);
-			}
-		}
-		else {
-			for (int32_t i = 0; i < n; i++) {
-				amp += ampStep;
-				o[i] = addSaturating(o[i], toInt(y[i] * amp * 0.5f));
-			}
-		}
-
-		done += n;
+		out += n;
+		numSamples -= n;
 		frameLeft_ = static_cast<uint16_t>(frameLeft_ - n);
 		if (frameLeft_ == 0) {
 			frameLeft_ = frameLength;
