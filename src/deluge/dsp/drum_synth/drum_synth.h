@@ -713,6 +713,12 @@ public:
 	/// drum's pitch envelope. amplitude / amplitudeIncrement are the source's gain ramp, as for the other oscillators.
 	void render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
 	            uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	/// The same for an engine that works ahead (RINGS, 64 samples at a time) while what it has lasts, which needs no
+	/// controls: it only looks at them for its next 64. False, and nothing done, if it's time for render().
+	[[nodiscard]] bool renderAhead(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
+	                               int32_t amplitudeIncrement) {
+		return ringsReady_ && renderMadeRings(patch, buffer, numSamples, amplitude, amplitudeIncrement);
+	}
 
 	/// True once an XIA or Cyc engine's own envelope has finished, so the Deluge voice can be freed
 	[[nodiscard]] bool finished() const { return xiaFinished_; }
@@ -769,6 +775,8 @@ private:
 	               int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                    int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	bool renderMadeRings(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
+	                     int32_t amplitudeIncrement);
 	void renderRings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                 int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,

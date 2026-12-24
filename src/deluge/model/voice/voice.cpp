@@ -3001,8 +3001,11 @@ dontUseCache: {}
 			}
 
 			drumVoice->setPolyModEnvelope(sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)]);
-			drumVoice->render(sound.sources[s].drumPatch(), modulatedDrumControls(*paramManager, sourceValues),
-			                  renderBuffer, numSamples, phaseIncrement, sourceAmplitude, amplitudeIncrement);
+			if (!drumVoice->renderAhead(sound.sources[s].drumPatch(), renderBuffer, numSamples, sourceAmplitude,
+			                            amplitudeIncrement)) {
+				drumVoice->render(sound.sources[s].drumPatch(), modulatedDrumControls(*paramManager, sourceValues),
+				                  renderBuffer, numSamples, phaseIncrement, sourceAmplitude, amplitudeIncrement);
+			}
 
 			if (stereoBuffer) {
 				for (int32_t i = 0; i < numSamples; i++) {

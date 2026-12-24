@@ -1405,14 +1405,18 @@ void Voice::renderMetal(int32_t* out, int32_t n, int32_t& amplitude, int32_t amp
 	}
 }
 
+bool Voice::renderMadeRings(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
+                            int32_t amplitudeIncrement) {
+	// A new note, or another engine picked, is heard at once
+	if (pendingTrigger_ || !settingsValid_ || patch.bytes()[Patch::ENGINE] != rawPatch_[Patch::ENGINE]
+	    || !isRings(settings_.engine)) {
+		return false;
+	}
+	return rings::renderMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement);
+}
+
 void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
                    uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
-	// RINGS works 64 samples at a time and only looks at its settings then: what's worked out already just plays
-	if (isRings(settings_.engine) && settingsValid_ && !pendingTrigger_ && ringsReady_ && rings_ != nullptr
-	    && patch.bytes()[Patch::ENGINE] == rawPatch_[Patch::ENGINE]
-	    && rings::renderMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement)) {
-		return;
-	}
 	updateSettings(patch, controls);
 	if (isBrophet(settings_.engine)) {
 		renderBrophet(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
