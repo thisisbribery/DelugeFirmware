@@ -1897,7 +1897,11 @@ skipUnisonPart: {}
 			dsp::foldBufferPolyApproximation(oscBuffer, oscBufferEnd, paramFinalValues[params::LOCAL_FOLD]);
 		}
 		// Filters
+		deluge::dsp::filter::lightStereo =
+		    (deluge::cpu_meter::variant & deluge::cpu_meter::kLightStereo) != 0 && synthMode == SynthMode::SUBTRACTIVE
+		    && (sound.sources[0].oscType == OscType::BRIBERSAW || sound.sources[1].oscType == OscType::BRIBERSAW);
 		filterSet.renderLongStereo(oscBuffer, oscBufferEnd, voiceFeedback);
+		deluge::dsp::filter::lightStereo = false;
 		deluge::cpu_meter::probeStep(2);
 		deluge::dsp::drum_synth::broog::filterFm.numSamples = 0; // BROOG's FILTER MOD is this voice's alone
 

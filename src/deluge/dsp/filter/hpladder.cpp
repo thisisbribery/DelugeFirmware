@@ -107,6 +107,12 @@ template <typename F>
 }
 // filter an interleaved stereo buffer
 [[gnu::hot]] void HpLadderFilter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
+	if (lightStereo && morph_ == 0 && hpfProcessedResonance <= 750000000) {
+		const q31_t move = std::max(fc, -(ONE_Q31 >> 8));
+		std::abs(move) < kLowMove ? lightLoop<true>(startSample, endSample, move)
+		                          : lightLoop<false>(startSample, endSample, move);
+		return;
+	}
 	if ((cpu_meter::variant & cpu_meter::kStereoInTurn) != 0) [[unlikely]] { // TEST BINS ONLY
 		dispatch([&]<int kSaturation, bool kMorph>() {
 			doFilterStereoInTurnT<kSaturation, kMorph>(startSample, endSample);
@@ -191,6 +197,72 @@ LADDER_IN_ORDER void HpLadderFilter::doFilterStereoT(q31_t* startSample, q31_t* 
 	}
 	l.hpfLastWorkingValue = lastL;
 	r.hpfLastWorkingValue = lastR;
+}
+/// doFilterStereoT<0, false>(), lighter (see lightStereo)
+template <bool kLow>
+LADDER_AS_WRITTEN void HpLadderFilter::lightLoop(q31_t* sample, q31_t* endSample, q31_t move) {
+	q31_t l1 = l.hpfHPF1.memory, l2 = l.hpfHPF3.memory, l3 = l.hpfLPF1.memory;
+	q31_t r1 = r.hpfHPF1.memory, r2 = r.hpfHPF3.memory, r3 = r.hpfLPF1.memory;
+	const uint32_t backs = two(up<4>(multiply_32x32_rshift32(divideByTotalMoveability, hpfHPF3Feedback)),
+	                           up<4>(multiply_32x32_rshift32(divideByTotalMoveability, hpfLPF1Feedback)));
+	const uint32_t scales = two(up<2>(divideByTotalMoveability), up<2>(hpfDivideByProcessedResonance));
+	const uint32_t moves = two(0, kLow ? up<3>(move) : move);
+	q31_t aL, aR;
+	do {
+		q31_t xL = minus(sample[0], l1);
+		q31_t xR = minus(sample[1], r1);
+		aL = timesLow(l2, backs);
+		aR = timesLow(r2, backs);
+		q31_t byL = timesHigh(xL, moves);
+		q31_t byR = timesHigh(xR, moves);
+		aL = plusTimesHigh(aL, l3, backs);
+		aR = plusTimesHigh(aR, r3, backs);
+		if constexpr (kLow) {
+			xL = minus(xL, byL >> 2);
+			xR = minus(xR, byR >> 2);
+			l1 = plus(l1, byL >> 1);
+			r1 = plus(r1, byR >> 1);
+		}
+		else {
+			xL = minus(xL, up<1>(byL));
+			xR = minus(xR, up<1>(byR));
+			l1 = plus(l1, up<2>(byL));
+			r1 = plus(r1, up<2>(byR));
+		}
+		aL = plusTimesLow(aL, xL, scales);
+		aR = plusTimesLow(aR, xR, scales);
+		aL = up<3>(aL);
+		aR = up<3>(aR);
+		xL = minus(aL, l2);
+		xR = minus(aR, r2);
+		byL = timesHigh(xL, moves);
+		byR = timesHigh(xR, moves);
+		const q31_t madeL = timesHigh(aL, scales);
+		const q31_t madeR = timesHigh(aR, scales);
+		if constexpr (kLow) {
+			xL = minus(xL, byL >> 2);
+			xR = minus(xR, byR >> 2);
+			l2 = plus(l2, byL >> 1);
+			r2 = plus(r2, byR >> 1);
+		}
+		else {
+			xL = minus(xL, up<1>(byL));
+			xR = minus(xR, up<1>(byR));
+			l2 = plus(l2, up<2>(byL));
+			r2 = plus(r2, up<2>(byR));
+		}
+		xL = timesHigh(minus(xL, l3), moves);
+		xR = timesHigh(minus(xR, r3), moves);
+		sample[0] = up<5>(madeL);
+		sample[1] = up<5>(madeR);
+		sample += 2;
+		l3 = plus(l3, kLow ? xL >> 1 : up<2>(xL));
+		r3 = plus(r3, kLow ? xR >> 1 : up<2>(xR));
+	} while (sample < endSample);
+	l.hpfHPF1.memory = l1, l.hpfHPF3.memory = l2, l.hpfLPF1.memory = l3;
+	r.hpfHPF1.memory = r1, r.hpfHPF3.memory = r2, r.hpfLPF1.memory = r3;
+	l.hpfLastWorkingValue = static_cast<uint32_t>(lshiftAndSaturate<2>(aL)) + 2147483648u;
+	r.hpfLastWorkingValue = static_cast<uint32_t>(lshiftAndSaturate<2>(aR)) + 2147483648u;
 }
 /// TEST BINS ONLY, for timing against
 template <int kSaturation, bool kMorph>

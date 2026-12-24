@@ -8,7 +8,8 @@ namespace deluge::cpu_meter {
 /// TEST BINS ONLY: code paths the bench can put back to the old ones while a song plays (host 03 40 <bits>, echoed in
 /// the CPU stream), to time and hear old against new in one bin. 0 = all new. Not for a release.
 inline uint8_t variant = 0;
-// Bit 1 is free
+constexpr uint8_t kLightStereo = 1;  ///< BRIBERSAW's stereo ladders with 16 bit settings (ladder_components.h). Not bit
+                                     ///< for bit: for the ear to judge
 constexpr uint8_t kCheaperRings = 2; ///< BRINGS' strings and modes go to half rate once nothing much is left over 8
                                      ///< kHz. Sounds a little different: for the ear to judge
 constexpr uint8_t kRingsInSdram = 4; ///< BRINGS voices live in SDRAM, whatever there is on-chip (from the next note on)

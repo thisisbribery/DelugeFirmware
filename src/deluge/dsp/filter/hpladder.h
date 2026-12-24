@@ -74,6 +74,8 @@ private:
 	void doFilterT(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement);
 	template <int kSaturation, bool kMorph>
 	void doFilterStereoT(q31_t* startSample, q31_t* endSample);
+	template <bool kLow>
+	void lightLoop(q31_t* startSample, q31_t* endSample, q31_t move); ///< See lightStereo
 	template <int kSaturation, bool kMorph>
 	void doFilterStereoInTurnT(q31_t* startSample, q31_t* endSample); // TEST BINS ONLY
 	template <typename F>
