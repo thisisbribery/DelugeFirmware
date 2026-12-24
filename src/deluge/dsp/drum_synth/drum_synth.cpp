@@ -2405,48 +2405,6 @@ void Voice::renderTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 
 namespace deluge::dsp::drum_synth {
 
-broog::Settings broogSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
-	using S = DrumControls;
-	broog::Settings s{};
-	auto wave = [&](Patch::Param w) {
-		return static_cast<broog::Wave>(std::min<uint8_t>(p[w], static_cast<uint8_t>(broog::Wave::NUM) - 1));
-	};
-	auto range = [&](Patch::Param r) {
-		return static_cast<broog::Range>(std::min<uint8_t>(p[r], static_cast<uint8_t>(broog::Range::NUM) - 1));
-	};
-	s.wave = {wave(Patch::BROOG_WAVE1), wave(Patch::BROOG_WAVE2), wave(Patch::BROOG_WAVE3)};
-	s.osc3Keys = p[Patch::BROOG_OSC3_KEYS] != 0;
-	const float osc3Freq = ringsKnob(controls, S::BROOG_OSC3_FREQ);
-	s.semitones = {broog::rangeSemis(range(Patch::BROOG_RANGE1)),
-	               broog::rangeSemis(range(Patch::BROOG_RANGE2))
-	                   + broog::osc2Semis(ringsKnob(controls, S::BROOG_OSC2_FREQ)),
-	               broog::rangeSemis(range(Patch::BROOG_RANGE3)) + broog::osc3Semis(osc3Freq)};
-	s.osc3FreeSemis = broog::rangeSemis(range(Patch::BROOG_RANGE3)) + broog::osc3FreeSemis(osc3Freq);
-	s.gain = {broog::channel(ringsKnob(controls, S::BROOG_MIX1), s.wave[0]),
-	          broog::channel(ringsKnob(controls, S::BROOG_MIX2), s.wave[1]),
-	          broog::channel(ringsKnob(controls, S::BROOG_MIX3), s.wave[2])};
-	s.pink = p[Patch::BROOG_PINK] != 0;
-	s.noise = broog::noiseChannel(ringsKnob(controls, S::BROOG_NOISE), s.pink);
-	// The mixer's rockers: a source switched off is silent whatever its volume (the oscillator still runs, so osc 3
-	// keeps modulating)
-	const uint8_t off = p[Patch::BROOG_MIX_OFF];
-	for (int32_t i = 0; i < 3; i++) {
-		if ((off >> i) & 1) {
-			s.gain[i] = 0.f;
-		}
-	}
-	if ((off & 8) != 0) {
-		s.noise = 0.f;
-	}
-	s.oscMod = p[Patch::BROOG_OSC_MOD] != 0;
-	s.filterMod = p[Patch::BROOG_FILTER_MOD] != 0;
-	s.modMix = ringsKnob(controls, S::BROOG_MOD_MIX);
-	s.modDepth = broog::wheelDepth(ringsKnob(controls, S::BROOG_MOD_AMOUNT));
-	s.sync = p[Patch::BROOG_SYNC] != 0;
-	s.fm = ringsKnob(controls, S::BROOG_FM);
-	return s;
-}
-
 DrumControls broogControlsFor() {
 	using S = DrumControls;
 	DrumControls c;
@@ -2486,31 +2444,12 @@ void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 		seed += 0x9E3779B9;
 		broog::trigger(xia_.broog, ringsKnob(controls, DrumControls::BROOG_SLOP), seed);
 	}
-	const broog::Settings s = broogSettings(p, controls);
+	static_assert(DrumControls::BROOG_OSC2_FREQ == broog::OSC2_FREQ && DrumControls::BROOG_FM == broog::FM);
+	static_assert(Patch::BROOG_MIX_OFF - Patch::BROOG_WAVE1 + 1 == sizeof(broog::Switches));
+	broog::configure(xia_.broog, controls.values.data(), p.data() + Patch::BROOG_WAVE1);
 	// FILTER MOD for the ladder: this voice's first unison part to render fills it, the ladder takes it (see
 	// broog::FilterFm)
-	auto& fm = broog::filterFm;
-	float* fmOut = nullptr;
-	if (s.filterMod && s.modDepth > 0.f && fm.numSamples == 0 && numSamples <= broog::FilterFm::kMaxSamples) {
-		fmOut = fm.octaves.data();
-	}
-
-	constexpr int32_t kChunk = 64;
-	std::array<float, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		broog::render(xia_.broog, s, basePhaseIncrement, chunk.data(), n,
-		              (fmOut != nullptr) ? fmOut + (out - buffer) : nullptr);
-		// A full sawtooth lands as BRUNO106's does.
-		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
-		out += n;
-		remaining -= n;
-	}
-	if (fmOut != nullptr) {
-		fm.numSamples = numSamples;
-	}
+	broog::render(xia_.broog, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement, &broog::filterFm);
 }
 
 } // namespace deluge::dsp::drum_synth
