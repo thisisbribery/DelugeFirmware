@@ -26,7 +26,6 @@
 
 #include "dsp/drum_synth/drum_synth.h"
 #include "definitions.h"
-#include "processing/engines/cpu_variant.h"
 #include "util/fixedpoint.h"
 #include <algorithm>
 #include <arm_neon.h>
@@ -2234,18 +2233,6 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
 
 namespace deluge::dsp::drum_synth {
 
-// (used by the old sound only, see cpu_meter::variant)
-bruno106::Settings bruno106Settings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
-	using S = DrumControls;
-	bruno106::Settings s{};
-	s.sawOn = p[Patch::BRUNO_SAW] != 0;
-	s.pulseOn = p[Patch::BRUNO_PULSE] != 0;
-	s.pw = ringsKnob(controls, S::BRUNO_PW);
-	s.sub = bruno106::subLevel(ringsKnob(controls, S::BRUNO_SUB));
-	s.noise = bruno106::noiseLevel(ringsKnob(controls, S::BRUNO_NOISE));
-	return s;
-}
-
 DrumControls bruno106ControlsFor() {
 	using S = DrumControls;
 	DrumControls c;
@@ -2265,17 +2252,10 @@ DrumControls bruno106ControlsFor() {
 void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
-	const bool oldSound = (cpu_meter::variant & cpu_meter::kOldBrunoOsc) != 0;
-	if (!bruno106Ready_ || bruno106Old_ != oldSound) {
-		bruno106Old_ = oldSound;
+	if (!bruno106Ready_) {
 		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = broogReady_ = brash101Ready_ = false;
 		xiaEngine_ = Engine::DRUM;
-		if (oldSound) {
-			xia_.bruno106 = bruno106::Voice{};
-		}
-		else {
-			xia_.bruno106Dco = bruno106::DcoVoice{};
-		}
+		xia_.bruno106Dco = bruno106::DcoVoice{};
 		bruno106Ready_ = true;
 		pendingTrigger_ = true;
 	}
@@ -2284,47 +2264,25 @@ void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 		// Each note its own slop and starting phase
 		static uint32_t seed = 0x6A09E667;
 		seed += 0x9E3779B9;
-		if (oldSound) {
-			bruno106::trigger(xia_.bruno106, ringsKnob(controls, DrumControls::BRUNO_SLOP), seed);
-		}
-		else {
-			bruno106::triggerDco(xia_.bruno106Dco, ringsKnob(controls, DrumControls::BRUNO_SLOP), seed);
-		}
+		bruno106::triggerDco(xia_.bruno106Dco, ringsKnob(controls, DrumControls::BRUNO_SLOP), seed);
 	}
-	if (!oldSound) {
-		// The knobs are converted when they move, which most buffers they don't
-		bruno106::DcoVoice& v = xia_.bruno106Dco;
-		bruno106::DcoSettings& s = v.settings;
-		const int32_t pw = controls.values[DrumControls::BRUNO_PW], sub = controls.values[DrumControls::BRUNO_SUB],
-		              noise = controls.values[DrumControls::BRUNO_NOISE];
-		if (((pw ^ v.rawPw) | (sub ^ v.rawSub) | (noise ^ v.rawNoise)) != 0 || !v.started) {
-			auto knob = [](int32_t raw) { return std::clamp<int32_t>(DrumControls::toKnob(raw), 0, 0x7F00); };
-			v.rawPw = pw;
-			v.rawSub = sub;
-			v.rawNoise = noise;
-			s.pw = knob(pw);
-			s.sub = knob(sub);
-			s.noise = knob(noise);
-		}
-		s.sawOn = p[Patch::BRUNO_SAW] != 0;
-		s.pulseOn = p[Patch::BRUNO_PULSE] != 0;
-		bruno106::renderDco(v, s, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
-		return;
+	// The knobs are converted when they move, which most buffers they don't
+	bruno106::DcoVoice& v = xia_.bruno106Dco;
+	bruno106::DcoSettings& s = v.settings;
+	const int32_t pw = controls.values[DrumControls::BRUNO_PW], sub = controls.values[DrumControls::BRUNO_SUB],
+	              noise = controls.values[DrumControls::BRUNO_NOISE];
+	if (((pw ^ v.rawPw) | (sub ^ v.rawSub) | (noise ^ v.rawNoise)) != 0 || !v.started) {
+		auto knob = [](int32_t raw) { return std::clamp<int32_t>(DrumControls::toKnob(raw), 0, 0x7F00); };
+		v.rawPw = pw;
+		v.rawSub = sub;
+		v.rawNoise = noise;
+		s.pw = knob(pw);
+		s.sub = knob(sub);
+		s.noise = knob(noise);
 	}
-	const bruno106::Settings s = bruno106Settings(p, controls);
-
-	constexpr int32_t kChunk = 64;
-	std::array<float, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		bruno106::render(xia_.bruno106, s, basePhaseIncrement, chunk.data(), n);
-		// A full saw lands as BROPHET's does.
-		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
-		out += n;
-		remaining -= n;
-	}
+	s.sawOn = p[Patch::BRUNO_SAW] != 0;
+	s.pulseOn = p[Patch::BRUNO_PULSE] != 0;
+	bruno106::renderDco(v, s, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
 }
 
 } // namespace deluge::dsp::drum_synth
@@ -2463,20 +2421,6 @@ void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 
 namespace deluge::dsp::drum_synth {
 
-brash101::Settings brash101Settings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
-	using S = DrumControls;
-	brash101::Settings s{};
-	// The SH-101's mixer pots are linear (100k B)
-	s.pulse = ringsKnob(controls, S::BRASH_PULSE);
-	s.saw = ringsKnob(controls, S::BRASH_SAW);
-	s.sub = ringsKnob(controls, S::BRASH_SUB);
-	s.noise = ringsKnob(controls, S::BRASH_NOISE);
-	s.pw = ringsKnob(controls, S::BRASH_PW);
-	s.subMode = static_cast<brash101::SubMode>(
-	    std::min<uint8_t>(p[Patch::BRASH_SUB_MODE], static_cast<uint8_t>(brash101::SubMode::NUM) - 1));
-	return s;
-}
-
 DrumControls brash101ControlsFor() {
 	using S = DrumControls;
 	DrumControls c;
@@ -2498,17 +2442,10 @@ DrumControls brash101ControlsFor() {
 void Voice::renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
-	const bool oldSound = (cpu_meter::variant & cpu_meter::kOldBrunoOsc) != 0;
-	if (!brash101Ready_ || brash101Old_ != oldSound) {
-		brash101Old_ = oldSound;
+	if (!brash101Ready_) {
 		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ = false;
 		xiaEngine_ = Engine::DRUM;
-		if (oldSound) {
-			xia_.brash101 = brash101::Voice{};
-		}
-		else {
-			xia_.brash101Vco = brash101::VcoVoice{};
-		}
+		xia_.brash101Vco = brash101::VcoVoice{};
 		brash101Ready_ = true;
 		pendingTrigger_ = true;
 	}
@@ -2517,36 +2454,14 @@ void Voice::renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 		// Each note its own slop; the VCO keeps running through a mono voice's notes
 		static uint32_t seed = 0xA54FF53A;
 		seed += 0x9E3779B9;
-		if (oldSound) {
-			brash101::trigger(xia_.brash101, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
-		}
-		else {
-			brash101::triggerVco(xia_.brash101Vco, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
-		}
+		brash101::triggerVco(xia_.brash101Vco, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
 	}
-	if (!oldSound) {
-		using S = DrumControls;
-		auto knob = [&](int32_t slot) { return std::clamp<int32_t>(S::toKnob(controls.values[slot]), 0, 0x7F00); };
-		const brash101::VcoSettings s{knob(S::BRASH_PULSE), knob(S::BRASH_SAW),
-		                              knob(S::BRASH_SUB),   knob(S::BRASH_NOISE),
-		                              knob(S::BRASH_PW),    static_cast<brash101::SubMode>(p[Patch::BRASH_SUB_MODE])};
-		brash101::renderVco(xia_.brash101Vco, s, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
-		return;
-	}
-	const brash101::Settings s = brash101Settings(p, controls);
-
-	constexpr int32_t kChunk = 64;
-	std::array<float, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		brash101::render(xia_.brash101, s, basePhaseIncrement, chunk.data(), n);
-		// A full sawtooth lands as BRUNO106's does.
-		addFloatChunk(out, chunk.data(), n, amplitude, amplitudeIncrement);
-		out += n;
-		remaining -= n;
-	}
+	using S = DrumControls;
+	auto knob = [&](int32_t slot) { return std::clamp<int32_t>(S::toKnob(controls.values[slot]), 0, 0x7F00); };
+	const brash101::VcoSettings s{knob(S::BRASH_PULSE), knob(S::BRASH_SAW),
+	                              knob(S::BRASH_SUB),   knob(S::BRASH_NOISE),
+	                              knob(S::BRASH_PW),    static_cast<brash101::SubMode>(p[Patch::BRASH_SUB_MODE])};
+	brash101::renderVco(xia_.brash101Vco, s, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
 }
 
 } // namespace deluge::dsp::drum_synth

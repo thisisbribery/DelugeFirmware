@@ -18,7 +18,6 @@
 #include "dsp/filter/filter_set.h"
 #include "definitions_cxx.hpp"
 #include "model/global_effectable/output_stage_gain.h"
-#include "processing/engines/cpu_variant.h"
 
 namespace deluge::dsp::filter {
 
@@ -77,20 +76,12 @@ q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate ster
 				lpfilter.brophet.filterMono(startSample, endSample, sampleIncrement);
 			}
 		}
-		else if (brunoFast_ && (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101)) {
+		else if (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101) {
 			if (feedback) {
 				lpfilter.bruno106Fast.filterMonoFeedback(startSample, endSample, sampleIncrement, feedbackL_, feedback);
 			}
 			else {
 				lpfilter.bruno106Fast.filterMono(startSample, endSample, sampleIncrement);
-			}
-		}
-		else if (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101) {
-			if (feedback) {
-				lpfilter.bruno106.filterMonoFeedback(startSample, endSample, sampleIncrement, feedbackL_, feedback);
-			}
-			else {
-				lpfilter.bruno106.filterMono(startSample, endSample, sampleIncrement);
 			}
 		}
 		else if (lpfMode_ == FilterMode::BROOG) {
@@ -138,20 +129,12 @@ q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate ster
 				lpfilter.brophet.filterStereo(startSample, endSample);
 			}
 		}
-		else if (brunoFast_ && (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101)) {
+		else if (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101) {
 			if (feedback) {
 				lpfilter.bruno106Fast.filterStereoFeedback(startSample, endSample, feedbackL_, feedbackR_, feedback);
 			}
 			else {
 				lpfilter.bruno106Fast.filterStereo(startSample, endSample);
-			}
-		}
-		else if (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101) {
-			if (feedback) {
-				lpfilter.bruno106.filterStereoFeedback(startSample, endSample, feedbackL_, feedbackR_, feedback);
-			}
-			else {
-				lpfilter.bruno106.filterStereo(startSample, endSample);
 			}
 		}
 		else if (lpfMode_ == FilterMode::BROOG) {
@@ -311,20 +294,11 @@ int32_t FilterSet::setConfig(q31_t lpfFrequency, q31_t lpfResonance, FilterMode 
 			}
 			filterGain = lpfilter.brophet.configure(lpfFrequency, lpfResonance, lpfMode_, lpfMorph, filterGain);
 		}
-		else if ((lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101)
-		         && (cpu_meter::variant & cpu_meter::kOldBrunoFilter) == 0) { // TEST ONLY: the old one stays for A/B
-			if (lastLPFMode_ != lpfMode_ || !brunoFast_) {                    // from another filter, or between the two
+		else if (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101) {
+			if (lastLPFMode_ != lpfMode_) { // from another filter, or between the two
 				lpfilter.bruno106Fast.reset(lastLPFMode_ == FilterMode::OFF);
 			}
-			brunoFast_ = true;
 			filterGain = lpfilter.bruno106Fast.configure(lpfFrequency, lpfResonance, lpfMode_, lpfMorph, filterGain);
-		}
-		else if (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101) {
-			if (lastLPFMode_ != lpfMode_ || brunoFast_) { // from another filter, or between BRUNO106 and BRASH101
-				brunoFast_ = false;
-				lpfilter.bruno106.reset(lastLPFMode_ == FilterMode::OFF);
-			}
-			filterGain = lpfilter.bruno106.configure(lpfFrequency, lpfResonance, lpfMode_, lpfMorph, filterGain);
 		}
 		else if (lpfMode_ == FilterMode::BROOG) {
 			if (lastLPFMode_ != FilterMode::BROOG) {

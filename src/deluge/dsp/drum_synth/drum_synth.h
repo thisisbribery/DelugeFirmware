@@ -642,14 +642,8 @@ brophet::Settings brophetSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& 
 /// BROPHET's starting knobs: both oscillators full, osc B a few cents up, a little drift
 DrumControls brophetControlsFor();
 
-/// BRUNO106's settings from its controls and patch
-bruno106::Settings bruno106Settings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
-
 /// BRUNO106's starting knobs: square width, no sub or noise, a little slop
 DrumControls bruno106ControlsFor();
-
-/// BRASH101's settings from its controls and patch
-brash101::Settings brash101Settings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
 
 /// BRASH101's starting knobs: the saw up, square width, the rest down, a little slop
 DrumControls brash101ControlsFor();
@@ -825,10 +819,8 @@ private:
 		gin::Voice gin;
 		ultrakik::Voice ultrakik;
 		brophet::Voice brophet;
-		bruno106::Voice bruno106;
 		bruno106::DcoVoice bruno106Dco;
 		broog::Voice broog;
-		brash101::Voice brash101;
 		brash101::VcoVoice brash101Vco;
 		tribe::Voice tribe;
 	} xia_{};
@@ -839,11 +831,9 @@ private:
 	bool ginReady_ = false;               ///< xia_ holds GIN's state
 	bool ultrakikReady_ = false;          ///< xia_ holds ULTRAKIK's state
 	bool brophetReady_ = false;           ///< xia_ holds BROPHET's state
-	bool bruno106Old_ = false;            ///< TEST ONLY: that state is the old oscillator's (cpu_meter::variant)
 	bool bruno106Ready_ = false;          ///< xia_ holds BRUNO106's state
 	bool broogReady_ = false;             ///< xia_ holds BROOG's state
 	bool brash101Ready_ = false;          ///< xia_ holds BRASH101's state
-	bool brash101Old_ = false;            ///< TEST ONLY: that state is the old oscillator's (cpu_meter::variant)
 	bool tribeReady_ = false;             ///< xia_ holds TRIBE's state
 	int32_t polyModEnvelope_ = INT32_MIN; ///< BROPHET's poly mod envelope, as the Deluge gives it
 	rings::Voice* rings_ = nullptr;       ///< RINGS' state, given by the Deluge voice

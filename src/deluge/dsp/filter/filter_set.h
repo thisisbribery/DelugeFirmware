@@ -20,7 +20,6 @@
 #include "definitions_cxx.hpp"
 #include "dsp/filter/broog.h"
 #include "dsp/filter/brophet.h"
-#include "dsp/filter/bruno106.h"
 #include "dsp/filter/bruno106_fast.h"
 #include "dsp/filter/chip_filter.h"
 #include "dsp/filter/hpladder.h"
@@ -38,7 +37,6 @@ union LowPass {
 	LpLadderFilter ladder;
 	SVFilter svf;
 	BrophetFilter brophet;
-	Bruno106Filter bruno106;
 	Bruno106FastFilter bruno106Fast;
 	BroogFilter broog;
 	ChipFilter chip;
@@ -93,7 +91,6 @@ private:
 	LowPass lpfilter;
 	HighPass hpfilter;
 
-	bool brunoFast_; ///< The LPF memory is bruno106Fast's
 	bool LPFOn;
 	bool HPFOn;
 

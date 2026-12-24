@@ -5,7 +5,7 @@
  * Deluge integration Copyright © 2026 the Deluge community.
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * The chorus of bruno106_chorus.h in whole numbers: the same two lines swept in antiphase, the same modes. The delay
+ * KR-106's chorus in whole numbers: the same two lines swept in antiphase, the same modes. The delay
  * lines' treble roll off is a three point average on the way in plus the straight line between two samples on the way
  * out; their input saturation (about 1% at normal levels) is left out. Not affiliated with or endorsed by Roland.
  */

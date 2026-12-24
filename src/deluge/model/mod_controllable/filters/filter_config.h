@@ -27,12 +27,12 @@ enum class FilterMode {
 	TRANSISTOR_24DB,
 	TRANSISTOR_24DB_DRIVE, // filter logic relies on ladders being first and contiguous
 	BROPHET,  // Pro-54's old filter (see dsp/filter/brophet.h). Counted with the ladders: its morph is drive
-	BRUNO106, // KR-106's IR3109 filter (see dsp/filter/bruno106.h). Counted with the ladders: its morph is drive
+	BRUNO106, // KR-106's IR3109 filter (see dsp/filter/bruno106_fast.h). Counted with the ladders: its morph is drive
 	BROOG,    // CA-72's transistor ladder (see dsp/filter/broog.h). Counted with the ladders: its morph is drive
 	CHIP,     // An old sound chip's multimode filter (see dsp/filter/chip_filter.h). With the ladders; morph = its mode
-	BRASH101, // The IR3109 with the SH-101's resonance loop (BRUNO106's filter, see dsp/filter/bruno106.h). Morph =
-	          // drive
-	SVF_BAND, // first HPF mode
+	BRASH101, // The IR3109 with the SH-101's resonance loop (BRUNO106's filter, see dsp/filter/bruno106_fast.h). Morph
+	          // = drive
+	SVF_BAND,  // first HPF mode
 	SVF_NOTCH, // last LPF mode
 	HPLADDER,
 	OFF, // Keep last as a sentinel. Signifies that the filter is not on, used for filter reset logic
