@@ -166,8 +166,9 @@ void fillFor(int32_t* out, int32_t n, const Ramps& r, Gains g, Gains d) {
 	return pulse ? fill<true, false, kAdd, false>(out, n, r, g, d) : fill<false, false, kAdd, false>(out, n, r, g, d);
 }
 
-/// Two oscillators at still levels in one pass, without triangles
-template <bool kPulseA, bool kPulseB>
+/// Two oscillators at still levels in one pass, the first without a triangle. Eight at a time, each step for both
+/// fours, as every one waits on the step before.
+template <bool kPulseA, bool kPulseB, bool kTriB>
 void fillBoth(int32_t* out, int32_t n, const Ramps& ra, Gains ga, const Ramps& rb, Gains gb) {
 	const uint32x4_t lanes = {1, 2, 3, 4};
 	auto start = [&](uint32_t phase, uint32_t inc) { return vmlaq_n_u32(vdupq_n_u32(phase), lanes, inc); };
@@ -176,21 +177,66 @@ void fillBoth(int32_t* out, int32_t n, const Ramps& ra, Gains ga, const Ramps& r
 	const uint32x4_t a4 = vdupq_n_u32(ra.inc * 4), b4 = vdupq_n_u32(rb.inc * 4);
 	const uint32x4_t pa4 = vdupq_n_u32(ra.pulseInc * 4), pb4 = vdupq_n_u32(rb.pulseInc * 4);
 	const int32x2_t ramps = {ga.ramp, gb.ramp}, pulses = {ga.pulse, gb.pulse};
-	for (int32_t i = 0; i < n; i += 4) {
-		int32x4_t x = vqrdmulhq_lane_s32(vreinterpretq_s32_u32(a), ramps, 0);
+	// (the triangle as fill()'s)
+	const int32x4_t late = vdupq_n_s32(-static_cast<int32_t>(rb.inc >> 2)), middle = vdupq_n_s32(1 << 29);
+	const int32x2_t gt = vdup_n_s32(gb.tri * 2);
+	for (int32_t i = 0; i < n; i += 8) {
+		const int32x4_t sa = vreinterpretq_s32_u32(a), sb = vreinterpretq_s32_u32(b);
 		a = vaddq_u32(a, a4);
-		x = vaddq_s32(x, vqrdmulhq_lane_s32(vreinterpretq_s32_u32(b), ramps, 1));
 		b = vaddq_u32(b, b4);
+		const int32x4_t sa2 = vreinterpretq_s32_u32(a), sb2 = vreinterpretq_s32_u32(b);
+		a = vaddq_u32(a, a4);
+		b = vaddq_u32(b, b4);
+		int32x4_t x = vqrdmulhq_lane_s32(sa, ramps, 0), y = vqrdmulhq_lane_s32(sa2, ramps, 0);
+		const int32x4_t xb = vqrdmulhq_lane_s32(sb, ramps, 1), yb = vqrdmulhq_lane_s32(sb2, ramps, 1);
+		int32x4_t t, t2;
+		if constexpr (kTriB) {
+			const int32x4_t sign = vshrq_n_s32(sb, 31), sign2 = vshrq_n_s32(sb2, 31);
+			t = vshrq_n_s32(veorq_s32(sb, sign), 1);
+			t2 = vshrq_n_s32(veorq_s32(sb2, sign2), 1);
+			t = vaddq_s32(t, vsubq_s32(veorq_s32(late, sign), middle));
+			t2 = vaddq_s32(t2, vsubq_s32(veorq_s32(late, sign2), middle));
+			t = vqrdmulhq_lane_s32(t, gt, 0);
+			t2 = vqrdmulhq_lane_s32(t2, gt, 0);
+		}
+		x = vaddq_s32(x, xb);
+		y = vaddq_s32(y, yb);
 		if constexpr (kPulseA) {
-			x = vsubq_s32(x, vqrdmulhq_lane_s32(vreinterpretq_s32_u32(pa), pulses, 0));
+			const int32x4_t q = vqrdmulhq_lane_s32(vreinterpretq_s32_u32(pa), pulses, 0);
 			pa = vaddq_u32(pa, pa4);
+			const int32x4_t q2 = vqrdmulhq_lane_s32(vreinterpretq_s32_u32(pa), pulses, 0);
+			pa = vaddq_u32(pa, pa4);
+			x = vsubq_s32(x, q);
+			y = vsubq_s32(y, q2);
 		}
 		if constexpr (kPulseB) {
-			x = vsubq_s32(x, vqrdmulhq_lane_s32(vreinterpretq_s32_u32(pb), pulses, 1));
+			const int32x4_t q = vqrdmulhq_lane_s32(vreinterpretq_s32_u32(pb), pulses, 1);
 			pb = vaddq_u32(pb, pb4);
+			const int32x4_t q2 = vqrdmulhq_lane_s32(vreinterpretq_s32_u32(pb), pulses, 1);
+			pb = vaddq_u32(pb, pb4);
+			x = vsubq_s32(x, q);
+			y = vsubq_s32(y, q2);
+		}
+		if constexpr (kTriB) {
+			x = vaddq_s32(x, t);
+			y = vaddq_s32(y, t2);
 		}
 		vst1q_s32(out + i, x);
+		vst1q_s32(out + i + 4, y);
 	}
+}
+
+/// fillBoth() with what these waves need
+[[gnu::always_inline]] inline void fillBothFor(int32_t* out, int32_t n, const Ramps& ra, Gains ga, const Ramps& rb,
+                                               Gains gb) {
+	if (gb.tri != 0) {
+		// (a pulse at no level is right too, and rarely the case)
+		return fillBoth<true, true, true>(out, n, ra, ga, rb, gb);
+	}
+	if (ga.pulse != 0) {
+		return (gb.pulse != 0 ? fillBoth<true, true, false> : fillBoth<true, false, false>)(out, n, ra, ga, rb, gb);
+	}
+	return (gb.pulse != 0 ? fillBoth<false, true, false> : fillBoth<false, false, false>)(out, n, ra, ga, rb, gb);
 }
 
 /// The edges of those waves
@@ -672,11 +718,26 @@ void useSettings(Voice& v, const Settings& s) {
 		at = k;
 	});
 	// The waves: each run over the end of the one before
-	fillFor<false>(mix, (num != 0) ? restarts[0].k : n, rampsFrom(v.phaseA, 0), toA, {});
+	const Gains toB{s.sawB + s.pulseB, s.pulseB, s.triB};
+	// One restart is usual: osc B then goes in with osc A's runs
+	const bool both = s.mixB != 0 && num < 2 && (toB.tri == 0 || (toA.pulse != 0 && toB.pulse != 0));
+	auto run = [&](int32_t k, int32_t end, uint32_t phase) {
+		if (both) {
+			const auto on = static_cast<uint32_t>(k);
+			fillBothFor(
+			    mix + k, end - k, rampsFrom(phase, k), toA,
+			    {rampsB.phase + rampsB.inc * on, rampsB.inc, rampsB.pulse + rampsB.pulseInc * on, rampsB.pulseInc},
+			    toB);
+		}
+		else {
+			fillFor<false>(mix + k, end - k, rampsFrom(phase, k), toA, {});
+		}
+	};
+	run(0, (num != 0) ? restarts[0].k : n, v.phaseA);
 	for (int32_t i = 0; i < num; i++) {
 		const Restart& r = restarts[i];
 		const int32_t end = (i + 1 < num) ? restarts[i + 1].k : n;
-		fillFor<false>(mix + r.k, end - r.k, rampsFrom(r.now - incA, r.k), toA, {});
+		run(r.k, end, r.now - incA);
 	}
 	mix[0] += v.tail;
 	if ((v.tailSaw | v.tailPulse) != 0) {
@@ -685,9 +746,10 @@ void useSettings(Voice& v, const Settings& s) {
 	}
 	mix[n] = 0;
 	if (s.mixB != 0) {
-		const Gains toB{s.sawB + s.pulseB, s.pulseB, s.triB};
-		fillFor<true>(mix, n, rampsB, toB, {});
-		mix[n] = 0;
+		if (!both) {
+			fillFor<true>(mix, n, rampsB, toB, {});
+			mix[n] = 0;
+		}
 		addEdges(mix, n, rampsB, v.recipB, toB);
 	}
 	// Osc A's edges, by itself and restarted
@@ -906,14 +968,10 @@ void useSettings(Voice& v, const Settings& s) {
 		const Ramps rampsA{v.phaseA, incA, v.phaseA - v.pwA + kHalfCycle, incA - static_cast<uint32_t>(dPwA)};
 		const Gains toA{to[SAW_A] + to[PULSE_A], to[PULSE_A], 0};
 		const Gains toB{to[SAW_B] + to[PULSE_B], to[PULSE_B], to[TRI_B]};
-		const bool both = heardB && !moving && toB.tri == 0;
+		// (a triangle with less than two pulses beside it is cheaper on its own)
+		const bool both = heardB && !moving && (toB.tri == 0 || (toA.pulse != 0 && toB.pulse != 0));
 		if (both) {
-			if (toA.pulse != 0) {
-				(toB.pulse != 0 ? fillBoth<true, true> : fillBoth<true, false>)(mix, n, rampsA, toA, rampsB, toB);
-			}
-			else {
-				(toB.pulse != 0 ? fillBoth<false, true> : fillBoth<false, false>)(mix, n, rampsA, toA, rampsB, toB);
-			}
+			fillBothFor(mix, n, rampsA, toA, rampsB, toB);
 		}
 		else if (moving) {
 			fillFor<false>(mix, n, rampsA, {from[SAW_A] + from[PULSE_A], from[PULSE_A], 0},
