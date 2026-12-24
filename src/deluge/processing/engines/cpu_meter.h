@@ -124,9 +124,9 @@ inline void clearPeak() {
 [[nodiscard]] inline bool timingVoices() {
 	return rendersToTimeVoices > 0;
 }
-/// Whether to time this drum synth oscillator: one in eight, evenly over any number of voices. The timer is a peripheral
+/// Whether to time this drum synth oscillator: one in 32, evenly over any number of voices. The timer is a peripheral
 /// the core waits for, and only these oscillators would pay for it.
-constexpr uint32_t kDrumTimedIn = 8;
+constexpr uint32_t kDrumTimedIn = 32;
 inline uint32_t drumTurn = 0;
 [[nodiscard]] inline bool timingDrumVoice() {
 	return timingVoices() && (drumTurn += 0x9E3779B9u) < 0xFFFFFFFFu / kDrumTimedIn;

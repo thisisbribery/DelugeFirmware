@@ -3790,7 +3790,8 @@ template <int32_t kSamples>
 	fmLevel(y, out, peaks, kSamples, gainFrom * (1.f / 2147483648.f), (gainTo - gainFrom) * (1.f / 2147483648.f / kSamples));
 }
 
-[[gnu::noinline]] void renderFm(Voice& v, const Settings& s, float f0, bool strike, float* out, float* peaks) {
+[[gnu::noinline]] void renderFm(Voice& v, const Settings& s, float f0, const float& position, bool strike, float* out,
+                              float* peaks) {
 	if (strike) {
 		v.fmAmpEnv = 1.f; // FMVoice::TriggerInternalEnvelope
 		v.fmBrightEnv = 1.f;
@@ -3843,7 +3844,7 @@ template <int32_t kSamples>
 	const float target = (lo + hi * (0.5f + envelopeAmount * (v.fmBrightEnv - 0.5f))) * 2.f;
 	const float slew = 0.005f + hi * 0.015f;
 	const float level = 1.f + envelopeAmount * (v.fmAmpEnv - 1.f);
-	FmPart part{f0, modulatorPitch, (s.position - 0.5f) * 2.f, target, slew, level, bitsOf(s.position) < kBits0_5};
+	FmPart part{f0, modulatorPitch, (position - 0.5f) * 2.f, target, slew, level, bitsOf(position) < kBits0_5};
 	// Both bend on their way there, which a note's start needs drawn in shorter lines
 	if (strike || std::fabs(level - v.fmGain) > 0.05f) {
 		constexpr int32_t kPart = 8;
@@ -4229,7 +4230,8 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 	const bool still = !v.moved && !strike;
 	const bool ringing = s.model == Model::MODAL && still && onlyRings(v, s, f0);
 	// The FM voice's runs are the same two at a time, unless the feedback (the position) moves between them
-	const bool steadyFm = s.model == Model::FM && still && bitsOf(s.position) == bitsOf(v.pickedAt)
+	const bool steadyFm = s.model == Model::FM && still
+	                      && (bitsOf(s.position) == bitsOf(v.pickedAt) || (variant & kLongFmRuns) != 0)
 	                      && v.levelValue > 16 * levelOf(kEndLevel); // (Its end is looked for a run at a time)
 	v.run = (ringing || steadyFm || (isStrings && v.steady && still && !v.plActive && (v.wp & kRun) == 0)) ? kLongRun : kRun;
 	alignas(16) float x[kLongRun];
@@ -4256,11 +4258,16 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 		renderString(v, s, f0, strike, x, peaks);
 		break;
 	default:
-		v.pickedAt = s.position;
-		renderFm(v, s, f0, strike, x, peaks);
 		if (steadyFm) {
-			renderFm(v, s, f0, false, x + kRun, peaks + kRun / 8);
+			// (Under kLongFmRuns the position moves in two steps, as it would have, but both are a run late)
+			const float half = 0.5f * (v.pickedAt + s.position);
+			renderFm(v, s, f0, half, false, x, peaks);
+			renderFm(v, s, f0, s.position, false, x + kRun, peaks + kRun / 8);
 		}
+		else {
+			renderFm(v, s, f0, s.position, strike, x, peaks);
+		}
+		v.pickedAt = s.position;
 		break;
 	}
 	v.moved = false;
