@@ -51,6 +51,13 @@ constexpr std::array<int32_t, (1 << kCurveBits) + 2> kCurve = [] {
 	return (y ^ sign) - sign;
 }
 
+/// All but silent, with nothing coming in, the stages work this many bits finer. Pro-54 adds a hair to its second stage
+/// each sample, less than one here, which is what a whistle at full resonance grows from with the oscillators off.
+constexpr int32_t kFineBits = 12;
+constexpr q31_t kNudge = 3436;          ///< 1e-7, that much finer
+constexpr uint32_t kSilent = 1 << 12;   ///< A stage: 66 dB under a loud oscillator
+constexpr uint32_t kSilentIn = 1 << 13; ///< A sample in: with 30 dB of drive it's still small
+
 constexpr uint32_t kSat = static_cast<uint32_t>(0.13335f * 65536.f * 2.f); // 1 = 2^17
 
 /// How the integrators take their frequency: below a half (cutoffs to 3.5 kHz) as it is, from there to one and a half
@@ -58,7 +65,7 @@ constexpr uint32_t kSat = static_cast<uint32_t>(0.13335f * 65536.f * 2.f); // 1 
 enum class Range { LOW, HIGH, ANY };
 
 /// What each sample does, on local copies the compiler can keep in registers
-template <bool kDrive, Range kRange>
+template <bool kDrive, Range kRange, bool kFine = false>
 struct Kernel {
 	State s;
 	uint32_t f;      ///< 1 = 2^30 for ANY. Otherwise the bottom half, signed, 1 = 2^16
@@ -90,6 +97,11 @@ struct Kernel {
 	/// Soft clipper on the fed back output: a parabola up to 4, flat beyond. y (1 - |y| / 8) x 0.13335, whose second
 	/// half the next sample gives back as it takes off the first: that's one multiply less to wait for.
 	[[gnu::always_inline]] void clip() {
+		if constexpr (kFine) { // Far too small to clip
+			fed = mulLow(s.nlpf, kSat);
+			size = 0;
+			return;
+		}
 		const q31_t y = signed_saturate<26>(s.nlpf);
 		fed = mulLow(y, kSat);
 		size = (y ^ (y >> 31)) << 5;
@@ -106,20 +118,73 @@ struct Kernel {
 		else {
 			in = signed_saturate<27>(sample >> 4);
 		}
+		if constexpr (kFine) {
+			in <<= kFineBits;
+		}
 		// Pro-54's two stages, step by step
 		q31_t hpf = (in - (s.lpf + (mulLow(s.bpf, damping) << 2))) - (fed >> 1);
 		hpf = multiply_accumulate_32x32_rshift32_rounded(hpf, fed, size);
 		s.bpf = integrate(s.bpf, hpf);
 		s.lpf = integrate(s.lpf, s.bpf);
+		if constexpr (kFine) {
+			s.lpf += kNudge;
+		}
 		hpf = (mulLow(s.lpf - s.nbpf, damping) << 2) - s.nlpf;
 		s.nbpf = integrate(s.nbpf, hpf);
 		s.nlpf = integrate(s.nlpf, s.nbpf);
 		clip();
-		const q31_t out = s.nlpf - s.dc;
+		const q31_t out = (kFine ? s.nlpf >> kFineBits : s.nlpf) - s.dc;
 		s.dc = multiply_accumulate_32x32_rshift32_rounded(s.dc, out, kDcCoef);
 		return lshiftAndSaturate<5>(mulHigh(out, damping));
 	}
 };
+
+[[gnu::always_inline]] inline bool small(const State& s, uint32_t limit) {
+	auto under = [limit](q31_t x) { return static_cast<uint32_t>(x) + limit < 2 * limit; };
+	return under(s.nlpf) && under(s.nbpf) && under(s.lpf) && under(s.bpf);
+}
+
+[[gnu::always_inline]] inline bool silent(const State& s) {
+	return small(s, kSilent);
+}
+
+bool silent(const q31_t* sample, int32_t n, int32_t increment) {
+	for (; n > 0; n--, sample += increment) {
+		if (static_cast<uint32_t>(*sample) + kSilentIn >= 2 * kSilentIn) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/// (The DC blocker stays as it is)
+void finer(State& s) {
+	if (s.fine) {
+		return;
+	}
+	s.fine = true;
+	for (q31_t* x : {&s.bpf, &s.lpf, &s.nbpf, &s.nlpf}) {
+		*x <<= kFineBits;
+	}
+}
+
+void coarser(State& s) {
+	if (!s.fine) {
+		return;
+	}
+	s.fine = false;
+	for (q31_t* x : {&s.bpf, &s.lpf, &s.nbpf, &s.nlpf}) {
+		*x = (*x + (1 << (kFineBits - 1))) >> kFineBits;
+	}
+}
+
+/// Around the FEEDBACK loop, which can grow too fast to work finer: a push to whistle from
+void wake(State& s, uint32_t damping) {
+	coarser(s);
+	if (silent(s) && (damping & 0xFFFF) < 4096) {
+		s.lpf += 1 << 10;
+	}
+}
 } // namespace
 
 q31_t BrophetFilter::setConfig(q31_t frequency, q31_t resonance, FilterMode mode, q31_t morph, q31_t filterGain) {
@@ -182,8 +247,32 @@ q31_t BrophetFilter::setConfig(q31_t frequency, q31_t resonance, FilterMode mode
 	return filterGain;
 }
 
+/// All but silent: finer, at one frequency a buffer
+[[gnu::noinline]] bool BrophetFilter::runSilent(q31_t* sample, int32_t n, int32_t increment, State& state) const {
+	if (!small(state, state.fine ? kSilent << kFineBits : kSilent) || !silent(sample, n, increment)) {
+		coarser(state);
+		return false;
+	}
+	finer(state);
+	auto go = [&]<bool kDrive>() {
+		Kernel<kDrive, Range::ANY, true> kernel(state, f_, fixed_);
+		for (; n > 0; n--, sample += increment) {
+			*sample = kernel.step(*sample);
+		}
+		state = kernel.s;
+	};
+	fixed_.drive ? go.template operator()<true>() : go.template operator()<false>();
+	return true;
+}
+
 template <bool kDrive>
 void BrophetFilter::run(q31_t* sample, int32_t n, int32_t increment, State& state) const {
+	// The last stage is nowhere near nothing for almost every buffer
+	if (static_cast<uint32_t>(state.nlpf) + kSilent < 2 * kSilent || state.fine) [[unlikely]] {
+		if (runSilent(sample, n, increment, state)) {
+			return;
+		}
+	}
 	const int32_t steps = (f_ == fBefore_) ? 1 : (n + (1 << kRunShift) - 1) >> kRunShift;
 	const int32_t length = (steps == 1) ? n : (1 << kRunShift);
 	const q31_t step = (steps == 1) ? f_ - fBefore_ : drum_synth::rampStep(fBefore_, f_, steps);
@@ -237,6 +326,7 @@ void BrophetFilter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
 
 void BrophetFilter::doFilterFeedback(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement, FeedbackChannel& fb,
                                      q31_t gain) {
+	wake(l, fixed_.damping);
 	auto go = [&]<bool kDrive>() {
 		Kernel<kDrive, Range::ANY> kernel(l, f_, fixed_);
 		feedbackLoopMono(startSample, endSample, sampleIncrement, fb, gain, [&](q31_t in) { return kernel.step(in); });
@@ -247,6 +337,8 @@ void BrophetFilter::doFilterFeedback(q31_t* startSample, q31_t* endSample, int32
 
 void BrophetFilter::doFilterStereoFeedback(q31_t* startSample, q31_t* endSample, FeedbackChannel& fbL,
                                            FeedbackChannel& fbR, q31_t gain) {
+	wake(l, fixed_.damping);
+	wake(r, fixed_.damping);
 	auto go = [&]<bool kDrive>() {
 		Kernel<kDrive, Range::ANY> left(l, f_, fixed_);
 		Kernel<kDrive, Range::ANY> right(r, f_, fixed_);

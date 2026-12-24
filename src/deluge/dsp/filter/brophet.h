@@ -42,6 +42,7 @@ public:
 		q31_t bpf, lpf;   ///< First stage
 		q31_t nbpf, nlpf; ///< Second stage
 		q31_t dc;         ///< The DC blocker's running low pass
+		bool fine;        ///< All but silent, and both stages kFineBits finer
 	};
 	/// What holds for a buffer but the cutoff
 	struct Fixed {
@@ -55,6 +56,7 @@ public:
 private:
 	template <bool kDrive>
 	void run(q31_t* sample, int32_t n, int32_t increment, State& state) const;
+	bool runSilent(q31_t* sample, int32_t n, int32_t increment, State& state) const;
 
 	State l;
 	State r;
