@@ -9,29 +9,38 @@
  *   voice up at 2-voice polyphony: 4 strings for the sympathetic and chord models (Bryan Noll's chord table, which
  *   Rings ships with), 1 string for the inharmonic string. The modal resonator has 24 modes (Rings has 28 at 2 voices,
  *   12 at 4).
+ * - A voice always works out 64 samples (a run) at a time, whatever the Deluge asks for, and keeps what's left over for
+ *   the next buffer: the settings are looked at once per run, and every loop is whole vectors. What the settings make
+ *   is kept until a control or the note moves.
+ * - A string only reads what it wrote a period ago, so while its delay holds still it runs a whole run at a time on
+ *   NEON, stage by stage: the delay's interpolation and the damping are short FIRs, and the damping's low pass (and the
+ *   exciter's) works out eight samples from the eight that come in and its two states (LowPass). A string with less
+ *   than a run in it goes in pieces as long as it is. Its delay line runs forwards. A delay that glides is followed
+ *   every four samples, one that noise or the curved bridge moves every sample; the curved bridge's own feedback is
+ *   worked out four samples ahead from where the last one bent the string to.
  * - The modes are Rings' own band passes (stmlib's TPT state variable filter), rewritten as the equivalent direct form
  *   biquads, which share their (x[n] - x[n-2]) numerator, and run four at a time on NEON. The lowest four keep their
- *   poles as small offsets from 2 and 1 so low notes stay in tune in single precision. The pickup position's gains are
- *   worked out per render, not per sample, and ramp across the render when they change.
- * - The four strings run side by side on NEON, their delay lines addressed in fixed point so no float has to come back
- *   to an integer register per sample. The sympathetic strings hear the struck string one sample late rather than a
- *   block late. The lowest string is about 21.5 Hz: Rings' sample rate conversion for lower strings is left out.
+ *   poles as small offsets from 2 and 1 so low notes stay in tune in single precision. Modes that have died away rest.
+ * - The FM voice runs in whole numbers with a sine table; its envelopes step once per run and ramp between, or
+ *   every eight samples while a note starts.
+ *   Its envelope follower, which only ever hears the bow's white noise here, follows towards what Rings' Follower reads
+ *   from white noise.
+ * - The sympathetic strings hear the struck string one sample late rather than a block late. The lowest string is
+ *   about 21.5 Hz: Rings' sample rate conversion for lower strings is left out. A new voice's strings start at their
+ *   pitch rather than gliding from 220 Hz.
+ * - Coefficients are worked out only when what they come from changes; for a small move of the pitch (vibrato) only the
+ *   delay follows at once.
  * - Rings' limiter follows its peak eight samples at a time.
- * - The FM voice's sines are a polynomial rather than a table, and its phases are floats. Its envelope follower, which
- *   only ever hears the bow's white noise here, follows a render at a time towards what Rings' Follower reads from
- *   white noise.
- * - The strings' settings are worked out once a render (up to 64 samples) rather than every 24, and only again when
- *   what they come from changes. The four strings' damping steps once a render; only their delays are interpolated. A
- * new voice's strings start at their pitch rather than gliding from 220 Hz.
- * - The inharmonic string's delay runs in fixed point unless noise or the curved bridge move it (structure under 0.24
- *   or over about 0.81). Its all pass line follows the string line's write position.
- * - Rings' note filter, stereo outputs and reverb are left out. Mono is Rings' 2-voice mix: odd
- *   minus even modes, string minus pickup.
+ * - Rings' note filter, stereo outputs and reverb are left out. Mono is Rings' 2-voice mix: odd minus even modes,
+ *   string minus pickup.
  * - Bow: filtered noise into the exciter path for as long as the voice plays. Drive: gain into the soft clipper.
- * - Delay lines are cleared lazily, only as far as the strings read, so a new note doesn't clear 40 KB.
+ * - Delay lines aren't cleared for a new note: what hasn't been written yet reads as silence.
  */
 
 #include "dsp/drum_synth/rings.h"
+#include "dsp/drum_synth/drum_synth.h"
+#include "dsp/drum_synth/sine_q31.h"
+#include "util/fixedpoint.h"
 
 #include <algorithm>
 #include <arm_neon.h>
@@ -45,23 +54,26 @@ namespace deluge::dsp::drum_synth::rings {
 namespace {
 
 constexpr float kSampleRate = 44100.f;
-constexpr int32_t kMaxRender = 64;
-constexpr int32_t kBlock = 24; ///< Rings' control rate block
+constexpr int32_t kRunBits = 6;
+constexpr int32_t kRun = 1 << kRunBits; ///< Samples a voice works out at a time
+constexpr int32_t kBlock = 24;          ///< Rings' control rate block
 constexpr int32_t kMaxModes = 24;
 constexpr int32_t kModeGroups = kMaxModes / 4;
 constexpr int32_t kNumStrings = 4;
 constexpr int32_t kLineBits = 11;
 constexpr int32_t kLineSize = 1 << kLineBits; ///< 2048, as Rings
 constexpr uint32_t kLineMask = kLineSize - 1;
-constexpr int32_t kLineGuard = 4; ///< The first samples again at the end, so four taps read in one go
-/// Each line's place in memory, a quarter of a cache way (2 KB) further on than a whole number of ways. The four
-/// strings all write at the same index every sample: lines exactly 8 KB apart land in the same few sets of the A9's
-/// 4-way L1 and evict each other on every sample (out to SDRAM), which four voices of sympathetic strings couldn't keep
-/// up with.
+/// The first samples again at the end, so a run read across the end of a line reads in one go
+constexpr int32_t kLineGuard = 2 * kRun;
+/// Each line's place in memory, a quarter of a cache way (2 KB) further on than a whole number of ways, so the strings'
+/// write positions don't land in the same few sets of the A9's 4-way L1.
 constexpr int32_t kLineStride = kLineSize + 512;
-static_assert((kLineStride * 4) % 8192 == 2048 && kLineStride >= kLineSize + kLineGuard);
+/// The dispersion's all pass needs under half of the longest string
 constexpr int32_t kStretchSize = 1024;
+constexpr uint32_t kStretchMask = kStretchSize - 1;
 constexpr int32_t kPluckSize = 256;
+constexpr int32_t kHoldoff = 4410; ///< A strike has this long to be heard
+constexpr float kEndLevel = 3e-3f; ///< and the voice is over once its peaks are under this
 constexpr float kPi = 3.14159265358979f;
 
 // Rings' tables (rings/resources.cc)
@@ -327,12 +339,6 @@ inline float tanDirty(float f) {
 	constexpr float a = 3.736e-01f * kPi * kPi * kPi;
 	return f * (kPi + a * f * f);
 }
-inline float tanFast(float f) {
-	constexpr float a = 3.260e-01f * kPi * kPi * kPi;
-	constexpr float b = 1.823e-01f * kPi * kPi * kPi * kPi * kPi;
-	const float f2 = f * f;
-	return f * (kPi + f2 * (a + b * f2));
-}
 inline float32x4_t tanAccurate(float32x4_t f) {
 	constexpr float p3 = kPi * kPi * kPi;
 	constexpr float p5 = p3 * kPi * kPi;
@@ -348,27 +354,7 @@ inline float32x4_t tanAccurate(float32x4_t f) {
 	return vmulq_f32(f, p);
 }
 
-/// stmlib's SoftLimit, clipped at +-3 where it turns back (SoftClip), four at a time
-inline float32x4_t softClip(float32x4_t x) {
-	x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(3.f)), vdupq_n_f32(-3.f));
-	const float32x4_t x2 = vmulq_f32(x, x);
-	const float32x4_t num = vmulq_f32(x, vaddq_f32(vdupq_n_f32(27.f), x2));
-	const float32x4_t den = vmlaq_f32(vdupq_n_f32(27.f), x2, vdupq_n_f32(9.f));
-	return vmulq_f32(num, reciprocal(den));
-}
-
-/// sin(2 pi x) for x between -64 and 64: one conversion to wrap it (in the float registers, never the integer ones),
-/// then sin(pi z) = z (1 - z^2) P(z^2) for z in -1 to 1, to 2e-7
-[[gnu::always_inline]] inline float sine2Pi(float x) {
-	const float t = x + 64.5f;
-	const float z = 2.f * (t - static_cast<float>(static_cast<int32_t>(t))) - 1.f;
-	const float u = z * z;
-	const float u2 = u * u;
-	const float g = (3.1415916f - 2.02609f * u) + u2 * ((0.523813377f - 0.0745209096f * u) + u2 * 0.00601023285f);
-	return z * (1.f - u) * g;
-}
-
-/// max(x, 0) and min(x, 0), without a compare
+/// max(x, 0), without a compare
 [[gnu::always_inline]] inline float positivePart(float x) {
 	return 0.5f * (x + std::fabs(x));
 }
@@ -412,12 +398,189 @@ struct Dispersion {
 	}
 };
 
+// Two pole low pass --------------------------------------------------------------------------------------------------
+
+/// The A9 takes its vector instructions in order, and the loops here are written in the order that keeps it busy (tried
+/// out against its timings): the compiler is to leave them so
+#if defined(__GNUC__) && !defined(__clang__)
+#define RINGS_IN_ORDER [[gnu::noinline, gnu::optimize("no-schedule-insns", "no-schedule-insns2", "no-tree-ter")]]
+#else
+#define RINGS_IN_ORDER [[gnu::noinline]]
+#endif
+
+/// The same address, but worked out where it's used: the compiler keeps a loop's addresses on the stack otherwise
+[[gnu::always_inline]] inline const float* here(const float* p) {
+	asm("" : "+r"(p));
+	return p;
+}
+
+/// stmlib's Svf low pass (the same TPT filter, to rounding), four samples at a time: each four that come out are a sum
+/// of what each of the four that go in and each of the two states makes of them, and so are the states after them.
+struct LowPass {
+	alignas(16) float fromIn[4][4]; ///< Four samples out, from each sample in
+	alignas(16) float fromState[2][4];
+	alignas(16) float stateIn[4][2];   ///< The states, from each sample in
+	alignas(8) float stateState[2][2]; ///< and from each state, less the state itself: small, so low cutoffs stay exact
+	float g, rg, h;                    ///< For one sample at a time
+
+	void set(float g_, float r) {
+		g = g_;
+		rg = r + g_;
+		h = reciprocal(1.f + rg * g_);
+		// Lane 0 rings from a sample in, 1 and 2 from each state
+		const float32x4_t i1 = {0.f, 1.f, 0.f, 0.f}, i2 = {0.f, 0.f, 1.f, 0.f};
+		float32x4_t x = {1.f, 0.f, 0.f, 0.f};
+		float32x4_t d1 = vdupq_n_f32(0.f), d2 = vdupq_n_f32(0.f);
+		float32x4x4_t y;
+		for (int32_t k = 0; k < 4; k++) {
+			const float32x4_t s1 = vaddq_f32(i1, d1), s2 = vaddq_f32(i2, d2);
+			const float32x4_t ghp = vmulq_n_f32(vsubq_f32(vmlsq_n_f32(x, s1, rg), s2), h * g);
+			const float32x4_t gbp = vmulq_n_f32(vaddq_f32(ghp, s1), g);
+			y.val[k] = vaddq_f32(gbp, s2);
+			d1 = vaddq_f32(d1, vaddq_f32(ghp, ghp));
+			d2 = vaddq_f32(d2, vaddq_f32(gbp, gbp));
+			stateIn[3 - k][0] = vgetq_lane_f32(d1, 0);
+			stateIn[3 - k][1] = vgetq_lane_f32(d2, 0);
+			x = vdupq_n_f32(0.f);
+		}
+		stateState[0][0] = vgetq_lane_f32(d1, 1);
+		stateState[0][1] = vgetq_lane_f32(d2, 1);
+		stateState[1][0] = vgetq_lane_f32(d1, 2);
+		stateState[1][1] = vgetq_lane_f32(d2, 2);
+		float lanes[16];
+		vst4q_f32(lanes, y); // lane by lane: each one's four samples
+		const float32x4_t ring = vld1q_f32(lanes), zero = vdupq_n_f32(0.f);
+		vst1q_f32(fromIn[0], ring);
+		vst1q_f32(fromIn[1], vextq_f32(zero, ring, 3));
+		vst1q_f32(fromIn[2], vextq_f32(zero, ring, 2));
+		vst1q_f32(fromIn[3], vextq_f32(zero, ring, 1));
+		vst1q_f32(fromState[0], vld1q_f32(lanes + 4));
+		vst1q_f32(fromState[1], vld1q_f32(lanes + 8));
+	}
+
+	/// Four samples
+	[[gnu::always_inline]] void run4(float* state, const float* in, float* out) const {
+		const float32x4_t a = vld1q_f32(in);
+		const float32x2_t al = vget_low_f32(a), ah = vget_high_f32(a), s = vld1_f32(state);
+		float32x4_t y = vmulq_lane_f32(vld1q_f32(fromIn[0]), al, 0);
+		float32x2_t u = vmul_lane_f32(vld1_f32(stateIn[0]), al, 0);
+		y = vmlaq_lane_f32(y, vld1q_f32(fromIn[1]), al, 1);
+		u = vmla_lane_f32(u, vld1_f32(stateIn[1]), al, 1);
+		y = vmlaq_lane_f32(y, vld1q_f32(fromIn[2]), ah, 0);
+		u = vmla_lane_f32(u, vld1_f32(stateIn[2]), ah, 0);
+		y = vmlaq_lane_f32(y, vld1q_f32(fromIn[3]), ah, 1);
+		u = vmla_lane_f32(u, vld1_f32(stateIn[3]), ah, 1);
+		y = vmlaq_lane_f32(y, vld1q_f32(fromState[0]), s, 0);
+		u = vmla_lane_f32(u, vld1_f32(stateState[0]), s, 0);
+		y = vmlaq_lane_f32(y, vld1q_f32(fromState[1]), s, 1);
+		u = vmla_lane_f32(u, vld1_f32(stateState[1]), s, 1);
+		vst1q_f32(out, y);
+		vst1_f32(state, vadd_f32(s, u));
+	}
+
+	/// n (a multiple of 8) samples, the two fours side by side so the one's sums fill the time the other's take
+	[[gnu::always_inline]] void run(float* state, const float* in, float* out, int32_t n) const {
+		const float* c = here(fromIn[0]);
+		const float32x4_t x0 = vld1q_f32(c);
+		c += 4;
+		const float32x4_t x1 = vld1q_f32(c);
+		c += 4;
+		const float32x4_t x2 = vld1q_f32(c);
+		c += 4;
+		const float32x4_t x3 = vld1q_f32(c);
+		c += 4;
+		const float32x4_t y1 = vld1q_f32(c);
+		c += 4;
+		const float32x4_t y2 = vld1q_f32(c);
+		c += 4;
+		const float32x2_t u0 = vld1_f32(c);
+		c += 2;
+		const float32x2_t u1 = vld1_f32(c);
+		c += 2;
+		const float32x2_t u2 = vld1_f32(c);
+		c += 2;
+		const float32x2_t u3 = vld1_f32(c);
+		c += 2;
+		const float32x2_t m1 = vld1_f32(c);
+		c += 2;
+		const float32x2_t m2 = vld1_f32(c);
+		float32x2_t s = vld1_f32(state);
+		float32x4_t a = vld1q_f32(in), b = vld1q_f32(in + 4);
+		do {
+			const float32x2_t al = vget_low_f32(a), ah = vget_high_f32(a), bl = vget_low_f32(b), bh = vget_high_f32(b);
+			float32x2_t ub = vmul_lane_f32(u0, bl, 0);
+			float32x2_t ua = vmul_lane_f32(u0, al, 0);
+			ua = vmla_lane_f32(ua, u1, al, 1);
+			float32x4_t ya = vmulq_lane_f32(x0, al, 0);
+			ya = vmlaq_lane_f32(ya, x1, al, 1);
+			ua = vmla_lane_f32(ua, u2, ah, 0);
+			float32x2_t t = vmla_lane_f32(s, m1, s, 0); // The states between the two
+			ya = vmlaq_lane_f32(ya, x2, ah, 0);
+			float32x4_t yb = vmulq_lane_f32(x0, bl, 0);
+			yb = vmlaq_lane_f32(yb, x1, bl, 1);
+			ua = vmla_lane_f32(ua, u3, ah, 1);
+			t = vmla_lane_f32(t, m2, s, 1);
+			ya = vmlaq_lane_f32(ya, x3, ah, 1);
+			yb = vmlaq_lane_f32(yb, x2, bh, 0);
+			ub = vmla_lane_f32(ub, u1, bl, 1);
+			ya = vmlaq_lane_f32(ya, y1, s, 0);
+			yb = vmlaq_lane_f32(yb, x3, bh, 1);
+			t = vadd_f32(t, ua);
+			ub = vmla_lane_f32(ub, u2, bh, 0);
+			ya = vmlaq_lane_f32(ya, y2, s, 1);
+			yb = vmlaq_lane_f32(yb, y1, t, 0);
+			s = vmla_lane_f32(t, m1, t, 0);
+			ub = vmla_lane_f32(ub, u3, bh, 1);
+			yb = vmlaq_lane_f32(yb, y2, t, 1);
+			s = vmla_lane_f32(s, m2, t, 1);
+			n -= 8;
+			in += (n > 0) ? 8 : 0; // The last ones again rather than past the end
+			a = vld1q_f32(in);
+			b = vld1q_f32(in + 4);
+			vst1q_f32(out, ya);
+			vst1q_f32(out + 4, yb);
+			out += 8;
+			s = vadd_f32(s, ub);
+		} while (n > 0);
+		vst1_f32(state, s);
+	}
+};
+
 } // namespace
 
-// Voice -----------------------------------------------------------------------------------------------------------
+// Voice --------------------------------------------------------------------------------------------------------------
+
+namespace {
+/// The noise's generator moved on a whole run: r * scale + step
+constexpr uint32_t kNoiseRunScale = [] {
+	uint32_t a = 1;
+	for (int32_t i = 0; i < kRun; i++) {
+		a *= 1664525u;
+	}
+	return a;
+}();
+constexpr uint32_t kNoiseRunStep = [] {
+	uint32_t r = 0;
+	for (int32_t i = 0; i < kRun; i++) {
+		r = r * 1664525u + 1013904223u;
+	}
+	return r;
+}();
+} // namespace
 
 class alignas(32) Voice {
 public:
+	// What the last run left for the next buffer
+	alignas(
+	    16) float made[2 * kRun + 8]; ///< The end of the one before, the run, and room to read a whole eight from any
+	int32_t madeLeft;                 ///< The last samples there that haven't been played yet
+	Controls controls;
+	Settings settings;
+	bool controlsValid;
+	bool moved; ///< The note or a knob other than the position isn't where the last run had it
+	float lastNote;
+	bool ended; ///< Struck a while ago, not bowed, and died away
+
 	// Modes, four to a vector: state, poles, numerator, output gains (signed: odd minus even)
 	alignas(16) float y1[kMaxModes];
 	alignas(16) float y2[kMaxModes];
@@ -425,68 +588,76 @@ public:
 	alignas(16) float a2[kMaxModes]; ///< r^2
 	alignas(16) float b0[kMaxModes];
 	alignas(16) float gain[kMaxModes];
-	alignas(16) float e1[4]; ///< The lowest four: 2 - c1
-	alignas(16) float e2[4]; ///< 1 - a2
+	alignas(16) float e1[4];              ///< The lowest four: 2 - c1
+	alignas(16) float e2[4];              ///< 1 - a2
+	alignas(16) float partial[kMaxModes]; ///< Each mode's frequency over the note's
+	alignas(16) float modeQ[kMaxModes];   ///< and its Q over its frequency
+	float modalKey[3];                    ///< structure, brightness, damping the modes were worked out for
+	float modalFrequency;                 ///< and the note
+	float lastPosition;                   ///< and the gains
+	int32_t numModes;
+	int32_t numGroups;
+	int32_t modalAge;   ///< Runs since the modes were worked out
+	uint32_t alive;     ///< Groups of modes that sound, a bit each
+	int32_t checkGroup; ///< The next to look at
+	bool modalValid;
 
 	// Strings, one per lane
-	alignas(16) float sFreq[4]; ///< Gliding frequency
-	alignas(16) float sEff[4];  ///< Hermite delay at the end of the last block (Rings' delay * compensation - 1)
-	alignas(16) float sComb[4]; ///< Pickup delay
-	alignas(16) float sDamp[4]; ///< FIR damping coefficient
-	alignas(16) float sH0[4];   ///< FIR taps from brightness
-	alignas(16) float sH1[4];
-	alignas(16) float firX1[4];
-	alignas(16) float firX2[4];
-	alignas(16) float iirS1[4];
-	alignas(16) float iirS2[4];
-	alignas(16) float lfoPhase[4]; ///< The sympathetic strings' pickup wobble, cycles
-	// The strings' settings worked out last block, kept while nothing they come from changes
-	alignas(16) float laneTarget[4]; ///< Frequency each string glides to
+	alignas(16) float sFreq[4];     ///< Gliding frequency
+	alignas(16) float sEff[4];      ///< Hermite delay now (Rings' delay * compensation - 1)
+	int32_t sComb[4];               ///< Pickup delay now, kPlace a sample
+	alignas(16) float lfoPhase[4];  ///< The sympathetic strings' pickup wobble, cycles
+	alignas(16) float laneRatio[4]; ///< Each string's frequency over the note's
 	alignas(16) float laneBright[4];
 	alignas(16) float laneDamp[4];
-	alignas(16) float laneGlideLog[4]; ///< log2(1 - glide coefficient) per 24-sample block
-	alignas(16) float laneFreqKey[4];  ///< The gliding frequencies the rest was worked out at
+	alignas(16) float laneGlide[4];   ///< How far each string glides to its pitch in a run
+	alignas(16) float laneFreqKey[4]; ///< The frequencies the damping was worked out at
 	alignas(16) float laneDelay[4];
-	alignas(16) float laneEff[4];
-	alignas(16) float laneDampCoef[4];
-	alignas(16) float laneH0[4];
-	alignas(16) float laneH1[4];
-	alignas(16) float laneG[4];
-	alignas(16) float laneRg[4];
-	alignas(16) float laneH[4];
-	float laneKey[6]; ///< f0, structure, brightness, damping, position, strings the lane settings came from
+	alignas(16) float laneCompensation[4];
+	alignas(16) float laneEff[4];    ///< Where sEff is going
+	alignas(8) float laneH[4][2];    ///< The damping's FIR: outer taps, middle
+	alignas(16) float hermite[4][4]; ///< Each string's interpolation while its delay holds still
+	float hermiteAt[4];              ///< The delay that's for
+	alignas(16) float firPrev[4][4]; ///< Each string's last four samples into its damping
+	alignas(16) float lpState[4][2];
+	LowPass damping[4];
+	float laneKey[4];  ///< structure, brightness, damping, strings the lane settings came from
+	float stringsNote; ///< and the note
 	bool laneValid;
-	bool derivedValid;
+	bool settled;      ///< No string is gliding
+	int32_t strung;    ///< Strings the last run had
 	bool stringsFresh; ///< Nothing played yet: the strings start at their settings rather than gliding to them
 
 	// Excitation
-	float excS1, excS2;
-	float u1, u2; ///< Modal input history for the shared numerator
-	float dcX, dcY;
+	LowPass exciter;
+	alignas(8) float excState[2];
+	float excBrightness, excNote, excCutoff; ///< What exciter was worked out for, and the cutoff that made
+	float u1, u2;                            ///< Modal input history for the shared numerator
+	float plDc;                              ///< Slow average of the plucker's
 	float sympPrev;
 	// Plucker
-	float plS1, plS2;
-	float plPeriod, plGain, plG, plR, plH;
+	LowPass plucker;
+	alignas(8) float plState[2];
+	float plPeriod, plGain;
 	int32_t plRemaining;
 	uint32_t plWp;
 	bool plActive;
 	// Inharmonic string extras
-	float dispNoise, curvedBridge, sdcX, sdcY;
-	Dispersion dispersion;             ///< What the structure knob makes, now
-	Dispersion prevDispersionSettings; ///< And at the end of the last render
-	bool stretchClear;
+	float curvedLast[4]; ///< What the curved bridge heard last
+	float dispNoise, sdc;
+	float noiseKey, noiseFilter, noiseScale;
+	Dispersion dispersion; ///< What the structure knob makes
 	// FM
-	float fmCarrier, fmModulator, fmPrev, fmAmpEnv, fmBrightEnv, fmGain, fmAmount;
-	float fmPrevCarrierInc, fmPrevModInc, fmPrevBright, fmPrevFeedback;
+	uint32_t fmCarrier, fmModulator;
+	int32_t fmPrev, fmLast; ///< The carrier, a tenth of the way followed a sample, and half the last one
+	float fmAmpEnv, fmBrightEnv, fmGain, fmAmount;
+	float fmKey[2]; ///< damping, structure the next were worked out for
+	float fmAmpKeep, fmBrightKeep, fmRatio;
 	float flEnvelope, flCentroid; ///< Rings' Follower on the bow
 
 	// Common
-	float limiterPeak;
-	float levelValue;
-	float lastBow;
-	float modalKey[5]; ///< frequency, structure, brightness, damping, position the modes were worked out for
-	float lastPosition;
-	int32_t numGroups;
+	int32_t limiterPeak; ///< kUnityLevel at the limiter's threshold
+	int32_t levelValue;
 	int32_t chord;
 	int32_t holdoff;
 	uint32_t rng;
@@ -494,21 +665,43 @@ public:
 	int32_t valid; ///< Samples back from wp that hold string data (since the voice was reset), up to a whole line
 	Model model;
 	bool pendingStrike;
-	bool modalValid;
 	bool silent;
 
-	alignas(16) float scratch[kMaxRender * 4]; ///< The strings' per-lane outputs (kept off the stack, which is tight)
-	alignas(16) float plComb[kPluckSize + 4];
-	alignas(16) float stretch[kStretchSize];
+	alignas(16) float plComb[kPluckSize + kRun];
+	alignas(16) float stretch[kStretchSize + kRun];
 	alignas(32) float line[kNumStrings][kLineStride];
 
-	[[gnu::always_inline]] float noise() {
-		rng = rng * 1664525u + 1013904223u;
-		return static_cast<float>(static_cast<int32_t>(rng)) * (1.f / 2147483648.f);
-	}
-	[[gnu::always_inline]] float uniform() {
-		rng = rng * 1664525u + 1013904223u;
-		return static_cast<float>(rng >> 8) * (1.f / 16777216.f);
+	/// A run of the noise, -1 to 1, times a level. The generator's states are half a turn round for the plucker's.
+	template <bool kTurned>
+	[[gnu::always_inline]] void noise(float* out, float level) {
+		constexpr uint32_t a = 1664525u, c = 1013904223u;
+		constexpr uint32_t a4 = a * a * a * a, c4 = c * (1u + a + a * a + a * a * a);
+		constexpr uint32_t a8 = a4 * a4, c8 = c4 * (1u + a4);
+		const uint32_t r1 = rng * a + c, r2 = r1 * a + c, r3 = r2 * a + c, r4 = r3 * a + c;
+		rng = rng * kNoiseRunScale + kNoiseRunStep;
+		uint32x4_t p = {r1, r2, r3, r4};
+		uint32x4_t q = vmlaq_n_u32(vdupq_n_u32(c4), p, a4);
+		if constexpr (kTurned) {
+			const uint32x4_t turn = vdupq_n_u32(0x80000000u);
+			p = veorq_u32(p, turn);
+			q = veorq_u32(q, turn);
+		}
+		const uint32x2_t scale = vdup_n_u32(a8);
+		const uint32x4_t back = vdupq_n_u32(0u - c8); // Taken off: the compiler makes an add a slower multiply-add
+		const float32x2_t gain = vdup_n_f32(level);
+		for (int32_t i = 0; i < kRun; i += 8) {
+			float32x4_t xa = vcvtq_n_f32_s32(vreinterpretq_s32_u32(p), 31);
+			float32x4_t xb = vcvtq_n_f32_s32(vreinterpretq_s32_u32(q), 31);
+			xa = vmulq_lane_f32(xa, gain, 0);
+			xb = vmulq_lane_f32(xb, gain, 0);
+			p = vmulq_lane_u32(p, scale, 0);
+			q = vmulq_lane_u32(q, scale, 0);
+			p = vsubq_u32(p, back);
+			vst1q_f32(out, xa);
+			vst1q_f32(out + 4, xb);
+			out += 8;
+			q = vsubq_u32(q, back);
+		}
 	}
 };
 
@@ -517,134 +710,114 @@ static_assert(std::is_trivially_destructible_v<Voice>);
 namespace {
 
 void resetStrings(Voice& v) {
+	std::memset(v.firPrev, 0, sizeof(v.firPrev));
+	std::memset(v.lpState, 0, sizeof(v.lpState));
+	std::memset(v.plState, 0, sizeof(v.plState));
+	std::memset(v.curvedLast, 0, sizeof(v.curvedLast));
 	for (int32_t l = 0; l < 4; l++) {
-		v.sFreq[l] = 220.f / kSampleRate;
-		v.sEff[l] = kSampleRate / 220.f - 1.f;
-		v.sComb[l] = 0.f;
-		v.sDamp[l] = 0.f;
-		v.sH0[l] = 0.5f;
-		v.sH1[l] = 0.25f;
-		v.firX1[l] = v.firX2[l] = 0.f;
-		v.iirS1[l] = v.iirS2[l] = 0.f;
+		v.lfoPhase[l] = 0.f; // Each string's pickup wobble starts at its top, as Rings' LFOs do
+		v.hermiteAt[l] = -1.f;
 	}
-	// Each string's pickup wobble starts at its top, as Rings' LFOs do
-	for (float& phase : v.lfoPhase) {
-		phase = 0.f;
-	}
-	v.dcX = v.dcY = 0.f;
-	v.sympPrev = 0.f;
-	v.plS1 = v.plS2 = 0.f;
-	v.plPeriod = 1.f;
-	v.plGain = 0.f;
-	v.plG = v.plR = v.plH = 0.f;
+	v.plDc = v.sympPrev = v.dispNoise = v.sdc = 0.f;
+	v.noiseKey = -1.f;
 	v.plRemaining = 0;
 	v.plWp = 0;
 	v.plActive = false;
-	std::memset(v.plComb, 0, sizeof(v.plComb));
-	v.dispNoise = v.curvedBridge = 0.f;
 	v.dispersion = Dispersion(0.f);
-	v.prevDispersionSettings = Dispersion(0.f);
-	v.sdcX = v.sdcY = 0.f;
-	v.stretchClear = false;
 	v.wp = 0;
 	v.valid = 0;
 	v.laneValid = false;
-	v.derivedValid = false;
+	v.settled = false;
+	v.strung = 0;
 	v.stringsFresh = true;
-	for (float& k : v.laneKey) {
-		k = 0.f;
-	}
 }
 
 void resetModes(Voice& v) {
 	std::memset(v.y1, 0, sizeof(v.y1));
 	std::memset(v.y2, 0, sizeof(v.y2));
-	std::memset(v.gain, 0, sizeof(v.gain));
 	v.u1 = v.u2 = 0.f;
 	v.modalValid = false;
 	v.lastPosition = -1.f;
-	v.numGroups = 0;
+	v.numGroups = v.numModes = 0;
+	v.alive = 0;
+	v.checkGroup = 0;
 }
 
 void resetFm(Voice& v) {
-	v.fmCarrier = v.fmModulator = v.fmPrev = 0.f;
+	v.fmCarrier = v.fmModulator = 0u;
+	v.fmPrev = v.fmLast = 0;
 	v.fmAmpEnv = v.fmBrightEnv = 0.f;
 	v.fmGain = v.fmAmount = 0.f;
-	v.fmPrevCarrierInc = v.fmPrevModInc = -1.f; // Jump to the first block's values
-	v.fmPrevBright = v.fmPrevFeedback = 0.f;
+	v.fmKey[0] = v.fmKey[1] = -1.f;
 	v.flEnvelope = v.flCentroid = 0.f;
 }
 
 /// Rings switches models by setting its resonators up again: so do we
 void startModel(Voice& v, Model model) {
 	v.model = model;
-	v.excS1 = v.excS2 = 0.f;
-	v.limiterPeak = 0.5f;
+	v.excState[0] = v.excState[1] = 0.f;
+	v.excNote = -1.f;
+	v.limiterPeak = 1 << 21; // Half
 	resetModes(v);
 	resetStrings(v);
 	resetFm(v);
 }
 
-// Excitation ---------------------------------------------------------------------------------------------------------
-
-/// Rings' excitation filter cutoff (normalised) at a brightness, for the internal exciter
-float excitationCutoff(float f0, float brightness) {
-	const float cutoff = brightness * (2.f - brightness);
-	return std::min(f0 * semitonesToRatio((cutoff - 0.5f) * 96.f), 0.499f);
+/// a and b are further apart than vibrato moves a filter anyone would hear
+[[gnu::always_inline]] inline bool farApart(float a, float b) {
+	return std::fabs(a - b) > 0.004f * b;
 }
 
-/// The bow's noise, before the excitation filter
+// Excitation ---------------------------------------------------------------------------------------------------------
+
+/// The bow's noise level, before the excitation filter
 float bowGain(float bow) {
 	return bow * bow * 0.5f;
 }
 
-/// Excitation low pass (stmlib Svf, DIRTY tan, q 1.5) in place. Skipped while it has nothing in it.
-void excitationFilter(Voice& v, float* x, int32_t n, float cutoff, bool hasInput) {
-	if (!hasInput && std::fabs(v.excS1) + std::fabs(v.excS2) < 1e-9f) {
-		v.excS1 = v.excS2 = 0.f;
-		std::memset(x, 0, n * sizeof(float));
+/// Keeps Rings' excitation filter (low pass, q 1.5) on the note and brightness
+void tuneExciter(Voice& v, float f0, float brightness) {
+	if (brightness == v.excBrightness && !farApart(f0, v.excNote)) {
 		return;
 	}
-	const float g = tanDirty(cutoff);
-	const float r = 1.f / 1.5f;
-	const float h = 1.f / (1.f + r * g + g * g);
-	const float rg = r + g;
-	float s1 = v.excS1;
-	float s2 = v.excS2;
-	for (int32_t i = 0; i < n; i++) {
-		const float hp = (x[i] - rg * s1 - s2) * h;
-		const float bp = g * hp + s1;
-		s1 = g * hp + bp;
-		const float lp = g * bp + s2;
-		s2 = g * bp + lp;
-		x[i] = lp;
-	}
-	v.excS1 = s1;
-	v.excS2 = s2;
+	v.excBrightness = brightness;
+	v.excNote = f0;
+	const float cutoff = brightness * (2.f - brightness);
+	v.excCutoff = std::min(f0 * semitonesToRatio((cutoff - 0.5f) * 96.f), 0.499f);
+	v.exciter.set(tanDirty(v.excCutoff), 1.f / 1.5f);
 }
 
-/// Fills x with the bow's noise, or zeros. Returns whether there is any.
-bool bowNoise(Voice& v, float* x, int32_t n, float bow) {
-	if (bow <= 0.f) {
-		std::memset(x, 0, n * sizeof(float));
+/// Slow average of what goes into the strings: taken off it, as Rings' DC blocker does (pole 1 - 10 / sr)
+[[gnu::always_inline]] inline void followDc(float& dc, float32x4_t sum) {
+	const float32x2_t half = vadd_f32(vget_low_f32(sum), vget_high_f32(sum));
+	dc += vget_lane_f32(vpadd_f32(half, half), 0) * (10.f / kSampleRate);
+}
+
+/// A run of the bow's noise at a level, plus a pulse, through the excitation filter. False if that's silence (x isn't
+/// written then).
+RINGS_IN_ORDER bool excite(Voice& v, float level, float pulse, float* x) {
+	if (level > 0.f) {
+		v.noise<false>(x, level);
+	}
+	else if (pulse == 0.f && std::fabs(v.excState[0]) + std::fabs(v.excState[1]) < 1e-7f) {
+		v.excState[0] = v.excState[1] = 0.f;
 		return false;
 	}
-	const float g = bowGain(bow);
-	for (int32_t i = 0; i < n; i++) {
-		x[i] = v.noise() * g;
+	else {
+		std::memset(x, 0, kRun * sizeof(float));
 	}
+	x[0] += pulse;
+	v.exciter.run(v.excState, x, x, kRun);
 	return true;
 }
 
 // Modal --------------------------------------------------------------------------------------------------------------
 
-/// Rings' Resonator::ComputeFilters, into direct form biquads. The partials' frequencies and Qs run in order (each
-/// leads on from the last); the filter coefficients are then worked out four at a time.
-void computeModes(Voice& v, float frequency, float structure, float brightness, float damping) {
-	alignas(16) float partials[kMaxModes];
-	alignas(16) float qs[kMaxModes];
+/// Rings' Resonator::ComputeFilters, as far as it doesn't depend on the note: the partials' ratios and Qs run in order
+/// (each leads on from the last)
+void shapeModes(Voice& v, float structure, float brightness, float damping) {
 	float stiffness = lookup(kStiffness, structure * 256.f);
-	float harmonic = frequency;
+	float harmonic = 1.f;
 	float stretchFactor = 1.f;
 	float q = 500.f * lookup(kFourDecades, damping * 256.f);
 	float brightnessAttenuation = 1.f - structure;
@@ -654,52 +827,62 @@ void computeModes(Voice& v, float frequency, float structure, float brightness, 
 	const float b = brightness * (1.f - 0.2f * brightnessAttenuation);
 	float qLoss = b * (2.f - b) * 0.85f + 0.15f;
 	const float qLossDampingRate = structure * (2.f - structure) * 0.1f;
-	int32_t numModes = 0;
 	for (int32_t i = 0; i < kMaxModes; i++) {
-		float partial = harmonic * stretchFactor;
-		if (partial >= 0.49f) {
-			partial = 0.49f;
-		}
-		else {
-			numModes = i + 1;
-		}
-		partials[i] = partial;
-		qs[i] = 1.f + partial * q; // Q
+		v.partial[i] = harmonic * stretchFactor;
+		v.modeQ[i] = q;
 		stretchFactor += stiffness;
 		stiffness *= (stiffness < 0.f) ? 0.93f : 0.98f;
 		qLoss += qLossDampingRate * (1.f - qLoss);
-		harmonic += frequency;
+		harmonic += 1.f;
 		q *= qLoss;
 	}
+}
+
+/// The rest of it, into direct form biquads
+void tuneModes(Voice& v, float frequency) {
+	int32_t numModes = kMaxModes;
+	while (numModes > 0 && v.partial[numModes - 1] * frequency >= 0.49f) {
+		numModes--;
+	}
+	if (numModes != v.numModes) {
+		v.numModes = numModes;
+		v.lastPosition = -1.f; // The gains need redoing for the modes there are now
+	}
+	const int32_t groups = (numModes + 3) >> 2;
 	// stmlib Svf::set_f_q<FREQUENCY_FAST>(f, Q) as a band pass biquad:
 	// H(z) = g h (1 - z^-2) / (1 - (2 - e1) z^-1 + (1 - e2) z^-2), r = 1 / Q, h = 1 / (1 + r g + g^2),
 	// e1 = 2 g (r + 2 g) h, e2 = 2 g r h
 	constexpr float kA = 3.260e-01f * kPi * kPi * kPi;
 	constexpr float kB = 1.823e-01f * kPi * kPi * kPi * kPi * kPi;
-	for (int32_t i = 0; i < kMaxModes; i += 4) {
-		const float32x4_t f = vld1q_f32(partials + i);
+	const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f);
+	for (int32_t i = 0; i < groups * 4; i += 4) {
+		const float32x4_t f = vminq_f32(vmulq_n_f32(vld1q_f32(v.partial + i), frequency), vdupq_n_f32(0.49f));
 		const float32x4_t f2 = vmulq_f32(f, f);
 		const float32x4_t g = vmulq_f32(f, vmlaq_f32(vdupq_n_f32(kPi), f2, vmlaq_n_f32(vdupq_n_f32(kA), f2, kB)));
-		const float32x4_t r = reciprocal(vld1q_f32(qs + i));
-		const float32x4_t h = reciprocal(vmlaq_f32(vmlaq_f32(vdupq_n_f32(1.f), r, g), g, g));
-		const float32x4_t gh2 = vmulq_f32(vaddq_f32(g, g), h);
-		const float32x4_t e1 = vmulq_f32(gh2, vmlaq_n_f32(r, g, 2.f));
-		const float32x4_t e2 = vmulq_f32(gh2, r);
-		vst1q_f32(v.b0 + i, vmulq_n_f32(vmulq_f32(g, h), 0.125f)); // Rings scales the input by 1/8
-		vst1q_f32(v.c1 + i, vsubq_f32(vdupq_n_f32(2.f), e1));
-		vst1q_f32(v.a2 + i, vsubq_f32(vdupq_n_f32(1.f), e2));
+		// r = 1 / q and h = 1 / d on one reciprocal of both
+		const float32x4_t q = vmlaq_f32(one, f, vld1q_f32(v.modeQ + i));
+		const float32x4_t d = vmlaq_f32(q, g, vmlaq_f32(one, g, q)); // q (1 + g / q + g^2)
+		const float32x4_t both = reciprocal(d);                      // r h
+		const float32x4_t h = vmulq_f32(both, q);
+		const float32x4_t g2 = vaddq_f32(g, g);
+		const float32x4_t e2 = vmulq_f32(g2, both);
+		const float32x4_t gh2 = vmulq_f32(g2, h);
+		const float32x4_t e1 = vmlaq_f32(e2, gh2, g2);
+		vst1q_f32(v.b0 + i, vmulq_n_f32(gh2, 0.0625f)); // Rings scales the input by 1/8
+		vst1q_f32(v.c1 + i, vsubq_f32(two, e1));
+		vst1q_f32(v.a2 + i, vsubq_f32(one, e2));
 		if (i == 0) {
 			vst1q_f32(v.e1, e1);
 			vst1q_f32(v.e2, e2);
 		}
 	}
-	const int32_t groups = (numModes + 3) >> 2;
 	// Modes that come back below Nyquist start from silence
 	for (int32_t i = v.numGroups * 4; i < groups * 4; i++) {
 		v.y1[i] = v.y2[i] = 0.f;
 	}
 	v.numGroups = groups;
-	v.modalKey[4] = static_cast<float>(numModes); // Remembered for the gains
+	v.modalFrequency = frequency;
+	v.modalAge = 0;
 }
 
 /// The pickup position's gain on each mode (stmlib CosineOscillator, approximate), odd minus even
@@ -717,376 +900,597 @@ void computeGains(float position, int32_t numModes, float* gains) {
 		sign = -16.f;
 	}
 	const float c = sign * f * (1.f - 2.f * f);
-	float y1 = c * 0.25f;
-	float y0 = 0.5f;
-	for (int32_t i = 0; i < kMaxModes; i++) {
-		const float a = y0 + 0.5f;
-		const float next = c * y0 - y1;
-		y1 = y0;
-		y0 = next;
-		gains[i] = (i < numModes) ? ((i & 1) ? -a : a) : 0.f;
+	alignas(16) float y[8];
+	y[0] = 0.5f;
+	y[1] = c * 0.5f - c * 0.25f;
+	for (int32_t i = 2; i < 8; i++) {
+		y[i] = c * y[i - 1] - y[i - 2];
+	}
+	// The same cosine, four on: y[i + 4] = 2 cos(4 w) y[i] - y[i - 4]
+	const float c2 = c * c - 2.f;
+	const float c4 = c2 * c2 - 2.f;
+	const float32x4_t half = {0.5f, -0.5f, 0.5f, -0.5f};
+	const float32x4_t flip = {1.f, -1.f, 1.f, -1.f};
+	float32x4_t a = vld1q_f32(y), b = vld1q_f32(y + 4);
+	for (int32_t i = 0; i < kMaxModes; i += 4) {
+		vst1q_f32(gains + i, vmlaq_f32(half, a, flip));
+		const float32x4_t next = vsubq_f32(vmulq_n_f32(b, c4), a);
+		a = b;
+		b = next;
+	}
+	for (int32_t i = numModes; i < ((numModes + 3) & ~3); i++) {
+		gains[i] = 0.f;
 	}
 }
 
 /// One sample of four modes: y = b0 dx - a2 y2 + c1 y1, the y1 term last so the recurrence waits on one multiply-add
-[[gnu::always_inline]] inline float32x4_t modeStep(float32x4_t y1, float32x4_t y2, float32x4_t x, float32x4_t c,
+template <bool kInput>
+[[gnu::always_inline]] inline float32x4_t modeStep(float32x4_t y1, float32x4_t y2, const float* dx, float32x4_t c,
                                                    float32x4_t a, float32x4_t b) {
-	return vmlaq_f32(vmlsq_f32(vmulq_f32(b, x), a, y2), c, y1);
+	const float32x4_t p = kInput ? vmlsq_f32(vmulq_n_f32(b, *dx), a, y2) : vmulq_f32(vnegq_f32(a), y2);
+	return vmlaq_f32(p, c, y1);
 }
 /// The same for the lowest four, with the poles as offsets: y = b0 dx + 2 y1 - y2 - e1 y1 + e2 y2
-[[gnu::always_inline]] inline float32x4_t lowModeStep(float32x4_t y1, float32x4_t y2, float32x4_t x, float32x4_t e1,
+template <bool kInput>
+[[gnu::always_inline]] inline float32x4_t lowModeStep(float32x4_t y1, float32x4_t y2, const float* dx, float32x4_t e1,
                                                       float32x4_t e2, float32x4_t b) {
-	const float32x4_t p = vsubq_f32(vmlaq_f32(vmulq_f32(b, x), e2, y2), y2);
+	float32x4_t p = vmulq_f32(e2, y2);
+	if constexpr (kInput) {
+		p = vmlaq_n_f32(p, b, *dx);
+	}
+	p = vsubq_f32(p, y2);
 	return vaddq_f32(vaddq_f32(p, y1), vmlsq_f32(y1, e1, y1));
 }
 
-/// Accumulate into the per-lane sums, or start them
-template <bool kFirst>
-[[gnu::always_inline]] inline float32x4_t accumulate(const float* acc, float32x4_t g, float32x4_t y) {
-	if constexpr (kFirst) {
-		return vmulq_f32(g, y);
-	}
-	else {
-		return vmlaq_f32(vld1q_f32(acc), g, y);
-	}
-}
-
-/// Modes 4k to 4k + 7 over n samples, two samples a pass so the states swap roles rather than move
-template <bool kRamp, bool kFirst>
-void modePairPass(Voice& v, int32_t k, const float* dx, float* acc, int32_t n, const float* gainStep) {
-	const int32_t o = 4 * k;
-	float32x4_t ya1 = vld1q_f32(v.y1 + o);
-	float32x4_t ya2 = vld1q_f32(v.y2 + o);
-	float32x4_t yb1 = vld1q_f32(v.y1 + o + 4);
-	float32x4_t yb2 = vld1q_f32(v.y2 + o + 4);
-	const float32x4_t ca = vld1q_f32(v.c1 + o);
-	const float32x4_t cb = vld1q_f32(v.c1 + o + 4);
-	const float32x4_t aa = vld1q_f32(v.a2 + o);
-	const float32x4_t ab = vld1q_f32(v.a2 + o + 4);
-	const float32x4_t ba = vld1q_f32(v.b0 + o);
-	const float32x4_t bb = vld1q_f32(v.b0 + o + 4);
-	float32x4_t ga = vld1q_f32(v.gain + o);
-	float32x4_t gb = vld1q_f32(v.gain + o + 4);
-	const float32x4_t gsa = kRamp ? vld1q_f32(gainStep + o) : vdupq_n_f32(0.f);
-	const float32x4_t gsb = kRamp ? vld1q_f32(gainStep + o + 4) : vdupq_n_f32(0.f);
-	int32_t i = 0;
-	for (; i + 1 < n; i += 2) {
-		const float32x4_t x0 = vld1q_dup_f32(dx + i);
-		ya2 = modeStep(ya1, ya2, x0, ca, aa, ba);
-		yb2 = modeStep(yb1, yb2, x0, cb, ab, bb);
+/// A run of four modes, or eight side by side (kPair), added to the per-lane sums or starting them (kFirst). Two
+/// samples a pass, so the states swap roles rather than move. kRamp: the gains move by a step a sample.
+template <bool kPair, bool kLow, bool kInput, bool kRamp, bool kFirst>
+void modePass(Voice& v, int32_t ka, int32_t kb, const float* dx, float* acc, const float* gainStep) {
+	const int32_t oa = 4 * ka, ob = 4 * kb;
+	const float32x4_t none = vdupq_n_f32(0.f);
+	float32x4_t ya1 = vld1q_f32(v.y1 + oa);
+	float32x4_t ya2 = vld1q_f32(v.y2 + oa);
+	float32x4_t yb1 = kPair ? vld1q_f32(v.y1 + ob) : none;
+	float32x4_t yb2 = kPair ? vld1q_f32(v.y2 + ob) : none;
+	const float32x4_t ca = kLow ? vld1q_f32(v.e1) : vld1q_f32(v.c1 + oa);
+	const float32x4_t aa = kLow ? vld1q_f32(v.e2) : vld1q_f32(v.a2 + oa);
+	const float32x4_t ba = kInput ? vld1q_f32(v.b0 + oa) : none;
+	const float32x4_t cb = kPair ? vld1q_f32(v.c1 + ob) : none;
+	const float32x4_t ab = kPair ? vld1q_f32(v.a2 + ob) : none;
+	const float32x4_t bb = (kPair && kInput) ? vld1q_f32(v.b0 + ob) : none;
+	float32x4_t ga = vld1q_f32(v.gain + oa);
+	float32x4_t gb = kPair ? vld1q_f32(v.gain + ob) : none;
+	const float32x4_t gsa = kRamp ? vld1q_f32(gainStep + oa) : none;
+	const float32x4_t gsb = (kRamp && kPair) ? vld1q_f32(gainStep + ob) : none;
+	auto step = [&](float32x4_t& a1, float32x4_t& a2, float32x4_t& b1, float32x4_t& b2) __attribute__((always_inline)) {
+		if constexpr (kLow) {
+			a2 = lowModeStep<kInput>(a1, a2, dx, ca, aa, ba);
+		}
+		else {
+			a2 = modeStep<kInput>(a1, a2, dx, ca, aa, ba);
+		}
+		if constexpr (kPair) {
+			b2 = modeStep<kInput>(b1, b2, dx, cb, ab, bb);
+		}
+		if constexpr (kInput) {
+			dx++;
+		}
 		if constexpr (kRamp) {
 			ga = vaddq_f32(ga, gsa);
 			gb = vaddq_f32(gb, gsb);
 		}
-		vst1q_f32(acc + 4 * i, vmlaq_f32(accumulate<kFirst>(acc + 4 * i, ga, ya2), gb, yb2));
-		const float32x4_t x1 = vld1q_dup_f32(dx + i + 1);
-		ya1 = modeStep(ya2, ya1, x1, ca, aa, ba);
-		yb1 = modeStep(yb2, yb1, x1, cb, ab, bb);
-		if constexpr (kRamp) {
-			ga = vaddq_f32(ga, gsa);
-			gb = vaddq_f32(gb, gsb);
+		float32x4_t sum = kFirst ? vmulq_f32(ga, a2) : vmlaq_f32(vld1q_f32(acc), ga, a2);
+		if constexpr (kPair) {
+			sum = vmlaq_f32(sum, gb, b2);
 		}
-		vst1q_f32(acc + 4 * i + 4, vmlaq_f32(accumulate<kFirst>(acc + 4 * i + 4, ga, ya1), gb, yb1));
+		vst1q_f32(acc, sum);
+		acc += 4;
+	};
+	for (int32_t i = 0; i < kRun; i += 2) {
+		step(ya1, ya2, yb1, yb2);
+		step(ya2, ya1, yb2, yb1);
 	}
-	if (i < n) {
-		const float32x4_t x0 = vld1q_dup_f32(dx + i);
-		const float32x4_t ta = modeStep(ya1, ya2, x0, ca, aa, ba);
-		const float32x4_t tb = modeStep(yb1, yb2, x0, cb, ab, bb);
-		ya2 = ya1;
-		ya1 = ta;
-		yb2 = yb1;
-		yb1 = tb;
-		if constexpr (kRamp) {
-			ga = vaddq_f32(ga, gsa);
-			gb = vaddq_f32(gb, gsb);
-		}
-		vst1q_f32(acc + 4 * i, vmlaq_f32(accumulate<kFirst>(acc + 4 * i, ga, ta), gb, tb));
+	vst1q_f32(v.y1 + oa, ya1);
+	vst1q_f32(v.y2 + oa, ya2);
+	if constexpr (kPair) {
+		vst1q_f32(v.y1 + ob, yb1);
+		vst1q_f32(v.y2 + ob, yb2);
 	}
-	vst1q_f32(v.y1 + o, ya1);
-	vst1q_f32(v.y2 + o, ya2);
-	vst1q_f32(v.y1 + o + 4, yb1);
-	vst1q_f32(v.y2 + o + 4, yb2);
-	vst1q_f32(v.gain + o, ga);
-	vst1q_f32(v.gain + o + 4, gb);
 }
 
-/// Modes 4k to 4k + 3 over n samples
-template <bool kRamp, bool kFirst>
-void modeSinglePass(Voice& v, int32_t k, const float* dx, float* acc, int32_t n, const float* gainStep) {
-	const int32_t o = 4 * k;
-	float32x4_t ya1 = vld1q_f32(v.y1 + o);
-	float32x4_t ya2 = vld1q_f32(v.y2 + o);
-	const float32x4_t ca = vld1q_f32(v.c1 + o);
-	const float32x4_t aa = vld1q_f32(v.a2 + o);
-	const float32x4_t ba = vld1q_f32(v.b0 + o);
-	float32x4_t ga = vld1q_f32(v.gain + o);
-	const float32x4_t gsa = kRamp ? vld1q_f32(gainStep + o) : vdupq_n_f32(0.f);
-	int32_t i = 0;
-	for (; i + 1 < n; i += 2) {
-		ya2 = modeStep(ya1, ya2, vld1q_dup_f32(dx + i), ca, aa, ba);
-		if constexpr (kRamp) {
-			ga = vaddq_f32(ga, gsa);
-		}
-		vst1q_f32(acc + 4 * i, accumulate<kFirst>(acc + 4 * i, ga, ya2));
-		ya1 = modeStep(ya2, ya1, vld1q_dup_f32(dx + i + 1), ca, aa, ba);
-		if constexpr (kRamp) {
-			ga = vaddq_f32(ga, gsa);
-		}
-		vst1q_f32(acc + 4 * i + 4, accumulate<kFirst>(acc + 4 * i + 4, ga, ya1));
+/// The same with the gains still and nothing low: eight modes side by side, two samples a pass
+template <bool kFirst, bool kInput>
+RINGS_IN_ORDER void modePair(Voice& v, int32_t ka, int32_t kb, const float* dx, float* acc) {
+	const int32_t oa = 4 * ka, ob = 4 * kb;
+	float32x4_t ya1 = vld1q_f32(v.y1 + oa), ya2 = vld1q_f32(v.y2 + oa);
+	float32x4_t yb1 = vld1q_f32(v.y1 + ob), yb2 = vld1q_f32(v.y2 + ob);
+	const float32x4_t ca = vld1q_f32(v.c1 + oa), cb = vld1q_f32(v.c1 + ob);
+	const float32x4_t na = vnegq_f32(vld1q_f32(v.a2 + oa)), nb = vnegq_f32(vld1q_f32(v.a2 + ob));
+	const float32x4_t ga = vld1q_f32(v.gain + oa), gb = vld1q_f32(v.gain + ob);
+	float32x4_t ba, bb;
+	if constexpr (kInput) {
+		ba = vld1q_f32(v.b0 + oa);
+		bb = vld1q_f32(v.b0 + ob);
 	}
-	if (i < n) {
-		const float32x4_t ta = modeStep(ya1, ya2, vld1q_dup_f32(dx + i), ca, aa, ba);
-		ya2 = ya1;
-		ya1 = ta;
-		if constexpr (kRamp) {
-			ga = vaddq_f32(ga, gsa);
+	const float* const end = acc + 4 * kRun;
+	do {
+		if constexpr (!kFirst && !kInput) {
+			const float32x4_t pa0 = vmulq_f32(na, ya2);
+			ya2 = vmlaq_f32(pa0, ca, ya1);
+			const float32x4_t pb0 = vmulq_f32(nb, yb2);
+			yb2 = vmlaq_f32(pb0, cb, yb1);
+			const float32x4_t pa1 = vmulq_f32(na, ya1);
+			float32x4_t s0 = vld1q_f32(acc);
+			ya1 = vmlaq_f32(pa1, ca, ya2);
+			const float32x4_t pb1 = vmulq_f32(nb, yb1);
+			yb1 = vmlaq_f32(pb1, cb, yb2);
+			s0 = vmlaq_f32(s0, ga, ya2);
+			float32x4_t s1 = vld1q_f32(acc + 4);
+			s1 = vmlaq_f32(s1, ga, ya1);
+			s0 = vmlaq_f32(s0, gb, yb2);
+			s1 = vmlaq_f32(s1, gb, yb1);
+			vst1q_f32(acc, s0);
+			vst1q_f32(acc + 4, s1);
+			acc += 8;
 		}
-		vst1q_f32(acc + 4 * i, accumulate<kFirst>(acc + 4 * i, ga, ta));
-	}
-	vst1q_f32(v.y1 + o, ya1);
-	vst1q_f32(v.y2 + o, ya2);
-	vst1q_f32(v.gain + o, ga);
+		else if constexpr (!kFirst) {
+			float32x2_t d = vld1_f32(dx);
+			float32x4_t s1 = vld1q_f32(acc + 4);
+			float32x4_t pa0 = vmulq_lane_f32(ba, d, 0);
+			pa0 = vmlaq_f32(pa0, na, ya2);
+			float32x4_t pb0 = vmulq_lane_f32(bb, d, 0);
+			float32x4_t pa1 = vmulq_lane_f32(ba, d, 1);
+			ya2 = vmlaq_f32(pa0, ca, ya1);
+			pb0 = vmlaq_f32(pb0, nb, yb2);
+			pa1 = vmlaq_f32(pa1, na, ya1);
+			float32x4_t pb1 = vmulq_lane_f32(bb, d, 1);
+			yb2 = vmlaq_f32(pb0, cb, yb1);
+			ya1 = vmlaq_f32(pa1, ca, ya2);
+			pb1 = vmlaq_f32(pb1, nb, yb1);
+			float32x4_t s0 = vld1q_f32(acc);
+			yb1 = vmlaq_f32(pb1, cb, yb2);
+			dx += 2;
+			s0 = vmlaq_f32(s0, ga, ya2);
+			s1 = vmlaq_f32(s1, ga, ya1);
+			s0 = vmlaq_f32(s0, gb, yb2);
+			s1 = vmlaq_f32(s1, gb, yb1);
+			vst1q_f32(acc, s0);
+			vst1q_f32(acc + 4, s1);
+			acc += 8;
+		}
+		else if constexpr (!kInput) {
+			const float32x4_t pa0 = vmulq_f32(na, ya2);
+			const float32x4_t pb0 = vmulq_f32(nb, yb2);
+			ya2 = vmlaq_f32(pa0, ca, ya1);
+			yb2 = vmlaq_f32(pb0, cb, yb1);
+			const float32x4_t pb1 = vmulq_f32(nb, yb1);
+			const float32x4_t pa1 = vmulq_f32(na, ya1);
+			ya1 = vmlaq_f32(pa1, ca, ya2);
+			yb1 = vmlaq_f32(pb1, cb, yb2);
+			float32x4_t s0 = vmulq_f32(ga, ya2);
+			s0 = vmlaq_f32(s0, gb, yb2);
+			float32x4_t s1 = vmulq_f32(ga, ya1);
+			s1 = vmlaq_f32(s1, gb, yb1);
+			vst1q_f32(acc, s0);
+			vst1q_f32(acc + 4, s1);
+			acc += 8;
+		}
+		else {
+			float32x2_t d = vld1_f32(dx);
+			float32x4_t pa0 = vmulq_lane_f32(ba, d, 0);
+			pa0 = vmlaq_f32(pa0, na, ya2);
+			float32x4_t pb0 = vmulq_lane_f32(bb, d, 0);
+			pb0 = vmlaq_f32(pb0, nb, yb2);
+			float32x4_t pa1 = vmulq_lane_f32(ba, d, 1);
+			float32x4_t pb1 = vmulq_lane_f32(bb, d, 1);
+			ya2 = vmlaq_f32(pa0, ca, ya1);
+			yb2 = vmlaq_f32(pb0, cb, yb1);
+			pa1 = vmlaq_f32(pa1, na, ya1);
+			dx += 2;
+			pb1 = vmlaq_f32(pb1, nb, yb1);
+			ya1 = vmlaq_f32(pa1, ca, ya2);
+			yb1 = vmlaq_f32(pb1, cb, yb2);
+			float32x4_t s0 = vmulq_f32(ga, ya2);
+			s0 = vmlaq_f32(s0, gb, yb2);
+			float32x4_t s1 = vmulq_f32(ga, ya1);
+			s1 = vmlaq_f32(s1, gb, yb1);
+			vst1q_f32(acc, s0);
+			vst1q_f32(acc + 4, s1);
+			acc += 8;
+		}
+	} while (acc != end);
+	vst1q_f32(v.y1 + oa, ya1);
+	vst1q_f32(v.y2 + oa, ya2);
+	vst1q_f32(v.y1 + ob, yb1);
+	vst1q_f32(v.y2 + ob, yb2);
 }
 
-/// The resonator: dx is the input's x[n] - x[n-2], out gets the mode sum. Two samples a pass, so the states swap roles
-/// rather than move.
-template <bool kRamp>
-void modalCore(Voice& v, const float* dx, float* out, int32_t n, const float* gainStep) {
-	// Per-lane sums, on the stack (internal RAM) rather than in the voice (SDRAM)
-	alignas(16) float acc[kMaxRender * 4];
-	const int32_t groups = v.numGroups;
-	if (groups == 0) {
-		std::memset(out, 0, n * sizeof(float));
+/// and four modes, four samples a pass
+template <bool kFirst, bool kInput>
+RINGS_IN_ORDER void modeSingle(Voice& v, int32_t ka, const float* dx, float* acc) {
+	const int32_t oa = 4 * ka;
+	float32x4_t ya1 = vld1q_f32(v.y1 + oa), ya2 = vld1q_f32(v.y2 + oa);
+	const float32x4_t ca = vld1q_f32(v.c1 + oa), na = vnegq_f32(vld1q_f32(v.a2 + oa)), ga = vld1q_f32(v.gain + oa);
+	float32x4_t ba;
+	if constexpr (kInput) {
+		ba = vld1q_f32(v.b0 + oa);
+	}
+	const float* const end = acc + 4 * kRun;
+	do {
+		if constexpr (!kFirst && !kInput) {
+			const float32x4_t pa0 = vmulq_f32(na, ya2);
+			ya2 = vmlaq_f32(pa0, ca, ya1);
+			float32x4_t s2 = vld1q_f32(acc + 8);
+			float32x4_t s0 = vld1q_f32(acc);
+			const float32x4_t pa1 = vmulq_f32(na, ya1);
+			ya1 = vmlaq_f32(pa1, ca, ya2);
+			const float32x4_t pa2 = vmulq_f32(na, ya2);
+			s0 = vmlaq_f32(s0, ga, ya2);
+			float32x4_t s1 = vld1q_f32(acc + 4);
+			ya2 = vmlaq_f32(pa2, ca, ya1);
+			s1 = vmlaq_f32(s1, ga, ya1);
+			const float32x4_t pa3 = vmulq_f32(na, ya1);
+			float32x4_t s3 = vld1q_f32(acc + 12);
+			ya1 = vmlaq_f32(pa3, ca, ya2);
+			s2 = vmlaq_f32(s2, ga, ya2);
+			s3 = vmlaq_f32(s3, ga, ya1);
+			vst1q_f32(acc + 4, s1);
+			vst1q_f32(acc, s0);
+			vst1q_f32(acc + 8, s2);
+			vst1q_f32(acc + 12, s3);
+			acc += 16;
+		}
+		else if constexpr (!kFirst) {
+			float32x2_t d0 = vld1_f32(dx);
+			float32x2_t d2 = vld1_f32(dx + 2);
+			float32x4_t s1 = vld1q_f32(acc + 4);
+			float32x4_t pa0 = vmulq_lane_f32(ba, d0, 0);
+			pa0 = vmlaq_f32(pa0, na, ya2);
+			dx += 4;
+			float32x4_t s0 = vld1q_f32(acc);
+			ya2 = vmlaq_f32(pa0, ca, ya1);
+			float32x4_t pa1 = vmulq_lane_f32(ba, d0, 1);
+			pa1 = vmlaq_f32(pa1, na, ya1);
+			float32x4_t pa2 = vmulq_lane_f32(ba, d2, 0);
+			ya1 = vmlaq_f32(pa1, ca, ya2);
+			pa2 = vmlaq_f32(pa2, na, ya2);
+			float32x4_t pa3 = vmulq_lane_f32(ba, d2, 1);
+			s0 = vmlaq_f32(s0, ga, ya2);
+			ya2 = vmlaq_f32(pa2, ca, ya1);
+			pa3 = vmlaq_f32(pa3, na, ya1);
+			s1 = vmlaq_f32(s1, ga, ya1);
+			float32x4_t s2 = vld1q_f32(acc + 8);
+			ya1 = vmlaq_f32(pa3, ca, ya2);
+			s2 = vmlaq_f32(s2, ga, ya2);
+			float32x4_t s3 = vld1q_f32(acc + 12);
+			vst1q_f32(acc + 4, s1);
+			s3 = vmlaq_f32(s3, ga, ya1);
+			vst1q_f32(acc, s0);
+			vst1q_f32(acc + 8, s2);
+			vst1q_f32(acc + 12, s3);
+			acc += 16;
+		}
+		else if constexpr (!kInput) {
+			const float32x4_t pa0 = vmulq_f32(na, ya2);
+			ya2 = vmlaq_f32(pa0, ca, ya1);
+			const float32x4_t pa1 = vmulq_f32(na, ya1);
+			ya1 = vmlaq_f32(pa1, ca, ya2);
+			const float32x4_t s0 = vmulq_f32(ga, ya2);
+			const float32x4_t pa2 = vmulq_f32(na, ya2);
+			ya2 = vmlaq_f32(pa2, ca, ya1);
+			const float32x4_t s1 = vmulq_f32(ga, ya1);
+			vst1q_f32(acc, s0);
+			const float32x4_t pa3 = vmulq_f32(na, ya1);
+			ya1 = vmlaq_f32(pa3, ca, ya2);
+			const float32x4_t s2 = vmulq_f32(ga, ya2);
+			vst1q_f32(acc + 4, s1);
+			vst1q_f32(acc + 8, s2);
+			const float32x4_t s3 = vmulq_f32(ga, ya1);
+			vst1q_f32(acc + 12, s3);
+			acc += 16;
+		}
+		else {
+			float32x2_t d0 = vld1_f32(dx);
+			float32x2_t d2 = vld1_f32(dx + 2);
+			float32x4_t pa0 = vmulq_lane_f32(ba, d0, 0);
+			pa0 = vmlaq_f32(pa0, na, ya2);
+			float32x4_t pa3 = vmulq_lane_f32(ba, d2, 1);
+			ya2 = vmlaq_f32(pa0, ca, ya1);
+			float32x4_t pa1 = vmulq_lane_f32(ba, d0, 1);
+			pa1 = vmlaq_f32(pa1, na, ya1);
+			ya1 = vmlaq_f32(pa1, ca, ya2);
+			float32x4_t pa2 = vmulq_lane_f32(ba, d2, 0);
+			pa2 = vmlaq_f32(pa2, na, ya2);
+			const float32x4_t s0 = vmulq_f32(ga, ya2);
+			ya2 = vmlaq_f32(pa2, ca, ya1);
+			vst1q_f32(acc, s0);
+			dx += 4;
+			pa3 = vmlaq_f32(pa3, na, ya1);
+			const float32x4_t s1 = vmulq_f32(ga, ya1);
+			ya1 = vmlaq_f32(pa3, ca, ya2);
+			vst1q_f32(acc + 4, s1);
+			const float32x4_t s2 = vmulq_f32(ga, ya2);
+			const float32x4_t s3 = vmulq_f32(ga, ya1);
+			vst1q_f32(acc + 8, s2);
+			vst1q_f32(acc + 12, s3);
+			acc += 16;
+		}
+	} while (acc != end);
+	vst1q_f32(v.y1 + oa, ya1);
+	vst1q_f32(v.y2 + oa, ya2);
+}
+
+/// Each sample's four lanes into one
+RINGS_IN_ORDER void sumLanes(const float* from, float* out) {
+	const float* const end = out + kRun;
+	do {
+		const float32x4_t a = vld1q_f32(from);
+		const float32x4_t b = vld1q_f32(from + 4);
+		const float32x4_t c = vld1q_f32(from + 8);
+		const float32x4_t d = vld1q_f32(from + 12);
+		float32x2_t la = vadd_f32(vget_low_f32(a), vget_high_f32(a));
+		float32x2_t lb = vadd_f32(vget_low_f32(b), vget_high_f32(b));
+		float32x2_t lc = vadd_f32(vget_low_f32(c), vget_high_f32(c));
+		float32x2_t ld = vadd_f32(vget_low_f32(d), vget_high_f32(d));
+		la = vpadd_f32(la, lb);
+		lc = vpadd_f32(lc, ld);
+		vst1_f32(out, la);
+		vst1_f32(out + 2, lc);
+		from += 16;
+		out += 4;
+	} while (out != end);
+}
+
+/// The resonator: dx is the input's x[n] - x[n-2], out gets the mode sum
+template <bool kInput, bool kRamp>
+void modalCore(Voice& v, const float* dx, float* out, const float* gainStep) {
+	alignas(16) float acc[kRun * 4];
+	int32_t list[kModeGroups];
+	int32_t count = 0;
+	for (int32_t k = 0; k < v.numGroups; k++) {
+		if ((v.alive >> k) & 1u) {
+			list[count++] = k;
+		}
+	}
+	if (count == 0) {
+		std::memset(out, 0, kRun * sizeof(float));
 		return;
 	}
 	// The lowest four. Above about 130 Hz the plain form is in tune to a fraction of a cent: they join the rest.
-	const bool precise = v.modalKey[0] < 0.003f;
-	if (precise) {
-		float32x4_t y1 = vld1q_f32(v.y1);
-		float32x4_t y2 = vld1q_f32(v.y2);
-		const float32x4_t e1 = vld1q_f32(v.e1);
-		const float32x4_t e2 = vld1q_f32(v.e2);
-		const float32x4_t b0 = vld1q_f32(v.b0);
-		float32x4_t g = vld1q_f32(v.gain);
-		const float32x4_t gs = kRamp ? vld1q_f32(gainStep) : vdupq_n_f32(0.f);
-		int32_t i = 0;
-		for (; i + 1 < n; i += 2) {
-			y2 = lowModeStep(y1, y2, vld1q_dup_f32(dx + i), e1, e2, b0);
-			if constexpr (kRamp) {
-				g = vaddq_f32(g, gs);
-			}
-			vst1q_f32(acc + 4 * i, vmulq_f32(g, y2));
-			y1 = lowModeStep(y2, y1, vld1q_dup_f32(dx + i + 1), e1, e2, b0);
-			if constexpr (kRamp) {
-				g = vaddq_f32(g, gs);
-			}
-			vst1q_f32(acc + 4 * i + 4, vmulq_f32(g, y1));
-		}
-		if (i < n) {
-			const float32x4_t t = lowModeStep(y1, y2, vld1q_dup_f32(dx + i), e1, e2, b0);
-			y2 = y1;
-			y1 = t;
-			if constexpr (kRamp) {
-				g = vaddq_f32(g, gs);
-			}
-			vst1q_f32(acc + 4 * i, vmulq_f32(g, t));
-		}
-		vst1q_f32(v.y1, y1);
-		vst1q_f32(v.y2, y2);
-		vst1q_f32(v.gain, g);
+	int32_t i = 0;
+	if (list[0] == 0 && v.modalFrequency < 0.003f) {
+		modePass<false, true, kInput, kRamp, true>(v, 0, 0, dx, acc, gainStep);
+		i = 1;
 	}
-	// The rest, two groups a pass. Without the precise four, the first pass writes the sums rather than adding.
-	int32_t k = precise ? 1 : 0;
-	if (!precise && groups >= 2) {
-		modePairPass<kRamp, true>(v, k, dx, acc, n, gainStep);
-		k += 2;
-	}
-	for (; k + 1 < groups; k += 2) {
-		modePairPass<kRamp, false>(v, k, dx, acc, n, gainStep);
-	}
-	if (k < groups) {
-		if (k == 0) {
-			modeSinglePass<kRamp, true>(v, k, dx, acc, n, gainStep);
-		}
-		else {
-			modeSinglePass<kRamp, false>(v, k, dx, acc, n, gainStep);
-		}
-	}
-	// Sum each sample's four lanes, four samples at a time
-	const int32_t padded = (n + 3) & ~3;
-	for (int32_t i = n; i < padded; i++) {
-		vst1q_f32(acc + 4 * i, vdupq_n_f32(0.f));
-	}
-	for (int32_t i = 0; i < padded; i += 4) {
-		const float32x4x4_t a = vld4q_f32(acc + 4 * i);
-		vst1q_f32(out + i, vaddq_f32(vaddq_f32(a.val[0], a.val[1]), vaddq_f32(a.val[2], a.val[3])));
-	}
-}
-
-[[gnu::noinline]] void renderModal(Voice& v, const Settings& s, float f0, bool strike, float* out, int32_t n) {
-	alignas(16) float x[kMaxRender + 8];
-	alignas(16) float dx[kMaxRender + 8];
-	const float fc = excitationCutoff(f0, s.brightness);
-	bool hasInput = bowNoise(v, x, n, s.bow);
-	if (strike) {
-		// Rings' internal exciter: a pulse into the excitation filter
-		x[0] += 0.25f * semitonesToRatio(fc * fc * 24.f) / fc;
-		hasInput = true;
-	}
-	excitationFilter(v, x, n, fc, hasInput);
-	float u1 = v.u1;
-	float u2 = v.u2;
-	for (int32_t i = 0; i < n; i++) {
-		dx[i] = x[i] - u2;
-		u2 = u1;
-		u1 = x[i];
-	}
-	v.u1 = u1;
-	v.u2 = u2;
-
-	const float brightness = s.brightness * s.brightness; // Rings squares it for the resonator
-	if (!v.modalValid || f0 != v.modalKey[0] || s.structure != v.modalKey[1] || brightness != v.modalKey[2]
-	    || s.damping != v.modalKey[3]) {
-		const int32_t oldModes = static_cast<int32_t>(v.modalKey[4]);
-		computeModes(v, f0, s.structure, brightness, s.damping);
-		v.modalKey[0] = f0;
-		v.modalKey[1] = s.structure;
-		v.modalKey[2] = brightness;
-		v.modalKey[3] = s.damping;
-		if (!v.modalValid || static_cast<int32_t>(v.modalKey[4]) != oldModes) {
-			v.lastPosition = -1.f; // The gains need redoing for the modes there are now
-		}
-		v.modalValid = true;
-	}
-	const int32_t numModes = static_cast<int32_t>(v.modalKey[4]);
-	if (s.position != v.lastPosition) {
-		alignas(16) float target[kMaxModes];
-		computeGains(s.position, numModes, target);
-		if (v.lastPosition < 0.f) {
-			std::memcpy(v.gain, target, sizeof(target));
-			v.lastPosition = s.position;
-			modalCore<false>(v, dx, out, n, nullptr);
-		}
-		else {
-			alignas(16) float step[kMaxModes];
-			const float k = 1.f / static_cast<float>(n);
-			for (int32_t i = 0; i < kMaxModes; i++) {
-				step[i] = (target[i] - v.gain[i]) * k;
-			}
-			v.lastPosition = s.position;
-			modalCore<true>(v, dx, out, n, step);
-			std::memcpy(v.gain, target, sizeof(target));
-		}
+	else if (count >= 2) {
+		kRamp ? modePass<true, false, kInput, kRamp, true>(v, list[0], list[1], dx, acc, gainStep)
+		      : modePair<true, kInput>(v, list[0], list[1], dx, acc);
+		i = 2;
 	}
 	else {
-		modalCore<false>(v, dx, out, n, nullptr);
+		kRamp ? modePass<false, false, kInput, kRamp, true>(v, list[0], 0, dx, acc, gainStep)
+		      : modeSingle<true, kInput>(v, list[0], dx, acc);
+		i = 1;
 	}
+	for (; i + 1 < count; i += 2) {
+		kRamp ? modePass<true, false, kInput, kRamp, false>(v, list[i], list[i + 1], dx, acc, gainStep)
+		      : modePair<false, kInput>(v, list[i], list[i + 1], dx, acc);
+	}
+	if (i < count) {
+		kRamp ? modePass<false, false, kInput, kRamp, false>(v, list[i], 0, dx, acc, gainStep)
+		      : modeSingle<false, kInput>(v, list[i], dx, acc);
+	}
+	sumLanes(acc, out);
+}
+
+[[gnu::noinline]] void renderModal(Voice& v, const Settings& s, float f0, bool strike, float* out) {
+	// The modes. A small move (vibrato, a slow LFO on a knob) can wait for the next run but one.
+	const float brightness = s.brightness * s.brightness; // Rings squares it for the resonator
+	const bool shaped =
+	    v.modalValid && s.structure == v.modalKey[0] && brightness == v.modalKey[1] && s.damping == v.modalKey[2];
+	v.modalAge++;
+	if (!shaped || f0 != v.modalFrequency) {
+		if (!v.modalValid || strike || v.modalAge * kRun >= 64
+		    || std::fabs(f0 - v.modalFrequency) > 0.002f * v.modalFrequency) {
+			if (!shaped) {
+				shapeModes(v, s.structure, brightness, s.damping);
+				v.modalKey[0] = s.structure;
+				v.modalKey[1] = brightness;
+				v.modalKey[2] = s.damping;
+				v.modalValid = true;
+			}
+			tuneModes(v, f0);
+		}
+	}
+
+	// The input: the bow, and Rings' internal exciter, a pulse into the excitation filter
+	alignas(16) float x[4 + kRun];
+	alignas(16) float dx[kRun];
+	if (v.moved) {
+		tuneExciter(v, f0, s.brightness);
+	}
+	const float pulse = strike ? 0.25f * semitonesToRatio(v.excCutoff * v.excCutoff * 24.f) / v.excCutoff : 0.f;
+	bool hasInput = excite(v, bowGain(s.bow), pulse, x + 4);
+	if (!hasInput && (v.u1 != 0.f || v.u2 != 0.f)) {
+		std::memset(x + 4, 0, kRun * sizeof(float));
+		hasInput = true;
+	}
+	if (hasInput) {
+		x[2] = v.u2;
+		x[3] = v.u1;
+		v.u2 = x[kRun + 2];
+		v.u1 = x[kRun + 3];
+		if (std::fabs(v.u1) + std::fabs(v.u2) < 1e-7f) {
+			v.u1 = v.u2 = 0.f;
+		}
+		for (int32_t i = 0; i < kRun; i += 4) {
+			vst1q_f32(dx + i, vsubq_f32(vld1q_f32(x + 4 + i), vld1q_f32(x + 2 + i)));
+		}
+		v.alive = (1u << v.numGroups) - 1u;
+	}
+	else if (v.numGroups > 0) {
+		// Nothing goes in: a group of modes 110 dB down rests. One is looked at each run.
+		const int32_t k = (v.checkGroup + 1 < v.numGroups) ? v.checkGroup + 1 : 0;
+		v.checkGroup = k;
+		const float32x4_t m = vmaxq_f32(vabsq_f32(vld1q_f32(v.y1 + 4 * k)), vabsq_f32(vld1q_f32(v.y2 + 4 * k)));
+		const float32x2_t m2 = vmax_f32(vget_low_f32(m), vget_high_f32(m));
+		if (vget_lane_f32(vpmax_f32(m2, m2), 0) < 2e-6f) {
+			v.alive &= ~(1u << k);
+			vst1q_f32(v.y1 + 4 * k, vdupq_n_f32(0.f));
+			vst1q_f32(v.y2 + 4 * k, vdupq_n_f32(0.f));
+		}
+	}
+
+	if (s.position != v.lastPosition) {
+		alignas(16) float target[kMaxModes];
+		computeGains(s.position, v.numModes, target);
+		const bool jump = v.lastPosition < 0.f;
+		v.lastPosition = s.position;
+		if (!jump) {
+			alignas(16) float step[kMaxModes];
+			for (int32_t i = 0; i < kMaxModes; i += 4) {
+				vst1q_f32(step + i, vmulq_n_f32(vsubq_f32(vld1q_f32(target + i), vld1q_f32(v.gain + i)), 1.f / kRun));
+			}
+			hasInput ? modalCore<true, true>(v, dx, out, step) : modalCore<false, true>(v, dx, out, step);
+			std::memcpy(v.gain, target, sizeof(target));
+			return;
+		}
+		std::memcpy(v.gain, target, sizeof(target));
+	}
+	hasInput ? modalCore<true, false>(v, dx, out, nullptr) : modalCore<false, false>(v, dx, out, nullptr);
 }
 
 // Strings ------------------------------------------------------------------------------------------------------------
 
-[[gnu::always_inline]] inline void writeLine(float* line, uint32_t i, float x) {
-	line[i] = x;
-	if (i < kLineGuard) {
-		line[i + kLineSize] = x;
+/// Rings' plucker: a noise burst through a comb, then a low pass, added to x or starting it
+RINGS_IN_ORDER void pluck(Voice& v, float* x, bool first) {
+	alignas(16) float y[kRun];
+	const int32_t burst = std::min(v.plRemaining, kRun);
+	if (burst > 0) {
+		v.noise<true>(y, 1.f);
+		v.plRemaining -= burst;
+	}
+	std::memset(y + burst, 0, (kRun - burst) * sizeof(float));
+
+	const auto di = static_cast<uint32_t>(v.plPeriod);
+	const float df = v.plPeriod - static_cast<float>(di);
+	const float ga = v.plGain * (1.f - df), gb = v.plGain * df;
+	const uint32_t wp = v.plWp;
+	float* const comb = v.plComb;
+	if (di >= 8) {
+		const float32x2_t gains = {ga, gb};
+		for (int32_t i = 0; i < kRun; i += 8) {
+			const float* const b = comb + ((wp + i - di - 1) & (kPluckSize - 1));
+			float* const w = comb + wp + i;
+			float32x4_t yb = vld1q_f32(y + i + 4);
+			const float32x4_t tb = vld1q_f32(b + 5);
+			const float32x4_t ta = vld1q_f32(b + 1);
+			const float32x4_t oa = vld1q_f32(b);
+			float32x4_t ya = vld1q_f32(y + i);
+			ya = vmlaq_lane_f32(ya, ta, gains, 0);
+			yb = vmlaq_lane_f32(yb, tb, gains, 0);
+			const float32x4_t ob = vld1q_f32(b + 4);
+			ya = vmlaq_lane_f32(ya, oa, gains, 1);
+			yb = vmlaq_lane_f32(yb, ob, gains, 1);
+			vst1q_f32(y + i, ya);
+			vst1q_f32(w, ya);
+			vst1q_f32(w + 4, yb);
+			vst1q_f32(y + i + 4, yb);
+			if (wp == 0) [[unlikely]] {
+				vst1q_f32(w + kPluckSize, ya);
+				vst1q_f32(w + kPluckSize + 4, yb);
+			}
+		}
+	}
+	else if (di >= 4) {
+		for (int32_t i = 0; i < kRun; i += 4) {
+			const float* const b = comb + ((wp + i - di - 1) & (kPluckSize - 1));
+			const float32x4_t t = vmlaq_n_f32(vmlaq_n_f32(vld1q_f32(y + i), vld1q_f32(b + 1), ga), vld1q_f32(b), gb);
+			vst1q_f32(y + i, t);
+			vst1q_f32(comb + wp + i, t);
+			if (wp == 0) {
+				vst1q_f32(comb + kPluckSize + i, t);
+			}
+		}
+	}
+	else {
+		for (int32_t i = 0; i < kRun; i++) {
+			y[i] += ga * comb[(wp + i - di) & (kPluckSize - 1)] + gb * comb[(wp + i - di - 1) & (kPluckSize - 1)];
+			comb[wp + i] = y[i];
+			if (wp == 0) {
+				comb[kPluckSize + i] = y[i];
+			}
+		}
+	}
+	v.plWp = (wp + kRun) & (kPluckSize - 1);
+
+	v.plucker.run(v.plState, y, y, kRun);
+	if (first) {
+		std::memset(x, 0, kRun * sizeof(float));
+	}
+	float32x4_t peak = vdupq_n_f32(0.f), peak2 = peak, sum = peak, sum2 = peak;
+	const float32x4_t dc = vdupq_n_f32(v.plDc);
+	const float *p = y, *const end = y + kRun;
+	float* o = x;
+	do {
+		float32x4_t a = vld1q_f32(p);
+		float32x4_t b = vld1q_f32(p + 4);
+		p += 8;
+		const float32x4_t xb = vld1q_f32(o + 4);
+		a = vsubq_f32(a, dc);
+		b = vsubq_f32(b, dc);
+		const float32x4_t c = vabsq_f32(a);
+		sum = vaddq_f32(sum, a);
+		sum2 = vaddq_f32(sum2, b);
+		const float32x4_t xa = vld1q_f32(o);
+		const float32x4_t d = vabsq_f32(b);
+		peak = vmaxq_f32(peak, c);
+		peak2 = vmaxq_f32(peak2, d);
+		a = vaddq_f32(a, xa);
+		b = vaddq_f32(b, xb);
+		vst1q_f32(o, a);
+		vst1q_f32(o + 4, b);
+		o += 8;
+	} while (p != end);
+	sum = vaddq_f32(sum, sum2);
+	peak = vmaxq_f32(peak, peak2);
+	followDc(v.plDc, sum);
+	const float32x2_t high = vmax_f32(vget_low_f32(peak), vget_high_f32(peak));
+	if (v.plRemaining == 0 && vget_lane_f32(vpmax_f32(high, high), 0) < 2e-5f) {
+		v.plActive = false;
 	}
 }
 
 /// The input every string voice shares (Rings' RenderStringVoice up to the strings): bow, gain, excitation filter,
-/// the plucker's noise burst, DC blocker
-void stringInput(Voice& v, const Settings& s, float f0, bool strike, int32_t numStrings, float* x, int32_t n) {
-	const float fc = excitationCutoff(f0, s.brightness);
-	bool hasInput = bowNoise(v, x, n, s.bow);
-	if (hasInput) {
-		const float g = 1.f / std::sqrt(static_cast<float>(numStrings) * 2.f);
-		for (int32_t i = 0; i < n; i++) {
-			x[i] *= g;
-		}
+/// the plucker's noise burst, DC blocker. False if that's silence.
+bool stringInput(Voice& v, const Settings& s, float f0, bool strike, int32_t numStrings, float* x) {
+	if (v.moved) {
+		tuneExciter(v, f0, s.brightness);
 	}
-	excitationFilter(v, x, n, fc, hasInput);
-
-	// Plucker: a noise burst through a comb, then a low pass
+	const float share = (numStrings == 1) ? 0.70710678f : (numStrings == 2) ? 0.5f : 0.35355339f;
+	bool hasInput = excite(v, bowGain(s.bow) * share, 0.f, x);
 	if (strike) {
 		const float ratio = s.position * 0.9f + 0.05f;
-		float period = 1.f / f0 * ratio;
+		float period = ratio / f0;
 		v.plRemaining = static_cast<int32_t>(period);
 		while (period >= 255.f) {
 			period *= 0.5f;
 		}
-		v.plPeriod = period;
+		v.plPeriod = std::max(period, 1.f);
 		v.plGain = (1.f - s.position) * 0.8f;
-		v.plG = tanDirty(std::min(fc * 8.f, 0.499f));
-		v.plR = 1.f;
-		v.plH = 1.f / (1.f + v.plR * v.plG + v.plG * v.plG);
-		v.plActive = true;
+		v.plucker.set(tanDirty(std::min(v.excCutoff * 8.f, 0.499f)), 1.f);
+		if (!v.plActive) {
+			std::memset(v.plComb, 0, sizeof(v.plComb));
+			v.plState[0] = v.plState[1] = 0.f;
+			v.plActive = true;
+		}
 	}
 	if (v.plActive) {
-		const auto di = static_cast<uint32_t>(v.plPeriod);
-		const float df = v.plPeriod - static_cast<float>(di);
-		const float gain = v.plGain;
-		const float g = v.plG;
-		const float rg = v.plR + g;
-		const float h = v.plH;
-		float s1 = v.plS1;
-		float s2 = v.plS2;
-		uint32_t wp = v.plWp;
-		float peak = 0.f;
-		for (int32_t i = 0; i < n; i++) {
-			float in = 0.f;
-			if (v.plRemaining > 0) {
-				in = 2.f * v.uniform() - 1.f;
-				v.plRemaining--;
-			}
-			const float a = v.plComb[(wp + di) & (kPluckSize - 1)];
-			const float b = v.plComb[(wp + di + 1) & (kPluckSize - 1)];
-			const float y = in + gain * (a + (b - a) * df);
-			v.plComb[wp] = y;
-			wp = (wp - 1) & (kPluckSize - 1);
-			const float hp = (y - rg * s1 - s2) * h;
-			const float bp = g * hp + s1;
-			s1 = g * hp + bp;
-			const float lp = g * bp + s2;
-			s2 = g * bp + lp;
-			x[i] += lp;
-			peak = std::max(peak, std::fabs(lp));
-		}
-		v.plS1 = s1;
-		v.plS2 = s2;
-		v.plWp = wp;
-		if (v.plRemaining == 0 && peak < 1e-7f) {
-			v.plActive = false;
-			std::memset(v.plComb, 0, sizeof(v.plComb));
-			v.plS1 = v.plS2 = 0.f;
-		}
+		pluck(v, x, !hasInput);
 		hasInput = true;
 	}
-
-	// DC blocker, pole 1 - 10 / sr
-	if (hasInput || std::fabs(v.dcY) > 1e-9f || std::fabs(v.dcX) > 1e-9f) {
-		constexpr float kPole = 1.f - 10.f / kSampleRate;
-		float dx = v.dcX;
-		float dy = v.dcY;
-		for (int32_t i = 0; i < n; i++) {
-			const float old = dx;
-			dx = x[i];
-			x[i] = dy = dy * kPole + dx - old;
-		}
-		v.dcX = dx;
-		v.dcY = dy;
-	}
-	else {
-		v.dcX = v.dcY = 0.f;
-	}
+	return hasInput;
 }
-
-/// The strings' per-lane settings for one block (Rings' Part::RenderStringVoice and String::ProcessInternal setup)
-struct LaneSetup {
-	float32x4_t effStart, effEnd; ///< Hermite read delay across the block
-	float32x4_t combStart, combEnd;
-	float32x4_t dampStart, dampEnd;
-	float32x4_t h0Start, h0End, h1Start, h1End;
-	float32x4_t g, rg, h; ///< Damping low pass
-};
 
 /// Works out the strings' frequencies (two or four), as semitones above the played note
 void sympatheticOffsets(Voice& v, const Settings& s, float* offsets, int32_t numStrings) {
@@ -1123,12 +1527,57 @@ void sympatheticOffsets(Voice& v, const Settings& s, float* offsets, int32_t num
 	}
 }
 
-/// One block of the strings' settings (Rings' Part::RenderStringVoice and String::ProcessInternal setup). Only the
-/// pickup's wobble and the glide move every block: the rest is worked out again only when what it comes from changes.
-LaneSetup setupLanes(Voice& v, const Settings& s, float f0, int32_t numStrings, int32_t n) {
+/// What the strings' damping makes of their settings, at their frequencies now (String::ProcessInternal's setup)
+void tuneDamping(Voice& v, int32_t numStrings) {
+	std::memcpy(v.laneFreqKey, v.sFreq, sizeof(v.laneFreqKey));
+	const float32x4_t freq = vld1q_f32(v.sFreq);
+	const float32x4_t delay = vld1q_f32(v.laneDelay);
+	const float32x4_t damping = vld1q_f32(v.laneDamp);
+	const float32x4_t brightness0 = vld1q_f32(v.laneBright);
+	const float32x4_t lfDamping = vmulq_f32(damping, vsubq_f32(vdupq_n_f32(2.f), damping));
+	// rt60 = 0.07 * 2^(lfDamping * 8) * sr; -120 * delay / rt60 semitones, at most -127
+	const float32x4_t rt60 =
+	    vmulq_f32(vdupq_n_f32(0.07f * kSampleRate), exp2Fast(vmulq_f32(lfDamping, vdupq_n_f32(8.f))));
+	const float32x4_t base =
+	    vmaxq_f32(vmulq_f32(vmulq_f32(vdupq_n_f32(-120.f), delay), reciprocal(rt60)), vdupq_n_f32(-127.f));
+	float32x4_t dampingCoefficient = exp2Fast(vmulq_f32(base, vdupq_n_f32(1.f / 12.f)));
+	float32x4_t brightness = vmulq_f32(brightness0, brightness0);
+	// damping cutoff = min(24 + damping^2 * 48 + brightness^2 * 24, 84) semitones
+	float32x4_t dampingCutoff = vmlaq_f32(vmlaq_f32(vdupq_n_f32(24.f), vmulq_f32(damping, damping), vdupq_n_f32(48.f)),
+	                                      brightness, vdupq_n_f32(24.f));
+	dampingCutoff = vminq_f32(dampingCutoff, vdupq_n_f32(84.f));
+	float32x4_t dampingF =
+	    vminq_f32(vmulq_f32(freq, exp2Fast(vmulq_f32(dampingCutoff, vdupq_n_f32(1.f / 12.f)))), vdupq_n_f32(0.499f));
+	// Crossfade to infinite decay from damping 0.95
+	const float32x4_t toInfinite =
+	    vmulq_f32(vmaxq_f32(vsubq_f32(damping, vdupq_n_f32(0.95f)), vdupq_n_f32(0.f)), vdupq_n_f32(20.f));
+	dampingCoefficient = vmlaq_f32(dampingCoefficient, toInfinite, vsubq_f32(vdupq_n_f32(1.f), dampingCoefficient));
+	brightness = vmlaq_f32(brightness, toInfinite, vsubq_f32(vdupq_n_f32(1.f), brightness));
+	dampingF = vmlaq_f32(dampingF, toInfinite, vsubq_f32(vdupq_n_f32(0.4999f), dampingF));
+	dampingCutoff = vmlaq_f32(dampingCutoff, toInfinite, vsubq_f32(vdupq_n_f32(128.f), dampingCutoff));
+
+	// The FIR's taps, the damping folded in: (1 + brightness) / 2, (1 - brightness) / 4
+	const float32x4_t one = vdupq_n_f32(1.f);
+	float32x4x2_t h;
+	h.val[0] = vmulq_f32(vmulq_n_f32(vsubq_f32(one, brightness), 0.25f), dampingCoefficient);
+	h.val[1] = vmulq_f32(vmulq_n_f32(vaddq_f32(one, brightness), 0.5f), dampingCoefficient);
+	vst2q_f32(v.laneH[0], h);
+	// Low pass, stmlib Svf::set_f_q<FREQUENCY_ACCURATE>(f, 0.5), and the delay it adds, taken off the string
+	alignas(16) float g[4], cutoffs[4];
+	vst1q_f32(g, tanAccurate(dampingF));
+	vst1q_f32(cutoffs, dampingCutoff);
+	for (int32_t l = 0; l < numStrings; l++) {
+		v.damping[l].set(g[l], 2.f);
+		v.laneCompensation[l] = 1.f - lookup(kSvfShift, cutoffs[l]);
+	}
+}
+
+/// One run of the strings' settings (Rings' Part::RenderStringVoice and String::ProcessInternal setup)
+void setupStrings(Voice& v, const Settings& s, float f0, int32_t numStrings) {
 	// What each string is tuned to and how it rings
-	if (!v.laneValid || v.laneKey[0] != f0 || v.laneKey[1] != s.structure || v.laneKey[2] != s.brightness
-	    || v.laneKey[3] != s.damping || v.laneKey[5] != static_cast<float>(numStrings)) {
+	bool stale = false;
+	if (!v.laneValid || v.laneKey[0] != s.structure || v.laneKey[1] != s.brightness || v.laneKey[2] != s.damping
+	    || v.laneKey[3] != static_cast<float>(numStrings)) {
 		float offsets[4] = {0.f, 0.f, 0.f, 0.f};
 		if (numStrings > 1) {
 			sympatheticOffsets(v, s, offsets, numStrings);
@@ -1136,870 +1585,1817 @@ LaneSetup setupLanes(Voice& v, const Settings& s, float f0, int32_t numStrings, 
 		for (int32_t l = 0; l < 4; l++) {
 			float b = s.brightness;
 			float d = s.damping;
-			float glideLog = -126.f; // Lands at once
+			float glide = 1.f; // Lands at once
 			if (l > 0) {
 				// The sympathetic strings
 				b *= (2.f - b);
 				b *= (2.f - b);
 				d = 0.7f + s.damping * 0.27f;
-				// glide = 2^(3 (b - 1)) a block; what's left after one is 1 - glide
-				glideLog = log2Fast(1.f - semitonesToRatio((b - 1.f) * 36.f));
+				// 2^(3 (b - 1)) a block of Rings' 24 samples
+				glide = 1.f
+				        - exp2Fast(log2Fast(1.f - semitonesToRatio((b - 1.f) * 36.f))
+				                   * (static_cast<float>(kRun) / kBlock));
 			}
 			const int32_t lane = std::min(l, numStrings - 1);
 			const float stringIndex = static_cast<float>(lane) / static_cast<float>(numStrings);
-			v.laneTarget[l] = f0 * semitonesToRatio(offsets[lane]);
+			v.laneRatio[l] = semitonesToRatio(offsets[lane]);
 			v.laneBright[l] = b;
 			v.laneDamp[l] = d + stringIndex * (0.95f - d);
-			v.laneGlideLog[l] = glideLog;
+			v.laneGlide[l] = glide;
 		}
-		v.laneKey[0] = f0;
-		v.laneKey[1] = s.structure;
-		v.laneKey[2] = s.brightness;
-		v.laneKey[3] = s.damping;
-		v.laneKey[5] = static_cast<float>(numStrings);
+		v.laneKey[0] = s.structure;
+		v.laneKey[1] = s.brightness;
+		v.laneKey[2] = s.damping;
+		v.laneKey[3] = static_cast<float>(numStrings);
 		v.laneValid = true;
-		v.derivedValid = false;
+		stale = true;
 	}
-
-	// The LFOs (Rings': 0.5, 0.35, 0.211 and 0.171 Hz for a voice's strings) wobble the sympathetic strings' pickups
-	constexpr float kLfoInc[4] = {0.5f / kSampleRate, 0.35f / kSampleRate, 0.211f / kSampleRate, 0.171f / kSampleRate};
-	alignas(16) float lfoValues[4];
-	for (int32_t l = 0; l < 4; l++) {
-		lfoValues[l] = 0.5f + 0.5f * sine2Pi(v.lfoPhase[l] + 0.25f);
-		float phase = v.lfoPhase[l] + kLfoInc[l] * static_cast<float>(n);
-		v.lfoPhase[l] = phase - static_cast<float>(static_cast<int32_t>(phase));
-	}
-	const float32x4_t lfo = vld1q_f32(lfoValues);
-	const float amount = (numStrings > 1) ? (0.5f - std::fabs(0.5f - s.position)) * 0.9f : 0.f;
-	float32x4_t position = vmlaq_n_f32(vdupq_n_f32(s.position), lfo, amount);
-	position = vsetq_lane_f32(s.position, position, 0);
-	const float32x4_t clampedPosition =
-	    vmlsq_f32(vdupq_n_f32(0.5f), vdupq_n_f32(0.98f), vabsq_f32(vsubq_f32(position, vdupq_n_f32(0.5f))));
-
-	// Glide (String::set_frequency(f, coefficient)), as Rings would over this many of its 24-sample blocks
-	float32x4_t freq = vld1q_f32(v.sFreq);
-	const float32x4_t glide =
-	    vsubq_f32(vdupq_n_f32(1.f), exp2Fast(vmulq_n_f32(vld1q_f32(v.laneGlideLog), static_cast<float>(n) / kBlock)));
-	freq = v.stringsFresh ? vld1q_f32(v.laneTarget) : vmlaq_f32(freq, glide, vsubq_f32(vld1q_f32(v.laneTarget), freq));
-	vst1q_f32(v.sFreq, freq);
-
-	if (!v.derivedValid || std::memcmp(v.sFreq, v.laneFreqKey, sizeof(v.laneFreqKey)) != 0) {
-		std::memcpy(v.laneFreqKey, v.sFreq, sizeof(v.laneFreqKey));
-		v.derivedValid = true;
-		// String::ProcessInternal's setup, four strings at a time
+	if (stale || !v.settled || f0 != v.stringsNote) {
+		v.stringsNote = f0;
+		// Glide (String::set_frequency(f, coefficient))
+		const float32x4_t target = vmulq_n_f32(vld1q_f32(v.laneRatio), f0);
+		float32x4_t freq = vld1q_f32(v.sFreq);
+		if (v.stringsFresh) {
+			freq = target;
+		}
+		const float32x4_t to = vsubq_f32(target, freq);
+		freq = vmlaq_f32(freq, vld1q_f32(v.laneGlide), to);
+		const uint32x4_t near = vcltq_f32(vabsq_f32(to), vmulq_n_f32(target, 1e-5f));
+		freq = vbslq_f32(near, target, freq);
+		vst1q_f32(v.sFreq, freq);
+		const uint32x2_t all = vand_u32(vget_low_u32(near), vget_high_u32(near));
+		const float32x4_t key = vld1q_f32(v.laneFreqKey);
+		const uint32x4_t far = vcgtq_f32(vabsq_f32(vsubq_f32(freq, key)), vmulq_n_f32(key, 0.004f));
+		const uint32x2_t any = vorr_u32(vget_low_u32(far), vget_high_u32(far));
+		const bool moved = vget_lane_u32(vpmax_u32(any, any), 0) != 0u;
+		v.settled = vget_lane_u32(vpmin_u32(all, all), 0) != 0u;
 		const float32x4_t delay =
 		    vminq_f32(vmaxq_f32(reciprocal(freq), vdupq_n_f32(4.f)), vdupq_n_f32(kLineSize - 4.f));
-		const float32x4_t damping = vld1q_f32(v.laneDamp);
-		const float32x4_t brightness0 = vld1q_f32(v.laneBright);
-		const float32x4_t lfDamping = vmulq_f32(damping, vsubq_f32(vdupq_n_f32(2.f), damping));
-		// rt60 = 0.07 * 2^(lfDamping * 8) * sr; -120 * delay / rt60 semitones, at most -127
-		const float32x4_t rt60 =
-		    vmulq_f32(vdupq_n_f32(0.07f * kSampleRate), exp2Fast(vmulq_f32(lfDamping, vdupq_n_f32(8.f))));
-		const float32x4_t base =
-		    vmaxq_f32(vmulq_f32(vmulq_f32(vdupq_n_f32(-120.f), delay), reciprocal(rt60)), vdupq_n_f32(-127.f));
-		float32x4_t dampingCoefficient = exp2Fast(vmulq_f32(base, vdupq_n_f32(1.f / 12.f)));
-		float32x4_t brightness = vmulq_f32(brightness0, brightness0);
-		// damping cutoff = min(24 + damping^2 * 48 + brightness^2 * 24, 84) semitones
-		float32x4_t dampingCutoff =
-		    vmlaq_f32(vmlaq_f32(vdupq_n_f32(24.f), vmulq_f32(damping, damping), vdupq_n_f32(48.f)), brightness,
-		              vdupq_n_f32(24.f));
-		dampingCutoff = vminq_f32(dampingCutoff, vdupq_n_f32(84.f));
-		float32x4_t dampingF = vminq_f32(vmulq_f32(freq, exp2Fast(vmulq_f32(dampingCutoff, vdupq_n_f32(1.f / 12.f)))),
-		                                 vdupq_n_f32(0.499f));
-		// Crossfade to infinite decay from damping 0.95
-		const float32x4_t toInfinite =
-		    vmulq_f32(vmaxq_f32(vsubq_f32(damping, vdupq_n_f32(0.95f)), vdupq_n_f32(0.f)), vdupq_n_f32(20.f));
-		dampingCoefficient = vmlaq_f32(dampingCoefficient, toInfinite, vsubq_f32(vdupq_n_f32(1.f), dampingCoefficient));
-		brightness = vmlaq_f32(brightness, toInfinite, vsubq_f32(vdupq_n_f32(1.f), brightness));
-		dampingF = vmlaq_f32(dampingF, toInfinite, vsubq_f32(vdupq_n_f32(0.4999f), dampingF));
-		dampingCutoff = vmlaq_f32(dampingCutoff, toInfinite, vsubq_f32(vdupq_n_f32(128.f), dampingCutoff));
-
-		// Damping low pass, stmlib Svf::set_f_q<FREQUENCY_ACCURATE>(f, 0.5)
-		const float32x4_t g = tanAccurate(dampingF);
-		const float32x4_t r = vdupq_n_f32(2.f);
-		vst1q_f32(v.laneG, g);
-		vst1q_f32(v.laneRg, vaddq_f32(r, g));
-		vst1q_f32(v.laneH, reciprocal(vmlaq_f32(vmlaq_f32(vdupq_n_f32(1.f), r, g), g, g)));
-
-		// The delay the damping filter adds, taken off the string
-		alignas(16) float cutoffs[4];
-		alignas(16) float compensation[4];
-		vst1q_f32(cutoffs, dampingCutoff);
-		for (int32_t l = 0; l < 4; l++) {
-			compensation[l] = 1.f - lookup(kSvfShift, cutoffs[l]);
-		}
 		vst1q_f32(v.laneDelay, delay);
-		vst1q_f32(v.laneEff, vmlaq_f32(vdupq_n_f32(-1.f), delay, vld1q_f32(compensation)));
-		vst1q_f32(v.laneDampCoef, dampingCoefficient);
-		vst1q_f32(v.laneH0, vmulq_f32(vaddq_f32(vdupq_n_f32(1.f), brightness), vdupq_n_f32(0.5f)));
-		vst1q_f32(v.laneH1, vmulq_f32(vsubq_f32(vdupq_n_f32(1.f), brightness), vdupq_n_f32(0.25f)));
+		if (stale || moved || v.stringsFresh) {
+			tuneDamping(v, numStrings);
+		}
+		vst1q_f32(v.laneEff, vmlaq_f32(vdupq_n_f32(-1.f), delay, vld1q_f32(v.laneCompensation)));
 	}
-
-	// Rings interpolates delay, pickup position and compensation across the block: we interpolate what they make
-	LaneSetup setup;
-	const float32x4_t effTarget = vld1q_f32(v.laneEff);
-	const float32x4_t combTarget = vmaxq_f32(vmulq_f32(vld1q_f32(v.laneDelay), clampedPosition), vdupq_n_f32(1.f));
-	setup.effStart = vld1q_f32(v.sEff);
-	setup.effEnd = effTarget;
-	setup.combStart = vld1q_f32(v.sComb);
-	setup.combEnd = combTarget;
-	vst1q_f32(v.sEff, effTarget);
-	vst1q_f32(v.sComb, combTarget);
-	setup.dampStart = vld1q_f32(v.sDamp);
-	setup.dampEnd = vld1q_f32(v.laneDampCoef);
-	vst1q_f32(v.sDamp, setup.dampEnd);
-	setup.h0Start = vld1q_f32(v.sH0);
-	setup.h0End = vld1q_f32(v.laneH0);
-	setup.h1Start = vld1q_f32(v.sH1);
-	setup.h1End = vld1q_f32(v.laneH1);
-	vst1q_f32(v.sH0, setup.h0End);
-	vst1q_f32(v.sH1, setup.h1End);
-	setup.g = vld1q_f32(v.laneG);
-	setup.rg = vld1q_f32(v.laneRg);
-	setup.h = vld1q_f32(v.laneH);
-	if (v.stringsFresh) {
-		v.stringsFresh = false;
-		setup.effStart = setup.effEnd;
-		setup.combStart = setup.combEnd;
-		setup.dampStart = setup.dampEnd;
-		setup.h0Start = setup.h0End;
-		setup.h1Start = setup.h1End;
-	}
-	return setup;
 }
 
-/// Sympathetic strings and chords: four strings side by side. in = the struck string's input, out = the mix. The
-/// damping and brightness taps step once a block: Rings ramps them, which only matters while a knob turns.
-/// kWarm: the lines aren't full yet. A fresh voice's lines hold whatever the memory held (nothing is cleared at note
-/// on: clearing four lines for each of several voices struck at once took long enough in one render for the Deluge to
-/// cull every voice), so any read further back than what's been written reads silence instead.
-template <bool kWarm>
-void stringsCoreLoop(Voice& v, const LaneSetup& setup, const float* in, float* out, int32_t n, float sympGain,
-                     const int32_t* effQ, const int32_t* effStepQ, const int32_t* combQ, const int32_t* combStepQ);
+/// The pickups' places are in 2^20ths of a sample
+constexpr int32_t kPlaceBits = 20;
+constexpr int32_t kPlace = 1 << kPlaceBits;
 
-/// The same for two strings (Rings at 4-voice polyphony), on half vectors: about half the work of four
-template <bool kWarm>
-void stringsCoreLoop2(Voice& v, const LaneSetup& setup, const float* in, float* out, int32_t n, float sympGain,
-                      const int32_t* effQ, const int32_t* effStepQ, const int32_t* combQ, const int32_t* combStepQ);
-
-void stringsCore(Voice& v, const LaneSetup& setup, const float* in, float* out, int32_t n, float sympGain,
-                 int32_t numStrings) {
-	const float invN = 1.f / static_cast<float>(n);
-	// Fixed point delays, 16 fractional bits: the integer registers address the lines, NEON takes the fractions
-	alignas(16) int32_t effQ[4];
-	alignas(16) int32_t effStepQ[4];
-	alignas(16) int32_t combQ[4];
-	alignas(16) int32_t combStepQ[4];
-	const float32x4_t kQ = vdupq_n_f32(65536.f);
-	const float32x4_t effStep = vmulq_n_f32(vsubq_f32(setup.effEnd, setup.effStart), invN);
-	const float32x4_t combStep = vmulq_n_f32(vsubq_f32(setup.combEnd, setup.combStart), invN);
-	vst1q_s32(effQ, vcvtq_s32_f32(vmulq_f32(setup.effStart, kQ)));
-	vst1q_s32(effStepQ, vcvtq_s32_f32(vmulq_f32(effStep, kQ)));
-	vst1q_s32(combQ, vcvtq_s32_f32(vmulq_f32(setup.combStart, kQ)));
-	vst1q_s32(combStepQ, vcvtq_s32_f32(vmulq_f32(combStep, kQ)));
-
-	// Whether anything they'll read is further back than what's been written
-	int32_t maxRead = 0;
-	for (int32_t l = 0; l < numStrings; l++) {
-		const int32_t e = std::max(effQ[l], effQ[l] + effStepQ[l] * n) >> 16;
-		const int32_t c = std::max(combQ[l], combQ[l] + combStepQ[l] * n) >> 16;
-		maxRead = std::max({maxRead, e + 2, c});
+/// Where the strings' pickups are going this run
+[[gnu::always_inline]] inline void movePickups(Voice& v, const Settings& s, int32_t numStrings, int32_t* target) {
+	float32x4_t position = vdupq_n_f32(s.position);
+	if (numStrings > 1) {
+		// The LFOs (Rings': 0.5, 0.35, 0.211 and 0.171 Hz for a voice's strings) wobble the sympathetic strings'
+		constexpr float kStep = kRun / kSampleRate;
+		const float32x4_t increments = {0.5f * kStep, 0.35f * kStep, 0.211f * kStep, 0.171f * kStep};
+		float32x4_t phase = vld1q_f32(v.lfoPhase);
+		// (1 + cos(2 pi phase)) / 2 = sin(pi (phase - 1/2))^2
+		const float32x4_t x = vsubq_f32(phase, vdupq_n_f32(0.5f));
+		const float32x4_t x2 = vmulq_f32(x, x);
+		float32x4_t y = vmlaq_n_f32(vdupq_n_f32(-5.1369f), x2, 2.2998f);
+		y = vmulq_f32(x, vmlaq_f32(vdupq_n_f32(3.1406f), x2, y));
+		phase = vaddq_f32(phase, increments);
+		vst1q_f32(v.lfoPhase, vsubq_f32(phase, vcvtq_f32_s32(vcvtq_s32_f32(phase))));
+		const float amount = (0.5f - std::fabs(0.5f - s.position)) * 0.9f;
+		position = vsetq_lane_f32(s.position, vmlaq_n_f32(position, vmulq_f32(y, y), amount), 0);
 	}
-	const bool warm = maxRead > v.valid;
-	if (numStrings == 2) {
-		if (warm) {
-			stringsCoreLoop2<true>(v, setup, in, out, n, sympGain, effQ, effStepQ, combQ, combStepQ);
+	const float32x4_t clamped =
+	    vmlsq_n_f32(vdupq_n_f32(0.5f), vabsq_f32(vsubq_f32(position, vdupq_n_f32(0.5f))), 0.98f);
+	vst1q_s32(target,
+	          vcvtq_n_s32_f32(vmaxq_f32(vmulq_f32(vld1q_f32(v.laneDelay), clamped), vdupq_n_f32(1.f)), kPlaceBits));
+}
+
+/// What a tap k samples back holds: nothing, until k samples have been written. All ones where it's string data.
+[[gnu::always_inline]] inline uint32x4_t written(int32_t valid, int32_t lastTap) {
+	const int32x4_t lanes = {0, 1, 2, 3};
+	return vcgeq_s32(vaddq_s32(vdupq_n_s32(valid), lanes), vdupq_n_s32(lastTap));
+}
+[[gnu::always_inline]] inline float32x4_t masked(float32x4_t x, uint32x4_t mask) {
+	return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(x), mask));
+}
+
+/// What goes into a string this run besides what comes back round it: x times gain, or nothing
+struct StringIn {
+	const float* x;
+	float gain;
+};
+
+/// The dispersion's all pass (stmlib DelayLine::Allpass) on four samples, d (4 or more) samples long
+[[gnu::always_inline]] inline float32x4_t allPass(Voice& v, float32x4_t sv, uint32_t at, uint32_t d, float gain) {
+	float32x4_t read = vld1q_f32(v.stretch + ((at - d) & kStretchMask));
+	const int32_t valid = v.valid + static_cast<int32_t>(at & (kRun - 1));
+	if (valid < static_cast<int32_t>(d)) [[unlikely]] {
+		read = masked(read, written(valid, d));
+	}
+	const float32x4_t write = vmlaq_n_f32(sv, read, gain);
+	const uint32_t w = at & kStretchMask;
+	vst1q_f32(v.stretch + w, write);
+	if (w < kRun) {
+		vst1q_f32(v.stretch + w + kStretchSize, write);
+	}
+	return vmlsq_n_f32(read, write, gain);
+}
+
+/// The damping's FIR on four samples; prev holds the four before, and is left with these
+[[gnu::always_inline]] inline float32x4_t dampFir(float32x4_t sv, float32x4_t& prev, float h0, float h1) {
+	const float32x4_t one = vextq_f32(prev, sv, 3), two = vextq_f32(prev, sv, 2);
+	prev = sv;
+	return vmlaq_n_f32(vmulq_n_f32(vaddq_f32(sv, two), h1), one, h0);
+}
+
+/// The start of a line again at its end, for reads across it
+[[gnu::always_inline]] inline void guardLine(float* line, uint32_t w, int32_t n) {
+	if (w < kLineGuard) [[unlikely]] {
+		for (int32_t i = 0; i < n; i += 4) {
+			vst1q_f32(line + w + kLineSize + i, vld1q_f32(line + w + i));
+		}
+	}
+}
+
+/// Finishes four samples: the damping's low pass, into the line
+[[gnu::always_inline]] inline void writeString(Voice& v, int32_t l, const float* u, uint32_t w) {
+	float* const line = v.line[l];
+	v.damping[l].run4(v.lpState[l], u, line + w);
+	guardLine(line, w, 4);
+}
+
+/// What a string that holds still reads and writes
+struct Held {
+	const float* p; ///< The oldest tap
+	const float* s; ///< The all pass's line, read
+	float* sw;      ///< and written
+	const float* x; ///< The input
+	float32x4_t taps;
+	float32x2_t h;    ///< The damping's FIR: outer taps, middle
+	float32x2_t more; ///< The gain of the input, and the all pass's
+};
+
+/// The same samples with nothing but the string's own coming round: its taps and the damping's FIR are one FIR then
+[[gnu::always_inline]] inline void holdAlone(const Held& held, float32x4_t& last, float* u, int32_t n) {
+	const float32x4_t zero = vdupq_n_f32(0.f), taps = held.taps;
+	const float32x2_t h = held.h;
+	const float32x4_t lo = vextq_f32(zero, taps, 2), hi = vextq_f32(taps, zero, 2);
+	float32x4_t c = vmulq_lane_f32(vaddq_f32(lo, taps), h, 0);
+	c = vmlaq_lane_f32(c, vextq_f32(zero, taps, 3), h, 1);
+	// Oldest first: c holds taps 0 to 3 of the six from two samples before held.p, and these the last two
+	const float32x2_t c01 = vget_low_f32(c), c23 = vget_high_f32(c);
+	const float32x2_t c45 =
+	    vmla_lane_f32(vmul_lane_f32(vget_low_f32(hi), h, 0), vget_low_f32(vextq_f32(taps, zero, 3)), h, 1);
+	const float* p = held.p - 2;
+	const float* const end = held.p + n - 4;
+	do {
+		const float32x4_t t5z = vld1q_f32(p + 13);
+		const float32x4_t t1 = vld1q_f32(p + 1);
+		const float32x4_t t3 = vld1q_f32(p + 3);
+		const float32x4_t t2 = vld1q_f32(p + 2);
+		const float32x4_t t1z = vld1q_f32(p + 9);
+		const float32x4_t t0z = vld1q_f32(p + 8);
+		const float32x4_t t0 = vld1q_f32(p);
+		const float32x4_t t4z = vld1q_f32(p + 12);
+		float32x4_t az = vmulq_lane_f32(t0z, c01, 0);
+		float32x4_t a = vmulq_lane_f32(t0, c01, 0);
+		a = vmlaq_lane_f32(a, t1, c01, 1);
+		float32x4_t bz = vmulq_lane_f32(t4z, c01, 0);
+		const float32x4_t t2z = vld1q_f32(p + 10);
+		az = vmlaq_lane_f32(az, t1z, c01, 1);
+		a = vmlaq_lane_f32(a, t2, c23, 0);
+		const float32x4_t t4 = vld1q_f32(p + 4);
+		const float32x4_t t6z = vld1q_f32(p + 14);
+		a = vmlaq_lane_f32(a, t3, c23, 1);
+		az = vmlaq_lane_f32(az, t2z, c23, 0);
+		const float32x4_t t3z = vld1q_f32(p + 11);
+		a = vmlaq_lane_f32(a, t4, c45, 0);
+		const float32x4_t t8z = vld1q_f32(p + 16);
+		const float32x4_t t5 = vld1q_f32(p + 5);
+		float32x4_t b = vmulq_lane_f32(t4, c01, 0);
+		bz = vmlaq_lane_f32(bz, t5z, c01, 1);
+		az = vmlaq_lane_f32(az, t3z, c23, 1);
+		const float32x4_t t7z = vld1q_f32(p + 15);
+		b = vmlaq_lane_f32(b, t5, c01, 1);
+		bz = vmlaq_lane_f32(bz, t6z, c23, 0);
+		const float32x4_t t6 = vld1q_f32(p + 6);
+		az = vmlaq_lane_f32(az, t4z, c45, 0);
+		const float32x4_t t7 = vld1q_f32(p + 7);
+		b = vmlaq_lane_f32(b, t6, c23, 0);
+		const float32x4_t t8 = vld1q_f32(p + 8);
+		bz = vmlaq_lane_f32(bz, t7z, c23, 1);
+		const float32x4_t t9 = vld1q_f32(p + 9);
+		b = vmlaq_lane_f32(b, t7, c23, 1);
+		bz = vmlaq_lane_f32(bz, t8z, c45, 0);
+		const float32x4_t t9z = vld1q_f32(p + 17);
+		b = vmlaq_lane_f32(b, t8, c45, 0);
+		az = vmlaq_lane_f32(az, t5z, c45, 1);
+		bz = vmlaq_lane_f32(bz, t9z, c45, 1);
+		b = vmlaq_lane_f32(b, t9, c45, 1);
+		a = vmlaq_lane_f32(a, t5, c45, 1);
+		vst1q_f32(u + 8, az);
+		vst1q_f32(u + 12, bz);
+		vst1q_f32(u + 4, b);
+		vst1q_f32(u, a);
+		u += 16;
+		p += 16;
+		n -= 16;
+	} while (n > 0);
+	// For whoever is next
+	float32x4_t s = vmulq_lane_f32(vld1q_f32(end), vget_low_f32(taps), 0);
+	s = vmlaq_lane_f32(s, vld1q_f32(end + 1), vget_low_f32(taps), 1);
+	s = vmlaq_lane_f32(s, vld1q_f32(end + 2), vget_high_f32(taps), 0);
+	last = vmlaq_lane_f32(s, vld1q_f32(end + 3), vget_high_f32(taps), 1);
+}
+
+/// n (a multiple of 8) samples of a string that holds still, up to its damping's low pass
+template <bool kStretched, bool kInput>
+[[gnu::always_inline]] inline void holdSamples(const Held& held, float32x4_t& last, float* u, int32_t n) {
+	const float* p = held.p;
+	const float* s = held.s;
+	const float* x = held.x;
+	float* sw = held.sw;
+	const float32x2_t k01 = vget_low_f32(held.taps), k23 = vget_high_f32(held.taps), h = held.h, more = held.more;
+	float32x4_t prev = last;
+	do {
+		if constexpr (!kStretched && !kInput) {
+			const float32x4_t t4 = vld1q_f32(p + 4);
+			const float32x4_t t0 = vld1q_f32(p);
+			const float32x4_t t1 = vld1q_f32(p + 1);
+			const float32x4_t t2 = vld1q_f32(p + 2);
+			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
+			a = vmlaq_lane_f32(a, t1, k01, 1);
+			const float32x4_t t3 = vld1q_f32(p + 3);
+			const float32x4_t t5 = vld1q_f32(p + 5);
+			a = vmlaq_lane_f32(a, t2, k23, 0);
+			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
+			b = vmlaq_lane_f32(b, t5, k01, 1);
+			a = vmlaq_lane_f32(a, t3, k23, 1);
+			const float32x4_t t6 = vld1q_f32(p + 6);
+			const float32x4_t t7 = vld1q_f32(p + 7);
+			b = vmlaq_lane_f32(b, t6, k23, 0);
+			float32x4_t a1 = vextq_f32(prev, a, 3);
+			float32x4_t a2 = vextq_f32(prev, a, 2);
+			prev = vmlaq_lane_f32(b, t7, k23, 1);
+			a2 = vaddq_f32(a, a2);
+			a1 = vmulq_lane_f32(a1, h, 1);
+			a1 = vmlaq_lane_f32(a1, a2, h, 0);
+			p += 8;
+			float32x4_t b2 = vextq_f32(a, prev, 2);
+			float32x4_t b1 = vextq_f32(a, prev, 3);
+			b2 = vaddq_f32(prev, b2);
+			b1 = vmulq_lane_f32(b1, h, 1);
+			b1 = vmlaq_lane_f32(b1, b2, h, 0);
+			vst1q_f32(u, a1);
+			vst1q_f32(u + 4, b1);
+			u += 8;
+		}
+		else if constexpr (!kStretched) {
+			const float32x4_t t0 = vld1q_f32(p);
+			const float32x4_t t1 = vld1q_f32(p + 1);
+			const float32x4_t t2 = vld1q_f32(p + 2);
+			const float32x4_t t5 = vld1q_f32(p + 5);
+			const float32x4_t t3 = vld1q_f32(p + 3);
+			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
+			a = vmlaq_lane_f32(a, t1, k01, 1);
+			const float32x4_t t4 = vld1q_f32(p + 4);
+			const float32x4_t xa = vld1q_f32(x);
+			a = vmlaq_lane_f32(a, t2, k23, 0);
+			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
+			b = vmlaq_lane_f32(b, t5, k01, 1);
+			a = vmlaq_lane_f32(a, t3, k23, 1);
+			const float32x4_t t6 = vld1q_f32(p + 6);
+			const float32x4_t t7 = vld1q_f32(p + 7);
+			a = vmlaq_lane_f32(a, xa, more, 0);
+			b = vmlaq_lane_f32(b, t6, k23, 0);
+			const float32x4_t xb = vld1q_f32(x + 4);
+			b = vmlaq_lane_f32(b, t7, k23, 1);
+			float32x4_t a2 = vextq_f32(prev, a, 2);
+			float32x4_t a1 = vextq_f32(prev, a, 3);
+			prev = vmlaq_lane_f32(b, xb, more, 0);
+			a2 = vaddq_f32(a, a2);
+			a1 = vmulq_lane_f32(a1, h, 1);
+			a1 = vmlaq_lane_f32(a1, a2, h, 0);
+			float32x4_t b2 = vextq_f32(a, prev, 2);
+			float32x4_t b1 = vextq_f32(a, prev, 3);
+			p += 8;
+			b2 = vaddq_f32(prev, b2);
+			b1 = vmulq_lane_f32(b1, h, 1);
+			b1 = vmlaq_lane_f32(b1, b2, h, 0);
+			vst1q_f32(u, a1);
+			vst1q_f32(u + 4, b1);
+			u += 8;
+			x += 8;
+		}
+		else if constexpr (!kInput) {
+			const float32x4_t t1 = vld1q_f32(p + 1);
+			const float32x4_t t4 = vld1q_f32(p + 4);
+			const float32x4_t t0 = vld1q_f32(p);
+			const float32x4_t t2 = vld1q_f32(p + 2);
+			const float32x4_t ra = vld1q_f32(s);
+			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
+			a = vmlaq_lane_f32(a, t1, k01, 1);
+			const float32x4_t t3 = vld1q_f32(p + 3);
+			const float32x4_t t5 = vld1q_f32(p + 5);
+			a = vmlaq_lane_f32(a, t2, k23, 0);
+			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
+			b = vmlaq_lane_f32(b, t5, k01, 1);
+			a = vmlaq_lane_f32(a, t3, k23, 1);
+			const float32x4_t t6 = vld1q_f32(p + 6);
+			const float32x4_t t7 = vld1q_f32(p + 7);
+			const float32x4_t wa = vmlaq_lane_f32(a, ra, more, 1);
+			b = vmlaq_lane_f32(b, t6, k23, 0);
+			const float32x4_t rb = vld1q_f32(s + 4);
+			b = vmlaq_lane_f32(b, t7, k23, 1);
+			a = vmlsq_lane_f32(ra, wa, more, 1);
+			const float32x4_t wb = vmlaq_lane_f32(b, rb, more, 1);
+			float32x4_t a1 = vextq_f32(prev, a, 3);
+			float32x4_t a2 = vextq_f32(prev, a, 2);
+			prev = vmlsq_lane_f32(rb, wb, more, 1);
+			a2 = vaddq_f32(a, a2);
+			a1 = vmulq_lane_f32(a1, h, 1);
+			a1 = vmlaq_lane_f32(a1, a2, h, 0);
+			s += 8;
+			float32x4_t b2 = vextq_f32(a, prev, 2);
+			float32x4_t b1 = vextq_f32(a, prev, 3);
+			p += 8;
+			b2 = vaddq_f32(prev, b2);
+			b1 = vmulq_lane_f32(b1, h, 1);
+			b1 = vmlaq_lane_f32(b1, b2, h, 0);
+			vst1q_f32(u, a1);
+			vst1q_f32(sw, wa);
+			vst1q_f32(sw + 4, wb);
+			vst1q_f32(u + 4, b1);
+			u += 8;
+			sw += 8;
 		}
 		else {
-			stringsCoreLoop2<false>(v, setup, in, out, n, sympGain, effQ, effStepQ, combQ, combStepQ);
+			const float32x4_t t0 = vld1q_f32(p);
+			const float32x4_t t1 = vld1q_f32(p + 1);
+			const float32x4_t t4 = vld1q_f32(p + 4);
+			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
+			const float32x4_t t2 = vld1q_f32(p + 2);
+			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
+			a = vmlaq_lane_f32(a, t1, k01, 1);
+			const float32x4_t t5 = vld1q_f32(p + 5);
+			const float32x4_t t3 = vld1q_f32(p + 3);
+			a = vmlaq_lane_f32(a, t2, k23, 0);
+			const float32x4_t ra = vld1q_f32(s);
+			const float32x4_t t6 = vld1q_f32(p + 6);
+			a = vmlaq_lane_f32(a, t3, k23, 1);
+			b = vmlaq_lane_f32(b, t5, k01, 1);
+			const float32x4_t t7 = vld1q_f32(p + 7);
+			const float32x4_t wa = vmlaq_lane_f32(a, ra, more, 1);
+			b = vmlaq_lane_f32(b, t6, k23, 0);
+			const float32x4_t rb = vld1q_f32(s + 4);
+			const float32x4_t xa = vld1q_f32(x);
+			b = vmlaq_lane_f32(b, t7, k23, 1);
+			a = vmlsq_lane_f32(ra, wa, more, 1);
+			p += 8;
+			const float32x4_t wb = vmlaq_lane_f32(b, rb, more, 1);
+			a = vmlaq_lane_f32(a, xa, more, 0);
+			const float32x4_t xb = vld1q_f32(x + 4);
+			vst1q_f32(sw, wa);
+			b = vmlsq_lane_f32(rb, wb, more, 1);
+			float32x4_t a1 = vextq_f32(prev, a, 3);
+			float32x4_t a2 = vextq_f32(prev, a, 2);
+			prev = vmlaq_lane_f32(b, xb, more, 0);
+			a2 = vaddq_f32(a, a2);
+			a1 = vmulq_lane_f32(a1, h, 1);
+			a1 = vmlaq_lane_f32(a1, a2, h, 0);
+			float32x4_t b2 = vextq_f32(a, prev, 2);
+			x += 8;
+			float32x4_t b1 = vextq_f32(a, prev, 3);
+			b2 = vaddq_f32(prev, b2);
+			b1 = vmulq_lane_f32(b1, h, 1);
+			b1 = vmlaq_lane_f32(b1, b2, h, 0);
+			vst1q_f32(u, a1);
+			vst1q_f32(sw + 4, wb);
+			vst1q_f32(u + 4, b1);
+			u += 8;
+			sw += 8;
+			s += 8;
 		}
+		n -= 8;
+	} while (n > 0);
+	last = prev;
+}
+
+/// The same while the string (or its all pass) hasn't sounded for as long as they reach back
+[[gnu::noinline]] void holdFresh(Voice& v, const Held& held, int32_t from, int32_t di, int32_t apDelay,
+                                 float32x4_t& prev, float* u, int32_t n) {
+	for (int32_t i = 0; i < n; i += 4) {
+		const float* const p = held.p + i;
+		float32x4_t a = vmulq_lane_f32(vld1q_f32(p), vget_low_f32(held.taps), 0);
+		a = vmlaq_lane_f32(a, vld1q_f32(p + 1), vget_low_f32(held.taps), 1);
+		a = vmlaq_lane_f32(a, vld1q_f32(p + 2), vget_high_f32(held.taps), 0);
+		a = vmlaq_lane_f32(a, vld1q_f32(p + 3), vget_high_f32(held.taps), 1);
+		a = masked(a, written(v.valid + from + i, di + 2));
+		if (apDelay != 0) {
+			const float32x4_t r = masked(vld1q_f32(held.s + i), written(v.valid + from + i, apDelay));
+			const float32x4_t w = vmlaq_lane_f32(a, r, held.more, 1);
+			vst1q_f32(held.sw + i, w);
+			a = vmlsq_lane_f32(r, w, held.more, 1);
+		}
+		if (held.x != nullptr) {
+			a = vmlaq_lane_f32(a, vld1q_f32(held.x + i), held.more, 0);
+		}
+		vst1q_f32(u + i, dampFir(a, prev, vget_lane_f32(held.h, 1), vget_lane_f32(held.h, 0)));
 	}
-	else if (warm) {
-		stringsCoreLoop<true>(v, setup, in, out, n, sympGain, effQ, effStepQ, combQ, combStepQ);
+}
+
+/// A run in as many pieces as it takes: the string is short, or hasn't sounded for long, or its all pass comes round
+RINGS_IN_ORDER void holdPieces(Voice& v, int32_t l, StringIn in, int32_t di, int32_t apDelay) {
+	// As much at once as the string (and the all pass) wrote before
+	const bool wraps = apDelay != 0 && (v.wp & kStretchMask) == 0;
+	const int32_t reach = wraps ? std::min(di - 1, apDelay) : di - 1;
+	const int32_t segment = (reach >= kRun) ? kRun : (reach >= 32) ? 32 : (reach >= 16) ? 16 : 8;
+	float32x4_t prev = vld1q_f32(v.firPrev[l]);
+	const bool fresh = v.valid < di + 4;
+	alignas(16) float u[kRun];
+	int32_t from = 0;
+	float* const line = v.line[l];
+	do {
+		const uint32_t w = v.wp + from;
+		const Held held{line + ((w - di - 4) & kLineMask) + 2,
+		                v.stretch + ((w - apDelay) & kStretchMask),
+		                v.stretch + (w & kStretchMask),
+		                (in.x != nullptr) ? in.x + from : nullptr,
+		                vld1q_f32(v.hermite[l]),
+		                vld1_f32(v.laneH[l]),
+		                {in.gain, v.dispersion.apGain}};
+		if (fresh) [[unlikely]] {
+			holdFresh(v, held, from, di, apDelay, prev, u, segment);
+		}
+		else if (apDelay == 0) {
+			(in.x != nullptr) ? holdSamples<false, true>(held, prev, u, segment)
+			: (segment >= 16) ? holdAlone(held, prev, u, segment)
+			                  : holdSamples<false, false>(held, prev, u, segment);
+		}
+		else {
+			(in.x != nullptr) ? holdSamples<true, true>(held, prev, u, segment)
+			                  : holdSamples<true, false>(held, prev, u, segment);
+		}
+		if (apDelay != 0 && (w & kStretchMask) < kRun) [[unlikely]] {
+			std::memcpy(held.sw + kStretchSize, held.sw, segment * sizeof(float));
+		}
+		v.damping[l].run(v.lpState[l], u, line + w, segment);
+		guardLine(line, w, segment);
+		from += segment;
+	} while (from < kRun);
+	vst1q_f32(v.firPrev[l], prev);
+}
+
+/// The same sixteen at a time (n a multiple of that, the all pass as long), the FIR's history swapping places
+template <bool kStretched, bool kInput>
+[[gnu::always_inline]] inline void holdLong(const Held& held, float32x4_t& last, float* u, int32_t n) {
+	const float* p = held.p;
+	const float* s = held.s;
+	const float* x = held.x;
+	float* sw = held.sw;
+	const float32x2_t k01 = vget_low_f32(held.taps), k23 = vget_high_f32(held.taps), h = held.h, more = held.more;
+	float32x4_t prev = last;
+	do {
+		if constexpr (!kStretched) {
+			const float32x4_t t1 = vld1q_f32(p + 1);
+			const float32x4_t t5z = vld1q_f32(p + 13);
+			const float32x4_t t0z = vld1q_f32(p + 8);
+			const float32x4_t t2 = vld1q_f32(p + 2);
+			const float32x4_t t4 = vld1q_f32(p + 4);
+			float32x4_t az = vmulq_lane_f32(t0z, k01, 0);
+			const float32x4_t t4z = vld1q_f32(p + 12);
+			const float32x4_t xbz = vld1q_f32(x + 12);
+			const float32x4_t t6 = vld1q_f32(p + 6);
+			const float32x4_t t7 = vld1q_f32(p + 7);
+			const float32x4_t t5 = vld1q_f32(p + 5);
+			float32x4_t bz = vmulq_lane_f32(t4z, k01, 0);
+			bz = vmlaq_lane_f32(bz, t5z, k01, 1);
+			const float32x4_t t1z = vld1q_f32(p + 9);
+			const float32x4_t t0 = vld1q_f32(p);
+			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
+			az = vmlaq_lane_f32(az, t1z, k01, 1);
+			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
+			a = vmlaq_lane_f32(a, t1, k01, 1);
+			const float32x4_t t6z = vld1q_f32(p + 14);
+			const float32x4_t t2z = vld1q_f32(p + 10);
+			a = vmlaq_lane_f32(a, t2, k23, 0);
+			b = vmlaq_lane_f32(b, t5, k01, 1);
+			bz = vmlaq_lane_f32(bz, t6z, k23, 0);
+			const float32x4_t t3 = vld1q_f32(p + 3);
+			const float32x4_t xa = vld1q_f32(x);
+			b = vmlaq_lane_f32(b, t6, k23, 0);
+			a = vmlaq_lane_f32(a, t3, k23, 1);
+			const float32x4_t t7z = vld1q_f32(p + 15);
+			b = vmlaq_lane_f32(b, t7, k23, 1);
+			const float32x4_t xb = vld1q_f32(x + 4);
+			a = vmlaq_lane_f32(a, xa, more, 0);
+			const float32x4_t t3z = vld1q_f32(p + 11);
+			az = vmlaq_lane_f32(az, t2z, k23, 0);
+			const float32x4_t xaz = vld1q_f32(x + 8);
+			const float32x4_t mid = vmlaq_lane_f32(b, xb, more, 0);
+			az = vmlaq_lane_f32(az, t3z, k23, 1);
+			float32x4_t a1 = vextq_f32(prev, a, 3);
+			bz = vmlaq_lane_f32(bz, t7z, k23, 1);
+			x += 16;
+			az = vmlaq_lane_f32(az, xaz, more, 0);
+			float32x4_t b1 = vextq_f32(a, mid, 3);
+			float32x4_t a2 = vextq_f32(prev, a, 2);
+			prev = vmlaq_lane_f32(bz, xbz, more, 0);
+			a2 = vaddq_f32(a, a2);
+			float32x4_t a2z = vextq_f32(mid, az, 2);
+			float32x4_t a1z = vextq_f32(mid, az, 3);
+			float32x4_t b2 = vextq_f32(a, mid, 2);
+			float32x4_t b2z = vextq_f32(az, prev, 2);
+			float32x4_t b1z = vextq_f32(az, prev, 3);
+			b1 = vmulq_lane_f32(b1, h, 1);
+			b2z = vaddq_f32(prev, b2z);
+			a1 = vmulq_lane_f32(a1, h, 1);
+			a1z = vmulq_lane_f32(a1z, h, 1);
+			b1z = vmulq_lane_f32(b1z, h, 1);
+			p += 16;
+			a1 = vmlaq_lane_f32(a1, a2, h, 0);
+			b1z = vmlaq_lane_f32(b1z, b2z, h, 0);
+			b2 = vaddq_f32(mid, b2);
+			a2z = vaddq_f32(az, a2z);
+			b1 = vmlaq_lane_f32(b1, b2, h, 0);
+			a1z = vmlaq_lane_f32(a1z, a2z, h, 0);
+			vst1q_f32(u, a1);
+			vst1q_f32(u + 12, b1z);
+			vst1q_f32(u + 4, b1);
+			vst1q_f32(u + 8, a1z);
+			u += 16;
+		}
+		else if constexpr (!kInput) {
+			const float32x4_t t1 = vld1q_f32(p + 1);
+			const float32x4_t t7 = vld1q_f32(p + 7);
+			const float32x4_t t3 = vld1q_f32(p + 3);
+			const float32x4_t t2 = vld1q_f32(p + 2);
+			const float32x4_t t4z = vld1q_f32(p + 12);
+			const float32x4_t t4 = vld1q_f32(p + 4);
+			const float32x4_t t0 = vld1q_f32(p);
+			const float32x4_t t6z = vld1q_f32(p + 14);
+			const float32x4_t t5 = vld1q_f32(p + 5);
+			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
+			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
+			b = vmlaq_lane_f32(b, t5, k01, 1);
+			float32x4_t bz = vmulq_lane_f32(t4z, k01, 0);
+			a = vmlaq_lane_f32(a, t1, k01, 1);
+			const float32x4_t t6 = vld1q_f32(p + 6);
+			const float32x4_t t5z = vld1q_f32(p + 13);
+			a = vmlaq_lane_f32(a, t2, k23, 0);
+			const float32x4_t rb = vld1q_f32(s + 4);
+			b = vmlaq_lane_f32(b, t6, k23, 0);
+			const float32x4_t ra = vld1q_f32(s);
+			a = vmlaq_lane_f32(a, t3, k23, 1);
+			bz = vmlaq_lane_f32(bz, t5z, k01, 1);
+			b = vmlaq_lane_f32(b, t7, k23, 1);
+			const float32x4_t t0z = vld1q_f32(p + 8);
+			const float32x4_t wa = vmlaq_lane_f32(a, ra, more, 1);
+			const float32x4_t wb = vmlaq_lane_f32(b, rb, more, 1);
+			const float32x4_t t1z = vld1q_f32(p + 9);
+			bz = vmlaq_lane_f32(bz, t6z, k23, 0);
+			float32x4_t az = vmulq_lane_f32(t0z, k01, 0);
+			az = vmlaq_lane_f32(az, t1z, k01, 1);
+			a = vmlsq_lane_f32(ra, wa, more, 1);
+			const float32x4_t t7z = vld1q_f32(p + 15);
+			const float32x4_t t2z = vld1q_f32(p + 10);
+			vst1q_f32(sw, wa);
+			const float32x4_t rbz = vld1q_f32(s + 12);
+			az = vmlaq_lane_f32(az, t2z, k23, 0);
+			const float32x4_t mid = vmlsq_lane_f32(rb, wb, more, 1);
+			const float32x4_t raz = vld1q_f32(s + 8);
+			const float32x4_t t3z = vld1q_f32(p + 11);
+			vst1q_f32(sw + 4, wb);
+			float32x4_t a1 = vextq_f32(prev, a, 3);
+			az = vmlaq_lane_f32(az, t3z, k23, 1);
+			float32x4_t a2 = vextq_f32(prev, a, 2);
+			bz = vmlaq_lane_f32(bz, t7z, k23, 1);
+			float32x4_t b1 = vextq_f32(a, mid, 3);
+			s += 16;
+			const float32x4_t waz = vmlaq_lane_f32(az, raz, more, 1);
+			a2 = vaddq_f32(a, a2);
+			a1 = vmulq_lane_f32(a1, h, 1);
+			float32x4_t b2 = vextq_f32(a, mid, 2);
+			const float32x4_t wbz = vmlaq_lane_f32(bz, rbz, more, 1);
+			a1 = vmlaq_lane_f32(a1, a2, h, 0);
+			az = vmlsq_lane_f32(raz, waz, more, 1);
+			p += 16;
+			b2 = vaddq_f32(mid, b2);
+			vst1q_f32(sw + 8, waz);
+			b1 = vmulq_lane_f32(b1, h, 1);
+			prev = vmlsq_lane_f32(rbz, wbz, more, 1);
+			b1 = vmlaq_lane_f32(b1, b2, h, 0);
+			float32x4_t a2z = vextq_f32(mid, az, 2);
+			float32x4_t a1z = vextq_f32(mid, az, 3);
+			a2z = vaddq_f32(az, a2z);
+			a1z = vmulq_lane_f32(a1z, h, 1);
+			float32x4_t b2z = vextq_f32(az, prev, 2);
+			a1z = vmlaq_lane_f32(a1z, a2z, h, 0);
+			float32x4_t b1z = vextq_f32(az, prev, 3);
+			b2z = vaddq_f32(prev, b2z);
+			b1z = vmulq_lane_f32(b1z, h, 1);
+			b1z = vmlaq_lane_f32(b1z, b2z, h, 0);
+			vst1q_f32(u + 4, b1);
+			vst1q_f32(u, a1);
+			vst1q_f32(u + 8, a1z);
+			vst1q_f32(sw + 12, wbz);
+			vst1q_f32(u + 12, b1z);
+			u += 16;
+			sw += 16;
+		}
+		else {
+			const float32x4_t t5z = vld1q_f32(p + 13);
+			const float32x4_t t4 = vld1q_f32(p + 4);
+			const float32x4_t t5 = vld1q_f32(p + 5);
+			const float32x4_t t2z = vld1q_f32(p + 10);
+			float32x4_t b = vmulq_lane_f32(t4, k01, 0);
+			const float32x4_t t1 = vld1q_f32(p + 1);
+			const float32x4_t t0z = vld1q_f32(p + 8);
+			const float32x4_t t0 = vld1q_f32(p);
+			const float32x4_t t6 = vld1q_f32(p + 6);
+			b = vmlaq_lane_f32(b, t5, k01, 1);
+			float32x4_t a = vmulq_lane_f32(t0, k01, 0);
+			a = vmlaq_lane_f32(a, t1, k01, 1);
+			const float32x4_t t2 = vld1q_f32(p + 2);
+			const float32x4_t t4z = vld1q_f32(p + 12);
+			const float32x4_t t7 = vld1q_f32(p + 7);
+			a = vmlaq_lane_f32(a, t2, k23, 0);
+			b = vmlaq_lane_f32(b, t6, k23, 0);
+			const float32x4_t t1z = vld1q_f32(p + 9);
+			float32x4_t az = vmulq_lane_f32(t0z, k01, 0);
+			float32x4_t bz = vmulq_lane_f32(t4z, k01, 0);
+			const float32x4_t t3 = vld1q_f32(p + 3);
+			az = vmlaq_lane_f32(az, t1z, k01, 1);
+			const float32x4_t t6z = vld1q_f32(p + 14);
+			b = vmlaq_lane_f32(b, t7, k23, 1);
+			bz = vmlaq_lane_f32(bz, t5z, k01, 1);
+			const float32x4_t rb = vld1q_f32(s + 4);
+			const float32x4_t t7z = vld1q_f32(p + 15);
+			bz = vmlaq_lane_f32(bz, t6z, k23, 0);
+			const float32x4_t wb = vmlaq_lane_f32(b, rb, more, 1);
+			az = vmlaq_lane_f32(az, t2z, k23, 0);
+			const float32x4_t t3z = vld1q_f32(p + 11);
+			a = vmlaq_lane_f32(a, t3, k23, 1);
+			bz = vmlaq_lane_f32(bz, t7z, k23, 1);
+			b = vmlsq_lane_f32(rb, wb, more, 1);
+			vst1q_f32(sw + 4, wb);
+			const float32x4_t ra = vld1q_f32(s);
+			az = vmlaq_lane_f32(az, t3z, k23, 1);
+			const float32x4_t xb = vld1q_f32(x + 4);
+			const float32x4_t wa = vmlaq_lane_f32(a, ra, more, 1);
+			const float32x4_t xa = vld1q_f32(x);
+			const float32x4_t raz = vld1q_f32(s + 8);
+			const float32x4_t mid = vmlaq_lane_f32(b, xb, more, 0);
+			const float32x4_t rbz = vld1q_f32(s + 12);
+			a = vmlsq_lane_f32(ra, wa, more, 1);
+			const float32x4_t waz = vmlaq_lane_f32(az, raz, more, 1);
+			vst1q_f32(sw, wa);
+			const float32x4_t wbz = vmlaq_lane_f32(bz, rbz, more, 1);
+			a = vmlaq_lane_f32(a, xa, more, 0);
+			const float32x4_t xaz = vld1q_f32(x + 8);
+			vst1q_f32(sw + 8, waz);
+			az = vmlsq_lane_f32(raz, waz, more, 1);
+			bz = vmlsq_lane_f32(rbz, wbz, more, 1);
+			const float32x4_t xbz = vld1q_f32(x + 12);
+			float32x4_t a2 = vextq_f32(prev, a, 2);
+			az = vmlaq_lane_f32(az, xaz, more, 0);
+			a2 = vaddq_f32(a, a2);
+			float32x4_t a1 = vextq_f32(prev, a, 3);
+			float32x4_t b1 = vextq_f32(a, mid, 3);
+			prev = vmlaq_lane_f32(bz, xbz, more, 0);
+			float32x4_t a1z = vextq_f32(mid, az, 3);
+			float32x4_t a2z = vextq_f32(mid, az, 2);
+			float32x4_t b2 = vextq_f32(a, mid, 2);
+			a1 = vmulq_lane_f32(a1, h, 1);
+			a1 = vmlaq_lane_f32(a1, a2, h, 0);
+			b1 = vmulq_lane_f32(b1, h, 1);
+			float32x4_t b2z = vextq_f32(az, prev, 2);
+			a2z = vaddq_f32(az, a2z);
+			float32x4_t b1z = vextq_f32(az, prev, 3);
+			a1z = vmulq_lane_f32(a1z, h, 1);
+			b2 = vaddq_f32(mid, b2);
+			a1z = vmlaq_lane_f32(a1z, a2z, h, 0);
+			b2z = vaddq_f32(prev, b2z);
+			b1 = vmlaq_lane_f32(b1, b2, h, 0);
+			b1z = vmulq_lane_f32(b1z, h, 1);
+			b1z = vmlaq_lane_f32(b1z, b2z, h, 0);
+			vst1q_f32(sw + 12, wbz);
+			s += 16;
+			x += 16;
+			vst1q_f32(u, a1);
+			vst1q_f32(u + 8, a1z);
+			vst1q_f32(u + 4, b1);
+			vst1q_f32(u + 12, b1z);
+			u += 16;
+			p += 16;
+			sw += 16;
+		}
+		n -= 16;
+	} while (n > 0);
+	last = prev;
+}
+
+/// A run that can be read from the line all at once
+template <bool kStretched, bool kInput, bool kShort = false>
+RINGS_IN_ORDER void holdRun(Voice& v, int32_t l, const float* x, float gain, int32_t di, int32_t apDelay) {
+	alignas(16) float u[kRun];
+	float* const line = v.line[l];
+	const uint32_t w = v.wp;
+	float* const firPrev = v.firPrev[l];
+	Held held;
+	held.p = line + ((w - di - 4) & kLineMask) + 2;
+	held.taps = vld1q_f32(v.hermite[l]);
+	held.h = vld1_f32(v.laneH[l]);
+	if constexpr (kInput) {
+		held.x = x;
+	}
+	if constexpr (kStretched) {
+		held.s = v.stretch + ((w - apDelay) & kStretchMask);
+		held.sw = v.stretch + (w & kStretchMask);
+		held.more = vset_lane_f32(v.dispersion.apGain, vdup_n_f32(gain), 1);
+	}
+	else if constexpr (kInput) {
+		held.more = vdup_n_f32(gain);
+	}
+	float32x4_t prev = vld1q_f32(firPrev);
+	if constexpr (kShort) {
+		holdSamples<kStretched, kInput>(held, prev, u, kRun);
+	}
+	else if constexpr (kStretched || kInput) {
+		holdLong<kStretched, kInput>(held, prev, u, kRun);
 	}
 	else {
-		stringsCoreLoop<false>(v, setup, in, out, n, sympGain, effQ, effStepQ, combQ, combStepQ);
+		holdAlone(held, prev, u, kRun);
+	}
+	vst1q_f32(firPrev, prev);
+	v.damping[l].run(v.lpState[l], u, line + w, kRun);
+	guardLine(line, w, kRun);
+}
+
+/// A run of a string whose delay (9 or more) holds still. in.x is null for no input, apDelay 0 (or 8 or more) for no
+/// all pass.
+void holdString(Voice& v, int32_t l, StringIn in, float delay, int32_t apDelay) {
+	const auto di = static_cast<int32_t>(delay);
+	if (delay != v.hermiteAt[l]) {
+		v.hermiteAt[l] = delay;
+		// Hermite (stmlib DelayLine::ReadHermite) as four taps, oldest first
+		const float f = delay - static_cast<float>(di);
+		const float32x4_t a = {0.5f, -1.5f, 1.5f, -0.5f}, b = {0.5f, -2.f, 2.5f, -1.f}, c = {0.f, 0.5f, 0.f, -0.5f},
+		                  d = {0.f, 0.f, 1.f, 0.f};
+		float32x4_t k = vsubq_f32(vmulq_n_f32(a, f), b);
+		k = vmlaq_n_f32(c, k, f);
+		vst1q_f32(v.hermite[l], vmlaq_n_f32(d, k, f));
+	}
+	if (di <= kRun || v.valid < di + 4 || (apDelay != 0 && apDelay < kRun && (v.wp & kStretchMask) == 0)) [[unlikely]] {
+		holdPieces(v, l, in, di, apDelay);
+	}
+	else if (apDelay == 0) {
+		(in.x != nullptr) ? holdRun<false, true>(v, l, in.x, in.gain, di, 0)
+		                  : holdRun<false, false>(v, l, nullptr, 0.f, di, 0);
+	}
+	else {
+		// The long loop looks sixteen samples ahead, all pass and all
+		if (in.x != nullptr) {
+			(apDelay >= 16) ? holdRun<true, true>(v, l, in.x, in.gain, di, apDelay)
+			                : holdRun<true, true, true>(v, l, in.x, in.gain, di, apDelay);
+		}
+		else {
+			(apDelay >= 16) ? holdRun<true, false>(v, l, nullptr, 0.f, di, apDelay)
+			                : holdRun<true, false, true>(v, l, nullptr, 0.f, di, apDelay);
+		}
+		const uint32_t w = v.wp & kStretchMask;
+		if (w == 0) [[unlikely]] {
+			std::memcpy(v.stretch + kStretchSize, v.stretch, kRun * sizeof(float));
+		}
 	}
 }
 
-template <bool kWarm>
-void stringsCoreLoop(Voice& v, const LaneSetup& setup, const float* in, float* out, int32_t n, float sympGain,
-                     const int32_t* effQ, const int32_t* effStepQ, const int32_t* combQ, const int32_t* combStepQ) {
-	const float32x4_t damp = setup.dampEnd;
-	const float32x4_t h0 = vmulq_f32(setup.h0End, damp);
-	const float32x4_t h1 = vmulq_f32(setup.h1End, damp);
-	const float32x4_t g = setup.g;
-	const float32x4_t rg = setup.rg;
-	const float32x4_t h = setup.h;
-	float32x4_t x1 = vld1q_f32(v.firX1);
-	float32x4_t x2 = vld1q_f32(v.firX2);
-	float32x4_t s1 = vld1q_f32(v.iirS1);
-	float32x4_t s2 = vld1q_f32(v.iirS2);
-	float32x4_t symp = vdupq_n_f32(v.sympPrev);
-	float* const acc = v.scratch;
+/// Hermite between four taps of four samples (newest tap first), at a fraction a lane
+[[gnu::always_inline]] inline float32x4_t hermiteLanes(float32x4_t xm1, float32x4_t x0, float32x4_t x1, float32x4_t x2,
+                                                       float32x4_t f) {
+	const float32x4_t c = vmulq_n_f32(vsubq_f32(x1, xm1), 0.5f);
+	const float32x4_t vv = vsubq_f32(x0, x1);
+	const float32x4_t w = vaddq_f32(c, vv);
+	const float32x4_t a = vmlaq_n_f32(vaddq_f32(w, vv), vsubq_f32(x2, x0), 0.5f);
+	const float32x4_t bNeg = vaddq_f32(w, a);
+	return vmlaq_f32(x0, vmlaq_f32(c, vsubq_f32(vmulq_f32(a, f), bNeg), f), f);
+}
 
-	float* const line0 = v.line[0];
-	float* const line1 = v.line[1];
-	float* const line2 = v.line[2];
-	float* const line3 = v.line[3];
-	uint32_t wp = v.wp;
-	int32_t e0 = effQ[0], e1 = effQ[1], e2 = effQ[2], e3 = effQ[3];
-	int32_t c0 = combQ[0], c1 = combQ[1], c2 = combQ[2], c3 = combQ[3];
-	const int32_t de0 = effStepQ[0], de1 = effStepQ[1], de2 = effStepQ[2], de3 = effStepQ[3];
-	const int32_t dc0 = combStepQ[0], dc1 = combStepQ[1], dc2 = combStepQ[2], dc3 = combStepQ[3];
+/// A run of a string whose delay moves evenly (a glide, vibrato), stretchPoint of it in the all pass
+void slideString(Voice& v, int32_t l, StringIn in, float start, float end, float stretchPoint) {
+	const float step = (end - start) * (1.f / kRun);
+	const float mainStep = step * (1.f - stretchPoint);
+	// Four samples share a place in the line, and their fractions run on past it. A jump holds for the four.
+	const float laneStep = (std::fabs(mainStep) < 0.2f) ? mainStep : 0.f;
+	const float32x4_t spread = {-1.5f * laneStep, -0.5f * laneStep, 0.5f * laneStep, 1.5f * laneStep};
+	const float h0 = v.laneH[l][1], h1 = v.laneH[l][0];
+	float32x4_t prev = vld1q_f32(v.firPrev[l]);
+	const uint32_t w = v.wp;
+	alignas(16) float u[4];
+	for (int32_t i = 0; i < kRun; i += 4) {
+		const float whole = start + step * (static_cast<float>(i) + 2.5f);
+		const auto apDelay = static_cast<int32_t>(whole * stretchPoint);
+		const float delay = std::max(whole - whole * stretchPoint, 5.f);
+		const auto di = static_cast<int32_t>(delay);
+		const float32x4_t f = vaddq_f32(vdupq_n_f32(delay - static_cast<float>(di)), spread);
+		const float* const p = v.line[l] + ((w + i - di - 2) & kLineMask);
+		float32x4_t sv = hermiteLanes(vld1q_f32(p + 3), vld1q_f32(p + 2), vld1q_f32(p + 1), vld1q_f32(p), f);
+		if (v.valid + i < di + 2) [[unlikely]] {
+			sv = masked(sv, written(v.valid + i, di + 2));
+		}
+		if (stretchPoint != 0.f) {
+			sv = allPass(v, sv, w + i, apDelay, v.dispersion.apGain);
+		}
+		if (in.x != nullptr) {
+			sv = vmlaq_n_f32(sv, vld1q_f32(in.x + i), in.gain);
+		}
+		vst1q_f32(u, dampFir(sv, prev, h0, h1));
+		writeString(v, l, u, w + i);
+	}
+	vst1q_f32(v.firPrev[l], prev);
+}
 
-	for (int32_t i = 0; i < n; i++) {
-		e0 += de0;
-		e1 += de1;
-		e2 += de2;
-		e3 += de3;
-		c0 += dc0;
-		c1 += dc1;
-		c2 += dc2;
-		c3 += dc3;
-		// The fractions go across to NEON (that way round costs nothing), the integer parts address the lines
-		uint32x4_t effV = vdupq_n_u32(static_cast<uint32_t>(e0));
-		effV = vsetq_lane_u32(static_cast<uint32_t>(e1), effV, 1);
-		effV = vsetq_lane_u32(static_cast<uint32_t>(e2), effV, 2);
-		effV = vsetq_lane_u32(static_cast<uint32_t>(e3), effV, 3);
-		uint32x4_t combV = vdupq_n_u32(static_cast<uint32_t>(c0));
-		combV = vsetq_lane_u32(static_cast<uint32_t>(c1), combV, 1);
-		combV = vsetq_lane_u32(static_cast<uint32_t>(c2), combV, 2);
-		combV = vsetq_lane_u32(static_cast<uint32_t>(c3), combV, 3);
+/// How far the curved bridge bends a string (Rings: value = |s| - 0.025, (|value| + value) * (s > 0 ? 1 : -1.5))
+[[gnu::always_inline]] inline float32x4_t bridge(float32x4_t s) {
+	const float32x4_t rest = vdupq_n_f32(0.025f), zero = vdupq_n_f32(0.f);
+	return vmlaq_n_f32(vmulq_n_f32(vmaxq_f32(vsubq_f32(s, rest), zero), 2.f), vminq_f32(vaddq_f32(s, rest), zero), 3.f);
+}
 
-		// Four taps around each string's delay, loaded straight into a vector per tap
+/// A run of the inharmonic string while noise (structure over about 0.81) or the curved bridge (under 0.24) move its
+/// delay every sample
+template <bool kNoise>
+void bendString(Voice& v, StringIn in, float start, float end, float stretchPoint) {
+	const float step = (end - start) * (1.f / kRun);
+	const float32x4_t steps = {step, 2.f * step, 3.f * step, 4.f * step};
+	const float h0 = v.laneH[0][1], h1 = v.laneH[0][0];
+	const Dispersion& d = v.dispersion;
+	float32x4_t prev = vld1q_f32(v.firPrev[0]);
+	float32x4_t curved = vld1q_f32(v.curvedLast);
+	const uint32_t w = v.wp;
+	float* const line = v.line[0];
+	alignas(16) float u[4];
+	for (int32_t i = 0; i < kRun; i += 4) {
+		float32x4_t delay = vaddq_f32(vdupq_n_f32(start + step * static_cast<float>(i)), steps);
+		if constexpr (kNoise) {
+			alignas(16) float fm[4];
+			for (float& x : fm) {
+				v.rng = v.rng * 1664525u + 1013904223u;
+				const float noise = static_cast<float>(static_cast<int32_t>(v.rng)) * v.noiseScale;
+				v.dispNoise += v.noiseFilter * (noise - v.dispNoise);
+				x = v.dispNoise * d.noiseAmount;
+			}
+			delay = vmlaq_f32(delay, delay, vld1q_f32(fm));
+		}
+		else {
+			// Each sample bends the next one's delay. What the string is about to do is read where the last one bent it
+			// to, which tells how these four bend theirs, and that where each reads.
+			const float bent = std::clamp(
+			    vgetq_lane_f32(delay, 1) * (1.f - vgetq_lane_f32(curved, 3) * d.bridgeCurving), 5.f, kLineSize - 4.f);
+			const auto bi = static_cast<int32_t>(bent);
+			const float32x4_t bf = vdupq_n_f32(bent - static_cast<float>(bi));
+			const float* const b = line + ((w + i - bi - 2) & kLineMask);
+			float32x4_t guess = hermiteLanes(vld1q_f32(b + 3), vld1q_f32(b + 2), vld1q_f32(b + 1), vld1q_f32(b), bf);
+			float32x4_t slope = vsubq_f32(vld1q_f32(b + 1), vld1q_f32(b + 2));
+			if (v.valid + i < bi + 2) [[unlikely]] {
+				const uint32x4_t known = written(v.valid + i, bi + 2);
+				guess = masked(guess, known);
+				slope = masked(slope, known);
+			}
+			guess = vmlsq_n_f32(guess, vdupq_n_f32(v.sdc), d.acBlocking);
+			auto bend = [&](float32x4_t s) __attribute__((always_inline)) {
+				return vmlsq_f32(delay, delay, vmulq_n_f32(vextq_f32(curved, bridge(s), 3), d.bridgeCurving));
+			};
+			delay = bend(vmlaq_f32(guess, slope, vsubq_f32(bend(guess), vdupq_n_f32(bent))));
+		}
+		delay = vminq_f32(vmaxq_f32(delay, vdupq_n_f32(5.f)), vdupq_n_f32(kLineSize - 4.f));
+		int32x4_t apDelay = vdupq_n_s32(0);
+		if (kNoise && stretchPoint != 0.f) {
+			const float32x4_t ap = vmulq_n_f32(delay, stretchPoint);
+			apDelay = vcvtq_s32_f32(ap);
+			delay = vmaxq_f32(vsubq_f32(delay, ap), vdupq_n_f32(5.f));
+		}
+		const int32x4_t di = vcvtq_s32_f32(delay);
+		const float32x4_t f = vsubq_f32(delay, vcvtq_f32_s32(di));
+		const uint64x2_t di64 = vreinterpretq_u64_s32(di);
+		const uint64_t lo = vgetq_lane_u64(di64, 0), hi = vgetq_lane_u64(di64, 1);
+		// Four taps around each sample's delay, a vector per tap
 		float32x4x4_t taps;
-		float32x4x2_t pick;
-		taps = vld4q_lane_f32(line0 + ((wp + (e0 >> 16) - 1) & kLineMask), taps, 0);
-		taps = vld4q_lane_f32(line1 + ((wp + (e1 >> 16) - 1) & kLineMask), taps, 1);
-		taps = vld4q_lane_f32(line2 + ((wp + (e2 >> 16) - 1) & kLineMask), taps, 2);
-		taps = vld4q_lane_f32(line3 + ((wp + (e3 >> 16) - 1) & kLineMask), taps, 3);
-		const float32x4_t xm1 = taps.val[0];
-		const float32x4_t x0 = taps.val[1];
-		const float32x4_t xp1 = taps.val[2];
-		const float32x4_t xp2 = taps.val[3];
-		const float32x4_t f = vcvtq_n_f32_u32(vshlq_n_u32(effV, 16), 32);
-		// Hermite (stmlib DelayLine::ReadHermite)
-		const float32x4_t c = vmulq_n_f32(vsubq_f32(xp1, xm1), 0.5f);
-		const float32x4_t vv = vsubq_f32(x0, xp1);
-		const float32x4_t w = vaddq_f32(c, vv);
-		const float32x4_t a = vmlaq_n_f32(vaddq_f32(w, vv), vsubq_f32(xp2, x0), 0.5f);
-		const float32x4_t bNeg = vaddq_f32(w, a);
-		float32x4_t sv = vmlaq_f32(c, vmlsq_f32(bNeg, a, f), vnegq_f32(f)); // c + (a f - b) f
-		sv = vmlaq_f32(x0, sv, f);
-		if constexpr (kWarm) {
-			// A tap k samples back holds string data once k samples have been written
-			const int32x4_t written = vdupq_n_s32(v.valid + i);
-			const int32x4_t lastTap = vaddq_s32(vshrq_n_s32(vreinterpretq_s32_u32(effV), 16), vdupq_n_s32(2));
-			sv = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(sv), vcleq_s32(lastTap, written)));
+		const uint32_t p = w + i - 2;
+		taps = vld4q_lane_f32(line + ((p - static_cast<uint32_t>(lo)) & kLineMask), taps, 0);
+		taps = vld4q_lane_f32(line + ((p + 1 - static_cast<uint32_t>(lo >> 32)) & kLineMask), taps, 1);
+		taps = vld4q_lane_f32(line + ((p + 2 - static_cast<uint32_t>(hi)) & kLineMask), taps, 2);
+		taps = vld4q_lane_f32(line + ((p + 3 - static_cast<uint32_t>(hi >> 32)) & kLineMask), taps, 3);
+		float32x4_t sv = hermiteLanes(taps.val[3], taps.val[2], taps.val[1], taps.val[0], f);
+		const int32x4_t lanes = {0, 1, 2, 3};
+		const int32x4_t behind = vaddq_s32(vdupq_n_s32(v.valid + i), lanes);
+		if (v.valid < kLineSize - 1) {
+			sv = masked(sv, vcgeq_s32(behind, vaddq_s32(di, vdupq_n_s32(2))));
 		}
-
-		// The struck string hears the input, the others it, a sample late
-		sv = vaddq_f32(sv, vld1q_lane_f32(in + i, symp, 0));
-		// FIR damping, damping folded into its taps
-		const float32x4_t fir = vmlaq_f32(vmulq_f32(h1, vaddq_f32(sv, x2)), h0, x1);
-		x2 = x1;
-		x1 = sv;
-		// IIR damping, low pass
-		const float32x4_t hp = vmulq_f32(vsubq_f32(vmlsq_f32(fir, rg, s1), s2), h);
-		const float32x4_t ghp = vmulq_f32(g, hp);
-		const float32x4_t bp = vaddq_f32(ghp, s1);
-		s1 = vaddq_f32(ghp, bp);
-		const float32x4_t gbp = vmulq_f32(g, bp);
-		const float32x4_t lp = vaddq_f32(gbp, s2);
-		s2 = vaddq_f32(gbp, lp);
-
-		// Into the lines
-		vst1q_lane_f32(line0 + wp, lp, 0);
-		vst1q_lane_f32(line1 + wp, lp, 1);
-		vst1q_lane_f32(line2 + wp, lp, 2);
-		vst1q_lane_f32(line3 + wp, lp, 3);
-		if (wp < kLineGuard) {
-			vst1q_lane_f32(line0 + wp + kLineSize, lp, 0);
-			vst1q_lane_f32(line1 + wp + kLineSize, lp, 1);
-			vst1q_lane_f32(line2 + wp + kLineSize, lp, 2);
-			vst1q_lane_f32(line3 + wp + kLineSize, lp, 3);
+		if (kNoise && stretchPoint != 0.f) {
+			// The all pass, its length a sample's own
+			alignas(16) int32_t a[4];
+			vst1q_s32(a, apDelay);
+			float32x4_t read = vdupq_n_f32(0.f);
+			read = vld1q_lane_f32(v.stretch + ((w + i - a[0]) & kStretchMask), read, 0);
+			read = vld1q_lane_f32(v.stretch + ((w + i + 1 - a[1]) & kStretchMask), read, 1);
+			read = vld1q_lane_f32(v.stretch + ((w + i + 2 - a[2]) & kStretchMask), read, 2);
+			read = vld1q_lane_f32(v.stretch + ((w + i + 3 - a[3]) & kStretchMask), read, 3);
+			read = masked(read, vcgeq_s32(behind, apDelay));
+			const float32x4_t write = vmlaq_n_f32(sv, read, d.apGain);
+			const uint32_t sw = (w + i) & kStretchMask;
+			vst1q_f32(v.stretch + sw, write);
+			if (sw < kRun) {
+				vst1q_f32(v.stretch + sw + kStretchSize, write);
+			}
+			sv = vmlsq_n_f32(read, write, d.apGain);
 		}
-		wp = (wp - 1) & kLineMask;
-
-		// The pickup: a second, linear read
-		pick = vld2q_lane_f32(line0 + ((wp + (c0 >> 16)) & kLineMask), pick, 0);
-		pick = vld2q_lane_f32(line1 + ((wp + (c1 >> 16)) & kLineMask), pick, 1);
-		pick = vld2q_lane_f32(line2 + ((wp + (c2 >> 16)) & kLineMask), pick, 2);
-		pick = vld2q_lane_f32(line3 + ((wp + (c3 >> 16)) & kLineMask), pick, 3);
-		const float32x4_t cf = vcvtq_n_f32_u32(vshlq_n_u32(combV, 16), 32);
-		float32x4_t pickup = vmlaq_f32(pick.val[0], vsubq_f32(pick.val[1], pick.val[0]), cf);
-		if constexpr (kWarm) {
-			// Counted from the new write point, where the sample just written is 1 back
-			const int32x4_t written = vdupq_n_s32(v.valid + i + 1);
-			const int32x4_t lastTap = vaddq_s32(vshrq_n_s32(vreinterpretq_s32_u32(combV), 16), vdupq_n_s32(1));
-			pickup = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(pickup), vcleq_s32(lastTap, written)));
+		if constexpr (!kNoise) {
+			// AC blocking of the curved bridge: a share of what's under 20 Hz comes out
+			constexpr float kRate = 20.f / kSampleRate;
+			const float32x2_t half = vadd_f32(vget_low_f32(sv), vget_high_f32(sv));
+			const float move = kRate * (vget_lane_f32(vpadd_f32(half, half), 0) - 4.f * v.sdc);
+			const float32x4_t quarters = {0.f, 0.25f, 0.5f, 0.75f};
+			const float32x4_t low = vmlaq_n_f32(vdupq_n_f32(v.sdc), quarters, move);
+			v.sdc += move;
+			sv = vmlsq_n_f32(sv, low, d.acBlocking);
+			curved = bridge(sv);
 		}
-
-		// Mono: each string minus its pickup, summed after the loop
-		const float32x4_t diff = vsubq_f32(lp, pickup);
-		vst1q_f32(acc + 4 * i, diff);
-		symp = vmulq_n_f32(vdupq_lane_f32(vget_low_f32(diff), 0), sympGain);
+		if (in.x != nullptr) {
+			sv = vmlaq_n_f32(sv, vld1q_f32(in.x + i), in.gain);
+		}
+		vst1q_f32(u, dampFir(sv, prev, h0, h1));
+		writeString(v, 0, u, w + i);
 	}
-	// Sum each sample's four strings
-	const int32_t padded = (n + 3) & ~3;
-	for (int32_t i = n; i < padded; i++) {
-		vst1q_f32(acc + 4 * i, vdupq_n_f32(0.f));
-	}
-	for (int32_t i = 0; i < padded; i += 4) {
-		const float32x4x4_t q = vld4q_f32(acc + 4 * i);
-		vst1q_f32(out + i, vaddq_f32(vaddq_f32(q.val[0], q.val[1]), vaddq_f32(q.val[2], q.val[3])));
-	}
-	v.wp = wp;
-	v.valid = std::min(v.valid + n, kLineSize - 1);
-	v.sympPrev = vgetq_lane_f32(symp, 0);
-	vst1q_f32(v.firX1, x1);
-	vst1q_f32(v.firX2, x2);
-	vst1q_f32(v.iirS1, s1);
-	vst1q_f32(v.iirS2, s2);
+	vst1q_f32(v.curvedLast, curved);
+	vst1q_f32(v.firPrev[0], prev);
 }
 
-template <bool kWarm>
-void stringsCoreLoop2(Voice& v, const LaneSetup& setup, const float* in, float* out, int32_t n, float sympGain,
-                      const int32_t* effQ, const int32_t* effStepQ, const int32_t* combQ, const int32_t* combStepQ) {
-	const float32x2_t damp = vget_low_f32(setup.dampEnd);
-	const float32x2_t h0 = vmul_f32(vget_low_f32(setup.h0End), damp);
-	const float32x2_t h1 = vmul_f32(vget_low_f32(setup.h1End), damp);
-	const float32x2_t g = vget_low_f32(setup.g);
-	const float32x2_t rg = vget_low_f32(setup.rg);
-	const float32x2_t h = vget_low_f32(setup.h);
-	float32x2_t x1 = vld1_f32(v.firX1);
-	float32x2_t x2 = vld1_f32(v.firX2);
-	float32x2_t s1 = vld1_f32(v.iirS1);
-	float32x2_t s2 = vld1_f32(v.iirS2);
-	float32x2_t symp = vdup_n_f32(v.sympPrev);
-
-	float* const line0 = v.line[0];
-	float* const line1 = v.line[1];
-	uint32_t wp = v.wp;
-	int32_t e0 = effQ[0], e1 = effQ[1];
-	int32_t c0 = combQ[0], c1 = combQ[1];
-	const int32_t de0 = effStepQ[0], de1 = effStepQ[1];
-	const int32_t dc0 = combStepQ[0], dc1 = combStepQ[1];
-
-	for (int32_t i = 0; i < n; i++) {
-		e0 += de0;
-		e1 += de1;
-		c0 += dc0;
-		c1 += dc1;
-		uint32x2_t effV = vdup_n_u32(static_cast<uint32_t>(e0));
-		effV = vset_lane_u32(static_cast<uint32_t>(e1), effV, 1);
-		uint32x2_t combV = vdup_n_u32(static_cast<uint32_t>(c0));
-		combV = vset_lane_u32(static_cast<uint32_t>(c1), combV, 1);
-
-		float32x2x4_t taps;
-		float32x2x2_t pick;
-		taps = vld4_lane_f32(line0 + ((wp + (e0 >> 16) - 1) & kLineMask), taps, 0);
-		taps = vld4_lane_f32(line1 + ((wp + (e1 >> 16) - 1) & kLineMask), taps, 1);
-		const float32x2_t xm1 = taps.val[0];
-		const float32x2_t x0 = taps.val[1];
-		const float32x2_t xp1 = taps.val[2];
-		const float32x2_t xp2 = taps.val[3];
-		const float32x2_t f = vcvt_n_f32_u32(vshl_n_u32(effV, 16), 32);
-		const float32x2_t c = vmul_n_f32(vsub_f32(xp1, xm1), 0.5f);
-		const float32x2_t vv = vsub_f32(x0, xp1);
-		const float32x2_t w = vadd_f32(c, vv);
-		const float32x2_t a = vmla_n_f32(vadd_f32(w, vv), vsub_f32(xp2, x0), 0.5f);
-		const float32x2_t bNeg = vadd_f32(w, a);
-		float32x2_t sv = vmla_f32(c, vmls_f32(bNeg, a, f), vneg_f32(f));
-		sv = vmla_f32(x0, sv, f);
-		if constexpr (kWarm) {
-			const int32x2_t written = vdup_n_s32(v.valid + i);
-			const int32x2_t lastTap = vadd_s32(vshr_n_s32(vreinterpret_s32_u32(effV), 16), vdup_n_s32(2));
-			sv = vreinterpret_f32_u32(vand_u32(vreinterpret_u32_f32(sv), vcle_s32(lastTap, written)));
+/// A run of a string shorter than the vectors can follow (over about 7 kHz), a sample at a time
+[[gnu::noinline]] void shortString(Voice& v, int32_t l, StringIn in, float delay) {
+	const LowPass& c = v.damping[l];
+	float x1 = v.firPrev[l][3], x2 = v.firPrev[l][2];
+	float s1 = v.lpState[l][0], s2 = v.lpState[l][1];
+	float* const line = v.line[l];
+	delay = std::max(delay, 2.f);
+	const auto di = static_cast<int32_t>(delay);
+	const float f = delay - static_cast<float>(di);
+	for (int32_t i = 0; i < kRun; i++) {
+		const float* const p = line + ((v.wp + i - di - 2) & kLineMask);
+		const float c0 = (p[1] - p[3]) * 0.5f, vv = p[2] - p[1], w = c0 + vv;
+		const float a = w + vv + (p[0] - p[2]) * 0.5f;
+		float sv = (((a * f) - (w + a)) * f + c0) * f + p[2];
+		if (v.valid + i < di + 2) {
+			sv = 0.f;
 		}
-
-		sv = vadd_f32(sv, vld1_lane_f32(in + i, symp, 0));
-		const float32x2_t fir = vmla_f32(vmul_f32(h1, vadd_f32(sv, x2)), h0, x1);
+		if (in.x != nullptr) {
+			sv += in.x[i] * in.gain;
+		}
+		const float fir = v.laneH[l][1] * x1 + v.laneH[l][0] * (sv + x2);
 		x2 = x1;
 		x1 = sv;
-		const float32x2_t hp = vmul_f32(vsub_f32(vmls_f32(fir, rg, s1), s2), h);
-		const float32x2_t ghp = vmul_f32(g, hp);
-		const float32x2_t bp = vadd_f32(ghp, s1);
-		s1 = vadd_f32(ghp, bp);
-		const float32x2_t gbp = vmul_f32(g, bp);
-		const float32x2_t lp = vadd_f32(gbp, s2);
-		s2 = vadd_f32(gbp, lp);
-
-		vst1_lane_f32(line0 + wp, lp, 0);
-		vst1_lane_f32(line1 + wp, lp, 1);
-		if (wp < kLineGuard) {
-			vst1_lane_f32(line0 + wp + kLineSize, lp, 0);
-			vst1_lane_f32(line1 + wp + kLineSize, lp, 1);
+		const float hp = (fir - c.rg * s1 - s2) * c.h;
+		const float bp = c.g * hp + s1;
+		s1 = c.g * hp + bp;
+		const float lp = c.g * bp + s2;
+		s2 = c.g * bp + lp;
+		line[v.wp + i] = lp;
+		if (v.wp < kLineGuard) {
+			line[v.wp + i + kLineSize] = lp;
 		}
-		wp = (wp - 1) & kLineMask;
-
-		pick = vld2_lane_f32(line0 + ((wp + (c0 >> 16)) & kLineMask), pick, 0);
-		pick = vld2_lane_f32(line1 + ((wp + (c1 >> 16)) & kLineMask), pick, 1);
-		const float32x2_t cf = vcvt_n_f32_u32(vshl_n_u32(combV, 16), 32);
-		float32x2_t pickup = vmla_f32(pick.val[0], vsub_f32(pick.val[1], pick.val[0]), cf);
-		if constexpr (kWarm) {
-			const int32x2_t written = vdup_n_s32(v.valid + i + 1);
-			const int32x2_t lastTap = vadd_s32(vshr_n_s32(vreinterpret_s32_u32(combV), 16), vdup_n_s32(1));
-			pickup = vreinterpret_f32_u32(vand_u32(vreinterpret_u32_f32(pickup), vcle_s32(lastTap, written)));
-		}
-
-		// Mono: each string minus its pickup, both summed
-		const float32x2_t diff = vsub_f32(lp, pickup);
-		vst1_lane_f32(out + i, vpadd_f32(diff, diff), 0);
-		symp = vmul_n_f32(vdup_lane_f32(diff, 0), sympGain);
 	}
-	v.wp = wp;
-	v.valid = std::min(v.valid + n, kLineSize - 1);
-	v.sympPrev = vget_lane_f32(symp, 0);
-	vst1_f32(v.firX1, x1);
-	vst1_f32(v.firX2, x2);
-	vst1_f32(v.iirS1, s1);
-	vst1_f32(v.iirS2, s2);
+	v.firPrev[l][3] = x1;
+	v.firPrev[l][2] = x2;
+	v.lpState[l][0] = s1;
+	v.lpState[l][1] = s2;
+}
+
+/// What a string sends out this run: itself less its pickup, a second, linear read of its line. The pickup's place
+/// moves evenly from start to end. Added to out, or starting it; on its own in alone too, if that's given.
+template <bool kFirst, bool kAlone, bool kFresh, int32_t kLength>
+[[gnu::always_inline]] inline void pickUpPart(Voice& v, int32_t l, int32_t start, int32_t step, int32_t from,
+                                              float* out, float* alone) {
+	const int32_t laneStep = (std::abs(step) < (kPlace * 6) / 100) ? step : 0;
+	const int32_t middle = (kLength - 1) / 2; // and a half
+	const auto delay = static_cast<int32_t>(start + step * static_cast<int64_t>(from + middle + 1) + (step >> 1));
+	const int32_t ci = delay >> kPlaceBits;
+	const int32_t first = (delay & (kPlace - 1)) - laneStep * middle - (laneStep >> 1);
+	const float* p = v.line[l] + ((v.wp + from - ci) & kLineMask);
+	const float* now = v.line[l] + v.wp + from;
+	const int32x4_t firsts = vmlaq_n_s32(vdupq_n_s32(first), int32x4_t{0, 1, 2, 3}, laneStep);
+	const float32x4_t half = vcvtq_n_f32_s32(vdupq_n_s32(4 * laneStep), kPlaceBits);
+	float32x4_t f = vcvtq_n_f32_s32(firsts, kPlaceBits);
+	const float32x4_t ahead = vaddq_f32(half, half);
+	float32x4_t g = vaddq_f32(f, half);
+	float* o = out + from;
+	float* own = kAlone ? alone + from : nullptr;
+	for (int32_t i = from; i < from + kLength; i += 8) {
+		if constexpr (kFresh) {
+			const float32x4_t na = vld1q_f32(p + 1), nb = vld1q_f32(p + 5);
+			const float32x4_t la = vld1q_f32(now), lb = vld1q_f32(now + 4);
+			float32x4_t a = vmlaq_f32(vsubq_f32(la, na), vsubq_f32(na, vld1q_f32(p)), f);
+			float32x4_t b = vmlaq_f32(vsubq_f32(lb, nb), vsubq_f32(nb, vld1q_f32(p + 4)), g);
+			a = vbslq_f32(written(v.valid + i, ci), a, la);
+			b = vbslq_f32(written(v.valid + i + 4, ci), b, lb);
+			f = vaddq_f32(f, ahead);
+			g = vaddq_f32(g, ahead);
+			p += 8;
+			now += 8;
+			if constexpr (kAlone) {
+				vst1q_f32(own, a);
+				vst1q_f32(own + 4, b);
+				own += 8;
+			}
+			if constexpr (!kFirst) {
+				a = vaddq_f32(a, vld1q_f32(o));
+				b = vaddq_f32(b, vld1q_f32(o + 4));
+			}
+			vst1q_f32(o, a);
+			vst1q_f32(o + 4, b);
+			o += 8;
+		}
+		else if constexpr (!kFirst) {
+			const float32x4_t na = vld1q_f32(p + 1);
+			float32x4_t lb = vld1q_f32(now + 4);
+			float32x4_t ta = vld1q_f32(p);
+			float32x4_t tb = vld1q_f32(p + 4);
+			const float32x4_t nb = vld1q_f32(p + 5);
+			float32x4_t la = vld1q_f32(now);
+			p += 8;
+			ta = vsubq_f32(na, ta);
+			tb = vsubq_f32(nb, tb);
+			la = vsubq_f32(la, na);
+			now += 8;
+			float32x4_t a = vmlaq_f32(la, ta, f);
+			lb = vsubq_f32(lb, nb);
+			float32x4_t b = vmlaq_f32(lb, tb, g);
+			const float32x4_t oa = vld1q_f32(o);
+			const float32x4_t ob = vld1q_f32(o + 4);
+			f = vaddq_f32(f, ahead);
+			a = vaddq_f32(a, oa);
+			b = vaddq_f32(b, ob);
+			vst1q_f32(o, a);
+			vst1q_f32(o + 4, b);
+			o += 8;
+			g = vaddq_f32(g, ahead);
+		}
+		else if constexpr (kAlone) {
+			float32x4_t la = vld1q_f32(now);
+			const float32x4_t na = vld1q_f32(p + 1);
+			float32x4_t tb = vld1q_f32(p + 4);
+			float32x4_t ta = vld1q_f32(p);
+			const float32x4_t nb = vld1q_f32(p + 5);
+			float32x4_t lb = vld1q_f32(now + 4);
+			ta = vsubq_f32(na, ta);
+			tb = vsubq_f32(nb, tb);
+			la = vsubq_f32(la, na);
+			const float32x4_t a = vmlaq_f32(la, ta, f);
+			lb = vsubq_f32(lb, nb);
+			const float32x4_t b = vmlaq_f32(lb, tb, g);
+			f = vaddq_f32(f, ahead);
+			g = vaddq_f32(g, ahead);
+			p += 8;
+			vst1q_f32(own, a);
+			vst1q_f32(o, a);
+			vst1q_f32(o + 4, b);
+			vst1q_f32(own + 4, b);
+			own += 8;
+			now += 8;
+			o += 8;
+		}
+		else {
+			const float32x4_t nb = vld1q_f32(p + 5);
+			const float32x4_t na = vld1q_f32(p + 1);
+			float32x4_t ta = vld1q_f32(p);
+			float32x4_t tb = vld1q_f32(p + 4);
+			p += 8;
+			float32x4_t la = vld1q_f32(now);
+			ta = vsubq_f32(na, ta);
+			float32x4_t lb = vld1q_f32(now + 4);
+			tb = vsubq_f32(nb, tb);
+			now += 8;
+			la = vsubq_f32(la, na);
+			lb = vsubq_f32(lb, nb);
+			const float32x4_t a = vmlaq_f32(la, ta, f);
+			const float32x4_t b = vmlaq_f32(lb, tb, g);
+			f = vaddq_f32(f, ahead);
+			g = vaddq_f32(g, ahead);
+			vst1q_f32(o, a);
+			vst1q_f32(o + 4, b);
+			o += 8;
+		}
+	}
+}
+
+template <bool kFirst, bool kAlone>
+RINGS_IN_ORDER void pickUpRun(Voice& v, int32_t l, int32_t start, int32_t step, float* out, float* alone) {
+	pickUpPart<kFirst, kAlone, false, kRun>(v, l, start, step, 0, out, alone);
+}
+
+template <bool kFirst, bool kAlone>
+[[gnu::noinline]] void pickUpPieces(Voice& v, int32_t l, int32_t start, int32_t step, float* out, float* alone) {
+	for (int32_t from = 0; from < kRun; from += 8) {
+		pickUpPart<kFirst, kAlone, true, 8>(v, l, start, step, from, out, alone);
+	}
+}
+
+template <bool kFirst, bool kAlone>
+[[gnu::always_inline]] inline void pickUp(Voice& v, int32_t l, int32_t end, float* out, float* alone) {
+	const int32_t start = v.stringsFresh ? end : v.sComb[l];
+	v.sComb[l] = end;
+	const int32_t step = (end - start) >> kRunBits;
+	// The run shares a place in the line, and the fractions run on past it; eight samples do if it moves fast
+	if (std::abs(step) < (kPlace / 2) / kRun && v.valid > (std::max(start, end) >> kPlaceBits)) [[likely]] {
+		pickUpRun<kFirst, kAlone>(v, l, start, step, out, alone);
+	}
+	else {
+		pickUpPieces<kFirst, kAlone>(v, l, start, step, out, alone);
+	}
+}
+
+/// The run is in the lines
+void advanceStrings(Voice& v) {
+	v.wp = (v.wp + kRun) & kLineMask;
+	v.valid = std::min(v.valid + kRun, kLineSize - 1);
+	v.stringsFresh = false;
+}
+
+/// A string's delay at the start of the run, and where the run takes it
+[[gnu::always_inline]] inline float startDelay(Voice& v, int32_t l) {
+	const float start = v.stringsFresh ? v.laneEff[l] : v.sEff[l];
+	v.sEff[l] = v.laneEff[l];
+	return start;
 }
 
 /// Sympathetic strings and chords: four strings a voice (Rings at 2-voice polyphony) or two (at 4-voice)
-[[gnu::noinline]] void renderSympathetic(Voice& v, const Settings& s, float f0, bool strike, float* out, int32_t n) {
+[[gnu::noinline]] void renderSympathetic(Voice& v, const Settings& s, float f0, bool strike, float* out) {
 	const int32_t numStrings = (s.strings >= 4) ? 4 : 2;
-	alignas(16) float x[kMaxRender + 8];
-	stringInput(v, s, f0, strike, numStrings, x, n);
-	// One block for the whole render: Rings' control rate block is 24 samples, but its settings only interpolate
-	const LaneSetup setup = setupLanes(v, s, f0, numStrings, n);
-	stringsCore(v, setup, x, out, n, 0.2f / static_cast<float>(numStrings), numStrings);
-}
-
-/// Four taps of a line around a delay, Hermite interpolated (stmlib DelayLine::ReadHermite). The guard samples at the
-/// end of the line let the taps run past it.
-[[gnu::always_inline]] inline float hermite(const float* line, uint32_t wp, float d) {
-	const auto di = static_cast<uint32_t>(d);
-	const float fr = d - static_cast<float>(di);
-	const float* q = line + ((wp + di - 1) & kLineMask);
-	const float xm1 = q[0], x0 = q[1], x1 = q[2], x2 = q[3];
-	const float c = (x1 - xm1) * 0.5f;
-	const float vv = x0 - x1;
-	const float w = c + vv;
-	const float a = w + vv + (x2 - x0) * 0.5f;
-	const float bNeg = w + a;
-	return (((a * fr) - bNeg) * fr + c) * fr + x0;
-}
-
-/// The same with the delay in 16.16 fixed point, which the integer registers can address with directly
-[[gnu::always_inline]] inline float hermiteQ(const float* line, uint32_t wp, int32_t dq) {
-	const auto di = static_cast<uint32_t>(dq >> 16);
-	const float fr = static_cast<float>(dq & 0xFFFF) * (1.f / 65536.f);
-	const float* q = line + ((wp + di - 1) & kLineMask);
-	const float xm1 = q[0], x0 = q[1], x1 = q[2], x2 = q[3];
-	const float c = (x1 - xm1) * 0.5f;
-	const float vv = x0 - x1;
-	const float w = c + vv;
-	const float a = w + vv + (x2 - x0) * 0.5f;
-	const float bNeg = w + a;
-	return (((a * fr) - bNeg) * fr + c) * fr + x0;
-}
-
-/// One block of the inharmonic string. kSplit: the dispersion's all pass is in the loop for the whole block.
-/// kNoise / kCurve: noise (structure over about 0.81) or the curved bridge (under 0.24) move the delay every sample.
-/// Without either the delay only glides, so it runs in fixed point, and each is left out where it does nothing.
-template <bool kSplit, bool kNoise, bool kCurve>
-void stringBlock(Voice& v, const LaneSetup& setup, const Dispersion& d0, const Dispersion& d1, float noiseFilter,
-                 const float* in, float* out, int32_t m) {
-	alignas(16) float effStart[4], effEnd[4], combStart[4], combEnd[4], dampStart[4], dampEnd[4], h0e[4], h1e[4];
-	alignas(16) float gs[4], rgs[4], hs[4];
-	vst1q_f32(effStart, setup.effStart);
-	vst1q_f32(effEnd, setup.effEnd);
-	vst1q_f32(combStart, setup.combStart);
-	vst1q_f32(combEnd, setup.combEnd);
-	vst1q_f32(dampStart, setup.dampStart);
-	vst1q_f32(dampEnd, setup.dampEnd);
-	vst1q_f32(h0e, setup.h0End);
-	vst1q_f32(h1e, setup.h1End);
-	vst1q_f32(gs, setup.g);
-	vst1q_f32(rgs, setup.rg);
-	vst1q_f32(hs, setup.h);
-	const float invM = 1.f / static_cast<float>(m);
-	float eff = effStart[0];
-	const float effStep = (effEnd[0] - effStart[0]) * invM;
-	// The pickup reads in fixed point, so its position never goes through a float to integer conversion
-	int32_t combQ = static_cast<int32_t>(combStart[0] * 65536.f);
-	const auto combStepQ = static_cast<int32_t>((combEnd[0] - combStart[0]) * invM * 65536.f);
-	float damp = dampStart[0];
-	const float dampStep = (dampEnd[0] - dampStart[0]) * invM;
-	const float h0 = h0e[0];
-	const float h1 = h1e[0];
-	float stretchPoint = d0.stretchPoint;
-	const float stretchStep = (d1.stretchPoint - d0.stretchPoint) * invM;
-	float noiseAmount = d0.noiseAmount;
-	const float noiseAmountStep = (d1.noiseAmount - d0.noiseAmount) * invM;
-	float bridgeCurving = d0.bridgeCurving;
-	const float bridgeCurvingStep = (d1.bridgeCurving - d0.bridgeCurving) * invM;
-	float acBlocking = d0.acBlocking;
-	const float acBlockingStep = (d1.acBlocking - d0.acBlocking) * invM;
-	float apGain = d0.apGain;
-	const float apGainStep = (d1.apGain - d0.apGain) * invM;
-	const float noiseScale = 1.f / (0.2f + noiseFilter);
-	const float g = gs[0];
-	const float rg = rgs[0];
-	const float h = hs[0];
-	float x1 = v.firX1[0], x2 = v.firX2[0], s1 = v.iirS1[0], s2 = v.iirS2[0];
-	float dispNoise = v.dispNoise;
-	float curved = v.curvedBridge;
-	float sdcX = v.sdcX, sdcY = v.sdcY;
-	uint32_t wp = v.wp;
-	float* const line = v.line[0];
-	float* const stretch = v.stretch;
-	constexpr float kDcPole = 1.f - 20.f / kSampleRate;
-	constexpr float kMaxDelay = kLineSize - 4.f;
-	// Fixed point delays for the unmodulated string: the whole delay, or the main part and the all pass's
-	const float apStart = effStart[0] * d0.stretchPoint;
-	const float apEnd = effEnd[0] * d1.stretchPoint;
-	const float mainStart = kSplit ? effStart[0] - apStart : effStart[0];
-	const float mainEnd = kSplit ? effEnd[0] - apEnd : effEnd[0];
-	int32_t mainQ = static_cast<int32_t>(mainStart * 65536.f);
-	const auto mainStepQ = static_cast<int32_t>((mainEnd - mainStart) * invM * 65536.f);
-	int32_t apQ = static_cast<int32_t>(apStart * 65536.f);
-	const auto apStepQ = static_cast<int32_t>((apEnd - apStart) * invM * 65536.f);
-	const int32_t valid = v.valid;
-	const bool warm = valid < kLineSize - 1;
-	for (int32_t i = 0; i < m; i++) {
-		combQ += combStepQ;
-		damp += dampStep;
-		apGain += apGainStep;
-		float sv;
-		// A read reaching further back than what's been written reads silence, before anything else uses it
-		auto unwritten = [&](int32_t lastTap) { return warm && lastTap > valid + i; };
-		if constexpr (!kNoise && !kCurve) {
-			mainQ += mainStepQ;
-			sv = hermiteQ(line, wp, mainQ);
-			if (unwritten((mainQ >> 16) + 2)) {
-				sv = 0.f;
-			}
-			if constexpr (kSplit) {
-				apQ += apStepQ;
-				const float read =
-				    stretch[((wp & (kStretchSize - 1)) + static_cast<uint32_t>(apQ >> 16)) & (kStretchSize - 1)];
-				const float write = sv + apGain * read;
-				stretch[wp & (kStretchSize - 1)] = write;
-				sv = -write * apGain + read;
-			}
+	alignas(16) float x[kRun];
+	const bool hasInput = stringInput(v, s, f0, strike, numStrings, x);
+	if (v.moved || !v.settled) {
+		setupStrings(v, s, f0, numStrings);
+	}
+	alignas(16) int32_t pickup[4];
+	movePickups(v, s, numStrings, pickup);
+	if (numStrings != v.strung) [[unlikely]] {
+		// Strings that join in while the others sound start from silence
+		for (int32_t l = v.strung; l < numStrings && !v.stringsFresh; l++) {
+			std::memset(v.line[l], 0, sizeof(v.line[l]));
+			std::memset(v.firPrev[l], 0, sizeof(v.firPrev[l]));
+			std::memset(v.lpState[l], 0, sizeof(v.lpState[l]));
+			v.sEff[l] = v.laneEff[l];
+			v.sComb[l] = pickup[l];
+		}
+		v.strung = numStrings;
+	}
+	// The struck string hears the input, the others it, a sample late
+	alignas(16) float struck[4 + kRun];
+	struck[3] = v.sympPrev;
+	StringIn in{hasInput ? x : nullptr, 1.f};
+	for (int32_t l = 0; l < numStrings; l++) {
+		const float start = startDelay(v, l);
+		const float end = v.laneEff[l];
+		if (std::min(start, end) < 9.f) {
+			shortString(v, l, in, end);
+		}
+		else if (start != end) {
+			slideString(v, l, in, start, end, 0.f);
 		}
 		else {
-			eff += effStep;
-			stretchPoint += stretchStep;
-			noiseAmount += noiseAmountStep;
-			bridgeCurving += bridgeCurvingStep;
-			acBlocking += acBlockingStep;
-			float fm = 1.f;
-			if constexpr (kNoise) {
-				const float noise = v.noise() * noiseScale;
-				dispNoise += noiseFilter * (noise - dispNoise);
-				fm += dispNoise * noiseAmount;
-			}
-			if constexpr (kCurve) {
-				fm -= curved * bridgeCurving;
-			}
-			float delay = eff * fm;
-			// Kept between 2 and the line's length without a compare
-			delay = 2.f + positivePart(delay - 2.f);
-			delay = kMaxDelay - positivePart(kMaxDelay - delay);
-			if constexpr (kSplit) {
-				const float apDelay = delay * stretchPoint;
-				sv = hermite(line, wp, delay - apDelay);
-				if (unwritten(static_cast<int32_t>(delay - apDelay) + 2)) {
-					sv = 0.f;
-				}
-				// stmlib DelayLine::Allpass on the stretch line
-				const float read =
-				    stretch[((wp & (kStretchSize - 1)) + static_cast<uint32_t>(apDelay)) & (kStretchSize - 1)];
-				const float write = sv + apGain * read;
-				stretch[wp & (kStretchSize - 1)] = write;
-				sv = -write * apGain + read;
-			}
-			else {
-				sv = hermite(line, wp, delay);
-				if (unwritten(static_cast<int32_t>(delay) + 2)) {
-					sv = 0.f;
-				}
-			}
-			if constexpr (kCurve) {
-				// AC blocking of the curved bridge
-				const float old = sdcX;
-				sdcX = sv;
-				sdcY = sdcY * kDcPole + sdcX - old;
-				sv += acBlocking * (sdcY - sv);
-				// Rings: value = |s| - 0.025, curved = (|value| + value) * (s > 0 ? 1 : -1.5)
-				curved = 2.f * positivePart(sv - 0.025f) - 3.f * positivePart(-sv - 0.025f);
-			}
+			holdString(v, l, in, end, 0);
 		}
-
-		sv += in[i];
-		const float fir = damp * (h0 * x1 + h1 * (sv + x2));
-		x2 = x1;
-		x1 = sv;
-		const float hp = (fir - rg * s1 - s2) * h;
-		const float bp = g * hp + s1;
-		s1 = g * hp + bp;
-		const float lp = g * bp + s2;
-		s2 = g * bp + lp;
-		writeLine(line, wp, lp);
-		wp = (wp - 1) & kLineMask;
-		const float* q = line + ((wp + static_cast<uint32_t>(combQ >> 16)) & kLineMask);
-		const float cfr = static_cast<float>(combQ & 0xFFFF) * (1.f / 65536.f);
-		float pickup = q[0] + (q[1] - q[0]) * cfr;
-		if (warm && (combQ >> 16) + 1 > valid + i + 1) {
-			pickup = 0.f; // Not written yet
-		}
-		out[i] = lp - pickup;
+		(l == 0) ? pickUp<true, true>(v, l, pickup[l], out, struck + 4)
+		         : pickUp<false, false>(v, l, pickup[l], out, nullptr);
+		in = {struck + 3, 0.2f / static_cast<float>(numStrings)};
 	}
-	v.firX1[0] = x1;
-	v.firX2[0] = x2;
-	v.iirS1[0] = s1;
-	v.iirS2[0] = s2;
-	v.dispNoise = dispNoise;
-	v.curvedBridge = curved;
-	v.sdcX = sdcX;
-	v.sdcY = sdcY;
-	v.wp = wp;
-	v.valid = std::min(v.valid + m, kLineSize - 1);
+	v.sympPrev = struck[3 + kRun];
+	advanceStrings(v);
 }
 
 /// The inharmonic string: one string with dispersion, as Rings' String::ProcessInternal<true>, on line 0
-[[gnu::noinline]] void renderString(Voice& v, const Settings& s, float f0, bool strike, float* out, int32_t n) {
-	alignas(16) float x[kMaxRender + 8];
-	stringInput(v, s, f0, strike, 1, x, n);
-	if (!v.stretchClear) {
-		std::memset(v.stretch, 0, sizeof(v.stretch));
-		v.stretchClear = true;
+[[gnu::noinline]] void renderString(Voice& v, const Settings& s, float f0, bool strike, float* out) {
+	alignas(16) float x[kRun];
+	const bool hasInput = stringInput(v, s, f0, strike, 1, x);
+	if (v.moved || !v.settled) {
+		setupStrings(v, s, f0, 1);
 	}
+	alignas(16) int32_t pickup[4];
+	movePickups(v, s, 1, pickup);
+
 	const float structure = s.structure;
-	const float dispersionTarget = (structure < 0.24f)   ? (structure - 0.24f) * 4.166f
-	                               : (structure > 0.26f) ? (structure - 0.26f) * 1.35135f
-	                                                     : 0.f;
-	const float noiseFilter = semitonesToRatio((s.brightness - 1.f) * 48.f);
-	// One block for the whole render, as for the sympathetic strings
-	const LaneSetup setup = setupLanes(v, s, f0, 1, n);
-	const float effStart = vgetq_lane_f32(setup.effStart, 0);
-	const float effEnd = vgetq_lane_f32(setup.effEnd, 0);
-	// Nothing is cleared ahead: until the line is full, reads further back than what's been written read silence
-	// (stringBlock)
-	if (dispersionTarget != v.dispersion.value) {
-		v.dispersion = Dispersion(dispersionTarget);
+	const float dispersion = (structure < 0.24f)   ? (structure - 0.24f) * 4.166f
+	                         : (structure > 0.26f) ? (structure - 0.26f) * 1.35135f
+	                                               : 0.f;
+	if (dispersion != v.dispersion.value) {
+		v.dispersion = Dispersion(dispersion);
 	}
-	const Dispersion& d0 = v.prevDispersionSettings;
-	const Dispersion& d1 = v.dispersion;
+	const Dispersion& d = v.dispersion;
+	const float start = startDelay(v, 0);
+	const float end = v.laneEff[0];
+	const float shortest = std::min(start, end);
 	// Rings only splits the delay through the all pass while both parts are 4 samples or more
-	auto splits = [](float e, const Dispersion& d) {
-		const float ap = e * d.stretchPoint;
-		return ap >= 4.f && e - ap >= 4.f;
-	};
-	const bool split = splits(effStart, d0) && splits(effEnd, d1);
-	const bool noisy = d0.noisy || d1.noisy;
-	const bool curving = d0.curved || d1.curved;
-	if (!curving) {
-		v.curvedBridge = 0.f; // The bridge rests
+	const float ap = shortest * d.stretchPoint;
+	const float stretchPoint = (ap >= 4.f && shortest - ap >= 5.f) ? d.stretchPoint : 0.f;
+	if (stretchPoint == 0.f) {
+		// The all pass's line rests: silence for when it's back
+		const uint32_t w = v.wp & kStretchMask;
+		std::memset(v.stretch + w, 0, kRun * sizeof(float));
+		if (w == 0) {
+			std::memset(v.stretch + kStretchSize, 0, kRun * sizeof(float));
+		}
 	}
-	using Block =
-	    void (*)(Voice&, const LaneSetup&, const Dispersion&, const Dispersion&, float, const float*, float*, int32_t);
-	static constexpr Block kBlocks[8] = {
-	    stringBlock<false, false, false>, stringBlock<false, false, true>, stringBlock<false, true, false>,
-	    stringBlock<false, true, true>,   stringBlock<true, false, false>, stringBlock<true, false, true>,
-	    stringBlock<true, true, false>,   stringBlock<true, true, true>,
-	};
-	kBlocks[(split ? 4 : 0) + (noisy ? 2 : 0) + (curving ? 1 : 0)](v, setup, d0, d1, noiseFilter, x, out, n);
-	v.prevDispersionSettings = d1;
+	const StringIn in{hasInput ? x : nullptr, 1.f};
+	if (shortest < 9.f) {
+		shortString(v, 0, in, end);
+	}
+	else if (d.noisy) {
+		if (s.brightness != v.noiseKey) {
+			v.noiseKey = s.brightness;
+			v.noiseFilter = semitonesToRatio((s.brightness - 1.f) * 48.f);
+			v.noiseScale = (1.f / 2147483648.f) / (0.2f + v.noiseFilter);
+		}
+		bendString<true>(v, in, start, end, stretchPoint);
+	}
+	else if (d.curved) {
+		bendString<false>(v, in, start, end, 0.f);
+	}
+	else if (start != end) {
+		slideString(v, 0, in, start, end, stretchPoint);
+	}
+	else {
+		const float apDelay = end * stretchPoint;
+		if (stretchPoint != 0.f && (apDelay < 8.f || end - apDelay < 9.f)) {
+			slideString(v, 0, in, end, end, stretchPoint); // Too short for eight samples at once
+		}
+		else {
+			holdString(v, 0, in, end - apDelay, static_cast<int32_t>(apDelay));
+		}
+	}
+	if (!d.curved) {
+		std::memset(v.curvedLast, 0, sizeof(v.curvedLast)); // The bridge rests
+	}
+	pickUp<true, false>(v, 0, pickup[0], out, nullptr);
+	advanceStrings(v);
 }
 
 // FM -----------------------------------------------------------------------------------------------------------------
 
-[[gnu::noinline]] void renderFm(Voice& v, const Settings& s, float f0, bool strike, float* out, int32_t n) {
-	alignas(16) float x[kMaxRender + 8];
-	const bool hasInput = bowNoise(v, x, n, s.bow);
+/// How far something that moves this share of the way in 16 samples gets in a run
+constexpr float inRun(float in16) {
+	float left = 1.f;
+	for (int32_t i = 0; i < kRun; i += 16) {
+		left *= 1.f - in16;
+	}
+	return 1.f - left;
+}
+
+/// One cycle of sine in 512 steps, each with how far the next is: -94 dB off, read with one load
+struct SineStep {
+	int32_t value, rise;
+};
+constexpr int32_t kSineBits = 9;
+alignas(8) constexpr std::array<SineStep, 1 << kSineBits> kSineSteps = [] {
+	std::array<SineStep, 1 << kSineBits> table{};
+	constexpr double kFull = 2147480000.; // Full scale, clear of rounding over it
+	for (int32_t i = 0; i < (1 << kSineBits); i++) {
+		constexpr int32_t kHalf = 1 << (kSineBits - 1);
+		constexpr double kStep = 3.14159265358979323846 / kHalf;
+		const int32_t next = i + 1;
+		const double here = sine_q31::taylorSine(kStep * ((i <= kHalf) ? i : i - 2 * kHalf)) * kFull;
+		const double there = sine_q31::taylorSine(kStep * ((next <= kHalf) ? next : next - 2 * kHalf)) * kFull;
+		// smmla works out rise * way / 2 for a way in q31, so twice the rise
+		table[i] = {static_cast<int32_t>(here), static_cast<int32_t>((there - here) * 2.)};
+	}
+	return table;
+}();
+
+/// sin for a phase with a cycle 2^32, q31
+[[gnu::always_inline]] inline int32_t sine(uint32_t phase) {
+	const uint32_t at = (phase >> (32 - kSineBits - 3)) & ~7u;
+	const auto way = static_cast<int32_t>((phase << kSineBits) >> 1);
+#if defined(__arm__)
+	uint64_t step; // Both words in one go: the compiler won't, at this address
+	asm("ldrd %0, %H0, [%1, %2]" : "=r"(step) : "r"(kSineSteps.data()), "r"(at), "m"(kSineSteps));
+	return multiply_accumulate_32x32_rshift32_rounded(static_cast<int32_t>(step), static_cast<int32_t>(step >> 32),
+	                                                  way);
+#else
+	const SineStep& step = kSineSteps[at >> 3];
+	return multiply_accumulate_32x32_rshift32_rounded(step.value, step.rise, way);
+#endif
+}
+
+constexpr float kFmGuess = 0.0008f; ///< Past this its octave bands would be over half a dB off
+
+/// What a run of the FM voice's oscillators works from
+struct FmRun {
+	uint32_t carrierInc, modInc;
+	int32_t amount, amountStep; ///< 2^28 a cycle; the step is two samples'
+	int32_t feedback;           ///< Cycles at full scale, 2^32 a cycle
+};
+
+/// A tenth of the way from prev to a carrier, given at half its level
+[[gnu::always_inline]] inline int32_t follow(int32_t prev, int32_t halfCarrier) {
+	return multiply_accumulate_32x32_rshift32_rounded(prev, halfCarrier - (prev >> 1), 858993459);
+}
+
+/// A run of the FM voice's oscillators. kToPitch: the feedback is on the modulator's pitch, not its phase. kPairs: two
+/// samples at a time so neither waits for the other; the second hears the feedback as if the first was the one before
+/// it again.
+template <bool kToPitch, bool kPairs, int32_t kSamples>
+[[gnu::noinline]] void fmRun(Voice& v, const FmRun& r, int32_t* out) {
+	auto fed = [&r](int32_t followed) __attribute__((always_inline)) {
+		return static_cast<uint32_t>(multiply_32x32_rshift32(followed, r.feedback)) << 1;
+	};
+	auto bent = [](int32_t modulator, int32_t amount) __attribute__((always_inline)) {
+		return static_cast<uint32_t>(multiply_32x32_rshift32(modulator, amount)) << 5;
+	};
+	uint32_t carrier = v.fmCarrier, modulator = v.fmModulator;
+	int32_t prev = v.fmPrev, last = v.fmLast, amount = r.amount;
+	const int32_t* const end = out + kSamples;
+	do {
+		amount += r.amountStep;
+		int32_t a, b;
+		if constexpr (kPairs) {
+			const uint32_t feed = fed(prev), guess = fed(follow(prev, last));
+			uint32_t ma, mb;
+			if constexpr (kToPitch) {
+				modulator += r.modInc + feed;
+				ma = modulator;
+				mb = modulator + r.modInc + guess;
+			}
+			else {
+				modulator += r.modInc;
+				ma = modulator + feed;
+				modulator += r.modInc;
+				mb = modulator + guess;
+			}
+			const uint32_t bentA = bent(sine(ma), amount), bentB = bent(sine(mb), amount);
+			carrier += r.carrierInc;
+			a = sine(carrier + bentA);
+			carrier += r.carrierInc;
+			b = sine(carrier + bentB);
+			prev = follow(prev, a >> 1);
+			if constexpr (kToPitch) {
+				modulator += r.modInc + fed(prev); // What the second was to hear
+			}
+			last = b >> 1;
+			prev = follow(prev, last);
+		}
+		else {
+			auto one = [&]() __attribute__((always_inline)) {
+				modulator += r.modInc;
+				uint32_t at = modulator + fed(prev);
+				if constexpr (kToPitch) {
+					modulator = at;
+				}
+				const uint32_t turn = bent(sine(at), amount);
+				carrier += r.carrierInc;
+				const int32_t x = sine(carrier + turn);
+				last = x >> 1;
+				prev = follow(prev, last);
+				return x;
+			};
+			a = one();
+			b = one();
+		}
+		out[0] = a;
+		out[1] = b;
+		out += 2;
+	} while (out != end);
+	v.fmCarrier = carrier;
+	v.fmModulator = modulator;
+	v.fmPrev = prev;
+	v.fmLast = last;
+}
+
+/// The run as floats, at a level that moves by its step before each sample
+RINGS_IN_ORDER void fmLevel(const int32_t* y, float* out, int32_t samples, float level, float levelStep) {
+	const float32x4_t half = vdupq_n_f32(4.f * levelStep);
+	float32x4_t gainA = vmlaq_n_f32(vdupq_n_f32(level), float32x4_t{1.f, 2.f, 3.f, 4.f}, levelStep);
+	float32x4_t gainB = vaddq_f32(gainA, half);
+	const float32x4_t step = vaddq_f32(half, half);
+	const int32_t* const end = y + samples;
+	do {
+		const int32x4_t ia = vld1q_s32(y);
+		const int32x4_t ib = vld1q_s32(y + 4);
+		y += 8;
+		float32x4_t a = vcvtq_f32_s32(ia);
+		float32x4_t b = vcvtq_f32_s32(ib);
+		a = vmulq_f32(a, gainA);
+		b = vmulq_f32(b, gainB);
+		gainA = vaddq_f32(gainA, step);
+		gainB = vaddq_f32(gainB, step);
+		vst1q_f32(out, a);
+		vst1q_f32(out + 4, b);
+		out += 8;
+	} while (y != end);
+}
+
+struct FmPart {
+	float f0, modulatorPitch, feedback;
+	float target, slew; ///< Where the FM amount is going, and the most it moves a sample
+	float level;        ///< Where the level is
+};
+
+/// Some of a run (all of it, or eighths), over which the FM amount and the level each move in a line
+template <int32_t kSamples>
+[[gnu::always_inline]] inline void fmPart(Voice& v, const FmPart& p, float* out) {
+	const float reach = p.slew * kSamples;
+	const float amountFrom = v.fmAmount;
+	const float amountTo = amountFrom + std::clamp(p.target - amountFrom, -reach, reach);
+	v.fmAmount = amountTo;
+	// The level, following its envelope faster the more FM there is
+	const float gainFrom = v.fmGain;
+	float left = 1.f - (0.005f + 0.0225f * (amountFrom + amountTo));
+	for (int32_t n = 1; n < kSamples; n *= 2) {
+		left *= left;
+	}
+	const float gainTo = p.level + left * (gainFrom - p.level);
+	v.fmGain = gainTo;
+
+	constexpr float kCycle = 4294967296.f;
+	// The pickup position is feedback, of the carrier a tenth of the way followed a sample: under a half onto the
+	// modulator's pitch, over it onto its phase
+	const float amountStep = (amountTo - amountFrom) * (2.f / kSamples);
+	constexpr float kAmount = 268435456.f;
+	FmRun r{static_cast<uint32_t>(p.f0 * kCycle), static_cast<uint32_t>(p.modulatorPitch * kCycle),
+	        static_cast<int32_t>((amountFrom - 0.25f * amountStep) * kAmount),
+	        static_cast<int32_t>(amountStep * kAmount), 0};
+	alignas(16) int32_t y[kSamples];
+	const bool toPitch = p.feedback < 0.f;
+	const float fed = 0.25f * p.feedback * p.feedback * (toPitch ? 2.f * p.modulatorPitch : 1.f);
+	r.feedback = static_cast<int32_t>(fed * kCycle);
+	// How far off the pairs' guess leaves the carrier goes with the feedback, the amount and how fast the carrier turns
+	const float most = std::max(amountFrom, amountTo);
+	const bool pairs =
+	    kSamples == kRun && fed * most * std::min(p.f0 + 6.28f * most * p.modulatorPitch, 0.5f) < kFmGuess;
+	if (toPitch) {
+		pairs ? fmRun<true, true, kRun>(v, r, y) : fmRun<true, false, kSamples>(v, r, y);
+	}
+	else {
+		pairs ? fmRun<false, true, kRun>(v, r, y) : fmRun<false, false, kSamples>(v, r, y);
+	}
+	// Mono: Rings' out minus aux leaves the carrier
+	fmLevel(y, out, kSamples, gainFrom * (1.f / 2147483648.f), (gainTo - gainFrom) * (1.f / 2147483648.f / kSamples));
+}
+
+[[gnu::noinline]] void renderFm(Voice& v, const Settings& s, float f0, bool strike, float* out) {
 	if (strike) {
 		v.fmAmpEnv = 1.f; // FMVoice::TriggerInternalEnvelope
 		v.fmBrightEnv = 1.f;
 	}
 	const float damping = s.damping;
-	const float envelopeAmount = (damping < 0.9f) ? 1.f : (1.f - damping) * 10.f;
-	// 1 - 0.001^(1 / rt60)
-	const float ampRt60 = 0.1f * semitonesToRatio(damping * 96.f) * kSampleRate;
-	const float ampDecay = -exp2Minus1(-9.965784f / ampRt60);
-	const float brightRt60 = 0.1f * semitonesToRatio(damping * 84.f) * kSampleRate;
-	const float brightDecay = -exp2Minus1(-9.965784f / brightRt60);
-	const float ratio = lookup(kFmQuantizer, s.structure * 128.f);
-	const float modulatorTarget = std::min(f0 * semitonesToRatio(ratio), 0.5f);
-	const float feedbackTarget = (s.position - 0.5f) * 2.f;
-	const float phaseFeedback = (feedbackTarget < 0.f) ? 0.5f * feedbackTarget * feedbackTarget : 0.f;
-	if (v.fmPrevCarrierInc < 0.f) {
-		v.fmPrevCarrierInc = f0;
-		v.fmPrevModInc = modulatorTarget;
-		v.fmPrevBright = s.brightness;
-		v.fmPrevFeedback = feedbackTarget;
+	if (damping != v.fmKey[0] || s.structure != v.fmKey[1]) {
+		v.fmKey[0] = damping;
+		v.fmKey[1] = s.structure;
+		// What 0.001^(1 / rt60) leaves over a run
+		v.fmAmpKeep = exp2Fast(kRun * -9.965784f / (0.1f * semitonesToRatio(damping * 96.f) * kSampleRate));
+		v.fmBrightKeep = exp2Fast(kRun * -9.965784f / (0.1f * semitonesToRatio(damping * 84.f) * kSampleRate));
+		v.fmRatio = semitonesToRatio(lookup(kFmQuantizer, s.structure * 128.f));
 	}
-	const float invN = 1.f / static_cast<float>(n);
-	float carrierInc = v.fmPrevCarrierInc;
-	const float carrierStep = (f0 - carrierInc) * invN;
-	float modInc = v.fmPrevModInc;
-	const float modStep = (modulatorTarget - modInc) * invN;
-	float feedback = v.fmPrevFeedback;
-	const float feedbackStep = (feedbackTarget - feedback) * invN;
-	// fm amount's range from brightness^2, interpolated across the render as Rings interpolates brightness
-	auto range = [](float b, float& lo, float& hi) {
-		b *= b;
-		lo = (b < 0.5f) ? 0.f : b * 2.f - 1.f;
-		hi = (b < 0.5f) ? 2.f * b : 1.f;
-	};
-	float lo0, hi0, lo1, hi1;
-	range(v.fmPrevBright, lo0, hi0);
-	range(s.brightness, lo1, hi1);
-	float lo = lo0, hi = hi0;
-	const float loStep = (lo1 - lo0) * invN;
-	const float hiStep = (hi1 - hi0) * invN;
-	v.fmPrevCarrierInc = f0;
-	v.fmPrevModInc = modulatorTarget;
-	v.fmPrevFeedback = feedbackTarget;
-	v.fmPrevBright = s.brightness;
+	const float envelopeAmount = (damping < 0.9f) ? 1.f : (1.f - damping) * 10.f;
+	const float modulatorPitch = std::min(f0 * v.fmRatio, 0.5f);
 
 	// Rings' envelope follower (three band detectors and their centroid) on the bow. The bow is white noise, which the
 	// follower reads, once settled, as an envelope of 1.16 times its level and a centroid of 0.906 (measured on Rings'
-	// own Follower): so it is followed a render at a time, at the detectors' and centroid's own rates, rather than
-	// run per sample.
-	const float bowLevel = hasInput ? bowGain(s.bow) : 0.f;
-	const bool follow = hasInput || v.flEnvelope > 1e-6f;
-	float followEnv = 0.f;
-	float followCentroid = 0.f;
-	if (follow) {
+	// own Follower): so it is followed a run at a time, at the detectors' and centroid's own rates.
+	const bool bowed = s.bow > 0.f;
+	if (bowed || v.flEnvelope > 1e-6f) {
 		constexpr float kWhiteEnvelope = 1.16031f;
 		constexpr float kWhiteCentroid = 0.90646f;
-		constexpr float kRise = 0.0114f; // The middle detector's attack, sqrt(160 * 1600) / sr
-		constexpr float kFall = 0.0036f; // and decay, 160 / sr
-		const float target = kWhiteEnvelope * bowLevel;
-		const float rate = (target > v.flEnvelope) ? kRise : kFall;
-		v.flEnvelope += (target - v.flEnvelope) * (1.f - exp2Fast(log2Fast(1.f - rate) * static_cast<float>(n)));
-		const float centroidTarget = hasInput ? kWhiteCentroid : 0.f;
-		const float centroidRate = (centroidTarget > v.flCentroid) ? 0.05f : 0.001f;
-		v.flCentroid +=
-		    (centroidTarget - v.flCentroid) * (1.f - exp2Fast(log2Fast(1.f - centroidRate) * static_cast<float>(n)));
-		followEnv = v.flEnvelope;
-		followCentroid = v.flCentroid;
+		constexpr float kRise = inRun(0.167636f);          // 1 - (1 - 0.0114)^16: the middle detector's attack
+		constexpr float kFall = inRun(0.056069f);          // 1 - (1 - 0.0036)^16: and decay, 160 / sr
+		constexpr float kCentroidRise = inRun(0.559873f);  // 1 - (1 - 0.05)^16
+		constexpr float kCentroidFall = inRun(0.0158806f); // 1 - (1 - 0.001)^16
+		const float target = bowed ? kWhiteEnvelope * bowGain(s.bow) : 0.f;
+		v.flEnvelope += (target - v.flEnvelope) * ((target > v.flEnvelope) ? kRise : kFall);
+		const float centroid = bowed ? kWhiteCentroid : 0.f;
+		v.flCentroid += (centroid - v.flCentroid) * ((centroid > v.flCentroid) ? kCentroidRise : kCentroidFall);
+		// SLOPE: fast up, slow down
+		const float a = v.flEnvelope;
+		const float b = v.flCentroid * 2.f * a * (2.f - a);
+		constexpr float kAmpRise = inRun(0.559873f);    // as kCentroidRise
+		constexpr float kBrightRise = inRun(0.148542f); // 1 - (1 - 0.01)^16
+		v.fmAmpEnv += (a - v.fmAmpEnv) * ((a > v.fmAmpEnv) ? kAmpRise : 1.f - v.fmAmpKeep);
+		v.fmBrightEnv += (b - v.fmBrightEnv) * ((b > v.fmBrightEnv) ? kBrightRise : 1.f - v.fmBrightKeep);
+	}
+	else {
+		// No input: the envelopes only fall
+		v.fmAmpEnv *= v.fmAmpKeep;
+		v.fmBrightEnv *= v.fmBrightKeep;
 	}
 
-	float ampEnv = v.fmAmpEnv;
-	float brightEnv = v.fmBrightEnv;
-	float fmAmount = v.fmAmount;
-	float gain = v.fmGain;
-	float prev = v.fmPrev;
-	float carrier = v.fmCarrier;
-	float modulator = v.fmModulator;
-	// The modulator's own feedback, worked out at both ends and interpolated, so there's no compare per sample
-	float modulatorFb = 0.25f * positivePart(feedback) * positivePart(feedback);
-	const float modulatorFbEnd = 0.25f * positivePart(feedbackTarget) * positivePart(feedbackTarget);
-	const float modulatorFbStep = (modulatorFbEnd - modulatorFb) * invN;
-	(void)feedbackStep;
-	const float ampKeep = 1.f - ampDecay;
-	const float brightKeep = 1.f - brightDecay;
-	for (int32_t i = 0; i < n; i++) {
-		if (follow) {
-			// SLOPE: fast up, slow down
-			const float a = followEnv;
-			const float b = followCentroid * 2.f * a * (2.f - a);
-			float e = a - ampEnv;
-			ampEnv += ampDecay * e + (0.05f - ampDecay) * positivePart(e);
-			e = b - brightEnv;
-			brightEnv += brightDecay * e + (0.01f - brightDecay) * positivePart(e);
+	// The FM amount: its range from brightness^2, slewed by at most d a sample
+	const float b = s.brightness * s.brightness;
+	const float lo = positivePart(b * 2.f - 1.f);
+	const float hi = std::min(2.f * b, 1.f);
+	const float target = (lo + hi * (0.5f + envelopeAmount * (v.fmBrightEnv - 0.5f))) * 2.f;
+	const float slew = 0.005f + hi * 0.015f;
+	const float level = 1.f + envelopeAmount * (v.fmAmpEnv - 1.f);
+	FmPart part{f0, modulatorPitch, (s.position - 0.5f) * 2.f, target, slew, level};
+	// Both bend on their way there, which a note's start needs drawn in shorter lines
+	if (strike || std::fabs(level - v.fmGain) > 0.05f) {
+		constexpr int32_t kPart = 8;
+		for (int32_t i = 0; i < kRun; i += kPart) {
+			fmPart<kPart>(v, part, out + i);
 		}
-		else {
-			// No input: the envelopes only fall
-			ampEnv *= ampKeep;
-			brightEnv *= brightKeep;
-		}
-		lo += loStep;
-		hi += hiStep;
-		const float fmEnvelope = 0.5f + envelopeAmount * (brightEnv - 0.5f);
-		const float target = (lo + hi * fmEnvelope) * 2.f;
-		// SLEW: at most d a sample
-		const float d = 0.005f + hi * 0.015f;
-		const float diff = target - fmAmount;
-		fmAmount += 0.5f * (std::fabs(diff + d) - std::fabs(diff - d));
-
-		modInc += modStep;
-		carrierInc += carrierStep;
-		modulator += modInc * (1.f + prev * phaseFeedback);
-		modulator -= static_cast<float>(static_cast<int32_t>(modulator));
-		carrier += carrierInc;
-		carrier -= static_cast<float>(static_cast<int32_t>(carrier));
-		modulatorFb += modulatorFbStep;
-		const float mod = sine2Pi(modulator + modulatorFb * prev);
-		const float car = sine2Pi(carrier + fmAmount * mod);
-		prev += 0.1f * (car - prev);
-		const float g = 1.f + envelopeAmount * (ampEnv - 1.f);
-		gain += (0.005f + 0.045f * fmAmount) * (g - gain);
-		// Mono: Rings' out minus aux leaves the carrier
-		out[i] = car * gain;
 	}
-	v.fmAmpEnv = ampEnv;
-	v.fmBrightEnv = brightEnv;
-	v.fmAmount = fmAmount;
-	v.fmGain = gain;
-	v.fmPrev = prev;
-	v.fmCarrier = carrier;
-	v.fmModulator = modulator;
+	else {
+		fmPart<kRun>(v, part, out);
+	}
 }
 
 // Output -------------------------------------------------------------------------------------------------------------
 
-/// Rings' limiter (gain into a peak follower, 0.8 of full scale, soft limit), eight samples a step, then the drive, to
-/// q31. All on NEON, no compares. Returns the render's peak, before the clipper.
-[[gnu::noinline]] float outputStage(Voice& v, float* x, int32_t* out, int32_t n, float preGain, float drive) {
-	const int32_t padded = (n + 7) & ~7;
-	for (int32_t i = n; i < padded; i++) {
-		x[i] = 0.f;
+/// Levels in whole numbers
+constexpr int32_t kLevelBits = 22;
+constexpr int32_t kUnityLevel = 1 << kLevelBits;
+/// The level as it leaves the limiter, 0.8 of that
+constexpr int32_t levelOf(float level) {
+	return static_cast<int32_t>(level * (1.25f * kUnityLevel));
+}
+
+/// Rings' limiter (gain into a peak follower, 0.8 of full scale, soft limit), eight samples a step, then the drive.
+/// Returns the run's peak, before the clipper, at kUnityLevel.
+RINGS_IN_ORDER int32_t outputStage(Voice& v, const float* x, float* out, float preGain, float drive) {
+	// Each eight samples' peak
+	constexpr int32_t kEights = kRun / 8;
+	alignas(16) float peaks[kEights];
+	const float* p = x;
+	for (int32_t k = 0; k < kEights; k += 2) {
+		float32x4_t a = vld1q_f32(p);
+		float32x4_t b = vld1q_f32(p + 4);
+		float32x4_t c = vld1q_f32(p + 8);
+		float32x4_t d = vld1q_f32(p + 12);
+		p += 16;
+		a = vabsq_f32(a);
+		b = vabsq_f32(b);
+		c = vabsq_f32(c);
+		d = vabsq_f32(d);
+		a = vmaxq_f32(a, b);
+		c = vmaxq_f32(c, d);
+		vst1_f32(peaks + k,
+		         vpmax_f32(vmax_f32(vget_low_f32(a), vget_high_f32(a)), vmax_f32(vget_low_f32(c), vget_high_f32(c))));
 	}
-	// Rings' follower moves 0.05 up / 0.00002 down a sample: eight samples' worth a step
-	const float32x2_t kRelease = vdup_n_f32(1.59981e-4f);              // 1 - (1 - 0.00002)^8
-	const float32x2_t kAttack = vdup_n_f32(0.33657776f - 1.59981e-4f); // (1 - 0.95^8) - release
-	const float32x2_t zero = vdup_n_f32(0.f);
-	const float32x2_t one = vdup_n_f32(1.f);
-	const float driveGain = 1.f + drive * drive * 15.f;
-	// The drive's level back down, folded into the clipper's denominator
-	const float makeup = 1.f + drive * 1.5f;
-	const float32x4_t den27 = vdupq_n_f32(27.f * makeup);
-	const float32x4_t den9 = vdupq_n_f32(9.f * makeup);
-	const float32x4_t limit3 = vdupq_n_f32(3.f);
-	const float32x4_t limitM3 = vdupq_n_f32(-3.f);
-	const float32x4_t c27 = vdupq_n_f32(27.f);
-	float32x2_t peak = vdup_n_f32(v.limiterPeak);
-	float32x2_t level = zero;
-	const float32x2_t scale = vdup_n_f32(0.8f * driveGain * preGain);
-	alignas(16) int32_t q[kMaxRender + 8];
-	auto clip = [&](float32x4_t y) {
-		y = vmaxq_f32(vminq_f32(y, limit3), limitM3);
-		const float32x4_t y2 = vmulq_f32(y, y);
-		const float32x4_t num = vmulq_f32(y, vaddq_f32(c27, y2));
-		const float32x4_t den = vmlaq_f32(den27, y2, den9);
-		float32x4_t rd = vrecpeq_f32(den);
-		rd = vmulq_f32(rd, vrecpsq_f32(den, rd));
-		return vcvtq_n_s32_f32(vmulq_f32(num, rd), 31);
-	};
-	for (int32_t i = 0; i < padded; i += 8) {
-		const float32x4_t a = vld1q_f32(x + i);
-		const float32x4_t b = vld1q_f32(x + i + 4);
-		const float32x4_t mx = vmaxq_f32(vabsq_f32(a), vabsq_f32(b));
-		float32x2_t m = vmax_f32(vget_low_f32(mx), vget_high_f32(mx));
-		m = vmul_n_f32(vpmax_f32(m, m), preGain);
-		level = vmax_f32(level, m);
-		// SLOPE(peak, m, attack, release) as release * e + (attack - release) * max(e, 0)
-		const float32x2_t e = vsub_f32(m, peak);
-		peak = vmla_f32(vmla_f32(peak, kRelease, e), kAttack, vmax_f32(e, zero));
+	static_assert(kEights == 8);
+	const int32x4_t m = vcvtq_n_s32_f32(vmulq_n_f32(vld1q_f32(peaks), preGain), kLevelBits);
+	const int32x4_t mb = vcvtq_n_s32_f32(vmulq_n_f32(vld1q_f32(peaks + 4), preGain), kLevelBits);
+	const float driveGain = 0.8f * (1.f + drive * drive * 15.f);
+	const float makeup = 1.f + drive * 1.5f; // The drive's level back down
+	const float scale = driveGain * preGain;
+	const int32x4_t higher = vmaxq_s32(m, mb);
+	const int32x2_t m2 = vpmax_s32(vget_low_s32(higher), vget_high_s32(higher));
+	const int32_t level = vget_lane_s32(vpmax_s32(m2, m2), 0);
+	alignas(16) float gains[kEights]; // Each eight samples', the drive's in it
+	float most;                       // The highest that goes into the clipper
+	// Rings' follower moves 0.05 up / 0.00002 down a sample
+	constexpr float kTurn = 4294967296.f;
+	int32_t followed = v.limiterPeak;
+	if (std::max(followed, level) <= kUnityLevel) {
+		// The limiter rests, so all that matters of its follower is where it gets to: a step for the run's peak
+		const int32_t e = level - followed;
+		constexpr float kUpLeft = 0.0375260f, kDown = 0.00127920f; // 0.95^64, 1 - (1 - 0.00002)^64
+		v.limiterPeak = followed
+		                + ((e > 0) ? e - multiply_32x32_rshift32(e, static_cast<int32_t>(kUpLeft * kTurn))
+		                           : multiply_32x32_rshift32(e, static_cast<int32_t>(kDown * kTurn)));
+		vst1q_f32(gains, vdupq_n_f32(scale));
+		vst1q_f32(gains + 4, vdupq_n_f32(scale));
+		most = static_cast<float>(level) * (driveGain / kUnityLevel);
+	}
+	else {
+		alignas(16) int32_t p[kEights], after[kEights];
+		vst1q_s32(p, m);
+		vst1q_s32(p + 4, mb);
+		for (int32_t h = 0; h < kEights; h++) {
+			const int32_t e = p[h] - followed;
+			// 1 - 0.95^8, 1 - (1 - 0.00002)^8
+			constexpr auto kUp = static_cast<int32_t>(0.33657776f * kTurn),
+			               kDown = static_cast<int32_t>(1.59981e-4f * kTurn);
+			followed += multiply_32x32_rshift32(e, (e > 0) ? kUp : kDown);
+			after[h] = followed;
+		}
+		v.limiterPeak = followed;
 		// Gain 1 up to a peak of 1, 1 / peak above
-		float32x2_t r = vrecpe_f32(peak);
-		r = vmul_f32(r, vrecps_f32(peak, r));
-		r = vmul_f32(r, vrecps_f32(peak, r));
-		const float32x2_t gain = vmul_f32(vmin_f32(r, one), scale);
-		vst1q_s32(q + i, clip(vmulq_lane_f32(a, gain, 0)));
-		vst1q_s32(q + i + 4, clip(vmulq_lane_f32(b, gain, 0)));
+		const float32x4_t one = vdupq_n_f32(1.f);
+		const float32x4_t limit = vminq_f32(reciprocal(vcvtq_n_f32_s32(vld1q_s32(after), kLevelBits)), one);
+		const float32x4_t limitB = vminq_f32(reciprocal(vcvtq_n_f32_s32(vld1q_s32(after + 4), kLevelBits)), one);
+		vst1q_f32(gains, vmulq_n_f32(limit, scale));
+		vst1q_f32(gains + 4, vmulq_n_f32(limitB, scale));
+		const float32x4_t f = vmaxq_f32(vmulq_f32(vcvtq_n_f32_s32(m, kLevelBits), limit),
+		                                vmulq_f32(vcvtq_n_f32_s32(mb, kLevelBits), limitB));
+		const float32x2_t f2 = vpmax_f32(vget_low_f32(f), vget_high_f32(f));
+		most = vget_lane_f32(vpmax_f32(f2, f2), 0) * driveGain;
 	}
-	std::memcpy(out, q, n * sizeof(int32_t));
-	v.limiterPeak = vget_lane_f32(peak, 0);
-	return vget_lane_f32(level, 0) * 0.8f;
+	if (most <= 0.85f) {
+		// The clipper only bends: x (27 + x^2) / (27 + 9 x^2) as a polynomial, to 1e-4
+		const float back = (drive == 0.f) ? 1.f : reciprocal(makeup);
+		const float32x4_t k0 = vdupq_n_f32(0.99914341f * back), k1 = vdupq_n_f32(-0.28614117f * back);
+		const float32x2_t k2 = vdup_n_f32(0.06740856f * back);
+		for (int32_t k = 0; k < kEights; k += 2) {
+			const float32x2_t gain = vld1_f32(gains + k);
+			float32x4_t c = vld1q_f32(x + 8);
+			float32x4_t d = vld1q_f32(x + 12);
+			float32x4_t a = vld1q_f32(x);
+			float32x4_t b = vld1q_f32(x + 4);
+			d = vmulq_lane_f32(d, gain, 1);
+			a = vmulq_lane_f32(a, gain, 0);
+			c = vmulq_lane_f32(c, gain, 1);
+			const float32x4_t ud = vmulq_f32(d, d);
+			b = vmulq_lane_f32(b, gain, 0);
+			const float32x4_t uc = vmulq_f32(c, c);
+			float32x4_t pd = vmlaq_lane_f32(k1, ud, k2, 0);
+			const float32x4_t ub = vmulq_f32(b, b);
+			const float32x4_t ua = vmulq_f32(a, a);
+			float32x4_t pc = vmlaq_lane_f32(k1, uc, k2, 0);
+			x += 16;
+			float32x4_t pb = vmlaq_lane_f32(k1, ub, k2, 0);
+			pd = vmlaq_f32(k0, ud, pd);
+			float32x4_t pa = vmlaq_lane_f32(k1, ua, k2, 0);
+			pc = vmlaq_f32(k0, uc, pc);
+			pb = vmlaq_f32(k0, ub, pb);
+			d = vmulq_f32(d, pd);
+			pa = vmlaq_f32(k0, ua, pa);
+			c = vmulq_f32(c, pc);
+			b = vmulq_f32(b, pb);
+			vst1q_f32(out + 12, d);
+			a = vmulq_f32(a, pa);
+			vst1q_f32(out + 4, b);
+			vst1q_f32(out + 8, c);
+			vst1q_f32(out, a);
+			out += 16;
+		}
+		return level;
+	}
+	const float32x4_t den27 = vdupq_n_f32(27.f * makeup), den9 = vdupq_n_f32(9.f * makeup);
+	const float32x4_t top = vdupq_n_f32(3.f), bottom = vdupq_n_f32(-3.f), c27 = vdupq_n_f32(27.f);
+	for (const float& g : gains) {
+		const float32x2_t gain = vld1_dup_f32(&g);
+		float32x4_t a = vld1q_f32(x);
+		float32x4_t b = vld1q_f32(x + 4);
+		a = vmulq_lane_f32(a, gain, 0);
+		b = vmulq_lane_f32(b, gain, 0);
+		a = vminq_f32(a, top);
+		b = vminq_f32(b, top);
+		a = vmaxq_f32(a, bottom);
+		b = vmaxq_f32(b, bottom);
+		const float32x4_t u = vmulq_f32(a, a);
+		const float32x4_t w = vmulq_f32(b, b);
+		float32x4_t da = vmlaq_f32(den27, u, den9);
+		float32x4_t nb = vaddq_f32(c27, w);
+		float32x4_t db = vmlaq_f32(den27, w, den9);
+		nb = vmulq_f32(nb, b);
+		float32x4_t na = vaddq_f32(c27, u);
+		const float32x4_t ra = vrecpeq_f32(da);
+		na = vmulq_f32(na, a);
+		da = vrecpsq_f32(da, ra);
+		const float32x4_t rb = vrecpeq_f32(db);
+		na = vmulq_f32(na, ra);
+		nb = vmulq_f32(nb, rb);
+		db = vrecpsq_f32(db, rb);
+		na = vmulq_f32(na, da);
+		nb = vmulq_f32(nb, db);
+		vst1q_f32(out, na);
+		vst1q_f32(out + 4, nb);
+		x += 8;
+		out += 8;
+	}
+	return level;
+}
+
+/// Adds the next count samples of a run to out, at a level that moves evenly. Reads and leaves as they are up to seven
+/// past the end of out, to a whole eight.
+RINGS_IN_ORDER void mixRun(const float* from, int32_t* out, int32_t count, int32_t amplitude,
+                           int32_t amplitudeIncrement) {
+	alignas(16) static constexpr float kPlaces[8] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
+	const float32x2_t line = vcvt_f32_s32(vset_lane_s32(amplitudeIncrement, vdup_n_s32(amplitude), 1));
+	const float32x4_t start = vdupq_lane_f32(line, 0);
+	const float32x4_t step = vmulq_n_f32(vdupq_lane_f32(line, 1), 8.f);
+	float32x4_t g = vmlaq_lane_f32(start, vld1q_f32(kPlaces), line, 1);
+	float32x4_t h = vmlaq_lane_f32(start, vld1q_f32(kPlaces + 4), line, 1);
+	for (; count >= 8; count -= 8) {
+		float32x4_t a = vld1q_f32(from);
+		float32x4_t b = vld1q_f32(from + 4);
+		const int32x4_t oa = vld1q_s32(out);
+		a = vmulq_f32(a, g);
+		b = vmulq_f32(b, h);
+		const int32x4_t ob = vld1q_s32(out + 4);
+		int32x4_t ia = vcvtq_s32_f32(a);
+		h = vaddq_f32(h, step);
+		int32x4_t ib = vcvtq_s32_f32(b);
+		ia = vaddq_s32(ia, oa);
+		g = vaddq_f32(g, step);
+		ib = vaddq_s32(ib, ob);
+		vst1q_s32(out, ia);
+		vst1q_s32(out + 4, ib);
+		from += 8;
+		out += 8;
+	}
+	if (count > 0) {
+		alignas(16) static constexpr int32_t kUpTo[16] = {-1, -1, -1, -1, -1, -1, -1, -1};
+		const int32_t* const m = kUpTo + 8 - count;
+		float32x4_t a = vld1q_f32(from);
+		const int32x4_t mkb = vld1q_s32(m + 4);
+		float32x4_t b = vld1q_f32(from + 4);
+		a = vmulq_f32(a, g);
+		const int32x4_t mka = vld1q_s32(m);
+		b = vmulq_f32(b, h);
+		int32x4_t ia = vcvtq_s32_f32(a);
+		int32x4_t oa = vld1q_s32(out);
+		ia = vandq_s32(ia, mka);
+		int32x4_t ib = vcvtq_s32_f32(b);
+		int32x4_t ob = vld1q_s32(out + 4);
+		oa = vaddq_s32(oa, ia);
+		ib = vandq_s32(ib, mkb);
+		ob = vaddq_s32(ob, ib);
+		vst1q_s32(out, oa);
+		vst1q_s32(out + 4, ob);
+	}
+}
+
+/// A knob, 0 to 1, at the controls' full 8.8 resolution so automation and cables move it smoothly
+[[gnu::always_inline]] inline float knob(int32_t raw) {
+	const int32_t k = DrumControls::toKnob(raw);
+	return static_cast<float>(std::clamp<int32_t>(k, 0, 0x7F00)) * (1.f / 0x7F00);
+}
+
+/// Brings the settings up to the controls, as far as they've moved
+[[gnu::always_inline]] inline void takeControls(Voice& v, const Controls& now) {
+	Controls& was = v.controls;
+	Settings& s = v.settings;
+	const bool all = !v.controlsValid;
+	if (now.position != was.position || all) {
+		s.position = std::min(knob(now.position), 0.9995f);
+		was.position = now.position;
+	}
+	if (((now.structure ^ was.structure) | (now.brightness ^ was.brightness) | (now.damping ^ was.damping)
+	     | (now.bow ^ was.bow) | (now.drive ^ was.drive) | (now.choices ^ was.choices))
+	        != 0
+	    || all) {
+		s.structure = std::min(knob(now.structure), 0.9995f);
+		s.brightness = knob(now.brightness);
+		s.damping = std::min(knob(now.damping), 0.9995f);
+		s.bow = knob(now.bow);
+		s.drive = knob(now.drive);
+		s.model =
+		    static_cast<Model>(std::clamp<int32_t>(now.choices >> 8, 0, static_cast<int32_t>(Model::NUM_MODELS) - 1));
+		s.strings = ((now.choices & 0xFF) != 0) ? 4 : 2;
+		was = now;
+		v.controlsValid = true;
+		v.moved = true;
+	}
+}
+
+/// Works out the voice's next run. False if it's silent and nothing wakes it.
+bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
+	takeControls(v, controls);
+	const Settings& s = v.settings;
+	if (s.model != v.model) {
+		startModel(v, s.model);
+		v.moved = true;
+	}
+	const bool strike = v.pendingStrike;
+	v.pendingStrike = false;
+	if (strike) {
+		v.holdoff = kHoldoff;
+		v.ended = false;
+		v.silent = false;
+	}
+	// Died away with nothing to wake it: nothing to work out
+	if (v.silent && s.bow <= 0.f) {
+		v.levelValue = 0;
+		v.ended = true;
+		return false;
+	}
+	v.silent = false;
+
+	const float f0 = std::clamp(static_cast<float>(basePhaseIncrement) * (1.f / 4294967296.f), 1.f / kLineSize, 0.45f);
+	v.moved = v.moved || f0 != v.lastNote;
+	v.lastNote = f0;
+	alignas(16) float x[kRun];
+	switch (s.model) {
+	case Model::MODAL:
+		renderModal(v, s, f0, strike, x);
+		break;
+	case Model::SYMPATHETIC:
+	case Model::CHORD:
+		renderSympathetic(v, s, f0, strike, x);
+		break;
+	case Model::STRING:
+		renderString(v, s, f0, strike, x);
+		break;
+	default:
+		renderFm(v, s, f0, strike, x);
+		break;
+	}
+	v.moved = false;
+	const int32_t peak = outputStage(v, x, v.made + kRun, kModelGain[static_cast<size_t>(s.model)], s.drive);
+
+	// Level: the run's peak, falling by half each run without one
+	v.levelValue = std::max(peak, v.levelValue >> (kRun / 32));
+	if (v.holdoff > 0) {
+		v.holdoff -= kRun;
+	}
+	else {
+		v.ended = v.levelValue < levelOf(kEndLevel) && s.bow <= 0.f;
+		v.silent = v.levelValue < levelOf(1e-6f) && s.bow <= 0.f;
+	}
+	return true;
 }
 
 } // namespace
@@ -2013,20 +3409,15 @@ uint32_t voiceSize() {
 void reset(Voice& v) {
 	v.rng = gSeed;
 	gSeed = gSeed * 2891336453u + 0x9E3779B9u;
+	v.madeLeft = 0;
+	v.controlsValid = false;
+	v.settings = Settings{};
 	v.chord = 0;
 	v.holdoff = 0;
-	v.levelValue = 0.f;
-	v.lastBow = 0.f;
+	v.levelValue = 0;
 	v.pendingStrike = false;
 	v.silent = true;
-	for (float& k : v.modalKey) {
-		k = 0.f;
-	}
-	std::memset(v.c1, 0, sizeof(v.c1));
-	std::memset(v.a2, 0, sizeof(v.a2));
-	std::memset(v.b0, 0, sizeof(v.b0));
-	std::memset(v.e1, 0, sizeof(v.e1));
-	std::memset(v.e2, 0, sizeof(v.e2));
+	v.ended = false;
 	startModel(v, Model::MODAL);
 }
 
@@ -2034,74 +3425,60 @@ void trigger(Voice& v) {
 	v.pendingStrike = true;
 }
 
-void render(Voice& v, const Settings& settings, uint32_t basePhaseIncrement, int32_t* out, int32_t n) {
-	n = std::clamp<int32_t>(n, 0, kMaxRender);
-	if (n == 0) {
-		return;
-	}
-	Settings s = settings;
-	s.structure = std::clamp(s.structure, 0.f, 0.9995f);
-	s.brightness = std::clamp(s.brightness, 0.f, 1.f);
-	s.damping = std::clamp(s.damping, 0.f, 0.9995f);
-	s.position = std::clamp(s.position, 0.f, 0.9995f);
-	s.bow = std::clamp(s.bow, 0.f, 1.f);
-	s.drive = std::clamp(s.drive, 0.f, 1.f);
-	if (s.model >= Model::NUM_MODELS) {
-		s.model = Model::MODAL;
-	}
-	if (s.model != v.model) {
-		startModel(v, s.model);
-	}
-	v.lastBow = s.bow;
-	const bool strike = v.pendingStrike;
-	v.pendingStrike = false;
-	if (strike) {
-		v.holdoff = 4096;
-		v.silent = false;
-	}
-	// Died away with nothing to wake it: nothing to work out
-	if (v.silent && s.bow <= 0.f) {
-		std::memset(out, 0, n * sizeof(int32_t));
-		v.levelValue = 0.f;
-		return;
-	}
-	v.silent = false;
+namespace {
+[[gnu::always_inline]] inline void play(Voice& v, int32_t* out, int32_t n, int32_t amplitude,
+                                        int32_t amplitudeIncrement) {
+	mixRun(v.made + 2 * kRun - v.madeLeft, out, n, amplitude, amplitudeIncrement);
+	v.madeLeft -= n;
+}
+} // namespace
 
-	const float f0 = std::clamp(static_cast<float>(basePhaseIncrement) * (1.f / 4294967296.f), 1.f / kLineSize, 0.45f);
-	alignas(16) float x[kMaxRender + 8];
-	switch (s.model) {
-	case Model::MODAL:
-		renderModal(v, s, f0, strike, x, n);
-		break;
-	case Model::SYMPATHETIC:
-	case Model::CHORD:
-		renderSympathetic(v, s, f0, strike, x, n);
-		break;
-	case Model::STRING:
-		renderString(v, s, f0, strike, x, n);
-		break;
-	default:
-		renderFm(v, s, f0, strike, x, n);
-		break;
+bool renderMade(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+	if (v.madeLeft < n) {
+		return false;
 	}
-	const float peak = outputStage(v, x, out, n, kModelGain[static_cast<size_t>(s.model)], s.drive);
+	play(v, out, n, amplitude, amplitudeIncrement);
+	return true;
+}
 
-	// Level: the render's peak, falling by half each render without one
-	v.levelValue = std::max(peak, v.levelValue * 0.5f);
-	if (v.holdoff > 0) {
-		v.holdoff -= n;
+bool render(Voice& v, const Controls& controls, uint32_t basePhaseIncrement, int32_t* out, int32_t n, int32_t amplitude,
+            int32_t amplitudeIncrement) {
+	while (n > 0) {
+		int32_t count = std::min(n, v.madeLeft);
+		if (count < n && v.madeLeft <= kRun) {
+			// The next run goes after what's left of the last
+			const int32_t left = v.madeLeft;
+			if (left > 0) {
+				float* const end = v.made + kRun;
+				for (int32_t i = -((left + 7) & ~7); i < 0; i += 8) {
+					const float32x4_t a = vld1q_f32(end + kRun + i), b = vld1q_f32(end + kRun + i + 4);
+					vst1q_f32(end + i, a);
+					vst1q_f32(end + i + 4, b);
+				}
+			}
+			if (!makeRun(v, controls, basePhaseIncrement)) {
+				if (left > 0) {
+					play(v, out, count, amplitude, amplitudeIncrement);
+				}
+				return true;
+			}
+			v.madeLeft = left + kRun;
+			count = std::min(n, v.madeLeft);
+		}
+		play(v, out, count, amplitude, amplitudeIncrement);
+		amplitude += amplitudeIncrement * count;
+		out += count;
+		n -= count;
 	}
-	if (v.holdoff <= 0 && v.levelValue < 1e-6f && s.bow <= 0.f) {
-		v.silent = true;
-	}
+	return v.ended;
 }
 
 float level(const Voice& v) {
-	float l = v.levelValue;
+	float l = static_cast<float>(v.levelValue) * (0.8f / kUnityLevel);
 	if (v.holdoff > 0 || v.pendingStrike) {
 		l = std::max(l, 1.f);
 	}
-	if (v.lastBow > 0.f) {
+	if (v.settings.bow > 0.f) {
 		l = std::max(l, 1e-3f);
 	}
 	return l;

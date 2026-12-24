@@ -53,6 +53,12 @@ struct Settings {
 	uint8_t strings = 2;
 };
 
+/// What the settings come from: the Deluge's params for the knobs (as DrumControls has them)
+struct Controls {
+	int32_t structure, brightness, damping, position, bow, drive;
+	int32_t choices; ///< The model * 256, plus 1 for 4 strings a voice
+};
+
 /// The running state of one voice. Holds the strings' delay lines, so it is big (tens of KB): the Deluge allocates
 /// these separately and only for voices on this engine.
 class Voice;
@@ -66,9 +72,15 @@ class Voice;
 void reset(Voice& voice);
 /// Strikes at the next render. The resonator keeps ringing from whatever it holds, as Rings does on a new strum.
 void trigger(Voice& voice);
-/// Writes n samples (n <= 64) of mono output, q31 (full scale = 1.0, soft clipped), over out. basePhaseIncrement is the
-/// note's pitch: cycles per sample * 2^32, at 44.1 kHz.
-void render(Voice& voice, const Settings& settings, uint32_t basePhaseIncrement, int32_t* out, int32_t n);
+/// Adds n samples of mono output (soft clipped to full scale) to out, times an amplitude (q31) that moves by its
+/// increment before each sample. basePhaseIncrement is the note's pitch: cycles per sample * 2^32, at 44.1 kHz. The
+/// voice works 64 samples at a time, so a change is heard within 64 samples; a voice that's just been reset starts at
+/// once. Returns whether the note is over: struck a while ago, not bowed, and died away.
+bool render(Voice& voice, const Controls& controls, uint32_t basePhaseIncrement, int32_t* out, int32_t n,
+            int32_t amplitude, int32_t amplitudeIncrement);
+/// The same where the voice has n samples worked out already, with nothing to look at but its level. False (and
+/// nothing done) if it hasn't.
+bool renderMade(Voice& voice, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement);
 /// Output level, 1 = full scale, tracked over the last renders, for culling and ending the voice
 [[nodiscard]] float level(const Voice& voice);
 
