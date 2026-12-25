@@ -7,6 +7,7 @@
 
 #include "dsp/drum_synth/brash101_vco.h"
 #include "dsp/drum_synth/dco_parts.h"
+#include "dsp/drum_synth/dco_plain.h"
 #include "dsp/drum_synth/per_sample.h"
 #include <algorithm>
 #include <arm_neon.h>
@@ -23,8 +24,6 @@ constexpr float kSubAmp = 0.85f;
 constexpr float kNoiseAmp = 0.7f;
 constexpr float kLevelOne = 536870912.f; // 2^29
 constexpr float kKnobTop = 0x7F00;
-constexpr uint32_t kMinIncrement = 4296;
-constexpr uint32_t kMaxIncrement = 1932735282; // 0.45 fs
 // The pulse's width: 50% at the knob's bottom, down to 4% high at its top
 constexpr uint32_t kPwPerKnob = static_cast<uint32_t>(0.46 * 4294967296.0 / 0x7F00);
 
@@ -151,6 +150,9 @@ void triggerVco(VcoVoice& v, float slop, uint32_t seed) {
 	v.perKnob = static_cast<int32_t>(level);
 	v.subPerKnob = static_cast<int32_t>(level * kSubAmp);
 	v.noisePerKnob = static_cast<int32_t>(level * kNoiseAmp);
+	v.baseFor = 0;
+	v.inc = kMinIncrement;
+	v.plain = false; // this note's tuning and levels haven't been used yet
 	if (!v.started) {
 		// A fresh voice: the VCO was running all along, somewhere in its cycle
 		(void)rnd();
@@ -169,14 +171,11 @@ void renderVco(VcoVoice& v, const VcoSettings& s, uint32_t baseIncrement, int32_
 	}
 	n = std::min(n, kMaxRampSamples);
 	// A multiple of four, so a quarter of it is exactly the sub's
-	const uint32_t inc = std::clamp(mulHigh(std::min<uint32_t>(baseIncrement, 0x7FFFFFFFu), v.pitchMul) << 1,
-	                                kMinIncrement, kMaxIncrement)
-	                     & ~3u;
-	if (inc != v.recipFor) {
-		v.recipFor = inc;
-		v.recipShift = __builtin_clz(inc);
-		v.recip = static_cast<uint32_t>(4611686018427387904.f / static_cast<float>(inc << v.recipShift));
+	if (baseIncrement != v.baseFor) {
+		v.baseFor = baseIncrement;
+		v.inc = incrementOf<4>(baseIncrement, v.pitchMul);
 	}
+	const uint32_t inc = v.inc;
 	const uint32_t pwTarget = 0x80000000u - static_cast<uint32_t>(s.pw) * kPwPerKnob;
 	const int32_t pulseTo = s.pulse * v.perKnob;
 	const int32_t sawTo = s.saw * v.perKnob;
@@ -193,12 +192,15 @@ void renderVco(VcoVoice& v, const VcoSettings& s, uint32_t baseIncrement, int32_
 
 	// The width ramps to its new place across the buffer: at most a quarter of the pitch a sample, so the pulse's own
 	// ramp always runs forwards
-	int32_t dPw = rampStep(0, static_cast<int32_t>(pwTarget - v.pwPhase), n);
-	dPw = std::clamp(dPw, -static_cast<int32_t>(inc >> 2), static_cast<int32_t>(inc >> 2));
+	int32_t dPw = static_cast<int32_t>(pwTarget - v.pwPhase);
+	if (dPw != 0) {
+		const auto most = static_cast<int32_t>(inc >> 2);
+		dPw = std::clamp(rampStep(0, dPw, n), -most, most);
+	}
 
 	const int32_t amplitudeTo = amplitude + amplitudeIncrement * n;
-	const bool moving =
-	    amplitudeIncrement != 0 || sawTo != v.saw || pulseTo != v.pulse || subTo != v.sub || noiseLevelTo != v.noise;
+	const bool levelsMove = ((sawTo ^ v.saw) | (pulseTo ^ v.pulse) | (subTo ^ v.sub) | (noiseLevelTo ^ v.noise)) != 0;
+	const bool moving = levelsMove || amplitudeIncrement != 0;
 	const int32_t pulseGain = gainOf(pulseTo, amplitudeTo);
 	const Gains to{gainOf(sawTo, amplitudeTo) - pulseGain, pulseGain, gainOf(subTo, amplitudeTo)};
 	const int32_t noiseTo = gainOf(noiseLevelTo, amplitudeTo);
@@ -228,9 +230,11 @@ void renderVco(VcoVoice& v, const VcoSettings& s, uint32_t baseIncrement, int32_
 			sub ? waves.template operator()<true, true, false>(to, {})
 			    : waves.template operator()<true, false, false>(to, {});
 		}
+		else if (sub || tooLoudForPlain(amplitude, amplitudeTo)) {
+			waves.template operator()<false, true, false>(to, {});
+		}
 		else {
-			sub ? waves.template operator()<false, true, false>(to, {})
-			    : waves.template operator()<false, false, false>(to, {});
+			addRamps<false>(out, n, (ramp ^ 0x80000000u) + inc, inc, to.ramp * 2, 0);
 		}
 		if (noiseTo != 0) {
 			addNoise(v, out, n, noiseTo, 0);
@@ -238,22 +242,31 @@ void renderVco(VcoVoice& v, const VcoSettings& s, uint32_t baseIncrement, int32_
 	}
 
 	// The steps: at each wrap the saw falls, the pulse rises and the sub moves on a count; at pwPhase the pulse falls
-	uint32_t count = (v.phase4 >> 30) + (ramp >= inc ? 1 : 0); // unless the last sample was already past a wrap
-	forEachWrap(ramp - inc, inc, v.recip, v.recipShift, n, [&](int32_t k, int32_t f) {
-		addStep(out, n, k, f, to.sub * shape.steps[count & 3u] - to.ramp);
-		count++;
-	});
-	if (pulse) {
-		forEachWrap(pulseRamp - pulseInc, pulseInc, v.recip, v.recipShift, n,
-		            [&](int32_t k, int32_t f) { addStep(out, n, k, f, -to.pulse); });
+	if (!leaveRough(inc)) {
+		v.reciprocal.setFor(inc);
+		uint32_t count = (v.phase4 >> 30) + (ramp >= inc ? 1 : 0); // unless the last sample was already past a wrap
+		forEachWrap(ramp - inc, inc, v.reciprocal.recip, v.reciprocal.shift, n, [&](int32_t k, int32_t f) {
+			addStep(out, n, k, f, to.sub * shape.steps[count & 3u] - to.ramp);
+			count++;
+		});
+		if (pulse) {
+			forEachWrap(pulseRamp - pulseInc, pulseInc, v.reciprocal.recip, v.reciprocal.shift, n,
+			            [&](int32_t k, int32_t f) { addStep(out, n, k, f, -to.pulse); });
+		}
 	}
 
 	v.phase4 += (inc >> 2) * static_cast<uint32_t>(n);
 	v.pwPhase += static_cast<uint32_t>(dPw * n);
-	v.saw = sawTo;
-	v.pulse = pulseTo;
-	v.sub = subTo;
-	v.noise = noiseLevelTo;
+	if (levelsMove) {
+		v.saw = sawTo;
+		v.pulse = pulseTo;
+		v.sub = subTo;
+		v.noise = noiseLevelTo;
+		v.plain = false;
+	}
+	else if (!pulse && !sub) {
+		v.plain = (noiseLevelTo | dPw) == 0;
+	}
 }
 
 } // namespace deluge::dsp::drum_synth::brash101

@@ -26,6 +26,7 @@
 
 #include "dsp/drum_synth/drum_synth.h"
 #include "definitions.h"
+#include "dsp/drum_synth/dco_plain.h"
 #include "util/fixedpoint.h"
 #include <algorithm>
 #include <arm_neon.h>
@@ -2205,40 +2206,62 @@ DrumControls bruno106ControlsFor() {
 	return c;
 }
 
+namespace {
+/// A knob, 0 to 0x7F00, worked out when its raw control moves, which most buffers it doesn't
+[[gnu::always_inline]] inline void convertKnob(int32_t& knob, int32_t& from, int32_t raw) {
+	if (raw != from) {
+		from = raw;
+		knob = std::clamp<int32_t>(DrumControls::toKnob(raw), 0, 0x7F00);
+	}
+}
+
+[[gnu::noinline]] void convertKnobs(bruno106::DcoVoice& v, const DrumControls& controls) {
+	convertKnob(v.settings.pw, v.rawPw, controls.values[DrumControls::BRUNO_PW]);
+	convertKnob(v.settings.sub, v.rawSub, controls.values[DrumControls::BRUNO_SUB]);
+	convertKnob(v.settings.noise, v.rawNoise, controls.values[DrumControls::BRUNO_NOISE]);
+}
+} // namespace
+
 void Voice::renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
-	if (!bruno106Ready_) {
+	bruno106::DcoVoice& v = xia_.bruno106Dco;
+	if (!bruno106Ready_) [[unlikely]] {
 		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = broogReady_ = brash101Ready_ = false;
 		xiaEngine_ = Engine::DRUM;
-		xia_.bruno106Dco = bruno106::DcoVoice{};
+		v = bruno106::DcoVoice{};
+		// All to be converted
+		v.rawPw = ~controls.values[DrumControls::BRUNO_PW];
+		v.rawSub = ~controls.values[DrumControls::BRUNO_SUB];
+		v.rawNoise = ~controls.values[DrumControls::BRUNO_NOISE];
 		bruno106Ready_ = true;
 		pendingTrigger_ = true;
 	}
-	if (pendingTrigger_) {
+	if (pendingTrigger_) [[unlikely]] {
 		pendingTrigger_ = false;
 		// Each note its own slop and starting phase
 		static uint32_t seed = 0x6A09E667;
 		seed += 0x9E3779B9;
-		bruno106::triggerDco(xia_.bruno106Dco, ringsKnob(controls, DrumControls::BRUNO_SLOP), seed);
+		bruno106::triggerDco(v, ringsKnob(controls, DrumControls::BRUNO_SLOP), seed);
 	}
-	// The knobs are converted when they move, which most buffers they don't
-	bruno106::DcoVoice& v = xia_.bruno106Dco;
-	bruno106::DcoSettings& s = v.settings;
-	const int32_t pw = controls.values[DrumControls::BRUNO_PW], sub = controls.values[DrumControls::BRUNO_SUB],
-	              noise = controls.values[DrumControls::BRUNO_NOISE];
-	if (((pw ^ v.rawPw) | (sub ^ v.rawSub) | (noise ^ v.rawNoise)) != 0 || !v.started) {
-		auto knob = [](int32_t raw) { return std::clamp<int32_t>(DrumControls::toKnob(raw), 0, 0x7F00); };
-		v.rawPw = pw;
-		v.rawSub = sub;
-		v.rawNoise = noise;
-		s.pw = knob(pw);
-		s.sub = knob(sub);
-		s.noise = knob(noise);
+	const bool moved =
+	    ((controls.values[DrumControls::BRUNO_PW] ^ v.rawPw) | (controls.values[DrumControls::BRUNO_SUB] ^ v.rawSub)
+	     | (controls.values[DrumControls::BRUNO_NOISE] ^ v.rawNoise))
+	    != 0;
+	// Just the saw, or not even that, and nothing moving. (A new note isn't plain yet.)
+	if (!moved && v.plain == p[Patch::BRUNO_SAW] + 1 && p[Patch::BRUNO_PULSE] == 0) {
+		const int32_t amplitudeTo = amplitude + amplitudeIncrement * numSamples;
+		if (!dco::tooLoudForPlain(amplitude, amplitudeTo)) [[likely]] {
+			bruno106::renderPlainDco(v, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeTo);
+			return;
+		}
 	}
-	s.sawOn = p[Patch::BRUNO_SAW] != 0;
-	s.pulseOn = p[Patch::BRUNO_PULSE] != 0;
-	bruno106::renderDco(v, s, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
+	if (moved) {
+		convertKnobs(v, controls);
+	}
+	v.settings.sawOn = p[Patch::BRUNO_SAW] != 0;
+	v.settings.pulseOn = p[Patch::BRUNO_PULSE] != 0;
+	bruno106::renderDco(v, v.settings, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
 }
 
 } // namespace deluge::dsp::drum_synth
@@ -2394,29 +2417,59 @@ DrumControls brash101ControlsFor() {
 	return c;
 }
 
+namespace {
+[[gnu::noinline]] void convertKnobs(brash101::VcoVoice& v, const DrumControls& controls) {
+	convertKnob(v.settings.pulse, v.rawPulse, controls.values[DrumControls::BRASH_PULSE]);
+	convertKnob(v.settings.saw, v.rawSaw, controls.values[DrumControls::BRASH_SAW]);
+	convertKnob(v.settings.sub, v.rawSub, controls.values[DrumControls::BRASH_SUB]);
+	convertKnob(v.settings.noise, v.rawNoise, controls.values[DrumControls::BRASH_NOISE]);
+	convertKnob(v.settings.pw, v.rawPw, controls.values[DrumControls::BRASH_PW]);
+}
+} // namespace
+
 void Voice::renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
-	if (!brash101Ready_) {
+	using S = DrumControls;
+	brash101::VcoVoice& v = xia_.brash101Vco;
+	if (!brash101Ready_) [[unlikely]] {
 		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ = false;
 		xiaEngine_ = Engine::DRUM;
-		xia_.brash101Vco = brash101::VcoVoice{};
+		v = brash101::VcoVoice{};
+		// All to be converted
+		v.rawPulse = ~controls.values[S::BRASH_PULSE];
+		v.rawSaw = ~controls.values[S::BRASH_SAW];
+		v.rawSub = ~controls.values[S::BRASH_SUB];
+		v.rawNoise = ~controls.values[S::BRASH_NOISE];
+		v.rawPw = ~controls.values[S::BRASH_PW];
 		brash101Ready_ = true;
 		pendingTrigger_ = true;
 	}
-	if (pendingTrigger_) {
+	if (pendingTrigger_) [[unlikely]] {
 		pendingTrigger_ = false;
 		// Each note its own slop; the VCO keeps running through a mono voice's notes
 		static uint32_t seed = 0xA54FF53A;
 		seed += 0x9E3779B9;
-		brash101::triggerVco(xia_.brash101Vco, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
+		brash101::triggerVco(v, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
 	}
-	using S = DrumControls;
-	auto knob = [&](int32_t slot) { return std::clamp<int32_t>(S::toKnob(controls.values[slot]), 0, 0x7F00); };
-	const brash101::VcoSettings s{knob(S::BRASH_PULSE), knob(S::BRASH_SAW),
-	                              knob(S::BRASH_SUB),   knob(S::BRASH_NOISE),
-	                              knob(S::BRASH_PW),    static_cast<brash101::SubMode>(p[Patch::BRASH_SUB_MODE])};
-	brash101::renderVco(xia_.brash101Vco, s, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
+	const bool moved =
+	    ((controls.values[S::BRASH_PULSE] ^ v.rawPulse) | (controls.values[S::BRASH_SAW] ^ v.rawSaw)
+	     | (controls.values[S::BRASH_SUB] ^ v.rawSub) | (controls.values[S::BRASH_NOISE] ^ v.rawNoise)
+	     | (controls.values[S::BRASH_PW] ^ v.rawPw))
+	    != 0;
+	// Just the saw and nothing moving. (A new note isn't plain yet, and with no sub its mode can wait.)
+	if (!moved && v.plain) {
+		const int32_t amplitudeTo = amplitude + amplitudeIncrement * numSamples;
+		if (!dco::tooLoudForPlain(amplitude, amplitudeTo)) [[likely]] {
+			brash101::renderPlainVco(v, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeTo);
+			return;
+		}
+	}
+	if (moved) {
+		convertKnobs(v, controls);
+	}
+	v.settings.subMode = static_cast<brash101::SubMode>(p[Patch::BRASH_SUB_MODE]);
+	brash101::renderVco(v, v.settings, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement);
 }
 
 } // namespace deluge::dsp::drum_synth

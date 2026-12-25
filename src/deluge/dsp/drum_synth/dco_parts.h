@@ -89,6 +89,29 @@ template <typename Step>
 	}
 }
 
+constexpr uint32_t kMinIncrement = 4296;
+constexpr uint32_t kMaxIncrement = 1932735282; // 0.45 fs
+
+/// The Deluge's pitch with the note's tuning on (1 = 2^31), a multiple of kSubCycles
+template <uint32_t kSubCycles>
+[[gnu::always_inline]] inline uint32_t incrementOf(uint32_t baseIncrement, uint32_t pitchMul) {
+	return std::clamp(mulHigh(std::min<uint32_t>(baseIncrement, 0x7FFFFFFFu), pitchMul) << 1, kMinIncrement,
+	                  kMaxIncrement)
+	       & ~(kSubCycles - 1);
+}
+
+/// 2^62 / (an increment shifted up to 32 bits), and that shift
+struct Reciprocal {
+	uint32_t forIncrement, recip, shift;
+	void setFor(uint32_t inc) {
+		if (inc != forIncrement) {
+			forIncrement = inc;
+			shift = __builtin_clz(inc);
+			recip = static_cast<uint32_t>(4611686018427387904.f / static_cast<float>(inc << shift));
+		}
+	}
+};
+
 /// level (1 = 2^29) x amplitude
 [[gnu::always_inline]] inline int32_t gainOf(int32_t level, int32_t amplitude) {
 	return multiply_32x32_rshift32_rounded(level, amplitude) << 3;

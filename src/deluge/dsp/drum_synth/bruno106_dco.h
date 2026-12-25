@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "dsp/drum_synth/dco_parts.h"
 #include <cstdint>
 
 namespace deluge::dsp::drum_synth::bruno106 {
@@ -28,24 +29,28 @@ struct DcoSettings {
 
 /// One voice's running state. All zeros, then triggerDco(), is a valid start.
 struct DcoVoice {
-	uint32_t subPhase; ///< The sub's cycle: two of the DCO's. Its top bit is the flip-flop, the rest the DCO's phase
-	uint32_t pwPhase;  ///< Where the pulse goes from low to high, in the DCO's phase
+	// First what a plain saw looks at every buffer, close together
+	uint32_t subPhase;     ///< The sub's cycle: two of the DCO's. Its top bit is the flip-flop, the rest the phase
+	uint32_t baseFor, inc; ///< The increment, and the Deluge's pitch it was worked out from
+	int32_t saw;           ///< The saw's level against its full 1 (1 = 2^29) where the last buffer ended
+	int32_t rawPw, rawSub, rawNoise; ///< The raw controls the settings' knobs came from
+	/// Not 0 if the last buffer ended with the saw alone and every level where the settings want it: 2, or 1 if the
+	/// saw's off too
+	uint8_t plain;
+	bool started;
+
+	uint32_t pwPhase;               ///< Where the pulse goes from low to high, in the DCO's phase
 	uint32_t pwAtSquare, pwPerKnob; ///< This note's pulse width range, from Slop, in phase
 	uint32_t pitchMul;              ///< This note's tuning, from Slop: 1 = 2^31
 	float level;                    ///< This note's level, from Slop
 	int32_t sawLevel, pulseLevel;   ///< The saw's and pulse's levels when on
-	// Levels against the saw's 1, 1 = 2^29: where the last buffer ended
-	int32_t saw, pulse, sub, noise;
+	int32_t pulse, sub, noise;      ///< The others' levels where the last buffer ended
 	// The levels the sub and noise knobs ask for, and the positions they're for (worked out when a knob moves)
 	int32_t subFor, subLevel, noiseFor, noiseLevel;
-	// 2^62 / (increment shifted up to 32 bits), and that shift, for the increment they're for
-	uint32_t recipFor, recip, recipShift;
+	dco::Reciprocal reciprocal;
 	uint32_t seeds[4];    ///< The noise's next four
 	int32_t noiseTail[4]; ///< and its last four
-	bool started;
-	// The render's settings, and the raw controls its knobs came from
-	int32_t rawPw, rawSub, rawNoise;
-	DcoSettings settings;
+	DcoSettings settings; ///< The render's settings
 };
 
 /// A new note: slop (0 to 1) spreads its tuning, pulse width range and level. seed varies per note.
