@@ -19,20 +19,29 @@ namespace {
 using four::F4;
 using four::U4;
 
-/// Plain noise, -1 to 1, into n samples. Returns the state after them.
-[[gnu::noinline, gnu::hot]] uint32_t fillNoise(float* __restrict out, int32_t n, uint32_t state) {
-	std::array<int32_t, 8> some;
-	for (; n > 0; n -= 8, out += 8) {
-		for (int32_t& x : some) {
+constexpr int32_t kNoiseBits = 29;
+
+/// Noise, q29, through a one pole low pass (coef, q31), or what that takes away. Returns the noise's state after them.
+template <bool kHigh>
+[[gnu::noinline, gnu::hot]] uint32_t fillNoise(int32_t* __restrict out, int32_t n, uint32_t state, int32_t coef,
+                                               int32_t& low) {
+	int32_t y = low;
+	for (const int32_t* end = out + n; out < end; out += 2) {
+#pragma GCC unroll 2
+		for (int32_t i = 0; i < 2; i++) {
 			state ^= state << 13;
 			state ^= state >> 17;
 			state ^= state << 5;
-			x = static_cast<int32_t>(state);
+			const int32_t x = static_cast<int32_t>(state) >> (31 - kNoiseBits);
+			y += static_cast<int32_t>((static_cast<int64_t>(x - y) * coef) >> 32) << 1;
+			out[i] = kHigh ? x - y : y;
 		}
-		vst1q_f32(out, vcvtq_n_f32_s32(vld1q_s32(some.data()), 31));
-		vst1q_f32(out + 4, vcvtq_n_f32_s32(vld1q_s32(some.data() + 4), 31));
 	}
+	low = y;
 	return state;
+}
+inline int32_t noiseCoef(float k) {
+	return static_cast<int32_t>(k * 2147483520.f);
 }
 
 /// Two groups of four at a time through a chunk
@@ -46,15 +55,49 @@ template <typename F>
 	}
 }
 
-/// x += y z level
-[[gnu::always_inline]] inline void addProduct(float* __restrict x, const float* __restrict y, const float* __restrict z,
-                                              float level, int32_t n) {
+/// x += y(i) z level
+template <typename F>
+[[gnu::always_inline]] inline void addProduct(float* __restrict x, F y, const float* __restrict z, float level,
+                                              int32_t n) {
+	const float32x2_t by = vdup_n_f32(level);
 	for (int32_t i = 0; i < n; i += 8) {
-		const F4 a = vmulq_n_f32(vld1q_f32(z + i), level);
-		const F4 b = vmulq_n_f32(vld1q_f32(z + i + 4), level);
-		vst1q_f32(x + i, vmlaq_f32(vld1q_f32(x + i), vld1q_f32(y + i), a));
-		vst1q_f32(x + i + 4, vmlaq_f32(vld1q_f32(x + i + 4), vld1q_f32(y + i + 4), b));
+		const F4 a = vmulq_lane_f32(vld1q_f32(z + i), by, 0);
+		const F4 b = vmulq_lane_f32(vld1q_f32(z + i + 4), by, 0);
+		vst1q_f32(x + i, vmlaq_f32(vld1q_f32(x + i), y(i), a));
+		vst1q_f32(x + i + 4, vmlaq_f32(vld1q_f32(x + i + 4), y(i + 4), b));
 	}
+}
+
+/// Eight samples of a falling envelope at a time, added up: how much of it has gone by after each
+struct FallSum {
+	F4 a, b, eight;
+	float32x2_t c8;
+	/// The envelope now, what it falls by a sample
+	FallSum(float env, float coef) {
+		const float c2 = coef * coef;
+		const float c4 = c2 * c2;
+		const float two = 1.f + coef;
+		const float four = two * (1.f + c2);
+		a = vmulq_n_f32(F4{1.f, two, two + c2, four}, env);
+		b = vmlaq_n_f32(vdupq_n_f32(env * four), a, c4);
+		eight = vdupq_n_f32(env * four * (1.f + c4));
+		c8 = vdup_n_f32(c4 * c4);
+	}
+	[[gnu::always_inline]] void next() {
+		a = vmlaq_lane_f32(eight, a, c8, 0);
+		b = vmlaq_lane_f32(eight, b, c8, 0);
+	}
+};
+/// coef^n, n a whole number of eights
+inline float fallenBy(float coef, int32_t n) {
+	const float c2 = coef * coef;
+	const float c4 = c2 * c2;
+	const float c8 = c4 * c4;
+	float all = c8;
+	for (n -= 8; n > 0; n -= 8) {
+		all *= c8;
+	}
+	return all;
 }
 
 /// Per sample multiplier that falls by 60 dB in t60 seconds
@@ -122,7 +165,7 @@ void Voice::start(const Settings& settings, uint32_t phaseIncrement, float sampl
 	clickEnv_ = 1.f;
 	zapEnv_ = 1.f;
 	zapPhase_ = 0;
-	clickLpState_ = clickHpState_ = gritLp_ = 0.f;
+	clickLpState_ = clickHpState_ = gritLp_ = 0;
 	dcLow_ = 0.f;
 	crushHeld_ = 0.f;
 	level_ = 1.f;
@@ -270,6 +313,35 @@ void Voice::oscillate(Wave wave, const uint32_t* __restrict phases, const uint32
 	}
 }
 
+/// A sine wavefolder over the body, which is no louder than top
+void Voice::fold(float* __restrict body, int32_t n, float top) const {
+	const four::Sine sine;
+	const Prepared& p = p_;
+	if (top * p.foldGain < 0.2499f) {
+		// It never gets past the sine's first quarter: the sine's own curve, worked out on the body, and the two mixed
+		const float g = 4.f * p.foldGain;
+		const float g2 = g * g;
+		const float k = p.foldMix * g;
+		const F4 k0 = four::held(vdupq_n_f32(1.f - p.foldMix + k * vgetq_lane_f32(sine.k0, 0)));
+		const F4 k2 = four::held(vdupq_n_f32(k * g2 * g2 * vgetq_lane_f32(sine.k2, 0)));
+		const float32x2_t k13 =
+		    four::held(float32x2_t{k * g2 * vget_lane_f32(sine.k13, 0), k * g2 * g2 * g2 * vget_lane_f32(sine.k13, 1)});
+		overEights(body, n, [&](F4 x) __attribute__((always_inline)) {
+			const F4 x2 = vmulq_f32(x, x);
+			const F4 low = vmlaq_lane_f32(k0, x2, k13, 0);
+			const F4 high = vmlaq_lane_f32(k2, x2, k13, 1);
+			return vmulq_f32(x, vmlaq_f32(low, vmulq_f32(x2, x2), high));
+		});
+		return;
+	}
+	const float32x2_t gains{p.foldGain, p.foldMix};
+	overEights(body, n, [&](F4 x) __attribute__((always_inline)) {
+		// Under 8 cycles either way, wrapped into one
+		const U4 at = vreinterpretq_u32_s32(vshlq_n_s32(vcvtq_n_s32_f32(vmulq_lane_f32(x, gains, 0), 28), 4));
+		return vmlaq_lane_f32(x, vsubq_f32(sine(at), x), gains, 1);
+	});
+}
+
 void Voice::drive(float* __restrict body, int32_t n) const {
 	const Prepared& p = p_;
 	const float mix = std::min(1.f, p.settings.drive * 10.f);
@@ -307,11 +379,55 @@ void Voice::drive(float* __restrict body, int32_t n) const {
 }
 
 /// The output again, eased towards full scale above -1 dB
-void Voice::knee(const float* __restrict x, int32_t* __restrict out, int32_t n) {
+/// The body less its DC, by its gain, and the sub, into out. Returns the loudest of them.
+float Voice::finish(const float* __restrict body, const float* __restrict sub, int32_t* __restrict out, int32_t n,
+                    float gain) {
+	const float r = p_.dcCoef;
+	const float r2 = r * r;
+	const F4 c{r, r2, r2 * r, r2 * r2};
+	const F4 zero = vdupq_n_f32(0.f);
+	// As four::runPole1, its low pass by the gain and taken off
+	const F4 h0 = vmulq_n_f32(vextq_f32(vdupq_n_f32(1.f), c, 3), (1.f - r) * gain);
+	const F4 h1 = vextq_f32(zero, h0, 3);
+	const F4 h2 = vextq_f32(zero, h0, 2);
+	const F4 h3 = vextq_f32(zero, h0, 1);
+	const float32x2_t gains{gain, p_.sub * p_.outGain};
+	float32x2_t s = vdup_n_f32(dcLow_ * gain);
+	F4 peak = zero;
+	for (int32_t i = 0; i < n; i += 8) {
+		const F4 in1 = vld1q_f32(body + i);
+		const F4 in2 = vld1q_f32(body + i + 4);
+		const F4 x1 = vmulq_lane_f32(in1, gains, 0);
+		const F4 x2 = vmulq_lane_f32(in2, gains, 0);
+		F4 y1 = vmlsq_lane_f32(x1, h0, vget_low_f32(in1), 0);
+		F4 y2 = vmlsq_lane_f32(x2, h0, vget_low_f32(in2), 0);
+		y1 = vmlsq_lane_f32(y1, h1, vget_low_f32(in1), 1);
+		y2 = vmlsq_lane_f32(y2, h1, vget_low_f32(in2), 1);
+		y1 = vmlsq_lane_f32(y1, h2, vget_high_f32(in1), 0);
+		y2 = vmlsq_lane_f32(y2, h2, vget_high_f32(in2), 0);
+		y1 = vmlsq_lane_f32(y1, h3, vget_high_f32(in1), 1);
+		y2 = vmlsq_lane_f32(y2, h3, vget_high_f32(in2), 1);
+		y1 = vmlsq_lane_f32(y1, c, s, 1);
+		s = vsub_f32(vget_high_f32(x1), vget_high_f32(y1));
+		y2 = vmlsq_lane_f32(y2, c, s, 1);
+		s = vsub_f32(vget_high_f32(x2), vget_high_f32(y2));
+		y1 = vmlaq_lane_f32(y1, vld1q_f32(sub + i), gains, 1);
+		y2 = vmlaq_lane_f32(y2, vld1q_f32(sub + i + 4), gains, 1);
+		peak = vmaxq_f32(peak, vmaxq_f32(vabsq_f32(y1), vabsq_f32(y2)));
+		vst1q_s32(out + i, vcvtq_n_s32_f32(y1, 31));
+		vst1q_s32(out + i + 4, vcvtq_n_s32_f32(y2, 31));
+	}
+	dcLow_ = vget_lane_f32(s, 1) / gain;
+	const float32x2_t two = vpmax_f32(vget_low_f32(peak), vget_high_f32(peak));
+	return vget_lane_f32(vpmax_f32(two, two), 0);
+}
+
+void Voice::knee(const float* __restrict body, const float* __restrict sub, float32x2_t gains, int32_t* __restrict out,
+                 int32_t n) {
 	const F4 top = vdupq_n_f32(kLevel);
 	const F4 one = vdupq_n_f32(1.f);
 	for (int32_t i = 0; i < n; i += 4) {
-		const F4 y = vld1q_f32(x + i);
+		const F4 y = vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(body + i), gains, 0), vld1q_f32(sub + i), gains, 1);
 		const F4 a = vabsq_f32(y);
 		// k + (1 - k) z / (1 + z) is 1 - (1 - k) / (1 + z)
 		const F4 z = vmlaq_n_f32(one, vsubq_f32(a, top), 1.f / (1.f - kLevel));
@@ -392,12 +508,57 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 		alignas(16) Buffer sub;
 		alignas(16) Buffer env;
 		alignas(16) Buffer some;
+		alignas(16) std::array<int32_t, kChunk + 8> noise;
+		auto noiseAt = [&](int32_t i)
+		                   __attribute__((always_inline)) { return vcvtq_n_f32_s32(vld1q_s32(&noise[i]), kNoiseBits); };
 		alignas(16) std::array<uint32_t, kChunk + 8> phases;
 		alignas(16) std::array<uint32_t, kChunk + 8> steps; // The saw's edge wants them
 
 		// The pitch
 		const uint32_t restInc = static_cast<uint32_t>(std::min(p.baseInc * bendMul_, p.maxInc));
-		if (sweeping || bendStep != 0.f) {
+		const float note = p.baseInc * bendMul_;
+		const float sweepTop = 1.f + p.depth * pitchEnv_;
+		const float punchTop = p.punchDepth * punchEnv_;
+		if (sweeping && bendStep == 0.f && wave != Wave::SAW && note * sweepTop * (1.f + punchTop) < p.maxInc) {
+			// Swept down onto a note that's still: each envelope's sum so far is a sum of powers. In 32nds of a cycle,
+			// as a chunk goes through up to 29 cycles.
+			constexpr float kPer = 1.f / 32.f;
+			static constexpr uint32x4_t kLanes{1, 2, 3, 4};
+			const U4 rest = vmulq_n_u32(kLanes, restInc);
+			U4 atA = vaddq_u32(vdupq_n_u32(phase_), rest);
+			U4 atB = vaddq_u32(atA, vdupq_n_u32(4 * restInc));
+			const U4 on = vdupq_n_u32(8 * restInc);
+			FallSum sweep(note * p.depth * pitchEnv_ * kPer, p.pitchCoef);
+			auto run = [&](auto more) __attribute__((always_inline)) {
+				for (int32_t i = 0; i < n; i += 8) {
+					F4 a = sweep.a;
+					F4 b = sweep.b;
+					sweep.next();
+					more(a, b);
+					vst1q_u32(&phases[i], vaddq_u32(atA, vshlq_n_u32(vcvtq_u32_f32(a), 5)));
+					vst1q_u32(&phases[i + 4], vaddq_u32(atB, vshlq_n_u32(vcvtq_u32_f32(b), 5)));
+					atA = vaddq_u32(atA, on);
+					atB = vaddq_u32(atB, on);
+				}
+			};
+			if (punchTop > 1e-5f) {
+				FallSum punch(note * punchTop * kPer, p.punchCoef);
+				FallSum both(note * punchTop * p.depth * pitchEnv_ * kPer, p.punchCoef * p.pitchCoef);
+				run([&](F4& a, F4& b) __attribute__((always_inline)) {
+					a = vaddq_f32(a, vaddq_f32(punch.a, both.a));
+					b = vaddq_f32(b, vaddq_f32(punch.b, both.b));
+					punch.next();
+					both.next();
+				});
+			}
+			else {
+				run([](F4&, F4&) __attribute__((always_inline)) {});
+			}
+			phase_ = phases[n - 1];
+			pitchEnv_ *= fallenBy(p.pitchCoef, n);
+			punchEnv_ *= fallenBy(p.punchCoef, n);
+		}
+		else if (sweeping || bendStep != 0.f) {
 			// The note, bent, swept down from above
 			static constexpr float32x4_t kLanes{0.f, 1.f, 2.f, 3.f};
 			F4 noteA = vmulq_n_f32(vmlaq_n_f32(vdupq_n_f32(bendMul_), kLanes, bendStep), p.baseInc);
@@ -463,13 +624,7 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 		oscillate(wave, phases.data(), steps.data(), env.data(), sub.data(), body.data(), n);
 
 		if (folding) {
-			const four::Sine sine;
-			const float32x2_t gains{p.foldGain, p.foldMix};
-			overEights(body.data(), n, [&](F4 x) __attribute__((always_inline)) {
-				// Under 8 cycles either way, wrapped into one
-				const U4 at = vreinterpretq_u32_s32(vshlq_n_s32(vcvtq_n_s32_f32(vmulq_lane_f32(x, gains, 0), 28), 4));
-				return vmlaq_lane_f32(x, vsubq_f32(sine(at), x), gains, 1);
-			});
+			fold(body.data(), n, env[0]);
 		}
 		if (driven) {
 			drive(body.data(), n);
@@ -478,13 +633,13 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 		if (gritty) {
 			// Darkened noise riding on the driven body's peaks: the louder the body, the more it rattles, like a
 			// speaker pushed past what it can take
-			rng_ = fillNoise(some.data(), n, rng_);
-			gritLp_ = four::runPole1<false>(0.6f, gritLp_, some.data(), n);
+			rng_ = fillNoise<false>(noise.data(), n, rng_, noiseCoef(0.6f), gritLp_);
+			const float32x2_t grit = vdup_n_f32(p.grit);
 			for (int32_t i = 0; i < n; i += 8) {
 				const F4 a = vld1q_f32(&body[i]);
 				const F4 b = vld1q_f32(&body[i + 4]);
-				const F4 ga = vmulq_n_f32(vld1q_f32(&some[i]), p.grit);
-				const F4 gb = vmulq_n_f32(vld1q_f32(&some[i + 4]), p.grit);
+				const F4 ga = vmulq_lane_f32(noiseAt(i), grit, 0);
+				const F4 gb = vmulq_lane_f32(noiseAt(i + 4), grit, 0);
 				vst1q_f32(&body[i], vmlaq_f32(a, ga, vmulq_f32(a, a)));
 				vst1q_f32(&body[i + 4], vmlaq_f32(b, gb, vmulq_f32(b, b)));
 			}
@@ -495,15 +650,19 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 			clickEnv_ = four::fillFall(env.data(), n, clickEnv_, p.clickCoef);
 			switch (clickType) {
 			case Click::THUD:
-				clickRng_ = fillNoise(some.data(), n, clickRng_);
-				clickLpState_ = four::runPole1<false>(p.clickLp, clickLpState_, some.data(), n);
+				clickRng_ = fillNoise<false>(noise.data(), n, clickRng_, noiseCoef(p.clickLp), clickLpState_);
+				addProduct(body.data(), noiseAt, env.data(), p.clickLevel, n);
 				break;
-			case Click::TICK:
-				some.fill(1.f);
+			case Click::TICK: {
+				const float32x2_t level = vdup_n_f32(p.clickLevel);
+				for (int32_t i = 0; i < n; i += 4) {
+					vst1q_f32(&body[i], vmlaq_lane_f32(vld1q_f32(&body[i]), vld1q_f32(&env[i]), level, 0));
+				}
 				break;
+			}
 			case Click::NOISE:
-				clickRng_ = fillNoise(some.data(), n, clickRng_);
-				clickHpState_ = four::runPole1<true>(p.clickHp, clickHpState_, some.data(), n);
+				clickRng_ = fillNoise<true>(noise.data(), n, clickRng_, noiseCoef(p.clickHp), clickHpState_);
+				addProduct(body.data(), noiseAt, env.data(), p.clickLevel, n);
 				break;
 			default: { // ZAP: a sine of its own, falling from kHz to the body's pitch in a few ms
 				zapEnv_ = four::fillFall(some.data(), n, zapEnv_, p.zapCoef);
@@ -518,10 +677,12 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 					vst1q_f32(&some[i + 4], sine(b));
 				}
 				zapPhase_ = vget_lane_u32(phase, 1);
+				addProduct(
+				    body.data(), [&](int32_t i) __attribute__((always_inline)) { return vld1q_f32(&some[i]); },
+				    env.data(), p.clickLevel, n);
 				break;
 			}
 			}
-			addProduct(body.data(), some.data(), env.data(), p.clickLevel, n);
 		}
 
 		if (p.crushing) {
@@ -537,25 +698,12 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 
 		// DC blocker on the body (the tube, fuzz, saw and click all leave some), the clean sine under it, then a soft
 		// knee above -1 dB towards full scale to catch the click and grit on top of a full body
-		dcLow_ = four::runPole1<true>(1.f - p.dcCoef, dcLow_, body.data(), n);
-		{
-			const float32x2_t gains{p.bodyMix * p.outGain / p.dcCoef, p.sub * p.outGain};
-			F4 peak = vdupq_n_f32(0.f);
-			for (int32_t i = 0; i < n; i += 8) {
-				F4 a = vmulq_lane_f32(vld1q_f32(&body[i]), gains, 0);
-				F4 b = vmulq_lane_f32(vld1q_f32(&body[i + 4]), gains, 0);
-				a = vmlaq_lane_f32(a, vld1q_f32(&sub[i]), gains, 1);
-				b = vmlaq_lane_f32(b, vld1q_f32(&sub[i + 4]), gains, 1);
-				peak = vmaxq_f32(peak, vmaxq_f32(vabsq_f32(a), vabsq_f32(b)));
-				vst1q_f32(&body[i], a);
-				vst1q_f32(&body[i + 4], b);
-				vst1q_s32(out + i, vcvtq_n_s32_f32(a, 31));
-				vst1q_s32(out + i + 4, vcvtq_n_s32_f32(b, 31));
-			}
-			const float32x2_t two = vpmax_f32(vget_low_f32(peak), vget_high_f32(peak));
-			if (vget_lane_f32(vpmax_f32(two, two), 0) > kLevel) {
-				knee(body.data(), out, n);
-			}
+		const float bodyGain = p.bodyMix * p.outGain / p.dcCoef;
+		const float dcWas = dcLow_;
+		if (finish(body.data(), sub.data(), out, n, bodyGain) > kLevel) {
+			// Again from the start, and through the knee
+			dcLow_ = four::runPole1<true>(1.f - p.dcCoef, dcWas, body.data(), n);
+			knee(body.data(), sub.data(), float32x2_t{bodyGain, p.sub * p.outGain}, out, n);
 		}
 		const float amp = amp_;
 

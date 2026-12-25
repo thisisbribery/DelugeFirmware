@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <arm_neon.h>
 #include <array>
 #include <cstdint>
 
@@ -130,8 +131,10 @@ private:
 	void prepare(const Settings& settings, uint32_t phaseIncrement, float sampleRate);
 	static void oscillate(Wave wave, const uint32_t* phases, const uint32_t* steps, const float* env, float* sub,
 	                      float* body, int32_t n);
+	void fold(float* body, int32_t n, float top) const;
 	void drive(float* body, int32_t n) const;
-	static void knee(const float* x, int32_t* out, int32_t n);
+	float finish(const float* body, const float* sub, int32_t* out, int32_t n, float gain);
+	static void knee(const float* body, const float* sub, float32x2_t gains, int32_t* out, int32_t n);
 
 	Prepared p_;
 	uint32_t phase_;
@@ -149,8 +152,8 @@ private:
 	float clickEnv_;
 	float zapEnv_;
 	uint32_t zapPhase_;
-	float clickLpState_, clickHpState_;
-	float gritLp_;
+	int32_t clickLpState_, clickHpState_; ///< q29
+	int32_t gritLp_;
 	float dcLow_; ///< What the DC blocker takes away
 	float crushHeld_;
 	float level_;
