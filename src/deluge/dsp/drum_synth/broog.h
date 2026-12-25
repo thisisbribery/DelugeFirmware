@@ -69,7 +69,23 @@ struct Voice {
 	bool set;   ///< The settings have been worked out
 	bool plain; ///< No noise, modulation or sync: just the oscillators
 	bool started;
-	uint8_t mods; ///< Unless it's plain, what is on (a bit each: OSC_MOD on)
+	bool holding;  ///< It's plain and the mixer's where it's going: playHeld() will do
+	uint8_t solo;  ///< Which oscillator plays alone, a sawtooth (held has its settings), or kNone
+	uint8_t rough; ///< A bit for each oscillator playing its steps as they are, as stock's do when the CPU runs out
+	struct Held {
+		uint32_t base; ///< The pitch inc is for
+		uint32_t inc;
+		int32_t gain; ///< Its level, up or down, 1 = 2^31
+	} held;
+	static constexpr uint8_t kNone = 0xFF;
+	int32_t low;    ///< The output's coupling (13 Hz): what it's taking off, 1 = 2^28
+	int32_t wander; ///< How far slop's wander steps
+	uint32_t turn;  ///< Which oscillator wanders next
+	struct Recip {
+		uint32_t inc, recip;
+	};
+	std::array<Recip, 3> recip; ///< One over each oscillator's increment, and the one that was for
+	uint8_t mods;               ///< Unless it's plain, what is on (a bit each: OSC_MOD on)
 	enum Mods : uint8_t { OSC_MOD = 1, FILTER_MOD = 2, FM_ON = 4, NOISE_MODS = 8, SYNC_ON = 16, COARSE = 32 };
 	std::array<int32_t, 4> target; ///< The mixer: the oscillators and the noise, 1 = 2^28
 	/// The modulation through the wheel, as octaves: its rest, and its shares of oscillator 3 and of the noise
@@ -80,13 +96,10 @@ struct Voice {
 	float fm; ///< Bribe mod: oscillator 3 frequency modulating oscillator 1 (linear), a share of its pitch
 
 	std::array<int32_t, 4> gain; ///< Where the last buffer left the mixer
-	int32_t wander;              ///< How far slop's wander steps
-	uint32_t turn;               ///< Which oscillator wanders next
-	int32_t low;                 ///< The output's coupling (13 Hz): what it's taking off, 1 = 2^28
 	int32_t osc3;                ///< Oscillator 3's last sample (the modulation's source), 1 = 2^28
 	int32_t spill[2][2];         ///< What their last edges have left to add, modulated
 	int32_t late;                ///< Oscillator 2's last sample while it's synced
-	bool along;                  ///< Synced, oscillator 1 left it alone last time: late and its spill are yet to be known
+	bool along; ///< Synced, oscillator 1 left it alone last time: late and its spill are yet to be known
 
 	uint32_t seed;
 	uint32_t white[4]; ///< The noise: four samples' generators and the last three
@@ -95,20 +108,22 @@ struct Voice {
 	int32_t over[4];      ///< Those come in fours: the ones the last buffer had left,
 	float overRead[4];    ///< as the modulation reads them,
 	int32_t left;         ///< and how many
-	int32_t noiseLow;           ///< Its high pass: what that's taking off, 1 = 2^30
+	int32_t noiseLow;     ///< Its high pass: what that's taking off, 1 = 2^30
 };
 
 /// A new note. slop (0 to 1) spreads each oscillator's tuning and lets it wander as real ones do; seed varies per note.
 void trigger(Voice& v, float slop, uint32_t seed);
 
-/// Work out what has moved since the last buffer. raw: the ten controls; switches: the patch's.
-void configure(Voice& v, const int32_t* raw, const uint8_t* switches);
-
-/// Render n samples (up to 128), added into out, a full sawtooth at VOLUME 10 reaching the amplitude (which steps by
-/// amplitudeIncrement a sample). baseIncrement is the Deluge's pitch for the note, a cycle being 2^32. filterFm, when
-/// not null, takes the filter's modulation while FILTER MOD is on and the wheel forward.
-void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement,
-            FilterFm* filterFm);
+/// Render n samples (up to 128), added into out (which has room for a whole four at its end), a full sawtooth at VOLUME
+/// 10 reaching the amplitude (which steps by amplitudeIncrement a sample). baseIncrement is the Deluge's pitch for the
+/// note, a cycle being 2^32. switches: the patch's; raw: the ten controls. The ladder's modulation goes in filterFm
+/// while FILTER MOD is on and the wheel forward. (In the order Voice::renderBroog() is given them, so it can jump
+/// here.)
+void play(Voice& v, const uint8_t* switches, const int32_t* raw, int32_t* out, int32_t n, uint32_t baseIncrement,
+          int32_t amplitude, int32_t amplitudeIncrement);
+/// The same for a voice that's holding: a short way for as long as nothing moves
+void playHeld(Voice& v, const uint8_t* switches, const int32_t* raw, int32_t* out, int32_t n, uint32_t baseIncrement,
+              int32_t amplitude, int32_t amplitudeIncrement);
 
 /// A mixer VOLUME knob (0 to 1) as its channel's gain for a waveform, the loaded pots' law
 float channel(float volume, Wave wave);

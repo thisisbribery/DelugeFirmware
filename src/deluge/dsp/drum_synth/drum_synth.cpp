@@ -2348,29 +2348,39 @@ DrumControls broogControlsFor() {
 	return c;
 }
 
-void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-                        int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-                        int32_t amplitudeIncrement) {
+void Voice::startBroog(const DrumControls& controls) {
 	if (!broogReady_) {
 		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = brash101Ready_ = false;
 		xiaEngine_ = Engine::DRUM;
 		xia_.broog = broog::Voice{};
 		broogReady_ = true;
-		pendingTrigger_ = true;
 	}
-	if (pendingTrigger_) {
-		pendingTrigger_ = false;
-		// Each note its own slop and starting phases
-		static uint32_t seed = 0x3C6EF372;
-		seed += 0x9E3779B9;
-		broog::trigger(xia_.broog, ringsKnob(controls, DrumControls::BROOG_SLOP), seed);
+	pendingTrigger_ = false;
+	// Each note its own slop and starting phases
+	static uint32_t seed = 0x3C6EF372;
+	seed += 0x9E3779B9;
+	broog::trigger(xia_.broog, ringsKnob(controls, DrumControls::BROOG_SLOP), seed);
+}
+
+void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
+                        int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
+                        int32_t amplitudeIncrement) {
+	if (!broogReady_ || pendingTrigger_) [[unlikely]] {
+		startBroog(controls);
 	}
 	static_assert(DrumControls::BROOG_OSC2_FREQ == broog::OSC2_FREQ && DrumControls::BROOG_FM == broog::FM);
 	static_assert(Patch::BROOG_MIX_OFF - Patch::BROOG_WAVE1 + 1 == sizeof(broog::Switches));
-	broog::configure(xia_.broog, controls.values.data(), p.data() + Patch::BROOG_WAVE1);
-	// FILTER MOD for the ladder: this voice's first unison part to render fills it, the ladder takes it (see
-	// broog::FilterFm)
-	broog::render(xia_.broog, basePhaseIncrement, buffer, numSamples, amplitude, amplitudeIncrement, &broog::filterFm);
+	if (numSamples <= 0) {
+		return;
+	}
+	auto& voice = xia_.broog;
+	const uint8_t* const switches = p.data() + Patch::BROOG_WAVE1;
+	const int32_t* const raw = controls.values.data();
+	if (voice.holding) [[likely]] {
+		broog::playHeld(voice, switches, raw, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
+		return;
+	}
+	broog::play(voice, switches, raw, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
 }
 
 } // namespace deluge::dsp::drum_synth
