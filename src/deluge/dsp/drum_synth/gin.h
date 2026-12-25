@@ -95,6 +95,8 @@ public:
 
 	/// True once both envelopes have died away, so the Deluge voice can be freed
 	[[nodiscard]] bool finished() const { return finished_; }
+	/// What the last block was made from
+	[[nodiscard]] const Settings& settings() const { return preparedFor_; }
 	/// True once every layer is 40 dB down
 	[[nodiscard]] bool quiet() const;
 

@@ -1104,6 +1104,7 @@ void Voice::makeSettings(const Patch& patch, const DrumControls& controls) {
 		return;
 	}
 	settingsFrom_ = effective;
+	kitSettled_ = false;
 	settingsValid_ = true;
 
 	Settings& s = settings_;
@@ -1616,6 +1617,7 @@ void Voice::mixOn(const Patch& patch, const DrumControls& controls, uint32_t bas
 	if (moving) {
 		madePitch_ = basePhaseIncrement;
 		rawControls_ = controls.values;
+		kitSettled_ = false;
 	}
 	while (true) {
 		const int32_t n = std::min(numSamples, madeLeft());
@@ -1689,6 +1691,7 @@ void Voice::readyKit() {
 			tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ =
 			    brash101Ready_ = false;
 			xiaEngine_ = Engine::DRUM;
+			kitSettled_ = false;
 			state.reset();
 			ready = true;
 		}
@@ -1733,6 +1736,7 @@ void Voice::makeBlock(const DrumControls& controls, int32_t numSamples, uint32_t
 		n = (numSamples + 7) & ~7;
 	}
 	readyKit();
+	kitSettled_ = kitSettled_ && !pendingTrigger_;
 	pendingTrigger_ = false;
 
 	n = isXia(engine) ? xia::kBlockSize : std::min(n, kBlock);
@@ -1758,6 +1762,7 @@ void Voice::makeBlock(const DrumControls& controls, int32_t numSamples, uint32_t
 		makeLxr(out, n, basePhaseIncrement, controls.value(DrumControls::LXR_DRIVE),
 		        controls.value(DrumControls::COMMON_DECAY));
 	}
+	kitSettled_ = true;
 }
 
 void Voice::makeLxr(int32_t* out, int32_t numSamples, uint32_t basePhaseIncrement, int32_t driveKnob,
@@ -2037,16 +2042,27 @@ void Voice::makeCyc(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumC
 
 // GIN -----------------------------------------------------------------------------------------------------------------
 
+namespace {
+/// A knob, 0 to 1. (Out of line: they're only read when something moves.)
+[[gnu::noinline, gnu::cold]] float knobOf(int32_t raw) {
+	return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(raw), 0, 0x7F00)) / 0x7F00;
+}
+/// A knob as -1 to 1 around its centre
+[[gnu::noinline, gnu::cold]] float bipolarKnobOf(int32_t raw) {
+	const int32_t d = std::clamp<int32_t>(DrumControls::toKnob(raw), 0, 0x7F00) - 0x4000;
+	return static_cast<float>(d) / ((d < 0) ? 0x4000 : 0x3F00);
+}
+} // namespace
+
 void Voice::makeGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
                     int32_t numSamples, uint32_t basePhaseIncrement) {
-	auto knob = [&](int32_t slot) {
-		return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00)) / 0x7F00;
-	};
-	/// A knob as -1 to 1 around its centre
-	auto bipolar = [&](int32_t slot) {
-		const int32_t d = std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00) - 0x4000;
-		return static_cast<float>(d) / ((d < 0) ? 0x4000 : 0x3F00);
-	};
+	if (kitSettled_) {
+		xia_.gin.render(xia_.gin.settings(), basePhaseIncrement, out, numSamples);
+		xiaFinished_ = xia_.gin.finished();
+		return;
+	}
+	auto knob = [&](int32_t slot) { return knobOf(controls.values[slot]); };
+	auto bipolar = [&](int32_t slot) { return bipolarKnobOf(controls.values[slot]); };
 	// The Decay knob moves both decays together, up to 0.6 either way: 63 times longer or shorter
 	const float decayOffset = bipolar(DrumControls::COMMON_DECAY) * 0.6f;
 	const uint8_t eqGain = p[Patch::GIN_EQ_GAIN];
@@ -2081,10 +2097,9 @@ void Voice::makeGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumC
 
 namespace deluge::dsp::drum_synth {
 
-ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
-	auto knob = [&](int32_t slot) {
-		return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00)) / 0x7F00;
-	};
+[[gnu::cold]] ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p,
+                                                  const DrumControls& controls) {
+	auto knob = [&](int32_t slot) { return knobOf(controls.values[slot]); };
 	ultrakik::Settings s;
 	s.sweep = knob(DrumControls::UK_SWEEP);
 	s.sweepTime = knob(DrumControls::UK_SWEEP_TIME);
@@ -2093,8 +2108,7 @@ ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>
 	s.drive = knob(DrumControls::UK_DRIVE);
 	s.click = knob(DrumControls::UK_CLICK);
 	s.clickTone = knob(DrumControls::UK_CLICK_TONE);
-	const int32_t bend = std::clamp<int32_t>(DrumControls::toKnob(controls.values[DrumControls::UK_BEND]), 0, 0x7F00);
-	s.bend = static_cast<float>(bend - 0x4000) / ((bend < 0x4000) ? 0x4000 : 0x3F00);
+	s.bend = bipolarKnobOf(controls.values[DrumControls::UK_BEND]);
 	s.punch = knob(DrumControls::UK_PUNCH);
 	s.decay = knob(DrumControls::UK_DECAY);
 	s.hold = knob(DrumControls::UK_HOLD);
@@ -2110,8 +2124,14 @@ ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>
 
 void Voice::makeUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
                          int32_t numSamples, uint32_t basePhaseIncrement) {
-	const ultrakik::Settings s = ultrakikSettings(p, controls);
-	xia_.ultrakik.render(s, basePhaseIncrement, static_cast<float>(kSampleRate), out, numSamples);
+	auto& voice = xia_.ultrakik;
+	if (kitSettled_) {
+		voice.render(voice.settings(), basePhaseIncrement, static_cast<float>(kSampleRate), out, numSamples);
+	}
+	else {
+		voice.render(ultrakikSettings(p, controls), basePhaseIncrement, static_cast<float>(kSampleRate), out,
+		             numSamples);
+	}
 	xiaFinished_ = xia_.ultrakik.finished();
 }
 
@@ -2654,11 +2674,10 @@ void Voice::renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 		seed += 0x9E3779B9;
 		brash101::triggerVco(v, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
 	}
-	const bool moved =
-	    ((controls.values[S::BRASH_PULSE] ^ v.rawPulse) | (controls.values[S::BRASH_SAW] ^ v.rawSaw)
-	     | (controls.values[S::BRASH_SUB] ^ v.rawSub) | (controls.values[S::BRASH_NOISE] ^ v.rawNoise)
-	     | (controls.values[S::BRASH_PW] ^ v.rawPw))
-	    != 0;
+	const bool moved = ((controls.values[S::BRASH_PULSE] ^ v.rawPulse) | (controls.values[S::BRASH_SAW] ^ v.rawSaw)
+	                    | (controls.values[S::BRASH_SUB] ^ v.rawSub) | (controls.values[S::BRASH_NOISE] ^ v.rawNoise)
+	                    | (controls.values[S::BRASH_PW] ^ v.rawPw))
+	                   != 0;
 	// Just the saw and nothing moving. (A new note isn't plain yet, and with no sub its mode can wait.)
 	if (!moved && v.plain) {
 		const int32_t amplitudeTo = amplitude + amplitudeIncrement * numSamples;

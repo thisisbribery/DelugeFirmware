@@ -973,6 +973,7 @@ private:
 	static_assert(kBlock % xia::kBlockSize == 0, "The XIA engines only make whole blocks of their own");
 	alignas(16) std::array<int32_t, kBlock> made_{};
 	uint32_t madePitch_ = 0;             ///< The pitch it was made at
+	bool kitSettled_ = false;     ///< A kit engine's last block came from the settings, controls and note there still are
 	uint8_t madeShift_ = 2;              ///< How far up the amplitude goes for it
 	rings::Voice* rings_ = nullptr;      ///< RINGS' state, given by the Deluge voice
 	bool ringsReady_ = false;            ///< rings_ has been reset since it was given
