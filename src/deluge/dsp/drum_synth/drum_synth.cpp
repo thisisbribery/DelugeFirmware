@@ -32,6 +32,7 @@
 #include <arm_neon.h>
 #include <cmath>
 #include <limits>
+#include <tuple>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -39,7 +40,6 @@
 extern "C" const int8_t drumSynthTransientData[deluge::dsp::drum_synth::kNumTransientSamples][2205];
 // The Deluge's 256-point sine, from util/lookuptables. Declared here rather than through util/waves.h so this file
 // stays free of the GUI headers that waves.h drags in, and can be unit tested on its own.
-extern const int16_t sineWaveSmall[];
 // The envelope rates, also from util/lookuptables
 extern const int32_t releaseRateTable64[65];
 
@@ -72,20 +72,6 @@ int32_t toQ31(float f) {
 
 uint32_t toPhaseIncrement(float f) {
 	return static_cast<uint32_t>(std::clamp(f, 0.f, kMaxPhaseIncrement));
-}
-
-/// Same as getSine() in util/waves.h: linear interpolation of the 256-point table, giving a full-range q31
-[[gnu::always_inline]] inline int32_t sine(uint32_t phase) {
-	const uint32_t index = phase >> 24;
-	const int32_t strength2 = (phase >> 8) & 65535;
-	const int32_t strength1 = 65536 - strength2;
-	return sineWaveSmall[index] * strength1 + sineWaveSmall[index + 1] * strength2;
-}
-
-/// Full-range triangle, starting at its lowest point
-[[gnu::always_inline]] inline int32_t triangle(uint32_t phase) {
-	const uint32_t folded = std::min<uint32_t>((phase >= 0x80000000u) ? -phase : phase, 0x7FFFFFFFu);
-	return static_cast<int32_t>((folded << 1) - 0x80000000u);
 }
 
 /// LXR DecayEg_calcTime(), including its x2 for the 64-sample block size
@@ -1130,17 +1116,38 @@ void Voice::makeSettings(const Patch& patch, const DrumControls& controls) {
 	s.modWave = static_cast<Wave>(effective[Patch::MOD_WAVE]);
 	s.mod2Wave = static_cast<Wave>(effective[Patch::MOD2_WAVE]);
 	s.mixMode = effective[Patch::MIX_MODE] != 0;
-	s.fmAmount = effective[Patch::FM_AMOUNT] / 127.f;
-	s.fm2Amount = effective[Patch::FM2_AMOUNT] / 127.f;
-	s.modRatio = ratioFromParams(effective[Patch::MOD_COARSE], effective[Patch::MOD_FINE]);
-	s.mod2Ratio = ratioFromParams(effective[Patch::MOD2_COARSE], effective[Patch::MOD2_FINE]);
+	const float fmAmount = effective[Patch::FM_AMOUNT] / 127.f;
+	s.ratios = {ratioFromParams(effective[Patch::MOD_COARSE], effective[Patch::MOD_FINE]),
+	            ratioFromParams(effective[Patch::MOD2_COARSE], effective[Patch::MOD2_FINE])};
+	// The LXR's wavetable carriers get four times the FM depth of its sine
+	const bool deep = s.oscWave != Wave::SINE;
+	s.fmDepth = 0.f;
+	s.mainLevel = s.modLevel = s.mod2Level = 0;
+	if (engine == Engine::METAL) {
+		s.modLevel = toQ31(fmAmount);
+		s.mod2Level = toQ31(effective[Patch::FM2_AMOUNT] / 127.f);
+		s.bendUp = deep ? 3 : 1;
+	}
+	else if (engine == Engine::SNARE) {
+		const float noiseMix = effective[Patch::NOISE_MIX] / 127.f;
+		s.mainLevel = toQ31(1.f - noiseMix);
+		s.modLevel = toQ31(noiseMix * kNoiseGain);
+	}
+	else {
+		s.mainLevel = toQ31(1.f - fmAmount);
+		s.modLevel = toQ31(fmAmount);
+		// The LXR scales the mod osc by the FM amount and then the FM depth by it again
+		if (!s.mixMode) {
+			s.fmDepth = fmAmount * fmAmount;
+		}
+		s.bendUp = deep ? 4 : 2;
+	}
 
 	s.pitchDecayPerTick = pitchDecayFromParam(effective[Patch::PITCH_DECAY]);
 	s.pitchSlope = pitchSlopeFromParam(effective[Patch::PITCH_SLOPE]);
 	const float amount = effective[Patch::PITCH_AMOUNT] / 127.f;
 	s.pitchAmount = amount * amount * kPitchAmountFactor;
 
-	s.noiseMix = effective[Patch::NOISE_MIX] / 127.f;
 	s.noisePhaseIncrement =
 	    static_cast<uint32_t>(effective[Patch::NOISE_PITCH] / 127.f * kNoiseMaxRate / kSampleRate * 4294967296.f);
 	s.noiseFilter = static_cast<NoiseFilter>(effective[Patch::NOISE_FILTER_TYPE]);
@@ -1150,10 +1157,14 @@ void Voice::makeSettings(const Patch& patch, const DrumControls& controls) {
 	tickBase_ = 0xFFFFFFFFu;
 
 	s.transientMode = effective[Patch::TRANS_MODE];
-	s.transientVolume = effective[Patch::TRANS_VOLUME] / 127.f;
+	const float transientVolume = effective[Patch::TRANS_VOLUME] / 127.f;
+	s.transientVolume = transientVolume;
+	s.transientLevel = static_cast<int16_t>(toQ31(transientVolume) >> 16);
 	// LXR: "range about 0.25 to 4"
-	s.transientPitch = 1.f + ((effective[Patch::TRANS_PITCH] / 33.9f) - 0.75f);
-	s.transientPhaseIncrement = static_cast<uint32_t>(s.transientPitch * (1 << 20));
+	const float transientPitch = 1.f + ((effective[Patch::TRANS_PITCH] / 33.9f) - 0.75f);
+	s.transientPhaseIncrement = static_cast<uint32_t>(transientPitch * (1 << 20));
+	s.snapPerTick = kSnapReduction * transientPitch * kTickScale;
+	s.snapAmount = kSnapMax * transientVolume;
 }
 
 void Voice::trigger(const Patch& patch) {
@@ -1180,250 +1191,346 @@ void Voice::startLxr() {
 	mod2_.phase = 0;
 	noise_.phase = 0;
 	transientPhase_ = 0;
-	pitchEnvelope_ = 1.f;
-	snapEnvelope_ = 1.f;
+	pitchEnvelope_ = (s.engine == Engine::METAL) ? 0.f : 1.f; // The metal engine has none
+	snapEnvelope_ = (s.transientMode == kTransientSnap) ? 1.f : 0.f;
 	filterState_ = {};
 	tickBase_ = 0xFFFFFFFFu;
 	samplesUntilTick_ = 0;
 }
 
-int32_t Voice::random() {
-	random_ ^= random_ << 13;
-	random_ ^= random_ >> 17;
-	random_ ^= random_ << 5;
-	return static_cast<int32_t>(random_);
-}
-
-/// Each wave has a loop of its own, so nothing is looked up twice
-template <typename Offset>
-[[gnu::always_inline]] inline void Voice::play(Wave w, Osc& osc, int32_t* __restrict out, int32_t n, Offset offset) {
+/// Sample-and-hold noise, a new value each cycle, so it can be tuned like the LXR's. put(i, held, fresh) takes each
+/// sample, fresh when the value is new.
+template <typename Put>
+[[gnu::always_inline]] inline void Voice::hold(Osc& osc, uint32_t increment, int32_t from, int32_t to, Put put) {
 	uint32_t phase = osc.phase;
-	const uint32_t step = osc.phaseIncrement;
-	switch (w) {
-	case Wave::SINE:
-		for (int32_t i = 0; i < n; i++, phase += step) {
-			out[i] = sine(phase + offset(i));
+	uint32_t value = random_;
+	put.fresh(osc.held);
+	auto next = [&](int32_t i) __attribute__((always_inline)) {
+		if (__builtin_add_overflow(phase, increment, &phase)) [[unlikely]] {
+			value ^= value << 13;
+			value ^= value >> 17;
+			value ^= value << 5;
+			put.fresh(static_cast<int32_t>(value));
 		}
-		break;
-	case Wave::TRIANGLE:
-		for (int32_t i = 0; i < n; i++, phase += step) {
-			out[i] = triangle(phase + offset(i));
-		}
-		break;
-	case Wave::SAW:
-		for (int32_t i = 0; i < n; i++, phase += step) {
-			out[i] = static_cast<int32_t>(phase + offset(i));
-		}
-		break;
-	case Wave::SQUARE:
-		for (int32_t i = 0; i < n; i++, phase += step) {
-			out[i] = (static_cast<int32_t>(phase + offset(i)) >> 31) ^ std::numeric_limits<int32_t>::max();
-		}
-		break;
-	default: {
-		// Sample-and-hold noise, a new value each cycle, so it can be tuned like the LXR's
-		int32_t held = osc.held;
-		for (int32_t i = 0; i < n; i++) {
-			const uint32_t next = phase + step;
-			if (next < phase) {
-				held = random();
-			}
-			out[i] = held;
-			phase = next;
-		}
-		osc.held = held;
-		break;
-	}
+		put.out(i);
+	};
+	for (int32_t i = from; i < to; i += 2) {
+		next(i);
+		next(i + 1);
 	}
 	osc.phase = phase;
-}
-
-void Voice::controlTick(uint32_t basePhaseIncrement) {
-	// Once the pitch envelopes are over, a tick at the same pitch and settings only comes to the same again
-	if (basePhaseIncrement == tickBase_) {
-		return;
+	if (value != random_) { // Each is another than the last
+		random_ = value;
+		osc.held = static_cast<int32_t>(value);
 	}
-	const Settings& s = settings_;
-
-	// Pitch envelope: a linear decay bent by the slope curve (LXR DecayEg_calc). The metal engine has none.
-	float envelope = 0;
-	if (s.engine != Engine::METAL) {
-		pitchEnvelope_ = std::max(pitchEnvelope_ - s.pitchDecayPerTick, 0.f);
-		// At slope 0 the LXR curve is 0 / 0 on the first tick, so keep the divisor off zero
-		envelope = (1 + s.pitchSlope) * pitchEnvelope_ / std::max(1 + s.pitchSlope * pitchEnvelope_, 1e-6f);
-	}
-	float pitchMod = 1 + envelope * s.pitchAmount;
-	bool settled = envelope == 0.f;
-
-	// Snap: a very fast pitch spike instead of a transient sample (LXR SnapEg_calc)
-	if (s.transientMode == kTransientSnap && snapEnvelope_ > 0) {
-		pitchMod += snapEnvelope_ * snapEnvelope_ * kSnapMax * s.transientVolume;
-		snapEnvelope_ -= kSnapReduction * s.transientPitch * kTickScale;
-		settled = false;
-	}
-	tickBase_ = settled ? basePhaseIncrement : 0xFFFFFFFFu;
-
-	const float base = static_cast<float>(basePhaseIncrement);
-	main_.phaseIncrement = toPhaseIncrement(base * pitchMod);
-	// The LXR's wavetable carriers get four times the FM depth of its sine
-	const float carrierDepth = (s.oscWave == Wave::SINE) ? 1.f : 4.f;
-
-	switch (s.engine) {
-	case Engine::DRUM:
-		mod_.phaseIncrement = toPhaseIncrement(base * s.modRatio);
-		if (s.mixMode) {
-			mainLevel_ = toQ31(1.f - s.fmAmount);
-			modLevel_ = toQ31(s.fmAmount);
-		}
-		else {
-			// The LXR scales the mod osc by the FM amount and then the FM depth by it again. Depth is stored divided
-			// by 8 to leave room for the x4.
-			fmDepth_ = toQ31(s.fmAmount * s.fmAmount * envelope * carrierDepth / 8);
-		}
-		break;
-
-	case Engine::SNARE:
-		noise_.phaseIncrement = s.noisePhaseIncrement;
-		mainLevel_ = toQ31(1.f - s.noiseMix);
-		modLevel_ = toQ31(s.noiseMix * kNoiseGain);
-		break;
-
-	case Engine::METAL:
-	default:
-		// Like the LXR, the mod oscs follow the note but not the snap
-		mod_.phaseIncrement = toPhaseIncrement(base * s.modRatio);
-		mod2_.phaseIncrement = toPhaseIncrement(base * s.mod2Ratio);
-		modLevel_ = toQ31(s.fmAmount);
-		mod2Level_ = toQ31(s.fm2Amount);
-		fmDepth_ = toQ31(carrierDepth / 8);
-		break;
-	}
-
-	transientLevel_ = toQ31(s.transientVolume);
-}
-
-void Voice::addTransient(int32_t* out, int32_t n) {
-	const uint8_t mode = settings_.transientMode;
-	if (mode < kTransientSampleFirst) {
-		return;
-	}
-	const int8_t* table = drumSynthTransientData[mode - kTransientSampleFirst];
-	uint32_t phase = transientPhase_;
-	for (int32_t i = 0; i < n && phase < kTransientEnd; i++) {
-		const int32_t t = static_cast<int32_t>(table[phase >> 20]) << 24;
-		phase += settings_.transientPhaseIncrement;
-		out[i] = add_saturate(out[i], multiply_32x32_rshift32(t, transientLevel_)); // q30
-	}
-	transientPhase_ = phase;
 }
 
 namespace {
-constexpr auto kNoOffset = [](int32_t) __attribute__((always_inline)) { return 0u; };
+/// hold()'s top halves, as they are
+struct PutHalves {
+	int16_t* __restrict to;
+	int32_t now = 0;
+	[[gnu::always_inline]] void fresh(int32_t held) { now = held >> 16; }
+	[[gnu::always_inline]] void out(int32_t i) const { to[i] = static_cast<int16_t>(now); }
+};
+/// The whole of it, at a level
+struct PutLevel {
+	int32_t* __restrict to;
+	int32_t level;
+	int32_t now = 0;
+	[[gnu::always_inline]] void fresh(int32_t held) { now = multiply_32x32_rshift32(held, level) << 1; }
+	[[gnu::always_inline]] void out(int32_t i) const { to[i] = now; }
+};
+/// Nowhere: a noise nobody hears still takes its random numbers
+struct PutNowhere {
+	void fresh(int32_t) {}
+	void out(int32_t) const {}
+};
 } // namespace
 
-void Voice::renderDrum(int32_t* __restrict out, int32_t n) {
-	const Settings& s = settings_;
-	std::array<int32_t, kTickSamples> mod;
-	if (s.mixMode) {
-		play(s.modWave, mod_, mod.data(), n, kNoOffset);
-		play(s.oscWave, main_, out, n, kNoOffset);
-		const int32_t mainLevel = mainLevel_;
-		const int32_t modLevel = modLevel_;
-		for (int32_t i = 0; i < n; i++) {
-			out[i] = multiply_32x32_rshift32(out[i], mainLevel) + multiply_32x32_rshift32(mod[i], modLevel);
+/// An oscillator, q15, its phase moved by bend if there is any (which noise takes no notice of, like the LXR's)
+void Voice::play(Wave w, Osc& osc, const lxr::Stretches& s, const int32_t* bend, int16_t* out) {
+	const lxr::Stretch* const part = s.part.data();
+	const lxr::Stretch* const end = part + s.num;
+	auto as = [&]<lxr::Shape kShape>() __attribute__((always_inline)) {
+		osc.phase = (bend != nullptr) ? lxr::oscillator<kShape, true>(osc.phase, part, end, bend, out)
+		                              : lxr::oscillator<kShape, false>(osc.phase, part, end, nullptr, out);
+	};
+	switch (w) {
+	case Wave::SINE:
+		as.template operator()<lxr::Shape::SINE>();
+		break;
+	case Wave::TRIANGLE:
+		as.template operator()<lxr::Shape::TRIANGLE>();
+		break;
+	case Wave::SAW:
+		as.template operator()<lxr::Shape::SAW>();
+		break;
+	case Wave::SQUARE:
+		as.template operator()<lxr::Shape::SQUARE>();
+		break;
+	default: {
+		int32_t from = 0;
+		for (const lxr::Stretch* p = part; p != end; from += p->length, p++) {
+			hold(osc, p->increment, from, from + p->length, PutHalves{out});
 		}
+		break;
 	}
-	else {
-		if (fmDepth_ == 0) {
-			// The pitch envelope is over and the FM with it: the modulator only keeps time
-			mod_.phase += mod_.phaseIncrement * static_cast<uint32_t>(n);
-			play(s.oscWave, main_, out, n, kNoOffset);
-		}
-		else {
-			play(s.modWave, mod_, mod.data(), n, kNoOffset);
-			// fmDepth_ is index / 8, and a full-scale mod should move the phase by index cycles: x 2^5 here
-			const int32_t depth = fmDepth_;
-			play(s.oscWave, main_, out, n, [&](int32_t i) __attribute__((always_inline)) {
-				return static_cast<uint32_t>(multiply_32x32_rshift32(mod[i], depth)) << 5;
-			});
-		}
-		for (int32_t i = 0; i < n; i++) {
-			out[i] >>= 1; // leaving headroom to add the transient
-		}
 	}
 }
 
-void Voice::renderSnare(int32_t* __restrict out, int32_t n) {
-	const Settings& s = settings_;
-	play(s.oscWave, main_, out, n, kNoOffset);
-	const int32_t mainLevel = mainLevel_;
-	// No noise in the mix: skip its osc and filter
-	if (modLevel_ == 0) {
-		for (int32_t i = 0; i < n; i++) {
-			out[i] = multiply_32x32_rshift32(out[i], mainLevel);
-		}
+/// The pitch and FM depth of the next n samples. The envelopes tick every 16.
+void Voice::nextStretches(uint32_t basePhaseIncrement, int32_t n, lxr::Stretches& to) {
+	// Once the pitch envelopes are over, a tick at the same pitch and settings only comes to the same again
+	if (basePhaseIncrement == tickBase_) {
+		samplesUntilTick_ = (samplesUntilTick_ - n) & (kTickSamples - 1);
+		to.part[0] = {n, main_.phaseIncrement, 0};
+		to.num = 1;
+		to.bent = false;
 		return;
 	}
-	std::array<int32_t, kTickSamples> noise;
-	play(Wave::NOISE, noise_, noise.data(), n, kNoOffset);
-	const int32_t noiseLevel = modLevel_;
-	auto mix = [&](auto filtered) __attribute__((always_inline)) {
-		whole::Svf state = filterState_;
-		const whole::SvfCoefs coefs = s.filter;
-		for (int32_t i = 0; i < n; i++) {
-			// The filter has room to ring to 32 times full scale, and clips at full scale on the way out
-			const whole::SvfOut y = whole::svf(state, coefs, noise[i] >> 5);
-			const int32_t x = signed_saturate<27>(filtered(y)) << 5;
-			out[i] = multiply_32x32_rshift32(out[i], mainLevel) + multiply_32x32_rshift32(x, noiseLevel);
-		}
-		filterState_ = state;
-	};
-	switch (s.noiseFilter) {
-	case NoiseFilter::OFF:
-		for (int32_t i = 0; i < n; i++) {
-			out[i] = multiply_32x32_rshift32(out[i], mainLevel) + multiply_32x32_rshift32(noise[i], noiseLevel);
-		}
-		break;
-	case NoiseFilter::LOW_PASS:
-		mix([](const whole::SvfOut& y) { return y.lp; });
-		break;
-	case NoiseFilter::HIGH_PASS:
-		mix([](const whole::SvfOut& y) { return y.hp; });
-		break;
-	default:
-		mix([](const whole::SvfOut& y) { return y.bp; });
-		break;
+	const Settings& s = settings_;
+	lxr::Stretch* part = to.part.data();
+	if (samplesUntilTick_ > 0) {
+		*part++ = {samplesUntilTick_, main_.phaseIncrement, fmDepth_};
+		n -= samplesUntilTick_;
 	}
+	int32_t ticks = static_cast<uint32_t>(n + kTickSamples - 1) / kTickSamples;
+	samplesUntilTick_ = ticks * kTickSamples - n;
+	to.bent = to.part[0].depth != 0 && part != to.part.data();
+	if (ticks > 0) {
+		// The next four ticks' worth
+		const float32x4_t none = vdupq_n_f32(0.f);
+		const float32x4_t one = vdupq_n_f32(1.f);
+		const uint32x4_t bases = vdupq_n_u32(basePhaseIncrement);
+		const float32x4_t base = vcvtq_f32_u32(bases);
+
+		// Pitch envelope: a linear decay bent by the slope curve (LXR DecayEg_calc). The metal engine's never opens.
+		const float32x4_t decays = vmlsq_n_f32(vdupq_n_f32(pitchEnvelope_), float32x4_t{1.f, 2.f, 3.f, 4.f},
+		                                       s.pitchDecayPerTick);
+		const float32x4_t falling = vmaxq_f32(decays, none);
+		// At slope 0 the LXR curve is 0 / 0 on the first tick, so keep the divisor off zero
+		const float32x4_t divisor = vmaxq_f32(vmlaq_n_f32(one, falling, s.pitchSlope), vdupq_n_f32(1e-6f));
+		float32x4_t over = vrecpeq_f32(divisor);
+		over = vmulq_f32(over, vrecpsq_f32(divisor, over));
+		over = vmulq_f32(over, vrecpsq_f32(divisor, over));
+		const float32x4_t envelope = vmulq_f32(vmulq_n_f32(falling, 1.f + s.pitchSlope), over);
+
+		// Snap: a very fast pitch spike instead of a transient sample (LXR SnapEg_calc)
+		const float32x4_t snap =
+		    vmaxq_f32(vmlsq_n_f32(vdupq_n_f32(snapEnvelope_), float32x4_t{0.f, 1.f, 2.f, 3.f}, s.snapPerTick), none);
+		const float32x4_t pitch =
+		    vmlaq_n_f32(vmlaq_n_f32(one, envelope, s.pitchAmount), vmulq_f32(snap, snap), s.snapAmount);
+
+		std::array<uint32_t, 4> increments;
+		std::array<int32_t, 4> depths;
+		std::array<float, 4> falls;
+		std::array<float, 4> snaps;
+		vst1q_u32(increments.data(), vcvtq_u32_f32(vminq_f32(vmulq_f32(base, pitch), vdupq_n_f32(kMaxPhaseIncrement))));
+		vst1q_s32(depths.data(), vminq_s32(vcvtq_n_s32_f32(vmulq_n_f32(envelope, s.fmDepth), 15), vdupq_n_s32(32767)));
+		vst1q_f32(falls.data(), falling);
+		vst1q_f32(snaps.data(), snap);
+		int32_t any = 0;
+		for (int32_t i = 0; i < ticks; i++) {
+			*part++ = {std::min(n, kTickSamples), increments[i], depths[i]};
+			any |= depths[i];
+			n -= kTickSamples;
+		}
+		to.bent |= any != 0;
+		ticks--;
+		main_.phaseIncrement = increments[ticks];
+		fmDepth_ = depths[ticks];
+		pitchEnvelope_ = falls[ticks];
+		const bool snapped = snaps[ticks] > 0.f;
+		snapEnvelope_ = snaps[ticks] - (snapped ? s.snapPerTick : 0.f);
+		tickBase_ = (pitchEnvelope_ == 0.f && !snapped) ? basePhaseIncrement : 0xFFFFFFFFu;
+
+		// The mod oscs follow the note but not its envelopes
+		const float32x2_t ratios = vld1_f32(s.ratios.data());
+		const uint32x2_t mods = vcvt_u32_f32(vmin_f32(vmul_f32(vget_low_f32(base), ratios), vdup_n_f32(kMaxPhaseIncrement)));
+		vst1_lane_u32(&mod_.phaseIncrement, mods, 0);
+		vst1_lane_u32(&mod2_.phaseIncrement, mods, 1);
+	}
+	to.num = part - to.part.data();
 }
 
-void Voice::renderMetal(int32_t* __restrict out, int32_t n) {
-	const Settings& s = settings_;
-	std::array<int32_t, kTickSamples> mod;
-	play(s.modWave, mod_, mod.data(), n, kNoOffset);
-	const int32_t level = modLevel_;
-	const int32_t depth = fmDepth_;
-	// mod is q30 and fmDepth_ is index / 8: x 2^6 makes a full-scale mod move the phase by index cycles
-	if (mod2Level_ == 0) {
-		// The second mod at zero adds nothing: skip its osc
-		play(s.oscWave, main_, out, n, [&](int32_t i) __attribute__((always_inline)) {
-			const int32_t m = multiply_32x32_rshift32(mod[i], level);
-			return static_cast<uint32_t>(multiply_32x32_rshift32(m, depth)) << 6;
-		});
+/// Reads on through the transient's sample, 8 bits a sample. False if it's over.
+bool Voice::readTransient(int8_t* __restrict out, int32_t n) {
+	const uint8_t mode = settings_.transientMode;
+	uint32_t phase = transientPhase_;
+	if (mode < kTransientSampleFirst || phase >= kTransientEnd) {
+		return false;
+	}
+	const int8_t* const table = drumSynthTransientData[mode - kTransientSampleFirst];
+	const uint32_t step = settings_.transientPhaseIncrement;
+	if (phase + step * static_cast<uint32_t>(n) <= kTransientEnd) [[likely]] {
+		for (int32_t i = 0; i < n; i += 4) {
+			out[i] = table[phase >> 20];
+			phase += step;
+			out[i + 1] = table[phase >> 20];
+			phase += step;
+			out[i + 2] = table[phase >> 20];
+			phase += step;
+			out[i + 3] = table[phase >> 20];
+			phase += step;
+		}
 	}
 	else {
-		std::array<int32_t, kTickSamples> mod2;
-		play(s.mod2Wave, mod2_, mod2.data(), n, kNoOffset);
-		const int32_t level2 = mod2Level_;
-		play(s.oscWave, main_, out, n, [&](int32_t i) __attribute__((always_inline)) {
-			// The two mods sum and clip like the LXR's saturating int16 add
-			const int32_t m =
-			    signed_saturate<31>(multiply_32x32_rshift32(mod[i], level) + multiply_32x32_rshift32(mod2[i], level2));
-			return static_cast<uint32_t>(multiply_32x32_rshift32(m, depth)) << 6;
-		});
+		for (int32_t i = 0; i < n; i++) {
+			out[i] = (phase < kTransientEnd) ? table[phase >> 20] : 0;
+			phase += (phase < kTransientEnd) ? step : 0;
+		}
 	}
-	for (int32_t i = 0; i < n; i++) {
-		out[i] >>= 1;
+	transientPhase_ = phase;
+	return true;
+}
+
+bool Voice::renderDrum(const lxr::Stretches& stretches, int32_t n, int16_t* __restrict out, int16_t* __restrict mod) {
+	const Settings& s = settings_;
+	if (!s.mixMode && !stretches.bent) {
+		// No FM, or its envelope is over: the modulator only keeps time
+		mod_.phase += mod_.phaseIncrement * static_cast<uint32_t>(n);
+		play(s.oscWave, main_, stretches, nullptr, out);
+		return false;
 	}
+	lxr::Stretches steady;
+	steady.part[0] = {n, mod_.phaseIncrement, 0};
+	steady.num = 1;
+	play(s.modWave, mod_, steady, nullptr, mod);
+	if (s.mixMode) {
+		play(s.oscWave, main_, stretches, nullptr, out);
+		return true;
+	}
+	alignas(16) lxr::Buffer<int32_t, kBlock> bend;
+	lxr::bendBy(mod, stretches, s.bendUp, bend.data());
+	play(s.oscWave, main_, stretches, bend.data(), out);
+	return false;
+}
+
+bool Voice::renderSnare(const lxr::Stretches& stretches, int32_t n, int16_t* __restrict out, int16_t* __restrict noise) {
+	const Settings& s = settings_;
+	play(s.oscWave, main_, stretches, nullptr, out);
+	// No noise in the mix: skip its osc and filter
+	if (s.modLevel == 0) {
+		return false;
+	}
+	if (s.noiseFilter == NoiseFilter::OFF) {
+		hold(noise_, s.noisePhaseIncrement, 0, n, PutHalves{noise});
+		return true;
+	}
+	// The filter's own steps (whole::svf()), with the multiplies that don't wait on each other side by side
+	auto filter = [&]<NoiseFilter kFilter>() __attribute__((always_inline)) {
+		struct Put {
+			int16_t* __restrict to;
+			whole::Svf state;
+			const whole::SvfCoefs coefs;
+			const uint32_t parts; ///< What the high pass has of x, q15, and of the first state, q13 in the top half
+			int32_t now = 0;
+			// The filter has room to ring to 32 times full scale, and clips at full scale on the way out
+			[[gnu::always_inline]] void fresh(int32_t held) { now = held >> 5; }
+			[[gnu::always_inline]] void out(int32_t i) {
+				const int32_t x = now - state.ic2;
+				int32_t band;
+				int32_t low;
+#if defined(__arm__)
+				// In this order neither sum waits for its first half. The compiler would do one, then the other.
+				asm("smmulr %0, %2, %5\n	smmulr %1, %3, %5\n	smmlar %0, %3, %6, %0\n	smmlar %1, %4, %6, %1"
+				    : "=&r"(band), "=&r"(low)
+				    : "r"(coefs.a1), "r"(coefs.a2), "r"(coefs.a3), "r"(state.ic1), "r"(x));
+#else
+				band = whole::mla(whole::mul(coefs.a1, state.ic1), coefs.a2, x);
+				low = whole::mla(whole::mul(coefs.a2, state.ic1), coefs.a3, x);
+#endif
+				int32_t y;
+				if constexpr (kFilter == NoiseFilter::HIGH_PASS) {
+					y = lxr::to16<10>(lxr::mulBottom(x, parts) - (lxr::mulTop(state.ic1, parts) << 2));
+				}
+				state.ic1 = (band << 2) - state.ic1;
+				const int32_t half = state.ic2 + (low << 1);
+				state.ic2 = half + (low << 1);
+				if constexpr (kFilter == NoiseFilter::LOW_PASS) {
+					y = lxr::to16<11>(half);
+				}
+				else if constexpr (kFilter == NoiseFilter::BAND_PASS) {
+					y = lxr::to16<10>(band);
+				}
+				to[i] = static_cast<int16_t>(y);
+			}
+		};
+		// x - k band - low comes to a1 (x - second state) - (k a1 + a2) first state
+		const int32_t back = whole::mul(s.filter.k, s.filter.a1) + (s.filter.a2 >> 3);
+		Put put{noise, filterState_, s.filter, __builtin_bit_cast(uint32_t, std::array<int16_t, 2>{static_cast<int16_t>(s.filter.a1 >> 16), static_cast<int16_t>(back >> 15)})};
+		hold<Put&>(noise_, s.noisePhaseIncrement, 0, n, put);
+		filterState_ = put.state;
+	};
+	switch (s.noiseFilter) {
+	case NoiseFilter::LOW_PASS:
+		filter.template operator()<NoiseFilter::LOW_PASS>();
+		break;
+	case NoiseFilter::HIGH_PASS:
+		filter.template operator()<NoiseFilter::HIGH_PASS>();
+		break;
+	default:
+		filter.template operator()<NoiseFilter::BAND_PASS>();
+		break;
+	}
+	return true;
+}
+
+void Voice::renderMetal(const lxr::Stretches& stretches, int32_t n, int16_t* __restrict out) {
+	const Settings& s = settings_;
+	const bool two = s.mod2Level != 0;
+	if (s.oscWave == Wave::NOISE) {
+		// Nothing bends it: the mods only keep time
+		for (auto [w, osc, on] : {std::tuple{s.modWave, &mod_, true}, std::tuple{s.mod2Wave, &mod2_, two}}) {
+			if (w == Wave::NOISE && on) {
+				hold(*osc, osc->phaseIncrement, 0, n, PutNowhere{});
+			}
+			else if (on) {
+				osc->phase += osc->phaseIncrement * static_cast<uint32_t>(n);
+			}
+		}
+		play(s.oscWave, main_, stretches, nullptr, out);
+		return;
+	}
+	if (s.modWave == Wave::SQUARE && s.oscWave == Wave::SQUARE && stretches.num == 1
+	    && (!two || s.mod2Wave == Wave::NOISE)) {
+		// The hats and cymbals of the LXR kit
+		alignas(16) std::array<int32_t, kBlock> noise;
+		if (two) {
+			hold(mod2_, mod2_.phaseIncrement, 0, n, PutLevel{noise.data(), s.mod2Level});
+		}
+		(two ? lxr::squares<true> : lxr::squares<false>)(main_.phase, stretches.part[0].increment, mod_.phase,
+		                                                 mod_.phaseIncrement, s.modLevel, noise.data(), s.bendUp, n, out);
+		return;
+	}
+	alignas(16) lxr::Buffer<int32_t, kBlock> bend;
+	auto modulator = [&](Wave w, Osc& osc, int32_t level, int32_t* to) {
+		if (w == Wave::NOISE) {
+			hold(osc, osc.phaseIncrement, 0, n, PutLevel{to, level});
+		}
+		else if (w == Wave::SQUARE) {
+			osc.phase = lxr::squareAt(osc.phase, osc.phaseIncrement, n, level, to);
+		}
+		else {
+			alignas(16) lxr::Buffer<int16_t, kBlock> wave;
+			lxr::Stretches steady;
+			steady.part[0] = {n, osc.phaseIncrement, 0};
+			steady.num = 1;
+			play(w, osc, steady, nullptr, wave.data());
+			lxr::atLevel(wave.data(), n, static_cast<int16_t>(level >> 16), to);
+		}
+	};
+	modulator(s.modWave, mod_, s.modLevel, bend.data());
+	if (two) {
+		alignas(16) lxr::Buffer<int32_t, kBlock> bend2;
+		modulator(s.mod2Wave, mod2_, s.mod2Level, bend2.data());
+		lxr::addUp(bend.data(), bend2.data(), n, s.bendUp);
+	}
+	else {
+		lxr::shiftUp(bend.data(), n, s.bendUp);
+	}
+	play(s.oscWave, main_, stretches, bend.data(), out);
 }
 
 namespace {
@@ -1645,7 +1752,7 @@ void Voice::readyKit() {
 	}
 	else if (pendingTrigger_) {
 		startLxr();
-		lxrLevel_ = 1.f;
+		lxrLevel_ = whole::kOne;
 	}
 }
 
@@ -1692,54 +1799,80 @@ void Voice::makeBlock(const DrumControls& controls, int32_t numSamples, uint32_t
 void Voice::makeLxr(int32_t* out, int32_t numSamples, uint32_t basePhaseIncrement, int32_t driveKnob,
                     int32_t decayKnob) {
 	const int32_t knobs = (driveKnob << 8) | decayKnob;
-	if (knobs != lxrKnobs_) {
+	if (knobs != lxrKnobs_) [[unlikely]] {
 		lxrKnobs_ = knobs;
 		lxrGain_ = cyc::driveGainFor(static_cast<float>(driveKnob) / 127.f);
 		// Decay: 30 ms to 12 s to fall 60 dB across the knob, 127 holds
-		lxrDecayCoef_ =
-		    (decayKnob >= 127) ? 1.f : expf(-6.907755f / (0.03f * powf(400.f, decayKnob / 126.f) * kSampleRate));
+		const float rate =
+		    (decayKnob >= 127) ? 0.f : -6.907755f / (0.03f * powf(400.f, decayKnob / 126.f) * kSampleRate);
+		for (int32_t i = 0; i < 8; i++) {
+			lxrPowers_[i] = static_cast<int16_t>(whole::fixed(expf(rate * static_cast<float>(i + 1)), 31) >> 16);
+		}
+		const float coef8 = expf(rate * 8.f);
+		lxrFall_ = static_cast<int16_t>((1.f - coef8) * 32768.f + 0.5f);
+		lxrFallEight_ = whole::fallFor(coef8);
+		lxrFallBlock_ = whole::fallFor(expf(rate * kBlock));
 	}
-	const float coef = lxrDecayCoef_;
-	const float coef2 = coef * coef;
-	const float coef4 = coef2 * coef2;
-	const std::array<float, 4> powers{coef, coef2, coef2 * coef, coef4};
+	const Settings& s = settings_;
+	lxr::Stretches stretches;
+	nextStretches(basePhaseIncrement, numSamples, stretches);
+	alignas(16) lxr::Buffer<int16_t, kBlock> wave;
+	alignas(16) lxr::Buffer<int16_t, kBlock> second;
+	bool withSecond = false;
+	switch (s.engine) {
+	case Engine::DRUM:
+		withSecond = renderDrum(stretches, numSamples, wave.data(), second.data());
+		break;
+	case Engine::SNARE:
+		withSecond = renderSnare(stretches, numSamples, wave.data(), second.data());
+		break;
+	default:
+		renderMetal(stretches, numSamples, wave.data());
+		break;
+	}
+
+	alignas(16) std::array<int8_t, kBlock> transient;
+	const bool withTransient = readTransient(transient.data(), numSamples);
 	const bool driven = driveKnob > 0;
-	// The voices run to twice full scale with their transient in, which only the drive takes down: half as much out,
-	// at twice the amplitude
-	const float scale = driven ? 1.f / (1 << 30) : 0.5f / (1 << 30);
-	madeShift_ = driven ? 2 : 3;
 	alignas(16) std::array<int32_t, kBlock> scratch;
-	for (int32_t done = 0; done < numSamples;) {
-		if (samplesUntilTick_ <= 0) {
-			controlTick(basePhaseIncrement);
-			samplesUntilTick_ = kTickSamples;
-		}
-		const int32_t part = std::min(numSamples - done, samplesUntilTick_);
-		samplesUntilTick_ -= part;
-		switch (settings_.engine) {
-		case Engine::DRUM:
-			renderDrum(&scratch[done], part);
-			break;
-		case Engine::SNARE:
-			renderSnare(&scratch[done], part);
-			break;
-		default:
-			renderMetal(&scratch[done], part);
-			break;
-		}
-		done += part;
+	int16x8_t envelope = vdupq_n_s16(32767);
+	int32_t fall = 0;
+	int32_t down = 0;
+	int32_t* to = scratch.data();
+	if (!driven) {
+		// The voices run to twice full scale with their transient in, which only the drive takes down: half as much
+		// out, at twice the amplitude
+		down = clz(lxrLevel_) - 1;
+		envelope = vqrdmulhq_n_s16(vld1q_s16(lxrPowers_.data()), static_cast<int16_t>((lxrLevel_ << down) >> 16));
+		fall = lxrFall_;
+		to = out;
 	}
-	addTransient(scratch.data(), numSamples);
-	(driven ? whole::output<true, true> : whole::output<false, true>)(scratch.data(), out, numSamples,
-	                                                                  lxrLevel_ * scale, powers, coef4, lxrGain_);
-	for (int32_t left = numSamples; left > 0; left -= 4) {
-		lxrLevel_ *= coef4;
+	const lxr::Finish f{wave.data(), second.data(), transient.data(),
+	                    {static_cast<int16_t>(s.mainLevel >> 16), static_cast<int16_t>(s.modLevel >> 16), s.transientLevel},
+	                    envelope, static_cast<int16_t>(fall), -down};
+	(withTransient ? (withSecond ? lxr::finish<true, true> : lxr::finish<false, true>)
+	               : (withSecond ? lxr::finish<true, false> : lxr::finish<false, false>))(f, numSamples, to);
+	const float before = static_cast<float>(lxrLevel_) * (1.f / 2147483648.f);
+	madeShift_ = 3;
+	if (driven) {
+		madeShift_ = 2;
+		std::array<float, 4> powers;
+		vst1q_f32(powers.data(), vcvtq_n_f32_s32(vshll_n_s16(vld1_s16(lxrPowers_.data()), 16), 31));
+		whole::output<true, true>(scratch.data(), out, numSamples, before / (1 << 30), powers, powers[3], lxrGain_);
+	}
+	if (numSamples == kBlock) [[likely]] {
+		lxrLevel_ = whole::fall(lxrLevel_, lxrFallBlock_);
+	}
+	else {
+		for (int32_t left = numSamples; left > 0; left -= 8) {
+			lxrLevel_ = whole::fall(lxrLevel_, lxrFallEight_);
+		}
 	}
 	// Once the decay has died away, so has the voice: 60 dB down, counting the drive's gain. Holding, it's never over.
-	const float level = lxrLevel_ * std::max(lxrGain_, 1.f);
+	const float level = static_cast<float>(lxrLevel_) * std::max(lxrGain_, 1.f);
 	const bool holding = !driven && decayKnob >= 127;
-	xiaFinished_ = !holding && level < kEndLevel;
-	lxrQuiet_ = !holding && level < kQuietLevel;
+	xiaFinished_ = !holding && level < kEndLevel * 2147483648.f;
+	lxrQuiet_ = !holding && level < kQuietLevel * 2147483648.f;
 }
 
 bool Voice::quiet() const {

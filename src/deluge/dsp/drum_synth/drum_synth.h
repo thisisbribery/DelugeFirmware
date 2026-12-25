@@ -22,6 +22,7 @@
 #include "dsp/drum_synth/cyc.h"
 #include "dsp/drum_synth/gin.h"
 #include "dsp/drum_synth/gin_kits.h"
+#include "dsp/drum_synth/lxr.h"
 #include "dsp/drum_synth/rings.h"
 #include "dsp/drum_synth/tribe.h"
 #include "dsp/drum_synth/ultrakik.h"
@@ -783,15 +784,18 @@ private:
 		Engine engine;
 		Wave oscWave, modWave, mod2Wave;
 		bool mixMode;
-		float fmAmount, fm2Amount;
-		float modRatio, mod2Ratio;
+		float fmDepth;                ///< The drum engine's, of its most
+		std::array<float, 2> ratios;  ///< The mod oscs' pitches to the note's
 		float pitchDecayPerTick, pitchSlope, pitchAmount;
-		float noiseMix;
+		float snapPerTick, snapAmount;
+		int32_t mainLevel, modLevel, mod2Level; ///< q31. The snare's modLevel is its noise.
+		int32_t bendUp;                         ///< How far up what modulates the main osc goes
 		uint32_t noisePhaseIncrement;
 		NoiseFilter noiseFilter;
 		whole::SvfCoefs filter; ///< The noise filter's coefficients
 		uint8_t transientMode;
-		float transientVolume, transientPitch;
+		float transientVolume;
+		int16_t transientLevel; ///< The same, q15
 		uint32_t transientPhaseIncrement;
 	};
 
@@ -846,17 +850,18 @@ private:
 	bool takeUp(const Patch& patch, uint32_t& generation, const DrumControls& shared, const DrumControls& own,
 	            uint32_t cabledSlots);
 	void startLxr();
-	void controlTick(uint32_t basePhaseIncrement);
-	int32_t random();
-	/// An oscillator into out, q31, its phase moved by offset(i)
-	template <typename Offset>
-	void play(Wave w, Osc& osc, int32_t* out, int32_t n, Offset offset);
+	/// The next n samples of an LXR voice, by how long the pitch holds still
+	void nextStretches(uint32_t basePhaseIncrement, int32_t n, lxr::Stretches& to);
+	void play(Wave w, Osc& osc, const lxr::Stretches& s, const int32_t* bend, int16_t* out);
+	template <typename Put>
+	void hold(Osc& osc, uint32_t increment, int32_t from, int32_t to, Put put);
 
-	// Each writes n samples, q30
-	void renderDrum(int32_t* out, int32_t n);
-	void renderSnare(int32_t* out, int32_t n);
-	void renderMetal(int32_t* out, int32_t n);
-	void addTransient(int32_t* out, int32_t n);
+	// Each writes n samples, a whole number of eights, q15
+	// (true: with a second one, both to be mixed at their levels)
+	bool renderDrum(const lxr::Stretches& stretches, int32_t n, int16_t* out, int16_t* mod);
+	bool renderSnare(const lxr::Stretches& stretches, int32_t n, int16_t* out, int16_t* noise);
+	void renderMetal(const lxr::Stretches& stretches, int32_t n, int16_t* out);
+	bool readTransient(int8_t* out, int32_t n);
 
 	Settings settings_{};
 	bool settingsValid_ = false;
@@ -868,11 +873,7 @@ private:
 
 	Osc main_, mod_, mod2_, noise_;
 	uint32_t transientPhase_ = 0;
-	int32_t fmDepth_ = 0;        ///< q31, FM index / 8
-	int32_t mainLevel_ = 0;      ///< q31
-	int32_t modLevel_ = 0;       ///< q31
-	int32_t mod2Level_ = 0;      ///< q31
-	int32_t transientLevel_ = 0; ///< q31
+	int32_t fmDepth_ = 0; ///< q15, of the last tick
 	float pitchEnvelope_ = 0;
 	float snapEnvelope_ = 0;
 	whole::Svf filterState_{};
@@ -925,10 +926,13 @@ private:
 	uint8_t madeShift_ = 2;         ///< How far up the amplitude goes for it
 	rings::Voice* rings_ = nullptr; ///< RINGS' state, given by the Deluge voice
 	bool ringsReady_ = false;       ///< rings_ has been reset since it was given
-	float lxrLevel_ = 1.f;          ///< The LXR voices' decay
+	int32_t lxrLevel_ = INT32_MAX;  ///< The LXR voices' decay, q31
 	float lxrGain_ = 1.f;           ///< The LXR voices' drive gain
-	int32_t lxrKnobs_ = -1;         ///< The drive and decay knobs that and lxrDecayCoef_ were worked out for
-	float lxrDecayCoef_ = 1.f;
+	int32_t lxrKnobs_ = -1;         ///< The drive and decay knobs that and these were worked out for:
+	std::array<int16_t, 8> lxrPowers_{}; ///< The first eight samples of the decay, q15
+	int32_t lxrFallEight_ = 0;           ///< whole::fall()'s step for eight samples
+	int32_t lxrFallBlock_ = 0;           ///< and for a block
+	int16_t lxrFall_ = 0;                ///< How much of it goes in eight, q15
 	bool lxrQuiet_ = false; ///< The LXR voices' decay has fallen 40 dB
 	bool xiaTrigger_ = false;
 	bool ringsPlays_ = false; ///< rings_ sounds, with no new note for it to start
