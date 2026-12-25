@@ -17,8 +17,8 @@
 
 #include "model/voice/voice.h"
 #include "arm_neon_shim.h"
-#include "dsp/block_ops.h"
 #include "definitions_cxx.hpp"
+#include "dsp/block_ops.h"
 #include "dsp/dx/engine.h"
 #include "dsp/filter/filter_set.h"
 #include "dsp/oscillators/sine_osc.h"
@@ -50,8 +50,8 @@
 #include "storage/storage_manager.h"
 #include "storage/wave_table/wave_table.h"
 
-#include "dsp/oscillators/basic_waves.h"
 #include "dsp/filter/light_ladders.h"
+#include "dsp/oscillators/basic_waves.h"
 #include "dsp/oscillators/bribersaw.h"
 #include "dsp/oscillators/chip.h"
 #include "dsp/oscillators/oscillator.h"
@@ -389,6 +389,7 @@ bool Voice::noteOn(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBefo
 	for (int32_t e = 0; e < kNumEnvelopes; e++) {
 		sourceValues[util::to_underlying(PatchSource::ENVELOPE_0) + e] = envelopes[e].noteOn(e, &sound, this);
 	}
+	polyModEnvelopeOwes = 0;
 
 	if (resetEnvelopes) {
 		for (int32_t s = 0; s < kNumSources; s++) {
@@ -924,12 +925,16 @@ namespace {
 	return sound.getSmoothedPatchedParamValue(params::LOCAL_OSC_A_VOLUME + s, paramManager) != -2147483648;
 }
 
+/// A change over a buffer as a step per sample. There's no divide instruction, and for a held note nothing has moved
+[[gnu::always_inline]] inline int32_t perSample(int32_t change, int32_t numSamples) {
+	return (change == 0) ? 0 : change / numSamples;
+}
+
 /// Puts the samples a drum synth engine that works ahead (BRINGS, the kits') has made in the buffer, if it has as many:
 /// all there is to do for it in most renders, with nothing worked out about pitch or controls. False, and nothing done,
 /// if not.
-[[gnu::always_inline]] inline bool putMadeAhead(const VoiceUnisonPartSource& part, const Source& source,
-                                                int32_t* buffer, int32_t numSamples, int32_t amplitude,
-                                                int32_t amplitudeIncrement) {
+inline bool putMadeAhead(const VoiceUnisonPartSource& part, const deluge::dsp::drum_synth::Patch& patch,
+                         int32_t* buffer, int32_t numSamples, int32_t amplitude, int32_t amplitudeIncrement) {
 	if (!part.active || part.drumVoice == nullptr) {
 		return false;
 	}
@@ -939,7 +944,7 @@ namespace {
 	}
 	const bool timing = deluge::cpu_meter::timingDrumVoice();
 	const uint32_t startTicks = timing ? getSystemTicks() : 0;
-	if (!part.drumVoice->putAhead(source.drumPatch(), buffer, numSamples, amplitude, amplitudeIncrement)) {
+	if (!part.drumVoice->putAhead(patch, buffer, numSamples, amplitude, amplitudeIncrement)) {
 		return false;
 	}
 	if (timing) {
@@ -982,16 +987,25 @@ namespace {
 		noteOff(modelStack);
 	}
 
-	// A drum synth sound can ask for a steeper amp envelope
-	const bool snappyAmp = sound.sources[0].oscType == OscType::DRUM_SYNTH
-	                       && sound.sources[0].drumPatch().get(deluge::dsp::drum_synth::Patch::SNAPPY_DECAY) != 0;
+	bool snappyAmp = false;
+	if (sound.sources[0].oscType == OscType::DRUM_SYNTH) {
+		const deluge::dsp::drum_synth::Patch& patch = sound.sources[0].drumPatch();
+		// A drum synth sound can ask for a steeper amp envelope
+		snappyAmp = patch.get(deluge::dsp::drum_synth::Patch::SNAPPY_DECAY) != 0;
+		if (deluge::dsp::drum_synth::isBrophet(patch.engine())) {
+			if (deluge::dsp::drum_synth::soundRender.polyModEnvelopeIdle
+			    && polyModEnvelopeOwes + numSamples <= SSI_TX_BUFFER_NUM_SAMPLES) {
+				polyModEnvelopeOwes += numSamples;
+			}
+			else {
+				renderPolyModEnvelope(*paramManager, numSamples);
+			}
+		}
+	}
 
 	// Do envelopes - if they're patched to something (always do the first one though)
-	// BROPHET's poly mod reads envelope 2 whether or not anything is patched to it
-	const bool brophetEnvelope = sound.sources[0].oscType == OscType::DRUM_SYNTH
-	                             && deluge::dsp::drum_synth::isBrophet(sound.sources[0].drumPatch().engine());
 	for (int32_t e = 0; e < kNumEnvelopes; e++) {
-		if (e == 0 || (e == 1 && brophetEnvelope)
+		if (e == 0
 		    || (paramManager->getPatchCableSet()->sourcesPatchedToAnything[GLOBALITY_LOCAL]
 		        & (1 << (util::to_underlying(PatchSource::ENVELOPE_0) + e)))) {
 			int32_t old = sourceValues[util::to_underlying(PatchSource::ENVELOPE_0) + e];
@@ -1364,7 +1378,7 @@ skipAutoRelease: {}
 		}
 
 		for (int32_t s = 0; s < kNumSources; s++) {
-			sourceAmplitudeIncrements[s] = (int32_t)(sourceAmplitudes[s] - sourceAmplitudesLastTime[s]) / numSamples;
+			sourceAmplitudeIncrements[s] = perSample(sourceAmplitudes[s] - sourceAmplitudesLastTime[s], numSamples);
 		}
 
 		if (synthMode != SynthMode::FM && doneFirstRender && !lpfWasOn && filterSet.isLPFOn() && filterGainLastTime > 0
@@ -1410,12 +1424,11 @@ skipAutoRelease: {}
 			}
 			break;
 		}
-		overallOscillatorAmplitudeIncrement = (int32_t)(overallOscAmplitude - overallOscAmplitudeLastTime) / numSamples;
+		overallOscillatorAmplitudeIncrement = perSample(overallOscAmplitude - overallOscAmplitudeLastTime, numSamples);
 
 		for (int32_t s = 0; s < kNumSources; s++) {
-			sourceWaveIndexIncrements[s] =
-			    (int32_t)(paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s] - sourceWaveIndexesLastTime[s])
-			    / numSamples;
+			sourceWaveIndexIncrements[s] = perSample(
+			    paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s] - sourceWaveIndexesLastTime[s], numSamples);
 		}
 	}
 
@@ -1450,7 +1463,7 @@ skipAutoRelease: {}
 
 	int32_t const* const oscBufferEnd = oscBuffer + numSamples * channels;
 
-	bool madeAhead = false;
+	PlainDrumSynth firstSourceDone = PlainDrumSynth::NO;
 
 	// If any noise, do that. By cutting a corner here, we do it just once for all "unison", rather than for each
 	// unison. Increasing number of unison cuts the volume of the oscillators
@@ -1477,12 +1490,11 @@ skipAutoRelease: {}
 		anythingInOscBuffer = true;
 	}
 
-	// Otherwise, it starts with what's been made ahead for the first source, if that's an engine that does
-	else if (synthMode == SynthMode::SUBTRACTIVE && sound.sources[0].oscType == OscType::DRUM_SYNTH
-	         && sound.numUnison == 1 && !doingOscSync && isTurnedUp(sound, 0, *paramManager)
-	         && putMadeAhead(unisonParts[0].sources[0], sound.sources[0], oscBuffer, numSamples, sourceAmplitudesNow[0],
-	                         sourceAmplitudeIncrements[0])) {
-		madeAhead = true;
+	// Otherwise, if the first source is a drum synth with nothing out of the ordinary, it starts with that
+	else if (synthMode == SynthMode::SUBTRACTIVE && sound.sources[0].oscType == OscType::DRUM_SYNTH && !doingOscSync
+	         && (firstSourceDone = playPlainDrumSynth(*paramManager, oscBuffer, numSamples, overallPitchAdjust,
+	                                                  sourceAmplitudesNow[0], sourceAmplitudeIncrements[0]))
+	                != PlainDrumSynth::NO) {
 		anythingInOscBuffer = true;
 	}
 
@@ -1509,13 +1521,15 @@ skipAutoRelease: {}
 	// Normal mode: subtractive / samples. We do each source first, for all unison
 	if (synthMode == SynthMode::SUBTRACTIVE) {
 		deluge::cpu_meter::probeStep(0);
-		bool unisonPartBecameInactive = false;
+		bool unisonPartBecameInactive = firstSourceDone == PlainDrumSynth::OVER;
 
 		uint32_t oscSyncPhaseIncrement[kMaxNumVoicesUnison];
 
 		// First, render any mono sources, and note whether there are any stereo ones
 		// (With the first there already, there's mostly nothing more to do)
-		const int32_t firstSource = !madeAhead ? 0 : isTurnedUp(sound, 1, *paramManager) ? 1 : kNumSources;
+		const int32_t firstSource = (firstSourceDone == PlainDrumSynth::NO) ? 0
+		                            : isTurnedUp(sound, 1, *paramManager)   ? 1
+		                                                                    : kNumSources;
 		for (int32_t s = firstSource; s < kNumSources; s++) {
 
 			uint32_t* getPhaseIncrements = nullptr;
@@ -1927,7 +1941,8 @@ skipUnisonPart: {}
 
 		// No clipping
 		if (!sound.saturation.drive) {
-			if (saturatorChannels[0].prevHardness >= 0.f) [[unlikely]] { // It was on: don't let it come back in from an old sample
+			if (saturatorChannels[0].prevHardness >= 0.f)
+			    [[unlikely]] { // It was on: don't let it come back in from an old sample
 				saturatorChannels.fill({});
 			}
 
@@ -2047,7 +2062,8 @@ skipUnisonPart: {}
 
 		// No clipping
 		if (!sound.saturation.drive) {
-			if (saturatorChannels[0].prevHardness >= 0.f) [[unlikely]] { // It was on: don't let it come back in from an old sample
+			if (saturatorChannels[0].prevHardness >= 0.f)
+			    [[unlikely]] { // It was on: don't let it come back in from an old sample
 				saturatorChannels.fill({});
 			}
 			int32_t const* __restrict__ oscBufferPos = oscBuffer; // For traversal
@@ -2437,18 +2453,19 @@ void Voice::renderFMWithFeedbackAdd(int32_t* bufferStart, int32_t numSamples, in
 // happening, which is exactly how it is currently.
 
 namespace {
-/// The controls a drum synth voice plays: each control's param as turned, automated or locked, plus every patch cable
-/// that reaches it in this voice (envelopes, LFOs, velocity, random, MPE, ...). The Patcher's final values for these
-/// params are made for the FM operators, so the cables are summed here instead, the same way for every control: a cable
-/// at 50 with its source at full moves a control 64 steps, from the centre to either end.
-deluge::dsp::drum_synth::DrumControls modulatedDrumControls(ParamManagerForTimeline& paramManager,
-                                                            std::span<const int32_t> sourceValues) {
-	using deluge::dsp::drum_synth::DrumControls;
-	DrumControls controls = deluge::dsp::drum_synth::readDrumControls(*paramManager.getPatchedParamSet());
-	PatchCableSet& cables = *paramManager.getPatchCableSet();
-	const Destination* destination = cables.destinations[GLOBALITY_LOCAL];
+/// Read what a drum synth sound's voices share in this render: each control's param as turned, automated or locked, and
+/// which of them patch cables reach
+[[gnu::noinline]] void readSoundRender(deluge::dsp::drum_synth::SoundRender& now,
+                                       ParamManagerForTimeline& paramManager) {
+	now.ready = true;
+	now.polyModEnvelopeIdle = false;
+	now.generation.fill(0);
+	now.controls = deluge::dsp::drum_synth::readDrumControls(*paramManager.getPatchedParamSet());
+	now.numCabled = 0;
+	now.cabledSlots = 0;
+	const Destination* destination = paramManager.getPatchCableSet()->destinations[GLOBALITY_LOCAL];
 	if (destination == nullptr) {
-		return controls;
+		return;
 	}
 	for (; destination->sources != 0u; destination++) {
 		if (!destination->destinationParamDescriptor.isJustAParam()) {
@@ -2456,12 +2473,28 @@ deluge::dsp::drum_synth::DrumControls modulatedDrumControls(ParamManagerForTimel
 		}
 		const int32_t slot =
 		    deluge::dsp::drum_synth::drumSlotForParam(destination->destinationParamDescriptor.getJustTheParam());
-		if (slot < 0) {
+		if (slot < 0 || now.numCabled >= now.cabled.size()) {
 			continue;
 		}
+		now.cabled[now.numCabled++] = {static_cast<uint8_t>(slot), destination->firstCable, destination->endCable};
+		now.cabledSlots |= 1u << slot;
+	}
+}
+
+/// The controls as one voice plays them: plus every patch cable that reaches them in it (envelopes, LFOs, velocity,
+/// random, MPE, ...). The Patcher's final values for these params are made for the FM operators, so the cables are
+/// summed here instead, the same way for every control: a cable at 50 with its source at full moves a control 64 steps,
+/// from the centre to either end.
+deluge::dsp::drum_synth::DrumControls withCables(const deluge::dsp::drum_synth::SoundRender& now,
+                                                 ParamManagerForTimeline& paramManager,
+                                                 std::span<const int32_t> sourceValues) {
+	deluge::dsp::drum_synth::DrumControls controls = now.controls;
+	PatchCableSet& cables = *paramManager.getPatchCableSet();
+	for (uint32_t i = 0; i < now.numCabled; i++) {
+		const auto& [slot, firstCable, endCable] = now.cabled[i];
 		// The control's own value and the cables', each 2 bits down, so whole numbers of 32 bits hold the sum
 		int32_t total = controls.values[slot] >> 2;
-		for (int32_t c = destination->firstCable; c < destination->endCable; c++) {
+		for (int32_t c = firstCable; c < endCable; c++) {
 			PatchCable& cable = cables.patchCables[c];
 			const int32_t source = cable.toPolarity(sourceValues[util::to_underlying(cable.from)]);
 			total = add_saturate(
@@ -2472,6 +2505,146 @@ deluge::dsp::drum_synth::DrumControls modulatedDrumControls(ParamManagerForTimel
 	return controls;
 }
 } // namespace
+
+/// One of the synths' voices (isSynthEngine()), added to the buffer
+[[gnu::always_inline]] inline void Voice::playSynthEngine(ParamManagerForTimeline& paramManager, int32_t s,
+                                                          const deluge::dsp::drum_synth::Patch& patch,
+                                                          deluge::dsp::drum_synth::Voice& drumVoice, int32_t* buffer,
+                                                          int32_t numSamples, uint32_t phaseIncrement,
+                                                          int32_t amplitude, int32_t amplitudeIncrement) {
+	deluge::dsp::drum_synth::SoundRender& now = deluge::dsp::drum_synth::soundRender;
+	if (!now.ready) [[unlikely]] {
+		readSoundRender(now, paramManager);
+	}
+	drumVoice.setPolyModEnvelope(sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)]);
+	if (now.numCabled == 0) [[likely]] {
+		drumVoice.renderSynth(patch, now, s, now.controls, buffer, numSamples, phaseIncrement, amplitude,
+		                      amplitudeIncrement);
+	}
+	else {
+		readGlobalSources();
+		drumVoice.renderSynth(patch, now, s, withCables(now, paramManager, sourceValues), buffer, numSamples,
+		                      phaseIncrement, amplitude, amplitudeIncrement);
+	}
+}
+
+/// Those of the whole sound may have moved with nothing here to patch
+inline void Voice::readGlobalSources() {
+	std::copy_n(sound.globalSourceValues.begin(), util::to_underlying(kFirstLocalSource), sourceValues.begin());
+}
+
+/// One part's DRUM_SYNTH, added to the buffer. False if it's over: its engine has finished, or it never had one.
+[[gnu::noinline]] bool Voice::playDrumSynth(ParamManagerForTimeline& paramManager, int32_t s,
+                                            VoiceUnisonPartSource& part, int32_t* buffer, int32_t numSamples,
+                                            uint32_t phaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
+	namespace ds = deluge::dsp::drum_synth;
+	ds::Voice* const drumVoice = part.drumVoice;
+	// Switched to a drum synth while this note was already going: it has no engine, so it stops
+	if (drumVoice == nullptr) {
+		return false;
+	}
+	const bool timing = deluge::cpu_meter::timingDrumVoice();
+	const uint32_t startTicks = timing ? getSystemTicks() : 0;
+	const ds::Patch& patch = sound.sources[s].drumPatch();
+
+	if (ds::isSynthEngine(patch.engine())) {
+		playSynthEngine(paramManager, s, patch, *drumVoice, buffer, numSamples, phaseIncrement, amplitude,
+		                amplitudeIncrement);
+	}
+	else if (!drumVoice->renderAhead(patch, buffer, numSamples, amplitude, amplitudeIncrement)) {
+		ds::SoundRender& now = ds::soundRender;
+		if (!now.ready) {
+			readSoundRender(now, paramManager);
+		}
+		if (now.numCabled == 0) {
+			drumVoice->render(patch, now.controls, buffer, numSamples, phaseIncrement, amplitude, amplitudeIncrement);
+		}
+		else {
+			readGlobalSources();
+			drumVoice->render(patch, withCables(now, paramManager, sourceValues), buffer, numSamples, phaseIncrement,
+			                  amplitude, amplitudeIncrement);
+		}
+	}
+
+	if (timing) {
+		deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), numSamples);
+	}
+	// The XIA engines have their own amp envelope: once it's done, so is this part of the voice
+	return !drumVoice->finished();
+}
+
+/// Starts the (empty) oscillator buffer with the first source, a drum synth, if it's one part that's turned up: most of
+/// what renderBasicSource() does is finding that out. NO, and nothing done, if it isn't.
+[[gnu::noinline]] Voice::PlainDrumSynth Voice::playPlainDrumSynth(ParamManagerForTimeline& paramManager,
+                                                                  int32_t* buffer, int32_t numSamples,
+                                                                  int32_t overallPitchAdjust, int32_t amplitude,
+                                                                  int32_t amplitudeIncrement) {
+	if (sound.numUnison != 1 || !isTurnedUp(sound, 0, paramManager)) {
+		return PlainDrumSynth::NO;
+	}
+	VoiceUnisonPartSource& part = unisonParts[0].sources[0];
+	const deluge::dsp::drum_synth::Patch& patch = sound.sources[0].drumPatch();
+	const bool isSynth = deluge::dsp::drum_synth::isSynthEngine(patch.engine());
+	if (!isSynth && putMadeAhead(part, patch, buffer, numSamples, amplitude, amplitudeIncrement)) {
+		return PlainDrumSynth::DONE;
+	}
+	memset(buffer, 0, numSamples * sizeof(int32_t));
+	uint32_t phaseIncrement = part.phaseIncrementStoredValue;
+	if (!part.active || !adjustPitch(phaseIncrement, overallPitchAdjust)
+	    || !adjustPitch(phaseIncrement, paramFinalValues[params::LOCAL_OSC_A_PITCH_ADJUST])) {
+		return PlainDrumSynth::DONE;
+	}
+	bool stillGoing;
+	if (isSynth && part.drumVoice != nullptr) [[likely]] {
+		const bool timing = deluge::cpu_meter::timingDrumVoice();
+		const uint32_t startTicks = timing ? getSystemTicks() : 0;
+		playSynthEngine(paramManager, 0, patch, *part.drumVoice, buffer, numSamples, phaseIncrement, amplitude,
+		                amplitudeIncrement);
+		if (timing) {
+			deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), numSamples);
+		}
+		stillGoing = !part.drumVoice->finished();
+	}
+	else {
+		stillGoing =
+		    playDrumSynth(paramManager, 0, part, buffer, numSamples, phaseIncrement, amplitude, amplitudeIncrement);
+	}
+	if (!stillGoing) {
+		part.unassign(false);
+		return PlainDrumSynth::OVER;
+	}
+	return PlainDrumSynth::DONE;
+}
+
+/// BROPHET's poly mod reads envelope 2 whether or not anything is patched to it, so it's kept going here if nothing is.
+/// With POLY MOD's envelope knob down nobody hears it: then it moves on every hundred samples or so, only so that it's
+/// where it should be when the knob comes up.
+[[gnu::noinline]] void Voice::renderPolyModEnvelope(ParamManagerForTimeline& paramManager, int32_t numSamples) {
+	namespace ds = deluge::dsp::drum_synth;
+	if ((paramManager.getPatchCableSet()->sourcesPatchedToAnything[GLOBALITY_LOCAL]
+	     & (1u << util::to_underlying(PatchSource::ENVELOPE_1)))
+	    != 0) {
+		polyModEnvelopeOwes = 0;
+		return; // It's rendered like any other
+	}
+	ds::SoundRender& now = ds::soundRender;
+	if (!now.ready) {
+		readSoundRender(now, paramManager);
+	}
+	constexpr int32_t kSlot = ds::DrumControls::BROPHET_PM_ENV;
+	now.polyModEnvelopeIdle =
+	    now.controls.values[kSlot] <= ds::DrumControls::fromValue(0) && (now.cabledSlots & (1u << kSlot)) == 0;
+	const int32_t samples = polyModEnvelopeOwes + numSamples;
+	if (now.polyModEnvelopeIdle && samples <= SSI_TX_BUFFER_NUM_SAMPLES) {
+		polyModEnvelopeOwes = static_cast<uint8_t>(samples);
+		return;
+	}
+	polyModEnvelopeOwes = 0;
+	sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)] =
+	    envelopes[1].render(samples, paramFinalValues[params::LOCAL_ENV_1_ATTACK],
+	                        paramFinalValues[params::LOCAL_ENV_1_DECAY], paramFinalValues[params::LOCAL_ENV_1_SUSTAIN],
+	                        paramFinalValues[params::LOCAL_ENV_1_RELEASE], decayTableSmall8, false);
+}
 
 [[gnu::always_inline]] inline void Voice::playBribersaw(const Source& source, int32_t s, VoiceUnisonPartSource& part,
                                                         int32_t* oscBuffer, int32_t numSamples, bool stereoBuffer,
@@ -2640,8 +2813,9 @@ void Voice::renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManage
 		}
 		if (startOffsetSeekPending[s] || startOffsetFadeLevel[s] != kStartOffsetFade) {
 			const int32_t level = startOffsetFadeLevel[s];
-			const int32_t nextLevel = startOffsetSeekPending[s] ? std::max<int32_t>(level - numSamples, 0)
-			                                                    : std::min<int32_t>(level + numSamples, kStartOffsetFade);
+			const int32_t nextLevel = startOffsetSeekPending[s]
+			                              ? std::max<int32_t>(level - numSamples, 0)
+			                              : std::min<int32_t>(level + numSamples, kStartOffsetFade);
 			const int32_t endAmplitude =
 			    ((sourceAmplitude + amplitudeIncrement * numSamples) / kStartOffsetFade) * nextLevel;
 			sourceAmplitude = (sourceAmplitude / kStartOffsetFade) * level;
@@ -3135,41 +3309,17 @@ dontUseCache: {}
 			}
 		}
 		else if (sound.sources[s].oscType == OscType::DRUM_SYNTH) {
-			deluge::dsp::drum_synth::Voice* drumVoice = unisonParts[u].sources[s].drumVoice;
-			// Switched to a drum synth while this note was already going: it has no engine, so it stops
-			if (drumVoice == nullptr) {
-				goto instantUnassign;
-			}
-			const bool timing = deluge::cpu_meter::timingDrumVoice();
-			uint32_t startTicks = timing ? getSystemTicks() : 0;
-
 			int32_t* renderBuffer = oscBuffer;
 			if (stereoBuffer) {
 				renderBuffer = spareRenderingBuffer[2];
 				memset(renderBuffer, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
 			}
-
-			drumVoice->setPolyModEnvelope(sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)]);
-			if (!drumVoice->renderAhead(sound.sources[s].drumPatch(), renderBuffer, numSamples, sourceAmplitude,
-			                            amplitudeIncrement)) {
-				// Those of the whole sound may have moved with nothing here to patch
-				for (int32_t source = 0; source < util::to_underlying(kFirstLocalSource); source++) {
-					sourceValues[source] = sound.globalSourceValues[source];
-				}
-				drumVoice->render(sound.sources[s].drumPatch(), modulatedDrumControls(*paramManager, sourceValues),
-				                  renderBuffer, numSamples, phaseIncrement, sourceAmplitude, amplitudeIncrement);
-			}
-
+			const bool stillGoing = playDrumSynth(*paramManager, s, unisonParts[u].sources[s], renderBuffer, numSamples,
+			                                      phaseIncrement, sourceAmplitude, amplitudeIncrement);
 			if (stereoBuffer) {
 				dsp::addPannedMonoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 			}
-
-			if (timing) {
-				deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), numSamples);
-			}
-
-			// The XIA engines have their own amp envelope: once it's done, so is this part of the voice
-			if (drumVoice->finished()) {
+			if (!stillGoing) {
 				goto instantUnassign;
 			}
 

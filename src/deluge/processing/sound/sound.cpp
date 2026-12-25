@@ -16,8 +16,8 @@
  */
 
 #include "processing/sound/sound.h"
-#include "dsp/block_ops.h"
 #include "definitions_cxx.hpp"
+#include "dsp/block_ops.h"
 #include "dsp/dx/engine.h"
 #include "dsp/oscillators/chip.h"
 #include "dsp/soft_ceiling.h"
@@ -3214,6 +3214,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		    && (paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ)
 		        || (hpfFreq != std::numeric_limits<q31_t>::min()) || (hpfMorph > std::numeric_limits<q31_t>::min()));
 		const int32_t cpuKind = cpuMeterKind(*this);
+		deluge::dsp::drum_synth::soundRender.startSound(); // The first voice to need it reads it again
 		for (auto it = voices_.begin(); it != voices_.end();) {
 			ActiveVoice& voice = *it;
 
@@ -3248,8 +3249,9 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		doPanning = AudioEngine::renderInStereo && shouldDoPanning(pan, &amplitudeL, &amplitudeR);
 		sidePan[0] = amplitudeL;
 		sidePan[1] = amplitudeR;
-		straightFromMono = !voice_rendered_in_stereo && !(doPanning && reverbSendAmount != 0)
-		                   && mayGoStraightFromMono(paramManager, delayWorkingState.doDelay, recorder != nullptr);
+		straightFromMono =
+		    !voice_rendered_in_stereo && !(doPanning && reverbSendAmount != 0)
+		    && mayGoStraightFromMono(paramManager, delayWorkingState.doDelay, recorder != nullptr, doPanning);
 
 		// If just rendered in mono, double that up to stereo now
 		if (straightFromMono) {}
@@ -3303,15 +3305,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	// other engine) skips it altogether.
 	{
 		namespace ds = deluge::dsp::drum_synth;
-		ds::bruno106::Hpf hpf = ds::bruno106::Hpf::FLAT;
-		if (sources[0].oscType == OscType::DRUM_SYNTH && ds::isBruno106(sources[0].drumPatch().engine())) {
-			// Its param (automation and parameter locks) picks it above 0, else the saved switch
-			const int32_t value = ds::DrumControls::toKnob(
-			    paramManager->getPatchedParamSet()->getValue(ds::kDrumControlParams[ds::DrumControls::BRUNO_HPF_SW]));
-			const int32_t option = ds::switchFromValue(std::clamp<int32_t>((value + 0x80) >> 8, 0, 127), 4);
-			hpf = static_cast<ds::bruno106::Hpf>(
-			    (option >= 0) ? option : std::min<uint8_t>(sources[0].drumPatch().get(ds::Patch::BRUNO_HPF), 3));
-		}
+		const ds::bruno106::Hpf hpf = brunoHpfNow(paramManager);
 		if (hpf != ds::bruno106::Hpf::FLAT) {
 			// Its state is made the first time it's needed, straight after this render (no allocator in the render):
 			// the first buffer after switching it on goes through flat
@@ -3348,7 +3342,9 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 			const float clip = deluge::dsp::soft_ceiling::fullScale * 134217728.f
 			                   / static_cast<float>(std::max<int32_t>(volume, 1 << 10));
 			EngineFxState* fx = engineFx_.get();
-			if (deluge::dsp::soft_ceiling::process(sound_stereo, clip, (fx != nullptr) ? &fx->ceiling : nullptr)) {
+			deluge::dsp::soft_ceiling::Limiter* const limiter = (fx != nullptr) ? &fx->ceiling : nullptr;
+			if (straightFromMono ? deluge::dsp::soft_ceiling::process(sound_mono, clip, limiter)
+			                     : deluge::dsp::soft_ceiling::process(sound_stereo, clip, limiter)) {
 				// Loud for the first time: the limiter's state is made straight after this render, as the HPF's above
 				deluge::memory::requestMakeAfterRender(
 				    this, [](void* sound) { (void)static_cast<Sound*>(sound)->engineFx_.getOrMake(); });
@@ -3408,7 +3404,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 }
 
 /// Whether everything render() does to its samples after the voices, but for the volume, reverb send and pan, is off
-bool Sound::mayGoStraightFromMono(ParamManager* paramManager, bool delayOn, bool recording) {
+bool Sound::mayGoStraightFromMono(ParamManager* paramManager, bool delayOn, bool recording, bool panning) {
 	namespace ds = deluge::dsp::drum_synth;
 	if (delayOn || recording || modFXType_ != ModFXType::NONE || isSRREnabled(paramManager)
 	    || isBitcrushingEnabled(paramManager) || hasBassAdjusted(paramManager) || hasTrebleAdjusted(paramManager)
@@ -3419,9 +3415,22 @@ bool Sound::mayGoStraightFromMono(ParamManager* paramManager, bool delayOn, bool
 	if (sources[0].oscType != OscType::DRUM_SYNTH) {
 		return true;
 	}
-	// These have a ceiling, and BRUNO106 its HPF
-	const ds::Engine engine = sources[0].drumPatch().engine();
-	return !(ds::isBruno106(engine) || ds::isBrash101(engine) || ds::isBrophet(engine) || ds::isBroog(engine));
+	// These have a ceiling, which goes by the louder side, and BRUNO106 its HPF
+	return !ds::isSynthEngine(sources[0].drumPatch().engine())
+	       || (!panning && brunoHpfNow(paramManager) == ds::bruno106::Hpf::FLAT);
+}
+
+deluge::dsp::drum_synth::bruno106::Hpf Sound::brunoHpfNow(ParamManager* paramManager) const {
+	namespace ds = deluge::dsp::drum_synth;
+	if (sources[0].oscType != OscType::DRUM_SYNTH || !ds::isBruno106(sources[0].drumPatch().engine())) {
+		return ds::bruno106::Hpf::FLAT;
+	}
+	// Its param (automation and parameter locks) picks it above 0, else the saved switch
+	const int32_t value = ds::DrumControls::toKnob(
+	    paramManager->getPatchedParamSet()->getValue(ds::kDrumControlParams[ds::DrumControls::BRUNO_HPF_SW]));
+	const int32_t option = ds::switchFromValue(std::clamp<int32_t>((value + 0x80) >> 8, 0, 127), 4);
+	return static_cast<ds::bruno106::Hpf>(
+	    (option >= 0) ? option : std::min<uint8_t>(sources[0].drumPatch().get(ds::Patch::BRUNO_HPF), 3));
 }
 
 // This is virtual, and gets extended by drums!

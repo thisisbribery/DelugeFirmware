@@ -266,7 +266,9 @@ public:
 	               uint8_t midiChannel, Song* song) final;
 
 	bool hasFilters();
-	bool mayGoStraightFromMono(ParamManager* paramManager, bool delayOn, bool recording);
+	bool mayGoStraightFromMono(ParamManager* paramManager, bool delayOn, bool recording, bool panning);
+	/// BRUNO106's HPF slider as it is now, FLAT on any other engine
+	[[nodiscard]] deluge::dsp::drum_synth::bruno106::Hpf brunoHpfNow(ParamManager* paramManager) const;
 
 	void sampleZoneChanged(MarkerType markerType, int32_t s, ModelStackWithSoundFlags* modelStack);
 	void setNumUnison(int32_t newNum, ModelStackWithSoundFlags* modelStack);

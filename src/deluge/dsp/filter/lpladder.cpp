@@ -351,7 +351,7 @@ constexpr uint32_t kCongTimes = 69069, kCongMore = 1234567;
 
 } // namespace
 
-/// Both channels a step at a time, bit for bit what doFilterStereoInTurn() makes of them one after the other. Most of
+/// Both channels a step at a time, bit for bit what they'd be one after the other. Most of
 /// what one channel takes on the A9 is waiting for its own multiplies: each needs the last. The other channel's fit in
 /// between, so the two take little longer than one.
 template <LpLadderFilter::Slope kSlope, LpLadderFilter::Input kInput>
@@ -516,10 +516,7 @@ template <LpLadderFilter::Slope kSlope>
 }
 
 [[gnu::hot]] void LpLadderFilter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
-	if ((cpu_meter::variant & cpu_meter::kStereoInTurn) != 0) [[unlikely]] { // TEST BINS ONLY
-		doFilterStereoInTurn(startSample, endSample);
-	}
-	else if (lpfMode == FilterMode::TRANSISTOR_24DB) {
+	if (lpfMode == FilterMode::TRANSISTOR_24DB) {
 		stereoBySettings<Slope::FULL>(startSample, endSample);
 	}
 	else if (lpfMode == FilterMode::TRANSISTOR_12DB) {
@@ -535,92 +532,6 @@ template <LpLadderFilter::Slope kSlope>
 	}
 }
 
-/// TEST BINS ONLY, for timing against
-void LpLadderFilter::doFilterStereoInTurn(q31_t* startSample, q31_t* endSample) {
-
-	// Half ladder
-	if (lpfMode == FilterMode::TRANSISTOR_12DB) {
-
-		q31_t* currentSample = startSample;
-		do {
-			*currentSample = do12dBLPFAny(*currentSample, l);
-			currentSample += 1;
-			*currentSample = do12dBLPFAny(*currentSample, r);
-			currentSample += 1;
-		} while (currentSample < endSample);
-	}
-
-	// Full ladder (regular)
-	else if (lpfMode == FilterMode::TRANSISTOR_24DB) {
-		q31_t* currentSample = startSample;
-		do {
-			*currentSample = do24dBLPFAny(*currentSample, l);
-
-			currentSample += 1;
-			*currentSample = do24dBLPFAny(*currentSample, r);
-
-			currentSample += 1;
-		} while (currentSample < endSample);
-	}
-
-	// Full ladder (drive)
-	else if (lpfMode == FilterMode::TRANSISTOR_24DB_DRIVE) {
-		if (doOversampling) {
-			q31_t* currentSample = startSample;
-			do {
-				// Linear interpolation works surprisingly well here - it doesn't lead to audible aliasing. But its big
-				// problem is that it kills the highest frequencies, which is especially noticeable when resonance is
-				// low. This is because it'll turn all your high sine waves into triangles whose fundamental is lower in
-				// amplitude. Now, if we immediately downsampled that again with no filtering, no problem, because those
-				// new really high harmonics that make it triangular are still there. But after running it through the
-				// ladder filter, those get doubly filtered out, leaving just the reduced-amplitude (fundamental) sine
-				// waves where our old ones were. So instead, we need to do just a little bit more and take one extra,
-				// previous sample into account in our interpolation. This is enough to make the HF loss inaudible
-				// - although we can still see it on the spectrum analysis.
-
-				// Insanely just doubling up our input values to oversample works better than fancy 3-sample
-				// interpolation. And even, making our "interpolated" sample just a 0 and doubling the amplitude of the
-				// actual sample works very nearly as well as this, but gives a little bit more aliasing on high notes
-				// fed in.
-
-				doDriveLPFAny(*currentSample, l);
-
-				// Crude downsampling - just take every second sample, with no anti-aliasing filter. Works fine cos the
-				// ladder LPF filter takes care of lots of those high harmonics!
-				q31_t outputSampleToKeep = doDriveLPFAny(*currentSample, l);
-
-				// Only perform the final saturation stage on this one sample, which we want to keep
-				*currentSample = getTanHUnknown(outputSampleToKeep, 4);
-
-				currentSample += 1;
-				doDriveLPFAny(*currentSample, r);
-
-				// Crude downsampling - just take every second sample, with no anti-aliasing filter. Works fine cos the
-				// ladder LPF filter takes care of lots of those high harmonics!
-				outputSampleToKeep = doDriveLPFAny(*currentSample, r);
-
-				// Only perform the final saturation stage on this one sample, which we want to keep
-				*currentSample = getTanHUnknown(outputSampleToKeep, 4);
-
-				currentSample += 1;
-			} while (currentSample < endSample);
-		}
-
-		else {
-			q31_t* currentSample = startSample;
-			do {
-				q31_t outputSampleToKeep = doDriveLPFAny(*currentSample, l);
-				*currentSample = getTanHUnknown(outputSampleToKeep, 4);
-
-				currentSample += 1;
-				outputSampleToKeep = doDriveLPFAny(*currentSample, r);
-				*currentSample = getTanHUnknown(outputSampleToKeep, 4);
-
-				currentSample += 1;
-			} while (currentSample < endSample);
-		}
-	}
-}
 // A sample at a time, whatever the settings: what the FEEDBACK loop uses, to keep its code small
 [[gnu::always_inline]] inline q31_t LpLadderFilter::do12dBLPFAny(q31_t input, LpLadderState& state) {
 	// For drive filter, apply some heavily lowpassed noise to the filter frequency, to add analog-ness

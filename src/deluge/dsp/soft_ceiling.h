@@ -47,8 +47,12 @@ struct Limiter {
 	for (; i + 4 <= n; i += 4) {
 		most = vmaxq_s32(most, vqabsq_s32(vld1q_s32(p + i)));
 	}
-	if (i < n) { // two left
+	if (i + 2 <= n) {
 		most = vmaxq_s32(most, vcombine_s32(vqabs_s32(vld1_s32(p + i)), vdup_n_s32(0)));
+		i += 2;
+	}
+	if (i < n) { // (only ever in mono)
+		most = vmaxq_s32(most, vcombine_s32(vqabs_s32(vld1_dup_s32(p + i)), vdup_n_s32(0)));
 	}
 	int32x2_t top = vmax_s32(vget_low_s32(most), vget_high_s32(most));
 	top = vpmax_s32(top, top);
@@ -67,6 +71,21 @@ inline void applyGain(int32_t* p, size_t frames, float from, float step) {
 	}
 	if (frames != 0) {
 		vst1_s32(p, vqrdmulh_s32(vld1_s32(p), vget_low_s32(vcvtq_s32_f32(gain))));
+	}
+}
+
+/// The same for one side, to the bit what it does to a pair of the same
+inline void applyGainMono(int32_t* p, size_t frames, float from, float step) {
+	constexpr float kOne = 2147483520.f;
+	const float32x2_t lanes = {1.f, 2.f};
+	float32x2_t gain = vmul_n_f32(vadd_f32(vdup_n_f32(from), vmul_n_f32(lanes, step)), kOne);
+	const float32x2_t move = vdup_n_f32(2.f * step * kOne);
+	for (; frames >= 2; frames -= 2, p += 2) {
+		vst1_s32(p, vqrdmulh_s32(vld1_s32(p), vcvt_s32_f32(gain)));
+		gain = vadd_f32(gain, move);
+	}
+	if (frames != 0) {
+		*p = vget_lane_s32(vqrdmulh_s32(vld1_dup_s32(p), vcvt_s32_f32(gain)), 0);
 	}
 }
 
@@ -90,21 +109,28 @@ inline void roundOff(int32_t* p, size_t n, float knee, float room) {
 	for (; i + 4 <= n; i += 4) {
 		vst1q_s32(p + i, four(vld1q_s32(p + i)));
 	}
-	if (i < n) {
+	if (i + 2 <= n) {
 		vst1_s32(p + i, vget_low_s32(four(vcombine_s32(vld1_s32(p + i), vdup_n_s32(0)))));
+		i += 2;
+	}
+	if (i < n) {
+		p[i] = vgetq_lane_s32(four(vcombine_s32(vld1_dup_s32(p + i), vdup_n_s32(0))), 0);
 	}
 }
 
 /// Keep a track's peaks under kTop, clip being the level that would reach the codec's clipping point. One look at the
 /// buffer when nothing's loud. A track without a limiter yet gets this buffer rounded off instead: true if it needs
-/// one.
-[[gnu::hot]] inline bool process(std::span<StereoSample> buffer, float clip, Limiter* limiter) {
+/// one. The buffer is of StereoSamples, or of int32_t for a track that's the same on both sides.
+template <typename Sample>
+[[gnu::hot]] inline bool process(std::span<Sample> buffer, float clip, Limiter* limiter) {
 	auto* p = reinterpret_cast<int32_t*>(buffer.data());
 	const size_t frames = buffer.size();
+	constexpr size_t kSides = sizeof(Sample) / sizeof(int32_t);
+	constexpr auto gainOver = (kSides == 2) ? applyGain : applyGainMono;
 	if (frames == 0) {
 		return false;
 	}
-	const auto peak = static_cast<float>(peakOf(p, frames * 2));
+	const auto peak = static_cast<float>(peakOf(p, frames * kSides));
 	const float knee = clip * kKnee;
 	const bool loud = peak > knee;
 	if (!loud && (limiter == nullptr || limiter->gain == 1.f)) [[likely]] {
@@ -112,7 +138,7 @@ inline void roundOff(int32_t* p, size_t n, float knee, float room) {
 	}
 	const float room = clip * (kTop - kKnee);
 	if (limiter == nullptr) {
-		roundOff(p, frames * 2, knee, room);
+		roundOff(p, frames * kSides, knee, room);
 		return true;
 	}
 
@@ -125,17 +151,17 @@ inline void roundOff(int32_t* p, size_t n, float knee, float room) {
 	const float from = limiter->gain;
 	if (target < from) {
 		const size_t attack = std::min(frames, kAttack);
-		applyGain(p, attack, from, (target - from) / static_cast<float>(attack));
-		applyGain(p + attack * 2, frames - attack, target, 0.f);
+		gainOver(p, attack, from, (target - from) / static_cast<float>(attack));
+		gainOver(p + attack * kSides, frames - attack, target, 0.f);
 		limiter->gain = target;
-		roundOff(p, attack * 2, clip * kTop, clip * (kSafety - kTop));
+		roundOff(p, attack * kSides, clip * kTop, clip * (kSafety - kTop));
 		return false;
 	}
 	float to = from + (target - from) * std::min(static_cast<float>(frames) * (1.f / kRelease), 1.f);
 	if (to > 0.9999f) {
 		to = 1.f;
 	}
-	applyGain(p, frames, from, (to - from) / static_cast<float>(frames));
+	gainOver(p, frames, from, (to - from) / static_cast<float>(frames));
 	limiter->gain = to;
 	return false;
 }
