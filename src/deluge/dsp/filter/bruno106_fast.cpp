@@ -94,6 +94,116 @@ struct Kernel {
 	}
 };
 
+/// With no resonance (or faded out near the top of the cutoff) nothing goes round the filter: its four poles are all
+/// that's left of a sample, bit for bit. (squash and square: a clipped sample's last after the resonance has gone)
+[[gnu::always_inline]] inline bool isOpen(const Coefs& c, const State& s) {
+	return ((c.squash >> 16) | c.feedback | s.squash | s.square) == 0;
+}
+
+/// Kernel's four poles alone, for 4 samples or more. With nothing coming back, a sample needn't wait for the one
+/// before: each pass runs the four poles on four samples, the last pole on the oldest, so none waits for another.
+/// (outGain as BRUNO106 takes it: BRASH101's is four times its own)
+template <Pole kPole>
+[[gnu::noinline]] void runOpen(q31_t* sample, int32_t n, int32_t increment, State& state, const Coefs& c,
+                               q31_t outGain) {
+	const uint32_t gains = pair(c.inMain, outGain);
+	const q31_t g = poleGain<kPole>(c.g);
+	q31_t s0 = state.s0, s1 = state.s1, s2 = state.s2, s3 = state.s3;
+	auto in = [&]() __attribute__((always_inline)) {
+		const q31_t x = mulLow(*sample, gains) << 1;
+		sample += increment;
+		return x;
+	};
+	auto out = [&](q31_t y) __attribute__((always_inline)) { return lshiftAndSaturate<6>(mulHigh(y, gains)); };
+	const q31_t* const end = sample + n * increment;
+	// Into step
+	q31_t y1 = onePole<kPole>(in(), s0, g);
+	q31_t y2 = onePole<kPole>(y1, s1, g);
+	y1 = onePole<kPole>(in(), s0, g);
+	q31_t y3 = onePole<kPole>(y2, s2, g);
+	y2 = onePole<kPole>(y1, s1, g);
+	y1 = onePole<kPole>(in(), s0, g);
+#if defined(__arm__)
+	// (in an order worked out for the A9: bench/prof/eng15/filters/sched.py)
+	const int32_t step = increment * static_cast<int32_t>(sizeof(q31_t));
+	q31_t x, y;
+	if constexpr (kPole == Pole::FROM_STATE) {
+		asm volatile("1:\n"
+		             "sub %[x], %[y1], %[s1]\n"
+		             "sub %[y], %[y2], %[s2]\n"
+		             "smmlar %[y2], %[x], %[g], %[s1]\n"
+		             "sub %[x], %[y3], %[s3]\n"
+		             "smmlar %[y3], %[y], %[g], %[s2]\n"
+		             "ldr %[y], [%[p]], %[step]\n"
+		             "smmlar %[x], %[x], %[g], %[s3]\n"
+		             "smulwb %[y], %[y], %[gains]\n"
+		             "rsb %[s3], %[s3], %[x], lsl #1\n"
+		             "rsb %[y], %[s0], %[y], lsl #1\n"
+		             "smulwt %[x], %[x], %[gains]\n"
+		             "smmlar %[y1], %[y], %[g], %[s0]\n"
+		             "ssat %[x], #26, %[x]\n"
+		             "rsb %[s1], %[s1], %[y2], lsl #1\n"
+		             "lsl %[x], %[x], #6\n"
+		             "cmp %[p], %[end]\n"
+		             "str %[x], [%[p], -%[step], lsl #2]\n"
+		             "rsb %[s0], %[s0], %[y1], lsl #1\n"
+		             "rsb %[s2], %[s2], %[y3], lsl #1\n"
+		             "bne 1b\n"
+		             : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3), [y1] "+r"(y1), [y2] "+r"(y2),
+		               [y3] "+r"(y3), [p] "+r"(sample), [x] "=&r"(x), [y] "=&r"(y)
+		             : [g] "r"(g), [gains] "r"(gains), [step] "r"(step), [end] "r"(end)
+		             : "cc", "memory");
+	}
+	else {
+		asm volatile("1:\n"
+		             "sub %[x], %[s2], %[y2]\n"
+		             "sub %[y], %[s3], %[y3]\n"
+		             "smmlar %[y], %[y], %[g], %[y3]\n"
+		             "smmlar %[y3], %[x], %[g], %[y2]\n"
+		             "sub %[x], %[s1], %[y1]\n"
+		             "smmlar %[y2], %[x], %[g], %[y1]\n"
+		             "ldr %[x], [%[p]], %[step]\n"
+		             "rsb %[s2], %[s2], %[y3], lsl #1\n"
+		             "smulwb %[x], %[x], %[gains]\n"
+		             "rsb %[s3], %[s3], %[y], lsl #1\n"
+		             "lsl %[x], %[x], #1\n"
+		             "smulwt %[y], %[y], %[gains]\n"
+		             "rsb %[s1], %[s1], %[y2], lsl #1\n"
+		             "sub %[y1], %[s0], %[x]\n"
+		             "smmlar %[y1], %[y1], %[g], %[x]\n"
+		             "cmp %[p], %[end]\n"
+		             "ssat %[y], #26, %[y]\n"
+		             "rsb %[s0], %[s0], %[y1], lsl #1\n"
+		             "lsl %[y], %[y], #6\n"
+		             "str %[y], [%[p], -%[step], lsl #2]\n"
+		             "bne 1b\n"
+		             : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3), [y1] "+r"(y1), [y2] "+r"(y2),
+		               [y3] "+r"(y3), [p] "+r"(sample), [x] "=&r"(x), [y] "=&r"(y)
+		             : [g] "r"(g), [gains] "r"(gains), [step] "r"(step), [end] "r"(end)
+		             : "cc", "memory");
+	}
+#else
+	do {
+		q31_t* const to = sample - 3 * increment;
+		const q31_t y = onePole<kPole>(y3, s3, g);
+		y3 = onePole<kPole>(y2, s2, g);
+		y2 = onePole<kPole>(y1, s1, g);
+		y1 = onePole<kPole>(in(), s0, g);
+		*to = out(y);
+	} while (sample != end);
+#endif
+	// and out of it
+	sample[-3 * increment] = out(onePole<kPole>(y3, s3, g));
+	y3 = onePole<kPole>(y2, s2, g);
+	sample[-2 * increment] = out(onePole<kPole>(y3, s3, g));
+	y3 = onePole<kPole>(onePole<kPole>(y1, s1, g), s2, g);
+	sample[-increment] = out(onePole<kPole>(y3, s3, g));
+	state.s0 = s0;
+	state.s1 = s1;
+	state.s2 = s2;
+	state.s3 = s3;
+}
+
 /// The coefficients part way from one buffer's to the next: part j of 2^shift
 Coefs between(const Coefs& a, const Coefs& b, int32_t j, int32_t shift) {
 	auto mid = [&](q31_t from, q31_t to) { return from + ((to - from) >> shift) * j; };
@@ -222,6 +332,12 @@ void Bruno106FastFilter::run(q31_t* sample, int32_t n, int32_t increment, State&
 		const int32_t count = std::min(length, n);
 		n -= count;
 		auto go = [&]<Pole kPole>() __attribute__((always_inline)) {
+			if (count >= 4 && isOpen(c, state)) {
+				const q31_t gain = kSh101 ? (outGain & ~0xFFFF) << 2 : outGain;
+				runOpen<kPole>(sample, count, increment, state, c, gain);
+				sample += count * increment;
+				return;
+			}
 			Kernel<kSh101, kPole> kernel(c, state, outGain);
 			int32_t left = count;
 			do {

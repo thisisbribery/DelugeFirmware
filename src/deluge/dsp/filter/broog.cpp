@@ -210,17 +210,6 @@ constexpr float kTopCorner = 1.4f;
 	const q31_t along = static_cast<q31_t>((static_cast<uint32_t>(held) << 14) ^ 0x80000000u); // from its middle
 	return addMulLow(static_cast<q31_t>(piece), along, piece);
 }
-/// The coefficients packed two to a register
-struct Packed {
-	uint32_t c01, c23;
-	uint32_t qStep;
-	q31_t g; ///< as poleGain<>()
-};
-template <Pole kPole>
-[[gnu::always_inline]] inline Packed pack(const Coefs& c) {
-	return {c.c01, c.c23, c.qStep, poleGain<kPole>(c.g)};
-}
-
 /// 2y - s, a stage's integrator after it (its own instruction, so the compiler doesn't take the four to NEON)
 [[gnu::always_inline]] inline q31_t past(q31_t y, q31_t s) {
 #if defined(__arm__)
@@ -268,137 +257,174 @@ template <Pole kPole>
 	}
 	return y;
 }
-/// n samples (at least 1) in place, from the pair's input to the last stage, coefs(i) being sample i's (from -1, the
-/// last buffer's last). Each pass runs
-/// one sample's pair beside the stages of the one before, so the state between buffers is a sample's pair without its
-/// stages, and there's a word in front of the samples for the first pass's output to go to.
-template <Pole kPole>
-[[gnu::always_inline]] inline void ladder(q31_t* sample, int32_t n, State& state, q31_t bias, auto coefs) {
-	const uint32_t* const table = kPair.data() + kPairPieces / 2;
-	q31_t s0 = state.s[0], s1 = state.s[1], s2 = state.s[2], s3 = state.s[3], u = state.u;
-	for (int32_t i = 0; i < n; i++) {
-		const Packed& c = coefs(i - 1);
-		const q31_t last = u;
-		const q31_t arg = solve(last, s0, s1, s2, s3, c.c01, c.c23, c.qStep, bias);
-		u = drive(last, arg, sample[i], c.qStep, table);
-		q31_t y = stage<kPole>(last, s0, c.g);
-		y = stage<kPole>(y, s1, c.g);
-		y = stage<kPole>(y, s2, c.g);
-		sample[i - 1] = stage<kPole>(y, s3, c.g);
+/// What ladderHeld() needs besides the coefficients: the way in and out
+struct Ends {
+	q31_t in, out;      ///< The gains of a sample on its way in and of the last stage on its way out
+	q31_t offset;       ///< The output's rest, to take off
+	const q31_t* start; ///< The first sample if the one before it is another buffer's, null if it's this one's
+	/// A sample out, from the last stage's
+	[[nodiscard]] [[gnu::always_inline]] q31_t give(q31_t y) const {
+		return lshiftAndSaturate<2>(multiply_accumulate_32x32_rshift32_rounded(offset, y, out));
 	}
-	sample[n - 1] = peek<kPole>(u, s0, s1, s2, s3, coefs(n - 1).g);
-	state = {{s0, s1, s2, s3}, u};
-}
-
+};
+/// All its loop reads, on the stack, where it takes no register
+struct Held {
+	Ends ends;
+	q31_t bias;
+	uint32_t qStep;
+	const q31_t* end; ///< The sample to stop at
+	const uint32_t* table;
+};
 #if defined(__arm__)
-/// ladder() on one set of coefficients, its loop by hand. The compiler runs the stages and
-/// then the pair, at twice the cycles; interleaved, each waits for its multiplies while the other works.
-template <Pole kPole>
-[[gnu::noinline]] void ladderHeld(q31_t* sample, int32_t n, State& state, const Coefs& coefs) {
-	const uint32_t* const table = kPair.data() + kPairPieces / 2;
-	const Packed c = pack<kPole>(coefs);
-	const q31_t bias = coefs.bias;
-	const q31_t* const end = --sample + n; // (the word in front)
+// The loop by hand, in an order worked out for the A9 (harness: bench/prof/eng15/filters/sched.py): the stages for the
+// last sample's pair and the pair for this one run side by side, each waiting for its multiplies while the other works.
+// A sample is written a pass after it's read. A buffer's first pass has the last buffer's to finish, whose output has
+// gone already: strne skips it (the flags are equal on the way in then, and not on the way round). a comes in with bias
+// in it.
+// clang-format off
+#define BROOG_LADDER_FROM_STATE \
+	"sub %[y], %[u], %[s0]\n" \
+	"ldr %[x], %[in]\n" \
+	"ldr %[t], [%[p]], %[step]\n" \
+	"smlawb %[a], %[s0], %[c01], %[a]\n" \
+	"smmlar %[y], %[y], %[g], %[s0]\n" \
+	"rsb %[s0], %[s0], %[y], lsl #1\n" \
+	"smlawt %[a], %[s1], %[c01], %[a]\n" \
+	"smmul %[x], %[t], %[x]\n" \
+	"sub %[y], %[y], %[s1]\n" \
+	"smlawb %[a], %[s2], %[c23], %[a]\n" \
+	"smmlar %[y], %[y], %[g], %[s1]\n" \
+	"smlawb %[a], %[u], %[qs], %[a]\n" \
+	"smlawt %[a], %[s3], %[c23], %[a]\n" \
+	"sub %[t], %[y], %[s2]\n" \
+	"qdadd %[x], %[a], %[x]\n" \
+	"ssat %[x], #26, %[x]\n" \
+	"smmlar %[t], %[t], %[g], %[s2]\n" \
+	"sub %[a], %[t], %[s3]\n" \
+	"rsb %[s1], %[s1], %[y], lsl #1\n" \
+	"smmlar %[a], %[a], %[g], %[s3]\n" \
+	"rsb %[s2], %[s2], %[t], lsl #1\n" \
+	"lsl %[t], %[x], #14\n" \
+	"asr %[x], %[x], #18\n" \
+	"ldr %[y], %[table]\n" \
+	"ldr %[x], [%[y], %[x], lsl #2]\n" \
+	"add %[t], %[t], #0x80000000\n" \
+	"ldr %[y], %[out]\n" \
+	"rsb %[s3], %[s3], %[a], lsl #1\n" \
+	"smlawb %[x], %[t], %[x], %[x]\n" \
+	"ldr %[t], %[offset]\n" \
+	"smmlar %[y], %[a], %[y], %[t]\n" \
+	"ssat %[y], #30, %[y]\n" \
+	"ldr %[a], %[end]\n" \
+	"lsl %[y], %[y], #2\n" \
+	"strne %[y], [%[p], #-2*%c[step]]\n" \
+	"sub %[x], %[x], %[u], lsl #2\n" \
+	"smlawt %[u], %[x], %[qs], %[u]\n" \
+	"cmp %[p], %[a]\n" \
+	"ldr %[a], %[bias]\n"
+// (counted from their inputs, the stages need a register more: qStep's)
+#define BROOG_LADDER_FROM_INPUT \
+	"sub %[y], %[s0], %[u]\n" \
+	"ldr %[t], [%[p]], %[step]\n" \
+	"smlawb %[a], %[s0], %[c01], %[a]\n" \
+	"smmlar %[y], %[y], %[g], %[u]\n" \
+	"ldr %[x], %[in]\n" \
+	"smlawt %[a], %[s1], %[c01], %[a]\n" \
+	"rsb %[s0], %[s0], %[y], lsl #1\n" \
+	"ldr %[d], %[qs]\n" \
+	"smmul %[x], %[t], %[x]\n" \
+	"smlawb %[a], %[s2], %[c23], %[a]\n" \
+	"sub %[t], %[s1], %[y]\n" \
+	"smmlar %[t], %[t], %[g], %[y]\n" \
+	"smlawb %[a], %[u], %[d], %[a]\n" \
+	"smlawt %[a], %[s3], %[c23], %[a]\n" \
+	"sub %[d], %[s2], %[t]\n" \
+	"qdadd %[a], %[a], %[x]\n" \
+	"ssat %[a], #26, %[a]\n" \
+	"rsb %[s1], %[s1], %[t], lsl #1\n" \
+	"lsl %[x], %[a], #14\n" \
+	"smmlar %[d], %[d], %[g], %[t]\n" \
+	"sub %[t], %[s3], %[d]\n" \
+	"rsb %[s2], %[s2], %[d], lsl #1\n" \
+	"ldr %[y], %[table]\n" \
+	"add %[x], %[x], #0x80000000\n" \
+	"asr %[a], %[a], #18\n" \
+	"ldr %[y], [%[y], %[a], lsl #2]\n" \
+	"smmlar %[t], %[t], %[g], %[d]\n" \
+	"ldr %[d], %[out]\n" \
+	"ldr %[a], %[offset]\n" \
+	"smlawb %[x], %[x], %[y], %[y]\n" \
+	"smmlar %[d], %[t], %[d], %[a]\n" \
+	"ldr %[a], %[qs]\n" \
+	"ldr %[y], %[end]\n" \
+	"sub %[x], %[x], %[u], lsl #2\n" \
+	"ssat %[d], #30, %[d]\n" \
+	"smlawt %[u], %[x], %[a], %[u]\n" \
+	"lsl %[d], %[d], #2\n" \
+	"rsb %[s3], %[s3], %[t], lsl #1\n" \
+	"strne %[d], [%[p], #-2*%c[step]]\n" \
+	"cmp %[p], %[y]\n" \
+	"ldr %[a], %[bias]\n"
+// clang-format on
+#endif
+
+/// n samples (at least 1) in place on one set of coefficients, kStride apart, kick being added to the first one's way
+/// into the pair. Each pass runs one sample's pair beside the stages of the one before, so the state between buffers is
+/// a sample's pair without its stages. Within a buffer, a run finishes the last sample of the one before on its own
+/// coefficients.
+template <Pole kPole, int32_t kStride>
+[[gnu::noinline]] void ladderHeld(q31_t* sample, int32_t n, State& state, const Coefs& coefs, q31_t kick,
+                                  const Ends& ends) {
+	Held held{ends, coefs.bias, coefs.qStep, sample + n * kStride, kPair.data() + kPairPieces / 2};
+	const q31_t g = poleGain<kPole>(coefs.g);
+	const uint32_t c01 = coefs.c01, c23 = coefs.c23;
 	q31_t s0 = state.s[0], s1 = state.s[1], s2 = state.s[2], s3 = state.s[3], u = state.u;
-	q31_t a, x, y, t;
-	const uint32_t c01 = c.c01, c23 = c.c23, qStep = c.qStep;
-	const q31_t g = c.g;
+	q31_t* p = sample;
+#if defined(__arm__)
+	constexpr int32_t kStep = kStride * static_cast<int32_t>(sizeof(q31_t));
+	q31_t a = held.bias + kick, x, y;
+	auto t = reinterpret_cast<q31_t>(ends.start);
 	if constexpr (kPole == Pole::FROM_STATE) {
-		asm volatile("1:\n"
-		             "ldr %[a], %[bias]\n"
-		             "sub %[y], %[u], %[s0]\n"
-		             "smlawb %[a], %[s0], %[c01], %[a]\n"
-		             "smmlar %[y], %[y], %[g], %[s0]\n"
-		             "smlawt %[a], %[s1], %[c01], %[a]\n"
-		             "ldr %[x], [%[p], #4]\n"
-		             "smlawb %[a], %[s2], %[c23], %[a]\n"
-		             "smlawt %[a], %[s3], %[c23], %[a]\n"
-		             "rsb %[s0], %[s0], %[y], lsl #1\n"
-		             "sub %[y], %[y], %[s1]\n"
-		             "smlawb %[a], %[u], %[qs], %[a]\n"
-		             "smmlar %[y], %[y], %[g], %[s1]\n"
-		             "qadd %[a], %[a], %[x]\n"
-		             "ldr %[x], %[table]\n"
-		             "ssat %[a], #26, %[a]\n"
-		             "asr %[t], %[a], #18\n"
-		             "lsl %[a], %[a], #14\n"
-		             "ldr %[t], [%[x], %[t], lsl #2]\n"
-		             "add %[a], %[a], #0x80000000\n"
-		             "rsb %[s1], %[s1], %[y], lsl #1\n"
-		             "sub %[y], %[y], %[s2]\n"
-		             "smmlar %[y], %[y], %[g], %[s2]\n"
-		             "smlawb %[a], %[a], %[t], %[t]\n"
-		             "rsb %[s2], %[s2], %[y], lsl #1\n"
-		             "sub %[y], %[y], %[s3]\n"
-		             "smmlar %[y], %[y], %[g], %[s3]\n"
-		             "sub %[a], %[a], %[u], lsl #2\n"
-		             "smlawt %[u], %[a], %[qs], %[u]\n"
-		             "ldr %[x], %[end]\n"
-		             "rsb %[s3], %[s3], %[y], lsl #1\n"
-		             "str %[y], [%[p]], #4\n"
-		             "cmp %[p], %[x]\n"
-		             "bne 1b\n"
-		             : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3), [u] "+r"(u), [p] "+r"(sample),
-		               [a] "=&r"(a), [x] "=&r"(x), [y] "=&r"(y), [t] "=&r"(t)
-		             : [c01] "r"(c01), [c23] "r"(c23), [qs] "r"(qStep), [g] "r"(g), [bias] "m"(bias),
-		               [table] "m"(table), [end] "m"(end)
+		const uint32_t qStep = held.qStep;
+		asm volatile("cmp %[p], %[t]\n"
+		             "1:\n" BROOG_LADDER_FROM_STATE "bne 1b\n"
+		             : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3), [u] "+r"(u), [p] "+r"(p),
+		               [a] "+r"(a), [x] "=&r"(x), [y] "=&r"(y), [t] "+r"(t)
+		             : [c01] "r"(c01), [c23] "r"(c23), [qs] "r"(qStep), [g] "r"(g), [bias] "m"(held.bias),
+		               [table] "m"(held.table), [end] "m"(held.end), [in] "m"(held.ends.in), [out] "m"(held.ends.out),
+		               [offset] "m"(held.ends.offset), [step] "i"(kStep)
 		             : "cc", "memory");
 	}
 	else {
-		// As above but for the stages, counted from their inputs, which need a register more: qStep's
 		q31_t d;
-		asm volatile("1:\n"
-		             "ldr %[a], %[bias]\n"
-		             "sub %[d], %[s0], %[u]\n"
-		             "ldr %[x], %[qs]\n"
-		             "smlawb %[a], %[s0], %[c01], %[a]\n"
-		             "smmlar %[y], %[d], %[g], %[u]\n"
-		             "smlawt %[a], %[s1], %[c01], %[a]\n"
-		             "smlawb %[a], %[s2], %[c23], %[a]\n"
-		             "smlawt %[a], %[s3], %[c23], %[a]\n"
-		             "rsb %[s0], %[s0], %[y], lsl #1\n"
-		             "sub %[d], %[s1], %[y]\n"
-		             "smlawb %[a], %[u], %[x], %[a]\n"
-		             "ldr %[x], [%[p], #4]\n"
-		             "smmlar %[y], %[d], %[g], %[y]\n"
-		             "qadd %[a], %[a], %[x]\n"
-		             "ldr %[x], %[table]\n"
-		             "ssat %[a], #26, %[a]\n"
-		             "asr %[t], %[a], #18\n"
-		             "lsl %[a], %[a], #14\n"
-		             "ldr %[t], [%[x], %[t], lsl #2]\n"
-		             "add %[a], %[a], #0x80000000\n"
-		             "rsb %[s1], %[s1], %[y], lsl #1\n"
-		             "sub %[d], %[s2], %[y]\n"
-		             "smmlar %[y], %[d], %[g], %[y]\n"
-		             "smlawb %[a], %[a], %[t], %[t]\n"
-		             "ldr %[x], %[qs]\n"
-		             "rsb %[s2], %[s2], %[y], lsl #1\n"
-		             "sub %[d], %[s3], %[y]\n"
-		             "smmlar %[y], %[d], %[g], %[y]\n"
-		             "sub %[a], %[a], %[u], lsl #2\n"
-		             "smlawt %[u], %[a], %[x], %[u]\n"
-		             "ldr %[x], %[end]\n"
-		             "rsb %[s3], %[s3], %[y], lsl #1\n"
-		             "str %[y], [%[p]], #4\n"
-		             "cmp %[p], %[x]\n"
-		             "bne 1b\n"
-		             : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3), [u] "+r"(u), [p] "+r"(sample),
-		               [a] "=&r"(a), [x] "=&r"(x), [y] "=&r"(y), [t] "=&r"(t), [d] "=&r"(d)
-		             : [c01] "r"(c01), [c23] "r"(c23), [g] "r"(g), [qs] "m"(qStep), [bias] "m"(bias),
-		               [table] "m"(table), [end] "m"(end)
+		asm volatile("cmp %[p], %[t]\n"
+		             "1:\n" BROOG_LADDER_FROM_INPUT "bne 1b\n"
+		             : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3), [u] "+r"(u), [p] "+r"(p),
+		               [a] "+r"(a), [x] "=&r"(x), [y] "=&r"(y), [t] "+r"(t), [d] "=&r"(d)
+		             : [c01] "r"(c01), [c23] "r"(c23), [g] "r"(g), [qs] "m"(held.qStep), [bias] "m"(held.bias),
+		               [table] "m"(held.table), [end] "m"(held.end), [in] "m"(held.ends.in), [out] "m"(held.ends.out),
+		               [offset] "m"(held.ends.offset), [step] "i"(kStep)
 		             : "cc", "memory");
 	}
-	*sample = peek<kPole>(u, s0, s1, s2, s3, g);
+#else
+	for (int32_t i = 0; i < n; i++, p += kStride) {
+		const q31_t last = u;
+		const q31_t arg = solve(last, s0, s1, s2, s3, c01, c23, held.qStep, held.bias + kick);
+		kick = 0;
+		const q31_t in = multiply_32x32_rshift32(*p, ends.in);
+		u = drive(last, add_saturate(arg, add_saturate(in, in)), 0, held.qStep, held.table);
+		q31_t y = stage<kPole>(last, s0, g);
+		y = stage<kPole>(y, s1, g);
+		y = stage<kPole>(y, s2, g);
+		y = stage<kPole>(y, s3, g);
+		if (p != ends.start) {
+			p[-kStride] = ends.give(y);
+		}
+	}
+#endif
+	p[-kStride] = ends.give(peek<kPole>(u, s0, s1, s2, s3, g));
 	state = {{s0, s1, s2, s3}, u};
 }
-#else
-template <Pole kPole>
-void ladderHeld(q31_t* sample, int32_t n, State& state, const Coefs& coefs) {
-	const Packed c = pack<kPole>(coefs);
-	ladder<kPole>(sample, n, state, coefs.bias, [&](int32_t) -> const Packed& { return c; });
-}
-#endif
 
 /// What the ladder needs inside the voice FEEDBACK loop. There the next sample waits for this one's output, so that
 /// comes straight from the pair's: a share of it, and a sum of what the stages hold, worked out while the feedback goes
@@ -651,7 +677,9 @@ template <Pole kPole>
 	u = multiply_accumulate_32x32_rshift32_rounded(u, to - (u << 2), c.step);
 	return y;
 }
-/// n samples (at least 1) in place, as ladder(): each pass on the coefficients of the sample before, from coefs[-1]
+/// n samples (at least 1) in place, from the pair's input to the last stage, as ladderHeld() but each pass on the
+/// coefficients of the sample before, from coefs[-1], and with a word in front of the samples for the first pass's
+/// output to go to
 template <Pole kPole>
 [[gnu::noinline]] void ladderSwept(q31_t* sample, int32_t n, State& state, q31_t bias, const Swept* coefs) {
 	const uint32_t* const table = kPair.data() + kPairPieces / 2;
@@ -1107,7 +1135,7 @@ q31_t BroogFilter::setConfig(q31_t frequency, q31_t resonance, FilterMode mode, 
 	return filterGain;
 }
 
-const float* BroogFilter::prepare(int32_t numSamples) {
+[[gnu::noinline]] const float* BroogFilter::prepareMoved(int32_t numSamples) {
 	// A BROOG voice's FILTER MOD, if its engine left any for this buffer
 	auto& fm = drum_synth::broog::filterFm;
 	const float* octaves = (fm.numSamples >= numSamples) ? fm.octaves.data() : nullptr;
@@ -1123,6 +1151,13 @@ const float* BroogFilter::prepare(int32_t numSamples) {
 		corner(w);
 		dirty_ = slow; // (back to where it was once it stops)
 	}
+	return octaves;
+}
+
+[[gnu::always_inline]] inline const float* BroogFilter::prepare(int32_t numSamples) {
+	// (most buffers have nothing to work out)
+	const bool idle = !dirty_ && drum_synth::broog::filterFm.numSamples <= 0;
+	const float* const octaves = idle ? nullptr : prepareMoved(numSamples);
 	primed_ = true;
 	since_ = static_cast<uint8_t>(std::min<int32_t>(since_ + numSamples, 255));
 	return octaves;
@@ -1134,25 +1169,45 @@ q31_t BroogFilter::hiss() {
 	return static_cast<int32_t>(seed_) >> 20;
 }
 
-void BroogFilter::run(q31_t* sample, int32_t n, State& state, const Coefs* before) const {
-	// Runs a buffer is split into while the cutoff moves: 1, 2 or 4 (as a shift)
-	// (a jump in a short buffer too)
-	const int32_t longest = (jump_ && n <= kRun) ? kRun / 4 : kRun;
-	const int32_t shift = (before == nullptr || n <= longest) ? 0 : (n <= 2 * longest) ? 1 : 2;
-	auto held = [&](int32_t count, const Coefs& c) {
-		(c.g < (1 << 30)) ? ladderHeld<Pole::FROM_STATE>(sample, count, state, c)
-		                  : ladderHeld<Pole::FROM_INPUT>(sample, count, state, c);
-	};
-	if (shift == 0) [[likely]] {
-		held(n, now_);
-		return;
-	}
+namespace {
+/// n samples on one set of coefficients
+template <int32_t kStride>
+[[gnu::always_inline]] inline void runHeld(q31_t* sample, int32_t n, State& state, const Coefs& c, q31_t kick,
+                                           const Ends& ends) {
+	(c.g < (1 << 30)) ? ladderHeld<Pole::FROM_STATE, kStride>(sample, n, state, c, kick, ends)
+	                  : ladderHeld<Pole::FROM_INPUT, kStride>(sample, n, state, c, kick, ends);
+}
+
+/// On the coefficients part way from one buffer's to the next, 1 << shift steps of up to longest samples
+[[gnu::noinline]] void runMoving(q31_t* sample, int32_t n, int32_t stride, State& state, const Coefs& before,
+                                 const Coefs& now, int32_t shift, int32_t longest, q31_t kick, Ends ends) {
 	for (int32_t j = 1; n > 0; j++) {
 		const int32_t count = std::min(longest, n);
-		held(count, between(*before, now_, std::min<int32_t>(j, 1 << shift), shift));
+		const Coefs c = between(before, now, std::min<int32_t>(j, 1 << shift), shift);
+		(stride == 1) ? runHeld<1>(sample, count, state, c, kick, ends)
+		              : runHeld<2>(sample, count, state, c, kick, ends);
+		kick = 0;
+		ends.start = nullptr;
 		n -= count;
-		sample += count;
+		sample += count * stride;
 	}
+}
+} // namespace
+
+template <int32_t kStride>
+[[gnu::always_inline]] inline void BroogFilter::run(q31_t* sample, int32_t n, State& state, const Coefs* before,
+                                                    q31_t kick) const {
+	const Ends ends{in_, out_, outOffset(), sample};
+	if (before != nullptr) [[unlikely]] {
+		// Runs a buffer is split into while the cutoff moves: 1, 2 or 4 (as a shift)
+		// (a jump in a short buffer too)
+		const int32_t longest = (jump_ && n <= kRun) ? kRun / 4 : kRun;
+		if (n > longest) {
+			runMoving(sample, n, kStride, state, *before, now_, (n <= 2 * longest) ? 1 : 2, longest, kick, ends);
+			return;
+		}
+	}
+	runHeld<kStride>(sample, n, state, now_, kick, ends);
 }
 
 // FILTER MOD at audio rate: each sample its own corner. The coefficients come first, the same for both channels.
@@ -1181,30 +1236,37 @@ void BroogFilter::runSwept(q31_t* const* at, int32_t channels, int32_t n, const 
 }
 
 template <int32_t kChannels>
-void BroogFilter::filter(q31_t* sample, int32_t n) {
+[[gnu::noinline]] void BroogFilter::filterSwept(q31_t* sample, int32_t n, const float* octaves, q31_t kick) {
 	Work work[kChannels];
+	const Levels levels{in_, out_, outOffset()};
+	levels.take<kChannels>(sample, work, n);
+	for (int32_t c = 0; c < kChannels; c++) {
+		q31_t* const at = work[c].at;
+		at[0] = add_saturate(at[0], (c == 0) ? kick : -kick);
+	}
+	q31_t* const at[2] = {work[0].at, work[kChannels - 1].at};
+	runSwept(at, kChannels, n, octaves);
+	levels.give<kChannels>(sample, work, n);
+}
+
+template <int32_t kChannels>
+void BroogFilter::filter(q31_t* sample, int32_t n) {
 	while (n > 0) {
 		const int32_t count = std::min(n, kLongest);
-		const Coefs before = now_;
 		const bool wasPrimed = primed_;
+		const Coefs before = now_;
 		const float* const octaves = prepare(count);
-		const bool moving = wasPrimed && now_.g != before.g;
 		const q31_t kick = hiss();
-		const Levels levels{in_, out_, outOffset()};
-		levels.take<kChannels>(sample, work, count);
-		for (int32_t c = 0; c < kChannels; c++) {
-			State& state = (c == 0) ? l : r;
-			q31_t* const at = work[c].at;
-			at[0] = add_saturate(at[0], (c == 0) ? kick : -kick);
-			if (octaves == nullptr) [[likely]] {
-				run(at, count, state, moving ? &before : nullptr);
+		if (octaves == nullptr) [[likely]] {
+			const Coefs* const from = (wasPrimed && now_.g != before.g) ? &before : nullptr;
+			run<kChannels>(sample, count, l, from, kick);
+			if constexpr (kChannels == 2) {
+				run<kChannels>(sample + 1, count, r, from, -kick);
 			}
 		}
-		if (octaves != nullptr) {
-			q31_t* const at[2] = {work[0].at, work[kChannels - 1].at};
-			runSwept(at, kChannels, count, octaves);
+		else {
+			filterSwept<kChannels>(sample, count, octaves, kick);
 		}
-		levels.give<kChannels>(sample, work, count);
 		sample += count * kChannels;
 		n -= count;
 	}
@@ -1221,7 +1283,8 @@ void BroogFilter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
 
 template <int32_t kChannels>
 void BroogFilter::feedback(q31_t* sample, int32_t n, int32_t stride, FeedbackChannel* const* fb, q31_t gain) {
-	const float* const octaves = prepare(n);
+	const float* const octaves = prepareMoved(n);
+	primed_ = true;
 	since_ = kHold;
 	const q31_t kick = hiss() << 5; // (in the pair's output here: 1 = 2^28)
 	l.u += kick;
@@ -1234,7 +1297,7 @@ void BroogFilter::feedback(q31_t* sample, int32_t n, int32_t stride, FeedbackCha
 		for (int32_t i = 0; i < n; i += kSweep) {
 			const bool coarse = drum_synth::broog::filterFm.coarse;
 			sweepFor(drum_synth::broog::filterFm)(coefs + i, std::min(n - i, kSweep), octaves + (coarse ? i >> 2 : i),
-			                               ladderCorner(), k_, true);
+			                                      ladderCorner(), k_, true);
 		}
 		coefs[-1] = coefs[0];
 		for (int32_t c = 0; c < kChannels; c++) {
