@@ -358,7 +358,7 @@ struct Blamp {
 	const int32_t direness = ::AudioEngine::cpuDireness;
 	const uint32_t was = (v.rough >> i) & 1u & (i < Edgy::kSmooth);
 	const uint32_t now =
-	    i < Edgy::kSmooth && direness > 0 && (cpu_meter::variant & 16) == 0 && getTableNumber(inc).first < direness + 6;
+	    i < Edgy::kSmooth && direness > 0 && (cpu_meter::variant & cpu_meter::kKeepSmooth) == 0 && getTableNumber(inc).first < direness + 6;
 	v.rough = static_cast<uint8_t>(v.rough ^ ((was ^ now) << i));
 	return now | (was << 1);
 }

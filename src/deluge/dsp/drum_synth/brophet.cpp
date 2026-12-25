@@ -875,7 +875,7 @@ template <bool kTwo>
 		                                                           &p.gain[osc], amps, amplitudeIncrement);
 		// Where stock would play its saw as a plain ramp for the load there is, so does this. It then wraps as late as
 		// its edges are on average: the same level, and nothing to hear where it changes over.
-		if (AudioEngine::cpuDireness > 0 && (cpu_meter::variant & 16) == 0
+		if (AudioEngine::cpuDireness > 0 && (cpu_meter::variant & cpu_meter::kKeepSmooth) == 0
 		    && deluge::dsp::getTableNumber(inc).first < AudioEngine::cpuDireness + 6) {
 			continue;
 		}
