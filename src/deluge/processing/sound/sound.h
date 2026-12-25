@@ -393,6 +393,9 @@ public:
 		}
 		return paramManager.getPatchedParamSet()->getValue(p);
 	}
+	[[gnu::always_inline]] int32_t getSmoothedPatchedParamValue(int32_t p, PatchedParamSet& patched) const {
+		return (paramLPF.p == p) ? paramLPF.currentValue : patched.getValue(p);
+	}
 
 	void notifyValueChangeViaLPF(int32_t p, bool shouldDoParamLPF, ModelStackWithThreeMainThings const* modelStack,
 	                             int32_t oldValue, int32_t newValue, bool fromAutomation);

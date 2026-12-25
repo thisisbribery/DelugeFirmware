@@ -3023,10 +3023,11 @@ alignas(CACHE_LINE_SIZE) static q31_t sound_memory[SSI_TX_BUFFER_NUM_SAMPLES * 2
 		return {false, false};
 	}
 	const PatchCableSet& cables = *paramManager.getPatchCableSet();
-	q31_t lpfMorph = getSmoothedPatchedParamValue(params::LOCAL_LPF_MORPH, paramManager);
-	q31_t lpfFreq = getSmoothedPatchedParamValue(params::LOCAL_LPF_FREQ, paramManager);
-	q31_t hpfMorph = getSmoothedPatchedParamValue(params::LOCAL_HPF_MORPH, paramManager);
-	q31_t hpfFreq = getSmoothedPatchedParamValue(params::LOCAL_HPF_FREQ, paramManager);
+	PatchedParamSet& patched = *paramManager.getPatchedParamSet();
+	q31_t lpfMorph = getSmoothedPatchedParamValue(params::LOCAL_LPF_MORPH, patched);
+	q31_t lpfFreq = getSmoothedPatchedParamValue(params::LOCAL_LPF_FREQ, patched);
+	q31_t hpfMorph = getSmoothedPatchedParamValue(params::LOCAL_HPF_MORPH, patched);
+	q31_t hpfFreq = getSmoothedPatchedParamValue(params::LOCAL_HPF_FREQ, patched);
 	return {.lpf = lpfMode == FilterMode::TRANSISTOR_24DB_DRIVE || cables.lpfFreqCabled || lpfFreq < 0x7FFFFFD2
 	               || lpfMorph > std::numeric_limits<q31_t>::min(),
 	        .hpf = cables.hpfFreqCabled || hpfFreq != std::numeric_limits<q31_t>::min()
@@ -3039,6 +3040,7 @@ bool Sound::renderStraight(ModelStackWithSoundFlags* modelStack, std::span<Stere
 	namespace cpu = deluge::cpu_meter;
 	ParamManagerForTimeline& paramManager = *(ParamManagerForTimeline*)modelStack->paramManager;
 	UnpatchedParamSet& unpatched = *paramManager.getUnpatchedParamSet();
+	PatchedParamSet& patched = *paramManager.getPatchedParamSet();
 	const q31_t compThreshold = unpatched.getValue(params::UNPATCHED_COMPRESSOR_THRESHOLD);
 	// (BRUNO106's HPF and the synth engines' ceilings are engineFx_'s, or ask for it)
 	if (voices_.empty() || synthMode == SynthMode::TB303 || modFXType_ != ModFXType::NONE || modfx.brunoChorusRunning
@@ -3057,8 +3059,7 @@ bool Sound::renderStraight(ModelStackWithSoundFlags* modelStack, std::span<Stere
 	const auto n = static_cast<int32_t>(output.size());
 	std::array<int32_t, 2> sidePan;
 	const bool doPanning = AudioEngine::renderInStereo
-	                       && shouldDoPanning(paramManager.getPatchedParamSet()->getValue(params::LOCAL_PAN) >> 1,
-	                                          &sidePan[0], &sidePan[1]);
+	                       && shouldDoPanning(patched.getValue(params::LOCAL_PAN) >> 1, &sidePan[0], &sidePan[1]);
 	if (doPanning && reverbSendAmount != 0) {
 		return false;
 	}
@@ -3075,8 +3076,8 @@ bool Sound::renderStraight(ModelStackWithSoundFlags* modelStack, std::span<Stere
 	    && (cabled & kMoving) == 0 && (sourcesChanged & cabled & ~cables.sourcesPatchedToModulatorsOnly) == 0
 	    && !expressionSourcesChangedAtSynthLevel.any() && !(doHPF && hpfMode != FilterMode::OFF)
 	    && (!doLPF || lpfMode == FilterMode::OFF || lpfMode == FilterMode::TRANSISTOR_24DB)
-	    && getSmoothedPatchedParamValue(params::LOCAL_OSC_A_VOLUME, paramManager) != std::numeric_limits<q31_t>::min()
-	    && getSmoothedPatchedParamValue(params::LOCAL_OSC_B_VOLUME, paramManager) == std::numeric_limits<q31_t>::min();
+	    && getSmoothedPatchedParamValue(params::LOCAL_OSC_A_VOLUME, patched) != std::numeric_limits<q31_t>::min()
+	    && getSmoothedPatchedParamValue(params::LOCAL_OSC_B_VOLUME, patched) == std::numeric_limits<q31_t>::min();
 
 	// One mono part each: only a pan of its own puts it in stereo
 	if (straightVoices ? AudioEngine::renderInStereo && (cables.panCabled || voiceSpreadActive())
@@ -3195,8 +3196,13 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		    paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_CHOP_LENGTH));
 	}
 
+	const PatchCableSet& cables = *paramManager->getPatchCableSet();
+	const uint32_t cabled =
+	    cables.sourcesPatchedToAnything[GLOBALITY_LOCAL] | cables.sourcesPatchedToAnything[GLOBALITY_GLOBAL];
+	auto isCabled = [cabled](PatchSource s) { return (cabled & (1u << util::to_underlying(s))) != 0; };
+
 	// Do global LFO
-	if (paramManager->getPatchCableSet()->isSourcePatchedToSomething(PatchSource::LFO_GLOBAL_1)) {
+	if (isCabled(PatchSource::LFO_GLOBAL_1)) {
 		const auto patchSourceLFOGlobalUnderlying = util::to_underlying(PatchSource::LFO_GLOBAL_1);
 
 		int32_t old = globalSourceValues[patchSourceLFOGlobalUnderlying];
@@ -3209,7 +3215,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		uint32_t anyChange = (old != globalSourceValues[patchSourceLFOGlobalUnderlying]);
 		sourcesChanged |= anyChange << patchSourceLFOGlobalUnderlying;
 	}
-	if (paramManager->getPatchCableSet()->isSourcePatchedToSomething(PatchSource::LFO_GLOBAL_2)) {
+	if (isCabled(PatchSource::LFO_GLOBAL_2)) {
 		const auto patchSourceLFOGlobalUnderlying = util::to_underlying(PatchSource::LFO_GLOBAL_2);
 
 		int32_t old = globalSourceValues[patchSourceLFOGlobalUnderlying];
@@ -3230,7 +3236,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	}
 
 	// Do sidechain
-	if (paramManager->getPatchCableSet()->isSourcePatchedToSomething(PatchSource::SIDECHAIN)) {
+	if (isCabled(PatchSource::SIDECHAIN)) {
 		if (sideChainHitPending) {
 			sidechain.registerHit(sideChainHitPending);
 		}
