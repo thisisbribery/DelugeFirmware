@@ -5,12 +5,14 @@
  *
  * The arithmetic is the original's, step for step: 32-bit wrapping integer maths, and the ColdFire EMAC's signed
  * fractional multiply (mul()) wherever the original used it. Keep it that way: the tests compare every sample and every
- * word of state with the original.
+ * word of state with the original. NEON's vqdmulh.s32 is that multiply too, to the bit, so most of it is done four or
+ * eight samples at a time, one step after another over the whole block.
  *
  */
 
 #include "dsp/drum_synth/xia.h"
 #include <algorithm>
+#include <arm_neon.h>
 #include <limits>
 
 extern "C" {
@@ -38,6 +40,11 @@ constexpr int32_t kPitchMax = 0x870000;
 int32_t mul(int32_t a, int32_t b) {
 	const int64_t p = (static_cast<int64_t>(a) * b) >> 31;
 	return static_cast<int32_t>(std::clamp<int64_t>(p, std::numeric_limits<int32_t>::min(), kMax));
+}
+
+/// The same where the two aren't both the lowest there is: then nothing saturates
+int32_t part(int32_t a, int32_t b) {
+	return static_cast<int32_t>((static_cast<int64_t>(a) * b) >> 31);
 }
 
 int32_t sine(uint32_t phase) {
@@ -130,38 +137,14 @@ int32_t tiaFreqOffset(int32_t v) {
 	return -(s * s * 4);
 }
 
-/// The output stage both engines share: optional 4-pole low-pass, its fade-in gain, the drive folder and saturator
-struct PostSettings {
-	bool filterOff;
-	int32_t coefficient;
-	int32_t gain;
-	int32_t drive; ///< The raw setting: the folder only runs above 0xFD
-	int32_t foldGain;
-	int32_t saturation; ///< Mix of the saturator, 0 = off
-	int32_t offset;     ///< DC removed after saturating
-};
+/// Samples i to i + 3 of something that goes up by step a sample
+int32x4_t ramp(int32_t from, int32_t step) {
+	return vmlaq_n_s32(vdupq_n_s32(from), int32x4_t{0, 1, 2, 3}, step);
+}
 
-/// semitonesAtZero / semitonesSpan: the cutoff range in semitones relative to the note, which differs per engine
-PostSettings postSettings(int32_t lowPass, int32_t drive, int32_t pitch, int32_t span, int32_t bottom) {
-	PostSettings p{};
-	if (lowPass >= 0x7C00) {
-		p.filterOff = true;
-		p.gain = kMax;
-	}
-	else {
-		int32_t cutoff;
-		if (lowPass < 0) {
-			cutoff = pitch - bottom * 0x10000;
-			p.gain = 0;
-		}
-		else {
-			cutoff = ((lowPass * span) / kKnobMax - bottom) * 0x10000 + pitch;
-			p.gain = (lowPass < 0x100) ? 0 : (lowPass < 0x500) ? (lowPass - 0x100) * 0x1FFFFF : kMax;
-		}
-		p.coefficient =
-		    (cutoff >= 0xA00000) ? xiaLowPassCoef[0x27F] : xiaLowPassCoef[std::max<int32_t>(cutoff >> 14, 0)];
-	}
-
+PostMade postMade(int32_t lowPass, int32_t drive) {
+	PostMade p{};
+	p.lowPass = lowPass;
 	p.drive = drive;
 	const int32_t d = (drive < 0) ? 0 : std::min<int32_t>(drive, kKnobMax) / 0xFE;
 	if (drive < 0x5F40) {
@@ -175,61 +158,251 @@ PostSettings postSettings(int32_t lowPass, int32_t drive, int32_t pitch, int32_t
 	return p;
 }
 
-void post(const PostSettings& p, int32_t* buffer, int32_t* lowPass) {
-	if (p.filterOff) {
-		std::fill(lowPass, lowPass + 4, buffer[kBlockSize - 1]);
+/// The 4-pole low-pass and its fade-in gain. The Deluge leaves it open.
+/// span, bottom: the cutoff range in semitones relative to the note, which differs per engine
+[[gnu::noinline]] void filter(int32_t knob, int32_t pitch, int32_t span, int32_t bottom, int32_t* buffer,
+                              int32_t* lowPass) {
+	int32_t cutoff = pitch - bottom * 0x10000;
+	int32_t gain = 0;
+	if (knob >= 0) {
+		cutoff += ((knob * span) / kKnobMax) * 0x10000;
+		gain = (knob < 0x100) ? 0 : (knob < 0x500) ? (knob - 0x100) * 0x1FFFFF : kMax;
 	}
-	else {
-		int32_t y0 = lowPass[0], y1 = lowPass[1], y2 = lowPass[2], y3 = lowPass[3];
-		for (int32_t i = 0; i < kBlockSize; i++) {
-			const int32_t x = std::clamp<int32_t>(buffer[i], -0x3FFFFFFF, 0x3FFFFFFF);
-			y0 = add(y0, mul(sub(x, y0), p.coefficient));
-			y1 = add(y1, mul(sub(y0, y1), p.coefficient));
-			y2 = add(y2, mul(sub(y1, y2), p.coefficient));
-			y3 = add(y3, mul(sub(y2, y3), p.coefficient));
-			buffer[i] = y3;
+	const int32_t coefficient =
+	    (cutoff >= 0xA00000) ? xiaLowPassCoef[0x27F] : xiaLowPassCoef[std::max<int32_t>(cutoff >> 14, 0)];
+	for (int32_t i = 0; i < kBlockSize; i++) {
+		int32_t x = std::clamp<int32_t>(buffer[i], -0x3FFFFFFF, 0x3FFFFFFF);
+		for (int32_t k = 0; k < 4; k++) {
+			x = lowPass[k] = add(lowPass[k], mul(sub(x, lowPass[k]), coefficient));
 		}
-		lowPass[0] = y0;
-		lowPass[1] = y1;
-		lowPass[2] = y2;
-		lowPass[3] = y3;
-	}
-
-	if (p.gain != kMax) {
-		for (int32_t i = 0; i < kBlockSize; i++) {
-			buffer[i] = mul(buffer[i], p.gain);
-		}
-	}
-
-	if (p.drive > 0xFD) {
-		for (int32_t i = 0; i < kBlockSize; i++) {
-			// Triangle fold: wrap the scaled signal and mirror every other half
-			uint32_t u = wrap(p.foldGain, buffer[i] >> 10) + 0x40000000u;
-			if (u & 0x80000000u) {
-				u = ~u;
-			}
-			int32_t f = static_cast<int32_t>(u + 0xC0000000u);
-			if (p.saturation != 0) {
-				f = add(f, mul(((f >= 0) ? 0x30000000 : -0x30000000) - f, p.saturation));
-			}
-			buffer[i] = sub(f, p.offset);
-		}
+		buffer[i] = (gain != kMax) ? mul(x, gain) : x;
 	}
 }
 
-/// Apply the amp gain ramp, optionally through Punch's soft clipper
-void output(const int32_t* buffer, int32_t gain, int32_t gainEnd, bool punch, int32_t* out) {
+/// f on each of them, one after another: side by side, none waits for the one before
+template <typename F, typename... Vectors>
+[[gnu::always_inline]] inline void each(F f, Vectors&... x) {
+	(f(x), ...);
+}
+
+/// x - the cube of it x 2^(kUp1 + kUp2) / 13.5, on sixteen samples
+template <int32_t kUp1, int32_t kUp2>
+[[gnu::always_inline]] inline void lessCube(int32x4_t& a, int32x4_t& b, int32x4_t& c, int32x4_t& d, int32x2_t third) {
+	auto square = [](int32x4_t x) __attribute__((always_inline)) { return vqdmulhq_s32(x, x); };
+	int32x4_t p = square(a), q = square(b), r = square(c), s = square(d);
+	auto cube = [](int32x4_t& y, int32x4_t x) __attribute__((always_inline)) {
+		if constexpr (kUp1 != 0) {
+			y = vshlq_n_s32(y, kUp1);
+		}
+		y = vqdmulhq_s32(y, x);
+	};
+	cube(p, a);
+	cube(q, b);
+	cube(r, c);
+	cube(s, d);
+	each([&](int32x4_t& y) __attribute__((always_inline)) { y = vqdmulhq_lane_s32(vshlq_n_s32(y, kUp2), third, 0); }, p,
+	     q, r, s);
+	a = vsubq_s32(a, p);
+	b = vsubq_s32(b, q);
+	c = vsubq_s32(c, r);
+	d = vsubq_s32(d, s);
+}
+constexpr int32_t kThird = 0x12F684BD;
+
+/// The drive folder and saturator
+void fold(const PostMade& p, int32_t* buffer) {
+	const int32x4_t offset = vdupq_n_s32(p.offset);
+	const int32x4_t half = vdupq_n_s32(0x40000000);
+	const int32x4_t rail = vdupq_n_s32(0x30000000);
+	const int32x2_t gain = vdup_n_s32(p.foldGain);
+	const int32x2_t saturation = vdup_n_s32(p.saturation);
+	for (int32_t* const end = buffer + kBlockSize; buffer != end; buffer += 8) {
+		int32x4_t a = vld1q_s32(buffer), b = vld1q_s32(buffer + 4);
+		// Triangle fold: wrap the scaled signal and mirror every other half
+		each([&](int32x4_t& v)
+		         __attribute__((always_inline)) { v = vmlaq_lane_s32(half, vshrq_n_s32(v, 10), gain, 0); },
+		     a, b);
+		each([&](int32x4_t& v)
+		         __attribute__((always_inline)) { v = vsubq_s32(veorq_s32(v, vshrq_n_s32(v, 31)), half); },
+		     a, b);
+		if (p.saturation != 0) {
+			each(
+			    [&](int32x4_t& v) __attribute__((always_inline)) {
+				    const int32x4_t below = vshrq_n_s32(v, 31);
+				    const int32x4_t away = vsubq_s32(vsubq_s32(veorq_s32(rail, below), below), v);
+				    v = vsubq_s32(vaddq_s32(v, vqdmulhq_lane_s32(away, saturation, 0)), offset);
+			    },
+			    a, b);
+		}
+		vst1q_s32(buffer, a);
+		vst1q_s32(buffer + 4, b);
+	}
+}
+
+/// The amp gain ramp, and Punch's soft clipper
+void amp(const int32_t* __restrict buffer, int32_t gain, int32_t gainEnd, bool punch, int32_t* __restrict out) {
 	int32_t step = gainEnd - gain;
 	step = (step < 0) ? (step + 0x1F) >> 5 : step >> 5;
-	for (int32_t i = 0; i < kBlockSize; i++) {
-		int32_t v = mul(buffer[i], gain);
+	int32x4_t level = ramp(gain, step);
+	const int32x4_t four = vdupq_n_s32(step * 4);
+	const int32x4_t rail = vdupq_n_s32(0x30000000);
+	const int32x2_t third = vdup_n_s32(kThird);
+	for (int32_t i = 0; i < kBlockSize; i += 16, buffer += 16, out += 16) {
+		int32x4_t a = vld1q_s32(buffer), b = vld1q_s32(buffer + 4), c = vld1q_s32(buffer + 8),
+		          d = vld1q_s32(buffer + 12);
+		each(
+		    [&](int32x4_t& v) __attribute__((always_inline)) {
+			    v = vqdmulhq_s32(v, level);
+			    level = vaddq_s32(level, four);
+		    },
+		    a, b, c, d);
 		if (punch) {
-			v = std::clamp<int32_t>(v, -0x30000000, 0x30000000);
-			const int32_t cube = static_cast<int32_t>(static_cast<uint32_t>(mul(mul(v, v), v)) << 4);
-			v = (v - mul(cube, 0x12F684BD)) * 2;
+			each([&](int32x4_t& v)
+			         __attribute__((always_inline)) { v = vmaxq_s32(vminq_s32(v, rail), vnegq_s32(rail)); },
+			     a, b, c, d);
+			lessCube<0, 4>(a, b, c, d, third);
+			each([&](int32x4_t& v) __attribute__((always_inline)) { v = vshlq_n_s32(v, 1); }, a, b, c, d);
 		}
-		out[i] = v;
-		gain += step;
+		vst1q_s32(out, a);
+		vst1q_s32(out + 4, b);
+		vst1q_s32(out + 8, c);
+		vst1q_s32(out + 12, d);
+	}
+}
+
+/// The output stage both engines share
+[[gnu::noinline]] void output(const PostMade& p, int32_t* __restrict buffer, int32_t gain, int32_t gainEnd, bool punch,
+                              int32_t* __restrict out) {
+	if (p.drive > 0xFD) {
+		fold(p, buffer);
+	}
+	amp(buffer, gain, gainEnd, punch, out);
+}
+
+/// What a block goes through from here
+void post(const PostMade& p, int32_t pitch, int32_t span, int32_t bottom, int32_t* buffer, int32_t* lowPass) {
+	if (p.lowPass >= 0x7C00) {
+		std::fill(lowPass, lowPass + 4, buffer[kBlockSize - 1]);
+	}
+	else {
+		filter(p.lowPass, pitch, span, bottom, buffer, lowPass);
+	}
+}
+
+using Wave = int16_t[kBlockSize];
+
+/// Another oscillator moving a phase
+struct Mod {
+	const int16_t* wave;
+	int32_t depth; ///< 0 to 0x7FFFF
+};
+
+/// Eight samples of a phase going up by a step a sample, moved by kMods others
+template <int32_t kMods>
+struct Phases {
+	uint32x4_t low, high;
+	uint32x4_t eight;
+	std::array<const int16_t*, kMods> waves;
+	std::array<int16x4_t, kMods> depths;
+
+	[[gnu::always_inline]] Phases(uint32_t phase, uint32_t step, const std::array<Mod, kMods>& mods) {
+		for (int32_t k = 0; k < kMods; k++) {
+			waves[k] = mods[k].wave;
+			depths[k] = vreinterpret_s16_s32(vdup_n_s32((mods[k].depth & 15) | ((mods[k].depth >> 4) << 16)));
+		}
+		// The first sample is a step in
+		low = vmlaq_n_u32(vdupq_n_u32(phase), uint32x4_t{1, 2, 3, 4}, step);
+		high = vaddq_u32(low, vdupq_n_u32(step * 4));
+		eight = vdupq_n_u32(step * 8);
+	}
+	[[gnu::always_inline]] uint32x4x2_t next(int32_t i) {
+		uint32x4x2_t now{{low, high}};
+		low = vaddq_u32(low, eight);
+		high = vaddq_u32(high, eight);
+		if constexpr (kMods > 0) {
+			// wave x depth in two parts of 16 bits
+			int32x4x2_t coarse;
+			for (int32_t k = 0; k < kMods; k++) {
+				const int16x8_t x = vld1q_s16(waves[k] + i);
+				const int16x4_t d = depths[k];
+				coarse.val[0] = (k == 0) ? vmull_lane_s16(vget_low_s16(x), d, 1)
+				                         : vmlal_lane_s16(coarse.val[0], vget_low_s16(x), d, 1);
+				coarse.val[1] = (k == 0) ? vmull_lane_s16(vget_high_s16(x), d, 1)
+				                         : vmlal_lane_s16(coarse.val[1], vget_high_s16(x), d, 1);
+				now.val[0] =
+				    vreinterpretq_u32_s32(vmlal_lane_s16(vreinterpretq_s32_u32(now.val[0]), vget_low_s16(x), d, 0));
+				now.val[1] =
+				    vreinterpretq_u32_s32(vmlal_lane_s16(vreinterpretq_s32_u32(now.val[1]), vget_high_s16(x), d, 0));
+			}
+			now.val[0] = vaddq_u32(now.val[0], vreinterpretq_u32_s32(vshlq_n_s32(coarse.val[0], 4)));
+			now.val[1] = vaddq_u32(now.val[1], vreinterpretq_u32_s32(vshlq_n_s32(coarse.val[1], 4)));
+		}
+		return now;
+	}
+};
+
+/// Where in xiaSine the phases are, in bytes
+[[gnu::always_inline]] inline uint16x8_t places(const uint32x4x2_t& phases) {
+	const uint16x8_t top = vcombine_u16(vshrn_n_u32(phases.val[0], 16), vshrn_n_u32(phases.val[1], 16));
+	return vshlq_n_u16(vshrq_n_u16(top, 6), 1);
+}
+
+typedef uint32_t Two [[gnu::may_alias]];
+/// Two halves put in a word
+[[gnu::always_inline]] inline void put(Two& to, uint32_t low, uint32_t high) {
+#if defined(__arm__)
+	asm("pkhbt %0, %0, %1, lsl #16" : "+r"(low) : "r"(high));
+	to = low;
+	asm volatile("" ::: "memory"); // Or the compiler gathers four of these in a NEON register, by way of the stack
+#else
+	to = low | (high << 16);
+#endif
+}
+
+/// Puts what's there in their place
+[[gnu::noinline]] void look(int16_t* wave) {
+	Two* p = reinterpret_cast<Two*>(wave);
+	auto at = [](uint32_t place) __attribute__((always_inline)) {
+		return *reinterpret_cast<const uint16_t*>(reinterpret_cast<const char*>(xiaSine) + place);
+	};
+	for (Two* const end = p + kBlockSize / 2; p != end; p += 4) {
+		const uint32_t a = p[0], b = p[1], c = p[2], d = p[3];
+		const uint32_t a0 = at(a & 0xFFFF), a1 = at(a >> 16), b0 = at(b & 0xFFFF), b1 = at(b >> 16);
+		const uint32_t c0 = at(c & 0xFFFF), c1 = at(c >> 16), d0 = at(d & 0xFFFF), d1 = at(d >> 16);
+		put(p[0], a0, a1);
+		put(p[1], b0, b1);
+		put(p[2], c0, c1);
+		put(p[3], d0, d1);
+	}
+}
+
+/// A block of a sine
+template <int32_t kMods>
+[[gnu::noinline]] void sines(uint32_t phase, uint32_t step, const std::array<Mod, kMods>& mods, int16_t* wave) {
+	Phases<kMods> phases{phase, step, mods};
+	for (int32_t i = 0; i < kBlockSize; i += 16) {
+		const uint16x8_t a = places(phases.next(i));
+		const uint16x8_t b = places(phases.next(i + 8));
+		vst1q_s16(wave + i, vreinterpretq_s16_u16(a));
+		vst1q_s16(wave + i + 8, vreinterpretq_s16_u16(b));
+	}
+	look(wave);
+}
+
+/// buffer += wave x gain
+[[gnu::noinline]] void mix(int32_t* __restrict buffer, const int16_t* __restrict wave, int16_t gain) {
+	const int16x4_t by = vdup_n_s16(gain);
+	for (int32_t i = 0; i < kBlockSize; i += 8) {
+		const int16x8_t x = vld1q_s16(wave + i);
+		const int32x4_t a = vmlal_s16(vld1q_s32(buffer + i), vget_low_s16(x), by);
+		const int32x4_t b = vmlal_s16(vld1q_s32(buffer + i + 4), vget_high_s16(x), by);
+		vst1q_s32(buffer + i, a);
+		vst1q_s32(buffer + i + 4, b);
+	}
+}
+void clear(int32_t* buffer) {
+	for (int32_t i = 0; i < kBlockSize; i += 4) {
+		vst1q_s32(buffer + i, vdupq_n_s32(0));
 	}
 }
 
@@ -242,22 +415,42 @@ void reset(TiaState& s) {
 	s.declick = kMax;
 }
 
-void render(TiaState& s, const TiaSettings& t, bool trigger, bool fadeOut, int32_t* out) {
-	const int32_t variant = (static_cast<uint32_t>(t.variant) > 2) ? 0 : t.variant;
+void prepare(TiaMade& m, const TiaSettings& t) {
+	m.variant = (static_cast<uint32_t>(t.variant) > 2) ? 0 : t.variant;
+	m.punch = t.punch != 0;
+	m.endless = t.decay >= kKnobMax;
+	m.decay = decayCoefficient(decayIndex(t.decay) + (m.punch ? 0x20 : 0));
+	int32_t level[3];
+	for (int32_t i = 0; i < 3; i++) {
+		m.offset[i] = tiaFreqOffset(t.freq[i]);
+		const int32_t x = std::clamp<int32_t>(t.blendex[i], 0, 0x7FFF);
+		level[i] = 0x7FFF - x;
+		m.depth[i] = static_cast<int32_t>((static_cast<int64_t>(x) * 0x26666) >> 15);
+	}
+	int32_t sum = level[0] + level[1] + level[2];
+	m.level[3] = 0;
+	if (m.variant != 2) {
+		sum += 0x7FFF;
+		m.level[3] = static_cast<int16_t>(0x3FFF0001 / std::max<int32_t>(sum, 0x2000));
+	}
+	for (int32_t i = 0; i < 3; i++) {
+		m.level[i] = static_cast<int16_t>((level[i] * 0x7FFF) / std::max<int32_t>(sum, 0x2000));
+	}
+	m.post = postMade(t.lowPass, t.drive);
+	m.pitch = -1;
+}
 
-	if (trigger) {
+void render(TiaState& s, TiaMade& m, const Note& note, int32_t* out) {
+	if (note.trigger) {
 		std::fill(s.phase, s.phase + 4, 0);
 		s.feedback = 0;
 		s.envelope = kMax;
 		s.declick = kMax;
 		s.active = 1;
-		s.held = t.gate;
-		if (t.gate && t.release && !fadeOut) {
-			s.held = 0;
-		}
+		s.held = note.held;
 	}
 	else {
-		if (!t.gate || (t.release && !fadeOut)) {
+		if (!note.held) {
 			s.held = 0;
 		}
 		if (!s.active) {
@@ -267,106 +460,99 @@ void render(TiaState& s, const TiaSettings& t, bool trigger, bool fadeOut, int32
 	}
 
 	// Amp envelope: one exponential step per block
-	int32_t index = decayIndex(t.decay);
-	if (t.punch) {
-		index += 0x20;
-	}
 	const int32_t envelope = s.envelope;
-	int32_t newEnvelope = envelope;
-	if (!s.held && t.decay < kKnobMax) {
-		newEnvelope = mul(envelope, decayCoefficient(index));
+	if (!s.held && !m.endless) {
+		s.envelope = part(envelope, m.decay);
 	}
-	s.envelope = newEnvelope;
 	const int32_t declick = s.declick;
-	const int32_t newDeclick = fadeOut ? 0 : kMax;
-	s.declick = newDeclick;
+	s.declick = note.fadeOut ? 0 : kMax;
 
-	uint32_t inc[3];
-	for (int32_t i = 0; i < 3; i++) {
-		inc[i] = increment(t.pitch + tiaFreqOffset(t.freq[i]));
-	}
-	const uint32_t carrierInc = increment(t.pitch);
-
-	int32_t level[3];
-	int32_t depth[3];
-	for (int32_t i = 0; i < 3; i++) {
-		const int32_t x = std::clamp<int32_t>(t.blendex[i], 0, 0x7FFF);
-		level[i] = 0x7FFF - x;
-		depth[i] = static_cast<int32_t>((static_cast<int64_t>(x) * 0x26666) >> 15);
-	}
-	const int32_t sum = level[0] + level[1] + level[2];
-	int16_t l[3];
-	int16_t carrierLevel = 0;
-	if (variant == 2) {
-		const int32_t divisor = std::max<int32_t>(sum, 0x2000);
+	if (note.pitch != m.pitch) {
+		m.pitch = note.pitch;
 		for (int32_t i = 0; i < 3; i++) {
-			l[i] = static_cast<int16_t>((level[i] * 0x7FFF) / divisor);
+			m.step[i] = increment(note.pitch + m.offset[i]);
+		}
+		m.step[3] = increment(note.pitch);
+	}
+
+	alignas(16) int32_t buffer[kBlockSize];
+	clear(buffer);
+	alignas(16) Wave a, b, c;
+	const int32_t* const depth = m.depth;
+	const uint32_t* const step = m.step;
+	const uint32_t* const phase = s.phase;
+	if ((depth[0] | depth[1] | depth[2]) == 0) {
+		// Nothing moves another: any that play the same one are worked out once
+		int32_t level[4] = {m.level[0], m.level[1], m.level[2], m.level[3]};
+		for (int32_t i = 0; i < 4; i++) {
+			for (int32_t k = i + 1; k < 4; k++) {
+				if (phase[k] == phase[i] && step[k] == step[i]) {
+					level[i] += level[k];
+					level[k] = 0;
+				}
+			}
+			if (level[i] != 0) {
+				sines<0>(phase[i], step[i], {}, a);
+				mix(buffer, a, static_cast<int16_t>(level[i]));
+			}
+		}
+		if (m.variant == 2) {
+			s.feedback = sine(phase[2] + step[2] * static_cast<uint32_t>(kBlockSize));
 		}
 	}
 	else {
-		const int32_t divisor = std::max<int32_t>(sum + 0x7FFF, 0x2000);
-		carrierLevel = static_cast<int16_t>(0x3FFF0001 / divisor);
-		for (int32_t i = 0; i < 3; i++) {
-			l[i] = static_cast<int16_t>((level[i] * 0x7FFF) / divisor);
+		switch (m.variant) {
+		case 0:
+			sines<0>(phase[0], step[0], {}, a);
+			sines<0>(phase[1], step[1], {}, b);
+			sines<0>(phase[2], step[2], {}, c);
+			mix(buffer, a, m.level[0]);
+			mix(buffer, b, m.level[1]);
+			mix(buffer, c, m.level[2]);
+			sines<3>(phase[3], step[3], {Mod{a, depth[0]}, Mod{b, depth[1]}, Mod{c, depth[2]}}, a);
+			mix(buffer, a, m.level[3]);
+			break;
+		case 1:
+			sines<0>(phase[0], step[0], {}, a);
+			mix(buffer, a, m.level[0]);
+			sines<1>(phase[1], step[1], {Mod{a, depth[0]}}, a);
+			mix(buffer, a, m.level[1]);
+			sines<1>(phase[2], step[2], {Mod{a, depth[1]}}, a);
+			mix(buffer, a, m.level[2]);
+			sines<1>(phase[3], step[3], {Mod{a, depth[2]}}, a);
+			mix(buffer, a, m.level[3]);
+			break;
+		default: {
+			// Round and round: one sample at a time
+			uint32_t p0 = phase[0], p1 = phase[1], p2 = phase[2];
+			int32_t z = s.feedback;
+			for (int32_t i = 0; i < kBlockSize; i++) {
+				p0 += step[0];
+				p1 += step[1];
+				p2 += step[2];
+				const int32_t x = sine(p0 + wrap(depth[2], z));
+				const int32_t y = sine(p1 + wrap(depth[0], x));
+				z = sine(p2 + wrap(depth[1], y));
+				a[i] = static_cast<int16_t>(x);
+				b[i] = static_cast<int16_t>(y);
+				c[i] = static_cast<int16_t>(z);
+			}
+			s.feedback = z;
+			mix(buffer, a, m.level[0]);
+			mix(buffer, b, m.level[1]);
+			mix(buffer, c, m.level[2]);
+			break;
+		}
 		}
 	}
-
-	const PostSettings p = postSettings(t.lowPass, t.drive, t.pitch, 0x78, 0x18);
-
-	int32_t buffer[kBlockSize];
-	uint32_t p0 = s.phase[0], p1 = s.phase[1], p2 = s.phase[2], pc = s.phase[3];
-	switch (variant) {
-	case 0:
-		for (int32_t i = 0; i < kBlockSize; i++) {
-			p0 += inc[0];
-			p1 += inc[1];
-			p2 += inc[2];
-			pc += carrierInc;
-			const int32_t a = sine(p0), b = sine(p1), c = sine(p2);
-			const uint32_t pm = pc + wrap(depth[2], c) + wrap(depth[1], b) + wrap(depth[0], a);
-			buffer[i] =
-			    static_cast<int32_t>(wrap(c, l[2]) + wrap(a, l[0]) + wrap(b, l[1]) + wrap(sine(pm), carrierLevel));
-		}
-		break;
-	case 1:
-		for (int32_t i = 0; i < kBlockSize; i++) {
-			p0 += inc[0];
-			p1 += inc[1];
-			p2 += inc[2];
-			pc += carrierInc;
-			const int32_t a = sine(p0);
-			const int32_t b = sine(p1 + wrap(depth[0], a));
-			const int32_t c = sine(p2 + wrap(depth[1], b));
-			buffer[i] = static_cast<int32_t>(wrap(sine(pc + wrap(depth[2], c)), carrierLevel) + wrap(c, l[2])
-			                                 + wrap(a, l[0]) + wrap(b, l[1]));
-		}
-		break;
-	default: {
-		int32_t feedback = s.feedback;
-		for (int32_t i = 0; i < kBlockSize; i++) {
-			p0 += inc[0];
-			p1 += inc[1];
-			p2 += inc[2];
-			const int32_t a = sine(p0 + wrap(depth[2], feedback));
-			const int32_t b = sine(p1 + wrap(depth[0], a));
-			const int32_t c = sine(p2 + wrap(depth[1], b));
-			feedback = c;
-			buffer[i] = static_cast<int32_t>(wrap(l[2], c) + wrap(a, l[0]) + wrap(b, l[1]));
-		}
-		s.feedback = feedback;
-		pc += carrierInc * static_cast<uint32_t>(kBlockSize);
-		break;
+	for (int32_t i = 0; i < 4; i++) {
+		s.phase[i] += step[i] * static_cast<uint32_t>(kBlockSize);
 	}
-	}
-	s.phase[0] = p0;
-	s.phase[1] = p1;
-	s.phase[2] = p2;
-	s.phase[3] = pc;
 
-	post(p, buffer, s.lowPass);
-	output(buffer, mul(envelope, declick), mul(newEnvelope, newDeclick), t.punch != 0, out);
+	post(m.post, note.pitch, 0x78, 0x18, buffer, s.lowPass);
+	output(m.post, buffer, part(envelope, declick), part(s.envelope, s.declick), m.punch, out);
 
-	if (t.decay < kKnobMax && s.envelope < kEndEnvelope && !trigger && !s.held) {
+	if (!m.endless && s.envelope < kEndEnvelope && !note.trigger && !s.held) {
 		s.active = 0;
 	}
 }
@@ -375,72 +561,130 @@ void render(TiaState& s, const TiaSettings& t, bool trigger, bool fadeOut, int32
 
 namespace {
 
-/// A partial's phase increment: its ratio (16.16, interpolated across Weight) times the note's increment
-uint32_t partialIncrement(const int32_t* row, int32_t weightFraction, uint32_t baseInc) {
-	const int32_t r0 = row[0];
-	const int32_t ratio = static_cast<int32_t>((static_cast<int64_t>(row[1] - r0) * weightFraction) >> 15) + r0;
-	return static_cast<uint32_t>((static_cast<uint64_t>(static_cast<uint32_t>(ratio)) * baseInc) >> 16);
+/// a, or as much of the way to b as morph says
+[[gnu::always_inline]] inline int16x8_t between(int16x8_t a, int16x8_t b, int16x4_t morph) {
+	const int32x4_t low = vmlsl_s16(vmull_s16(vget_low_s16(b), morph), vget_low_s16(a), morph);
+	const int32x4_t high = vmlsl_s16(vmull_s16(vget_high_s16(b), morph), vget_high_s16(a), morph);
+	return vaddq_s16(a, vcombine_s16(vshrn_n_s32(low, 15), vshrn_n_s32(high, 15)));
 }
 
-/// Triangle from a phase that has been offset by a quarter cycle: -0x8000 to 0x7FFF
-int32_t triangleOf(uint32_t u) {
-	if (u & 0x80000000u) {
-		u = ~u;
+/// IIA's shape morph across its three regions: sine to triangle, triangle to square, square to saw. All q15.
+template <int32_t kMods>
+[[gnu::noinline]] void shaped(int32_t region, int16_t amount, uint32_t phase, uint32_t step,
+                              const std::array<Mod, kMods>& mods, int16_t* __restrict wave) {
+	Phases<kMods> phases{phase, step, mods};
+	alignas(16) Wave triangles;
+	const int16x4_t morph = vdup_n_s16(amount);
+	const uint32x4_t quarter = vdupq_n_u32(0x40000000u);
+	const int16x8_t top = vdupq_n_s16(0x7FFF);
+	for (int32_t i = 0; i < kBlockSize; i += 8) {
+		const uint32x4x2_t p = phases.next(i);
+		const int16x8_t saw = vreinterpretq_s16_u16(vcombine_u16(vshrn_n_u32(p.val[0], 16), vshrn_n_u32(p.val[1], 16)));
+		if (region >= 2) {
+			// From one square to the saw
+			const int16x8_t half = vshrq_n_s16(saw, 15);
+			const int16x8_t square = vsubq_s16(veorq_s16(top, half), half);
+			vst1q_s16(wave + i, between(square, saw, morph));
+			continue;
+		}
+		int16x4_t t[2];
+		for (int32_t k = 0; k < 2; k++) {
+			const int32x4_t u = vreinterpretq_s32_u32(vaddq_u32(p.val[k], quarter));
+			t[k] = vshrn_n_s32(veorq_s32(u, vshrq_n_s32(u, 31)), 15);
+		}
+		const int16x8_t triangle = veorq_s16(vcombine_s16(t[0], t[1]), vdupq_n_s16(-0x8000));
+		if (region == 1) {
+			const int16x8_t half = vshrq_n_s16(saw, 15);
+			vst1q_s16(wave + i, between(triangle, vsubq_s16(veorq_s16(top, half), half), morph));
+		}
+		else {
+			vst1q_s16(triangles + i, triangle);
+			vst1q_s16(wave + i, vreinterpretq_s16_u16(places(p)));
+		}
 	}
-	return static_cast<int32_t>(u >> 15) - 0x8000;
-}
-
-/// IIA's shape morph across its three regions: sine to triangle, triangle to square, square to saw. Values are q15.
-/// The additive variants truncate the morph term to 16 bits on the way, like the original (Truncate = true).
-template <bool Truncate>
-int32_t addMorph(int32_t base, int32_t term) {
-	if constexpr (Truncate) {
-		return static_cast<int16_t>(static_cast<int16_t>(term) + static_cast<int16_t>(base));
-	}
-	return term + base;
-}
-
-template <bool Truncate>
-int32_t morphSine(uint32_t phase, int32_t morph) {
-	const int32_t s = sine(phase);
-	const int32_t tri = triangleOf(phase + 0x40000000u);
-	return addMorph<Truncate>(s, (morph * (tri - s)) >> 15);
-}
-
-template <bool Truncate>
-int32_t morphSquare(uint32_t phase, int32_t morph) {
-	const int32_t tri = triangleOf(phase + 0x40000000u);
-	const int32_t square = (static_cast<int32_t>(phase) >= 0) ? 0x7FFF : -0x7FFF;
-	return addMorph<Truncate>(tri, (morph * (square - tri)) >> 15);
-}
-
-template <bool Truncate>
-int32_t morphSaw(uint32_t phase, int32_t morph) {
-	const int32_t saw = static_cast<int16_t>(phase >> 16);
-	if (static_cast<int32_t>(phase) >= 0) {
-		return addMorph<Truncate>(0x7FFF, (morph * (saw - 0x7FFF)) >> 15);
-	}
-	return addMorph<Truncate>(-0x7FFF, (morph * (saw + 0x7FFF)) >> 15);
-}
-
-template <bool Truncate>
-int32_t shapeAt(int32_t region, uint32_t phase, int32_t morph) {
-	switch (region) {
-	case 0:
-		return morphSine<Truncate>(phase, morph);
-	case 1:
-		return morphSquare<Truncate>(phase, morph);
-	default:
-		return morphSaw<Truncate>(phase, morph);
+	if (region == 0) {
+		look(wave);
+		if (amount != 0) {
+			for (int32_t i = 0; i < kBlockSize; i += 8) {
+				vst1q_s16(wave + i, between(vld1q_s16(wave + i), vld1q_s16(triangles + i), morph));
+			}
+		}
 	}
 }
 
-/// x - x^3 / 3-ish, IIA's saturator curve after its input scaling
-int32_t iiaCurve(int32_t y) {
-	int32_t c = mul(y, y);
-	c = mul(static_cast<int32_t>(static_cast<uint32_t>(c) << 3), y);
-	c = mul(static_cast<int32_t>(static_cast<uint32_t>(c) << 3), 0x12F684BD);
-	return static_cast<int32_t>(static_cast<uint32_t>(sub(y, c)) << 2);
+/// The strike: a burst of noise, its level going up by step a sample
+void strikeNoise(uint32_t& seed, int32_t level, int32_t step, int32_t* __restrict buffer) {
+	constexpr uint32_t kA = 0x19660Du;
+	constexpr uint32_t kC = 0x3C6EF35Fu;
+	const int32x4_t rail = vdupq_n_s32(0x3FFFFFFF);
+	if (level + step * kBlockSize <= 0) [[unlikely]] {
+		// It stops where it gets to nothing, if it's exactly there
+		for (int32_t i = 0; i < kBlockSize && level != 0; i++, level += step) {
+			seed = seed * kA + kC;
+			buffer[i] = std::clamp<int32_t>(add(buffer[i], part(static_cast<int32_t>(seed) >> 1, level)), -0x3FFFFFFF,
+			                                0x3FFFFFFF);
+		}
+		return;
+	}
+	uint32_t first[8];
+	for (uint32_t& v : first) {
+		v = seed = seed * kA + kC;
+	}
+	// Eight steps of the generator in one
+	constexpr uint32_t kA2 = kA * kA, kC2 = kC * (1u + kA);
+	constexpr uint32_t kA4 = kA2 * kA2, kC4 = kC2 * (1u + kA2);
+	const uint32x2_t a8 = vdup_n_u32(kA4 * kA4);
+	const uint32x4_t c8 = vdupq_n_u32(kC4 * (1u + kA4));
+	uint32x4_t p = vld1q_u32(first), q = vld1q_u32(first + 4);
+	int32x4_t levels = ramp(level, step);
+	const int32x4_t four = vdupq_n_s32(step * 4);
+	for (int32_t i = 0;;) {
+		auto noise = [&](uint32x4_t seeds) __attribute__((always_inline)) {
+			const int32x4_t x = vqdmulhq_s32(vshrq_n_s32(vreinterpretq_s32_u32(seeds), 1), levels);
+			levels = vaddq_s32(levels, four);
+			return x;
+		};
+		int32x4_t a = noise(p), b = noise(q);
+		i += 8;
+		if (i != kBlockSize) {
+			p = vmlaq_lane_u32(c8, p, a8, 0);
+			q = vmlaq_lane_u32(c8, q, a8, 0);
+		}
+		a = vaddq_s32(vld1q_s32(buffer), a);
+		b = vaddq_s32(vld1q_s32(buffer + 4), b);
+		vst1q_s32(buffer, vmaxq_s32(vminq_s32(a, rail), vnegq_s32(rail)));
+		vst1q_s32(buffer + 4, vmaxq_s32(vminq_s32(b, rail), vnegq_s32(rail)));
+		buffer += 8;
+		if (i == kBlockSize) {
+			break;
+		}
+	}
+	seed = vgetq_lane_u32(q, 3);
+}
+
+/// buffer x k / 1024, clipped, then x - x^3 / 3-ish. k is 0x100 to 0x800.
+void saturate(int32_t* __restrict buffer, int32_t k) {
+	// All of k's bits at the top of a word, and what's left of the shift on the sample. What clips there is well past
+	// clipping after.
+	const int32_t up = (k < 0x400) ? 0 : (k < 0x800) ? 1 : 2;
+	const int32x4_t shift = vdupq_n_s32(up);
+	const int32x2_t gain = vdup_n_s32(k << (21 - up));
+	const int32x2_t third = vdup_n_s32(kThird);
+	const int32x4_t rail = vdupq_n_s32(0x18000000);
+	for (int32_t* const end = buffer + kBlockSize; buffer != end; buffer += 16) {
+		int32x4_t a = vld1q_s32(buffer), b = vld1q_s32(buffer + 4), c = vld1q_s32(buffer + 8),
+		          d = vld1q_s32(buffer + 12);
+		each([&](int32x4_t& v) __attribute__((always_inline)) { v = vqdmulhq_lane_s32(vqshlq_s32(v, shift), gain, 0); },
+		     a, b, c, d);
+		each([&](int32x4_t& v) __attribute__((always_inline)) { v = vmaxq_s32(vminq_s32(v, rail), vnegq_s32(rail)); },
+		     a, b, c, d);
+		lessCube<3, 3>(a, b, c, d, third);
+		each([&](int32x4_t& v) __attribute__((always_inline)) { v = vshlq_n_s32(v, 2); }, a, b, c, d);
+		vst1q_s32(buffer, a);
+		vst1q_s32(buffer + 4, b);
+		vst1q_s32(buffer + 8, c);
+		vst1q_s32(buffer + 12, d);
+	}
 }
 
 } // namespace
@@ -452,43 +696,95 @@ void reset(IiaState& s) {
 	s.declick = kMax;
 }
 
-void render(IiaState& s, const IiaSettings& t, bool trigger, bool fadeOut, int32_t* out) {
-	const int32_t variant = (static_cast<uint32_t>(t.variant) > 2) ? 0 : t.variant;
+void prepare(IiaMade& m, const IiaSettings& t) {
+	m.variant = (static_cast<uint32_t>(t.variant) > 2) ? 0 : t.variant;
+	m.punch = t.punch != 0;
+	m.decay = decayCoefficient(decayIndex(std::clamp<int32_t>(t.decay, 0, 0x7FFF)) + (m.punch ? 0x20 : 0));
 
 	// The attack setting does double duty: below 0x4000 it sets the strike level, above 0x4400 the attack time
 	int32_t attackIndex = t.attack >> 8;
 	int32_t strikeLevel = 0;
-	bool slowAttack = false;
 	if (t.attack < 0) {
 		attackIndex = 0;
 		strikeLevel = 0x7FFF;
 	}
 	else if (attackIndex < 0x40) {
-		strikeLevel = (static_cast<int16_t>(0x40 - static_cast<int16_t>(t.attack >> 8)) * 0x7FFF) >> 6;
+		strikeLevel = ((0x40 - attackIndex) * 0x7FFF) >> 6;
 	}
-	else if (attackIndex < 0x80) {
-		slowAttack = attackIndex > 0x44;
+	attackIndex = std::min<int32_t>(attackIndex, 0x7F);
+	m.attackStep = (attackIndex >= 0x45) ? xiaAttackStep[attackIndex - 0x40] : 0;
+	m.strikeLevel = strikeLevel;
+	m.strikeDecay = xiaDecayCoef[((strikeLevel * 0xC0) >> 15) + 0x155];
+
+	const int32_t weight = std::clamp<int32_t>(t.weight, 0, kKnobMax);
+	const int32_t alloy = std::clamp<int32_t>(t.alloy, 0, kKnobMax);
+
+	// Shape: three morph regions across the knob
+	if (t.shape >= kKnobMax) {
+		m.region = 3;
+		m.morph = 0x7FFF;
 	}
 	else {
-		attackIndex = 0x7F;
-		slowAttack = true;
+		const int32_t raw = (t.shape < 0) ? 0 : (t.shape * 0x180) / kKnobMax;
+		m.region = raw >> 7;
+		m.morph = static_cast<int16_t>((raw - std::min<int32_t>(m.region, 2) * 0x80) * 0x100);
 	}
 
-	if (trigger) {
+	// The partials' ratios, 16.16, interpolated across Weight
+	const bool chained = m.variant == 2;
+	const int32_t* row = (chained ? xiaRatioFm : xiaRatioAdditive) + (weight >> 8);
+	for (int32_t k = 0; k < (chained ? 8 : 6); k++, row += 129) {
+		m.ratio[k] = static_cast<uint32_t>(
+		    static_cast<int32_t>((static_cast<int64_t>(row[1] - row[0]) * ((weight & 0xFF) << 7)) >> 15) + row[0]);
+	}
+	if (chained) {
+		m.depth = (alloy * 0x50A) >> 8;
+		m.depth += static_cast<int32_t>((static_cast<int64_t>(m.depth) * strikeLevel) >> 15);
+	}
+	else {
+		// Their levels fall away more slowly as Alloy rises
+		int32_t level[6];
+		level[0] = 0x7FFF;
+		int32_t a = ((((alloy * 0x1400) / kKnobMax) & 0xFFFF) << 5);
+		int32_t fall = 0x731B;
+		int32_t sum = level[0];
+		for (int32_t k = 1; k < 6; k++) {
+			level[k] = (std::clamp<int32_t>(a, 0, 0x7FFF) * fall) >> 15;
+			sum += level[k];
+			a -= 0x8000;
+			fall -= 0xCE4;
+		}
+		for (int32_t k = 0; k < 6; k++) {
+			// A silent partial doesn't even advance its phase
+			m.level[k] = (level[k] == 0) ? int16_t{-1} : static_cast<int16_t>((level[k] * 0x7FFF) / sum);
+		}
+	}
+
+	// Saturator, driven harder as Weight rises and Alloy falls
+	m.saturation = 0;
+	if (t.weight > 0) {
+		m.saturation = (static_cast<int16_t>(static_cast<int16_t>((alloy * alloy) / -0xFE00) + kKnobMax)
+		                * static_cast<int16_t>((weight * 0x700) / kKnobMax))
+		                   / kKnobMax
+		               + 0x100;
+	}
+	m.post = postMade(t.lowPass, t.drive);
+	m.pitch = -1;
+}
+
+void render(IiaState& s, IiaMade& m, const Note& note, int32_t* out) {
+	if (note.trigger) {
 		std::fill(s.phase, s.phase + 8, 0);
 		s.envelope = kMax;
-		s.attack = slowAttack ? 0 : kMax;
-		s.strike = (variant == 0) ? strikeLevel << 15 : 0;
+		s.attack = (m.attackStep != 0) ? 0 : kMax;
+		s.strike = (m.variant == 0) ? m.strikeLevel << 15 : 0;
 		s.pitchDrop = kMax;
 		s.declick = kMax;
 		s.active = 1;
-		s.held = t.gate;
-		if (t.gate && t.release && !fadeOut) {
-			s.held = 0;
-		}
+		s.held = note.held;
 	}
 	else {
-		if (!t.gate || (t.release && !fadeOut)) {
+		if (!note.held) {
 			s.held = 0;
 		}
 		if (!s.active) {
@@ -498,183 +794,90 @@ void render(IiaState& s, const IiaSettings& t, bool trigger, bool fadeOut, int32
 	}
 
 	// Envelopes, one step per block
-	int32_t index = decayIndex(std::clamp<int32_t>(t.decay, 0, 0x7FFF));
-	if (t.punch) {
-		index += 0x20;
-	}
 	const int32_t envelope = s.envelope;
-	int32_t newEnvelope = envelope;
 	if (!s.held) {
-		newEnvelope = mul(envelope, decayCoefficient(index));
+		s.envelope = part(envelope, m.decay);
 	}
-	s.envelope = newEnvelope;
-
 	const int32_t attack = s.attack;
-	int32_t newAttack = kMax;
-	if (attackIndex >= 0x45) {
+	s.attack = kMax;
+	if (m.attackStep != 0) {
 		// The ramp wraps past full scale, which counts as finished
-		newAttack = add(xiaAttackStep[attackIndex - 0x40], attack);
-		if (newAttack < 0) {
-			newAttack = kMax;
-		}
+		const int32_t next = add(m.attackStep, attack);
+		s.attack = (next < 0) ? kMax : next;
 	}
-	s.attack = newAttack;
-
 	const int32_t declick = s.declick;
+	s.declick = note.fadeOut ? 0 : kMax;
 	const int32_t strike = s.strike;
-	const int32_t newStrike = mul(strike, xiaDecayCoef[((static_cast<int16_t>(strikeLevel) * 0xC0) >> 15) + 0x155]);
-	s.strike = newStrike;
-	const int32_t newDeclick = fadeOut ? 0 : kMax;
-	s.declick = newDeclick;
+	s.strike = part(strike, m.strikeDecay);
 
-	int32_t pitch = t.pitch;
-	if (variant == 1) {
+	int32_t pitch = note.pitch;
+	if (m.variant == 1) {
 		const int32_t drop = s.pitchDrop;
-		const int64_t amount = static_cast<int64_t>(static_cast<int16_t>(strikeLevel) * 0x48 + 0xC0000) * drop;
-		s.pitchDrop = mul(drop, xiaDecayCoef[374]);
-		pitch = add(pitch, static_cast<int32_t>(amount >> 31));
+		s.pitchDrop = part(drop, xiaDecayCoef[374]);
+		pitch = add(pitch, part(m.strikeLevel * 0x48 + 0xC0000, drop));
 	}
-	const uint32_t baseInc = increment(pitch);
-
-	const int32_t weight = std::clamp<int32_t>(t.weight, 0, kKnobMax);
-	const int32_t alloy = std::clamp<int32_t>(t.alloy, 0, kKnobMax);
-	const int32_t weightFraction = (weight & 0xFF) << 7;
-	const int32_t weightStep = weight >> 8;
-
-	// Shape: three morph regions across the knob
-	int32_t morph;
-	int32_t region;
-	if (t.shape >= kKnobMax) {
-		region = 3;
-		morph = 0x7FFF;
-	}
-	else {
-		const int32_t raw = (t.shape < 0) ? 0 : (t.shape * 0x180) / kKnobMax;
-		region = raw >> 7;
-		morph = (raw - std::min<int32_t>(region, 2) * 0x80) * 0x100;
-	}
-	int32_t buffer[kBlockSize]{};
-	if (variant == 2) {
-		// H: seven sines in a phase modulation chain, modulator > 6 > 5 > ... > 1, into the shaped carrier
-		uint32_t inc[8];
-		for (int32_t k = 0; k < 8; k++) {
-			inc[k] = partialIncrement(&xiaRatioFm[k * 129 + weightStep], weightFraction, baseInc);
+	const bool chained = m.variant == 2;
+	if (pitch != m.pitch) {
+		m.pitch = pitch;
+		const uint32_t base = increment(pitch);
+		for (int32_t k = 0; k < (chained ? 8 : 6); k++) {
+			m.step[k] = static_cast<uint32_t>((static_cast<uint64_t>(m.ratio[k]) * base) >> 16);
 		}
-		int32_t depth = (static_cast<int16_t>(alloy) * 0x50A) >> 8;
-		depth += static_cast<int32_t>((static_cast<int64_t>(depth) * strikeLevel) >> 15);
-		depth = mul(depth, std::max<int32_t>(envelope, 0x1FFFFFFF)); // follows the amp decay, but never below a quarter
+	}
 
-		int32_t mod[kBlockSize]{};
+	alignas(16) int32_t buffer[kBlockSize];
+	clear(buffer);
+	alignas(16) Wave wave;
+	if (chained) {
+		// H: seven sines in a phase modulation chain, modulator > 6 > 5 > ... > 1, into the shaped carrier. The depth
+		// follows the amp decay, but never below a quarter.
+		const int32_t depth = part(m.depth, std::max<int32_t>(envelope, 0x1FFFFFFF));
 		if (depth == 0) {
-			for (int32_t k = 1; k < 8; k++) {
-				s.phase[k] += inc[k] * kBlockSize;
-			}
+			shaped<0>(m.region, m.morph, s.phase[0], m.step[0], {}, wave);
 		}
 		else {
-			uint32_t phase = s.phase[7];
-			for (int32_t i = 0; i < kBlockSize; i++) {
-				phase += inc[7];
-				mod[i] = sine(phase);
-			}
-			s.phase[7] += inc[7] * kBlockSize;
+			alignas(16) Wave mod;
+			sines<0>(s.phase[7], m.step[7], {}, mod);
 			for (int32_t k = 6; k >= 1; k--) {
-				phase = s.phase[k];
-				for (int32_t i = 0; i < kBlockSize; i++) {
-					phase += inc[k];
-					mod[i] = sine(phase + wrap(depth, mod[i]));
-				}
-				s.phase[k] += inc[k] * kBlockSize;
+				sines<1>(s.phase[k], m.step[k], {Mod{mod, depth}}, mod);
 			}
+			shaped<1>(m.region, m.morph, s.phase[0], m.step[0], {Mod{mod, depth}}, wave);
 		}
-		uint32_t phase = s.phase[0];
-		for (int32_t i = 0; i < kBlockSize; i++) {
-			phase += inc[0];
-			buffer[i] = shapeAt<false>(region, phase + wrap(depth, mod[i]), morph) * 0x8000;
+		for (int32_t k = 0; k < 8; k++) {
+			s.phase[k] += m.step[k] * kBlockSize;
 		}
-		s.phase[0] += inc[0] * kBlockSize;
+		for (int32_t i = 0; i < kBlockSize; i += 4) {
+			vst1q_s32(buffer + i, vshll_n_s16(vld1_s16(wave + i), 15));
+		}
 	}
 	else {
-		// G and I: six partials added, their levels falling away more slowly as Alloy rises
-		int32_t level[6];
-		level[0] = 0x7FFF;
-		int32_t a = ((((alloy * 0x1400) / kKnobMax) & 0xFFFF) << 5);
-		int32_t ramp = 0x731B;
-		for (int32_t k = 1; k < 6; k++) {
-			level[k] = (static_cast<int16_t>(std::clamp<int32_t>(a, 0, 0x7FFF)) * static_cast<int16_t>(ramp)) >> 15;
-			a -= 0x8000;
-			ramp -= 0xCE4;
-		}
-		int32_t sum = 0;
+		// G and I: six partials added
 		for (int32_t k = 0; k < 6; k++) {
-			sum += level[k];
-		}
-		for (int32_t k = 0; k < 6; k++) {
-			if (level[k] == 0) {
-				continue; // a silent partial doesn't even advance its phase
+			if (m.level[k] < 0) {
+				continue;
 			}
-			const uint32_t inc = partialIncrement(&xiaRatioAdditive[k * 129 + weightStep], weightFraction, baseInc);
-			if (inc <= 0x7D000000) {
-				const int16_t gain = static_cast<int16_t>((level[k] * 0x7FFF) / sum);
-				uint32_t phase = s.phase[k];
-				for (int32_t i = 0; i < kBlockSize; i++) {
-					phase += inc;
-					buffer[i] += shapeAt<true>(region, phase, morph) * gain;
-				}
+			if (m.step[k] <= 0x7D000000) {
+				shaped<0>(m.region, m.morph, s.phase[k], m.step[k], {}, wave);
+				mix(buffer, wave, m.level[k]);
 			}
-			s.phase[k] += inc * kBlockSize;
+			s.phase[k] += m.step[k] * kBlockSize;
 		}
 	}
 
-	// Gains for the block: amp decay x attack x declick, ramped across it
-	const int32_t gain = mul(mul(envelope, attack), declick);
-	const int32_t gainEnd = mul(mul(newEnvelope, newAttack), newDeclick);
-
-	// The strike: a burst of noise on the attack
-	uint32_t seed = s.noiseSeed;
 	if (strike != 0) {
-		int32_t step = newStrike - strike;
+		int32_t step = s.strike - strike;
 		step = (step < 0) ? (step + 0x1F) >> 5 : step >> 5;
-		int32_t level = strike;
-		for (int32_t i = 0; i < kBlockSize; i++) {
-			if (level != 0) {
-				seed = seed * 0x19660Du + 0x3C6EF35Fu;
-				const int32_t noise = mul(static_cast<int32_t>(seed) >> 1, level);
-				buffer[i] = std::clamp<int32_t>(add(buffer[i], noise), -0x3FFFFFFF, 0x3FFFFFFF);
-				level += step;
-			}
-		}
+		strikeNoise(s.noiseSeed, strike, step, buffer);
 	}
-
-	// Saturator, driven harder as Weight rises and Alloy falls
-	if (t.weight > 0) {
-		const int32_t k = (static_cast<int16_t>(static_cast<int16_t>((alloy * alloy) / -0xFE00) + kKnobMax)
-		                   * static_cast<int16_t>((weight * 0x700) / kKnobMax))
-		                      / kKnobMax
-		                  + 0x100;
-		const int32_t limit = 0x60000000 / k;
-		for (int32_t i = 0; i < kBlockSize; i++) {
-			const int32_t x = buffer[i] >> 8;
-			int32_t y;
-			if (x > limit) {
-				y = 0x18000000;
-			}
-			else if (x >= ~limit) {
-				y = ((static_cast<int16_t>(buffer[i] & 0xFF) * static_cast<int16_t>(k)) >> 8) + x * k;
-				y = (y < -0x60000000) ? -0x18000000 : (y > 0x60000000) ? 0x18000000 : y >> 2;
-			}
-			else {
-				y = -0x18000000;
-			}
-			buffer[i] = iiaCurve(y);
-		}
+	if (m.saturation != 0) {
+		saturate(buffer, m.saturation);
 	}
+	post(m.post, note.pitch, 0xA8, 0x48, buffer, s.lowPass);
+	// Amp decay x attack x declick, ramped across the block
+	output(m.post, buffer, part(part(envelope, attack), declick), part(part(s.envelope, s.attack), s.declick), m.punch,
+	       out);
 
-	const PostSettings p = postSettings(t.lowPass, t.drive, t.pitch, 0xA8, 0x48);
-	post(p, buffer, s.lowPass);
-	output(buffer, gain, gainEnd, t.punch != 0, out);
-
-	s.noiseSeed = seed;
-	if (s.envelope < kEndEnvelope && s.strike < kEndEnvelope && !trigger && !s.held) {
+	if (s.envelope < kEndEnvelope && s.strike < kEndEnvelope && !note.trigger && !s.held) {
 		s.active = 0;
 	}
 }

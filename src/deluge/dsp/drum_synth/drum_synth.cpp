@@ -38,9 +38,8 @@
 #endif
 
 extern "C" const int8_t drumSynthTransientData[deluge::dsp::drum_synth::kNumTransientSamples][2205];
-// The Deluge's 256-point sine, from util/lookuptables. Declared here rather than through util/waves.h so this file
-// stays free of the GUI headers that waves.h drags in, and can be unit tested on its own.
-// The envelope rates, also from util/lookuptables
+// The envelope rates, from util/lookuptables. Declared here so this file stays free of the GUI headers, and can be unit
+// tested on its own.
 extern const int32_t releaseRateTable64[65];
 
 namespace deluge::dsp::drum_synth {
@@ -1152,8 +1151,10 @@ void Voice::makeSettings(const Patch& patch, const DrumControls& controls) {
 	    static_cast<uint32_t>(effective[Patch::NOISE_PITCH] / 127.f * kNoiseMaxRate / kSampleRate * 4294967296.f);
 	s.noiseFilter = static_cast<NoiseFilter>(effective[Patch::NOISE_FILTER_TYPE]);
 	const float cutoff = kCutoffMin * powf(kCutoffMax / kCutoffMin, effective[Patch::NOISE_CUTOFF] / 127.f);
-	s.filter = whole::svfCoefsFrom(tanf(3.14159265f * std::min(cutoff, 0.45f * kSampleRate) / kSampleRate),
-	                               2.f - 1.95f * (effective[Patch::NOISE_RESONANCE] / 127.f));
+	if (engine == Engine::SNARE) {
+		s.filter.set(s.noiseFilter, tanf(3.14159265f * std::min(cutoff, 0.45f * kSampleRate) / kSampleRate),
+		             2.f - 1.95f * (effective[Patch::NOISE_RESONANCE] / 127.f));
+	}
 	tickBase_ = 0xFFFFFFFFu;
 
 	s.transientMode = effective[Patch::TRANS_MODE];
@@ -1234,6 +1235,12 @@ struct PutHalves {
 	[[gnu::always_inline]] void out(int32_t i) const { to[i] = static_cast<int16_t>(now); }
 };
 /// The whole of it, at a level
+struct PutWhole {
+	int32_t* __restrict to;
+	int32_t now = 0;
+	[[gnu::always_inline]] void fresh(int32_t held) { now = held; }
+	[[gnu::always_inline]] void out(int32_t i) const { to[i] = now; }
+};
 struct PutLevel {
 	int32_t* __restrict to;
 	int32_t level;
@@ -1252,30 +1259,28 @@ struct PutNowhere {
 void Voice::play(Wave w, Osc& osc, const lxr::Stretches& s, const int32_t* bend, int16_t* out) {
 	const lxr::Stretch* const part = s.part.data();
 	const lxr::Stretch* const end = part + s.num;
-	auto as = [&]<lxr::Shape kShape>() __attribute__((always_inline)) {
-		osc.phase = (bend != nullptr) ? lxr::oscillator<kShape, true>(osc.phase, part, end, bend, out)
-		                              : lxr::oscillator<kShape, false>(osc.phase, part, end, nullptr, out);
-	};
-	switch (w) {
-	case Wave::SINE:
-		as.template operator()<lxr::Shape::SINE>();
-		break;
-	case Wave::TRIANGLE:
-		as.template operator()<lxr::Shape::TRIANGLE>();
-		break;
-	case Wave::SAW:
-		as.template operator()<lxr::Shape::SAW>();
-		break;
-	case Wave::SQUARE:
-		as.template operator()<lxr::Shape::SQUARE>();
-		break;
-	default: {
-		int32_t from = 0;
-		for (const lxr::Stretch* p = part; p != end; from += p->length, p++) {
-			hold(osc, p->increment, from, from + p->length, PutHalves{out});
+	int32_t n = 0;
+	if (w == Wave::NOISE) {
+		for (const lxr::Stretch* p = part; p != end; n += p->length, p++) {
+			hold(osc, p->increment, n, n + p->length, PutHalves{out});
 		}
-		break;
+		return;
 	}
+	for (const lxr::Stretch* p = part; p != end; p++) {
+		n += p->length;
+	}
+	// The shape's sine comes a quarter of a cycle early
+	const uint32_t late = (w == Wave::SINE) ? kQuarterCycle : 0;
+	osc.phase =
+	    ((bend != nullptr) ? lxr::phases<true> : lxr::phases<false>)(osc.phase - late, part, end, bend, out) + late;
+	if (w == Wave::SINE) {
+		lxr::sines(out, n);
+	}
+	else if (w == Wave::TRIANGLE) {
+		lxr::shape<lxr::Shape::TRIANGLE>(out, n);
+	}
+	else if (w == Wave::SQUARE) {
+		lxr::shape<lxr::Shape::SQUARE>(out, n);
 	}
 }
 
@@ -1306,8 +1311,8 @@ void Voice::nextStretches(uint32_t basePhaseIncrement, int32_t n, lxr::Stretches
 		const float32x4_t base = vcvtq_f32_u32(bases);
 
 		// Pitch envelope: a linear decay bent by the slope curve (LXR DecayEg_calc). The metal engine's never opens.
-		const float32x4_t decays = vmlsq_n_f32(vdupq_n_f32(pitchEnvelope_), float32x4_t{1.f, 2.f, 3.f, 4.f},
-		                                       s.pitchDecayPerTick);
+		const float32x4_t decays =
+		    vmlsq_n_f32(vdupq_n_f32(pitchEnvelope_), float32x4_t{1.f, 2.f, 3.f, 4.f}, s.pitchDecayPerTick);
 		const float32x4_t falling = vmaxq_f32(decays, none);
 		// At slope 0 the LXR curve is 0 / 0 on the first tick, so keep the divisor off zero
 		const float32x4_t divisor = vmaxq_f32(vmlaq_n_f32(one, falling, s.pitchSlope), vdupq_n_f32(1e-6f));
@@ -1347,7 +1352,8 @@ void Voice::nextStretches(uint32_t basePhaseIncrement, int32_t n, lxr::Stretches
 
 		// The mod oscs follow the note but not its envelopes
 		const float32x2_t ratios = vld1_f32(s.ratios.data());
-		const uint32x2_t mods = vcvt_u32_f32(vmin_f32(vmul_f32(vget_low_f32(base), ratios), vdup_n_f32(kMaxPhaseIncrement)));
+		const uint32x2_t mods =
+		    vcvt_u32_f32(vmin_f32(vmul_f32(vget_low_f32(base), ratios), vdup_n_f32(kMaxPhaseIncrement)));
 		vst1_lane_u32(&mod_.phaseIncrement, mods, 0);
 		vst1_lane_u32(&mod2_.phaseIncrement, mods, 1);
 	}
@@ -1407,7 +1413,8 @@ bool Voice::renderDrum(const lxr::Stretches& stretches, int32_t n, int16_t* __re
 	return false;
 }
 
-bool Voice::renderSnare(const lxr::Stretches& stretches, int32_t n, int16_t* __restrict out, int16_t* __restrict noise) {
+bool Voice::renderSnare(const lxr::Stretches& stretches, int32_t n, int16_t* __restrict out,
+                        int16_t* __restrict noise) {
 	const Settings& s = settings_;
 	play(s.oscWave, main_, stretches, nullptr, out);
 	// No noise in the mix: skip its osc and filter
@@ -1418,62 +1425,9 @@ bool Voice::renderSnare(const lxr::Stretches& stretches, int32_t n, int16_t* __r
 		hold(noise_, s.noisePhaseIncrement, 0, n, PutHalves{noise});
 		return true;
 	}
-	// The filter's own steps (whole::svf()), with the multiplies that don't wait on each other side by side
-	auto filter = [&]<NoiseFilter kFilter>() __attribute__((always_inline)) {
-		struct Put {
-			int16_t* __restrict to;
-			whole::Svf state;
-			const whole::SvfCoefs coefs;
-			const uint32_t parts; ///< What the high pass has of x, q15, and of the first state, q13 in the top half
-			int32_t now = 0;
-			// The filter has room to ring to 32 times full scale, and clips at full scale on the way out
-			[[gnu::always_inline]] void fresh(int32_t held) { now = held >> 5; }
-			[[gnu::always_inline]] void out(int32_t i) {
-				const int32_t x = now - state.ic2;
-				int32_t band;
-				int32_t low;
-#if defined(__arm__)
-				// In this order neither sum waits for its first half. The compiler would do one, then the other.
-				asm("smmulr %0, %2, %5\n	smmulr %1, %3, %5\n	smmlar %0, %3, %6, %0\n	smmlar %1, %4, %6, %1"
-				    : "=&r"(band), "=&r"(low)
-				    : "r"(coefs.a1), "r"(coefs.a2), "r"(coefs.a3), "r"(state.ic1), "r"(x));
-#else
-				band = whole::mla(whole::mul(coefs.a1, state.ic1), coefs.a2, x);
-				low = whole::mla(whole::mul(coefs.a2, state.ic1), coefs.a3, x);
-#endif
-				int32_t y;
-				if constexpr (kFilter == NoiseFilter::HIGH_PASS) {
-					y = lxr::to16<10>(lxr::mulBottom(x, parts) - (lxr::mulTop(state.ic1, parts) << 2));
-				}
-				state.ic1 = (band << 2) - state.ic1;
-				const int32_t half = state.ic2 + (low << 1);
-				state.ic2 = half + (low << 1);
-				if constexpr (kFilter == NoiseFilter::LOW_PASS) {
-					y = lxr::to16<11>(half);
-				}
-				else if constexpr (kFilter == NoiseFilter::BAND_PASS) {
-					y = lxr::to16<10>(band);
-				}
-				to[i] = static_cast<int16_t>(y);
-			}
-		};
-		// x - k band - low comes to a1 (x - second state) - (k a1 + a2) first state
-		const int32_t back = whole::mul(s.filter.k, s.filter.a1) + (s.filter.a2 >> 3);
-		Put put{noise, filterState_, s.filter, __builtin_bit_cast(uint32_t, std::array<int16_t, 2>{static_cast<int16_t>(s.filter.a1 >> 16), static_cast<int16_t>(back >> 15)})};
-		hold<Put&>(noise_, s.noisePhaseIncrement, 0, n, put);
-		filterState_ = put.state;
-	};
-	switch (s.noiseFilter) {
-	case NoiseFilter::LOW_PASS:
-		filter.template operator()<NoiseFilter::LOW_PASS>();
-		break;
-	case NoiseFilter::HIGH_PASS:
-		filter.template operator()<NoiseFilter::HIGH_PASS>();
-		break;
-	default:
-		filter.template operator()<NoiseFilter::BAND_PASS>();
-		break;
-	}
+	alignas(16) std::array<int32_t, kBlock> held;
+	hold(noise_, s.noisePhaseIncrement, 0, n, PutWhole{held.data()});
+	s.filter.run(filterState_, held.data(), n, noise);
 	return true;
 }
 
@@ -1501,7 +1455,8 @@ void Voice::renderMetal(const lxr::Stretches& stretches, int32_t n, int16_t* __r
 			hold(mod2_, mod2_.phaseIncrement, 0, n, PutLevel{noise.data(), s.mod2Level});
 		}
 		(two ? lxr::squares<true> : lxr::squares<false>)(main_.phase, stretches.part[0].increment, mod_.phase,
-		                                                 mod_.phaseIncrement, s.modLevel, noise.data(), s.bendUp, n, out);
+		                                                 mod_.phaseIncrement, s.modLevel, noise.data(), s.bendUp, n,
+		                                                 out);
 		return;
 	}
 	alignas(16) lxr::Buffer<int32_t, kBlock> bend;
@@ -1847,9 +1802,14 @@ void Voice::makeLxr(int32_t* out, int32_t numSamples, uint32_t basePhaseIncremen
 		fall = lxrFall_;
 		to = out;
 	}
-	const lxr::Finish f{wave.data(), second.data(), transient.data(),
-	                    {static_cast<int16_t>(s.mainLevel >> 16), static_cast<int16_t>(s.modLevel >> 16), s.transientLevel},
-	                    envelope, static_cast<int16_t>(fall), -down};
+	const lxr::Finish f{
+	    wave.data(),
+	    second.data(),
+	    transient.data(),
+	    {static_cast<int16_t>(s.mainLevel >> 16), static_cast<int16_t>(s.modLevel >> 16), s.transientLevel},
+	    envelope,
+	    static_cast<int16_t>(fall),
+	    -down};
 	(withTransient ? (withSecond ? lxr::finish<true, true> : lxr::finish<false, true>)
 	               : (withSecond ? lxr::finish<true, false> : lxr::finish<false, false>))(f, numSamples, to);
 	const float before = static_cast<float>(lxrLevel_) * (1.f / 2147483648.f);
@@ -1955,9 +1915,11 @@ void Voice::startXia(Engine engine) {
 	tribeReady_ = false;
 	if (engine == Engine::TIA) {
 		xia::reset(xia_.tia);
+		xia_.tia.from.any = false;
 	}
 	else {
 		xia::reset(xia_.iia);
+		xia_.iia.from.any = false;
 	}
 	xiaTrigger_ = true;
 	xiaFinished_ = false;
@@ -1965,44 +1927,66 @@ void Voice::startXia(Engine engine) {
 
 void Voice::makeXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
                     uint32_t basePhaseIncrement) {
-	auto knob = [&](uint8_t slot) {
+	const uint8_t variant = p[Patch::XIA_VARIANT];
+	const uint8_t punch = p[Patch::XIA_PUNCH];
+	// Whether anything but the pitch has moved since the last block
+	auto moved = [&](xia::Held& from) __attribute__((noinline)) {
+		if (from.phaseIncrement != basePhaseIncrement || !from.any) {
+			from.phaseIncrement = basePhaseIncrement;
+			from.pitch = xiaPitch(basePhaseIncrement);
+		}
+		if (from.any && from.variant == variant && from.punch == punch
+		    && sameWords(controls.values.data(), from.controls.data(), sizeof(from.controls))) {
+			return false;
+		}
+		from.controls = controls.values;
+		from.variant = variant;
+		from.punch = punch;
+		from.any = true;
+		return true;
+	};
+	auto knob = [&](uint8_t slot) __attribute__((noinline)) {
 		return std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00);
 	};
-	const int32_t pitch = xiaPitch(basePhaseIncrement);
+	xia::Note note{0, xiaTrigger_, false, false};
 	if (xiaEngine_ == Engine::TIA) {
-		const xia::TiaSettings t{
-		    .variant = p[Patch::XIA_VARIANT],
-		    .freq = {knob(DrumControls::TIA_FREQ1), knob(DrumControls::TIA_FREQ2), knob(DrumControls::TIA_FREQ3)},
-		    .blendex = {fullKnob(knob(DrumControls::TIA_BLENDEX1)), fullKnob(knob(DrumControls::TIA_BLENDEX2)),
-		                fullKnob(knob(DrumControls::TIA_BLENDEX3))},
-		    .lowPass = kLowPassOff,
-		    .drive = knob(DrumControls::DRIVE),
-		    .decay = knob(DrumControls::ENGINE_DECAY),
-		    .pitch = pitch,
-		    .punch = p[Patch::XIA_PUNCH],
-		    .gate = 0,
-		    .release = 0,
-		};
-		xia::render(xia_.tia, t, xiaTrigger_, false, out);
-		xiaFinished_ = !xia_.tia.active;
+		xia::TiaVoice& voice = xia_.tia;
+		if (moved(voice.from)) {
+			xia::prepare(voice.made, {
+			                             .variant = variant,
+			                             .freq = {knob(DrumControls::TIA_FREQ1), knob(DrumControls::TIA_FREQ2),
+			                                      knob(DrumControls::TIA_FREQ3)},
+			                             .blendex = {fullKnob(knob(DrumControls::TIA_BLENDEX1)),
+			                                         fullKnob(knob(DrumControls::TIA_BLENDEX2)),
+			                                         fullKnob(knob(DrumControls::TIA_BLENDEX3))},
+			                             .lowPass = kLowPassOff,
+			                             .drive = knob(DrumControls::DRIVE),
+			                             .decay = knob(DrumControls::ENGINE_DECAY),
+			                             .punch = punch,
+			                         });
+		}
+		note.pitch = voice.from.pitch;
+		xia::render(voice, voice.made, note, out);
+		xiaFinished_ = !voice.active;
 	}
 	else {
-		const xia::IiaSettings t{
-		    .variant = p[Patch::XIA_VARIANT],
-		    .weight = knob(DrumControls::IIA_WEIGHT),
-		    .alloy = knob(DrumControls::IIA_ALLOY),
-		    .lowPass = kLowPassOff,
-		    .drive = knob(DrumControls::DRIVE),
-		    .shape = knob(DrumControls::IIA_SHAPE),
-		    .decay = knob(DrumControls::ENGINE_DECAY),
-		    .attack = iiaAttackForStrike(knob(DrumControls::IIA_STRIKE)),
-		    .pitch = pitch,
-		    .punch = p[Patch::XIA_PUNCH],
-		    .gate = 0,
-		    .release = 0,
-		};
-		xia::render(xia_.iia, t, xiaTrigger_, false, out);
-		xiaFinished_ = !xia_.iia.active;
+		xia::IiaVoice& voice = xia_.iia;
+		if (moved(voice.from)) {
+			xia::prepare(voice.made, {
+			                             .variant = variant,
+			                             .weight = knob(DrumControls::IIA_WEIGHT),
+			                             .alloy = knob(DrumControls::IIA_ALLOY),
+			                             .lowPass = kLowPassOff,
+			                             .drive = knob(DrumControls::DRIVE),
+			                             .shape = knob(DrumControls::IIA_SHAPE),
+			                             .decay = knob(DrumControls::ENGINE_DECAY),
+			                             .attack = iiaAttackForStrike(knob(DrumControls::IIA_STRIKE)),
+			                             .punch = punch,
+			                         });
+		}
+		note.pitch = voice.from.pitch;
+		xia::render(voice, voice.made, note, out);
+		xiaFinished_ = !voice.active;
 	}
 	xiaTrigger_ = false;
 	// Twice the Cycles' own voice level (it halves each voice), which puts DXIA and DIIA level with the LXR and Cyc

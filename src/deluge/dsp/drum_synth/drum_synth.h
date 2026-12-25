@@ -784,15 +784,15 @@ private:
 		Engine engine;
 		Wave oscWave, modWave, mod2Wave;
 		bool mixMode;
-		float fmDepth;                ///< The drum engine's, of its most
-		std::array<float, 2> ratios;  ///< The mod oscs' pitches to the note's
+		float fmDepth;               ///< The drum engine's, of its most
+		std::array<float, 2> ratios; ///< The mod oscs' pitches to the note's
 		float pitchDecayPerTick, pitchSlope, pitchAmount;
 		float snapPerTick, snapAmount;
 		int32_t mainLevel, modLevel, mod2Level; ///< q31. The snare's modLevel is its noise.
 		int32_t bendUp;                         ///< How far up what modulates the main osc goes
 		uint32_t noisePhaseIncrement;
 		NoiseFilter noiseFilter;
-		whole::SvfCoefs filter; ///< The noise filter's coefficients
+		lxr::NoiseFilterCoefs filter; ///< The noise filter's coefficients
 		uint8_t transientMode;
 		float transientVolume;
 		int16_t transientLevel; ///< The same, q15
@@ -876,7 +876,7 @@ private:
 	int32_t fmDepth_ = 0; ///< q15, of the last tick
 	float pitchEnvelope_ = 0;
 	float snapEnvelope_ = 0;
-	whole::Svf filterState_{};
+	std::array<float, 2> filterState_{};
 	uint32_t tickBase_ = 0xFFFFFFFFu; ///< The pitch the last tick settled at, all ones while anything still moves
 	uint32_t random_ = 0x12345678;
 	int32_t samplesUntilTick_ = 0;
@@ -907,8 +907,8 @@ private:
 
 	// Only one engine plays at a time, so their states share the memory
 	union {
-		xia::TiaState tia;
-		xia::IiaState iia;
+		xia::TiaVoice tia;
+		xia::IiaVoice iia;
 		cyc::Voice cyc;
 		gin::Voice gin;
 		ultrakik::Voice ultrakik;
@@ -922,18 +922,18 @@ private:
 	/// out starts)
 	static_assert(kBlock % xia::kBlockSize == 0, "The XIA engines only make whole blocks of their own");
 	alignas(16) std::array<int32_t, kBlock> made_{};
-	uint32_t madePitch_ = 0;        ///< The pitch it was made at
-	uint8_t madeShift_ = 2;         ///< How far up the amplitude goes for it
-	rings::Voice* rings_ = nullptr; ///< RINGS' state, given by the Deluge voice
-	bool ringsReady_ = false;       ///< rings_ has been reset since it was given
-	int32_t lxrLevel_ = INT32_MAX;  ///< The LXR voices' decay, q31
-	float lxrGain_ = 1.f;           ///< The LXR voices' drive gain
-	int32_t lxrKnobs_ = -1;         ///< The drive and decay knobs that and these were worked out for:
+	uint32_t madePitch_ = 0;             ///< The pitch it was made at
+	uint8_t madeShift_ = 2;              ///< How far up the amplitude goes for it
+	rings::Voice* rings_ = nullptr;      ///< RINGS' state, given by the Deluge voice
+	bool ringsReady_ = false;            ///< rings_ has been reset since it was given
+	int32_t lxrLevel_ = INT32_MAX;       ///< The LXR voices' decay, q31
+	float lxrGain_ = 1.f;                ///< The LXR voices' drive gain
+	int32_t lxrKnobs_ = -1;              ///< The drive and decay knobs that and these were worked out for:
 	std::array<int16_t, 8> lxrPowers_{}; ///< The first eight samples of the decay, q15
 	int32_t lxrFallEight_ = 0;           ///< whole::fall()'s step for eight samples
 	int32_t lxrFallBlock_ = 0;           ///< and for a block
 	int16_t lxrFall_ = 0;                ///< How much of it goes in eight, q15
-	bool lxrQuiet_ = false; ///< The LXR voices' decay has fallen 40 dB
+	bool lxrQuiet_ = false;              ///< The LXR voices' decay has fallen 40 dB
 	bool xiaTrigger_ = false;
 	bool ringsPlays_ = false; ///< rings_ sounds, with no new note for it to start
 };
