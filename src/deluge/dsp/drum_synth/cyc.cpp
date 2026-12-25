@@ -22,8 +22,11 @@
 // For what runs only at a new note or a knob's turn, once a chunk, or hardly at all
 #ifdef __arm__
 #define CYC_SMALL [[gnu::noinline, gnu::optimize("Os")]]
+// Its four voices stay four numbers, not a vector put together on the stack
+#define CYC_ONE_BY_ONE [[gnu::noinline, gnu::optimize("no-tree-slp-vectorize")]]
 #else
 #define CYC_SMALL
+#define CYC_ONE_BY_ONE
 #endif
 
 namespace deluge::dsp::drum_synth::cyc {
@@ -106,6 +109,7 @@ constexpr int16x8_t kEighths{0, 4096, 8192, 12288, 16384, 20480, 24576, 28672};
 struct Turn {
 	uint32_t at, step;
 	int16x8_t spread;
+	Turn() = default;
 	Turn(uint32_t phase, uint32_t inc, bool half) : at(phase + inc + 0x40008000u) {
 		inc <<= half ? 1 : 0;
 		step = inc << 3;
@@ -247,6 +251,10 @@ inline void rise(const int16_t* __restrict x, int16_t* __restrict out, int32_t n
 constexpr float kHoldKnob = 0.995f;
 /// An engine whose highest partials that matter are under this is made at half the sample rate
 constexpr float kHalfRateHz = 8000.f;
+/// The same for Cyc Tone and Cyc Chord, and for Cyc Perc, whose drive and feedback put more above those: over these,
+/// their top octave comes within 40 dB of the rest
+constexpr float kDullHz = 2500.f;
+constexpr float kDullPercHz = 1900.f;
 
 /// A voice ends once its level is below -60 dB, fading out over a chunk so it doesn't click
 constexpr float kEndLevel = 1e-3f;
@@ -738,20 +746,28 @@ CYC_SMALL void prepareMetal(Voice& v, const Ctx& c) {
 	const float base = c.hz * 5.03f;
 	const float pitchFall = decayFor(0.02f + 0.06f * sweep, c.sr);
 	p.pitchKeep = keepFor(pitchFall);
+	float left = 1.f; // of it after eight samples, and their sum
+	float sum = 0.f;
+	for (int32_t i = 0; i < 8; i++) {
+		sum += left;
+		left *= pitchFall;
+	}
+	const float lineFall = (1.f - left) * 0.125f;
+	p.lineFall = fixed(lineFall, 31);
+	p.lineFrom = fixed(std::min(sum * 0.125f + 3.5f * lineFall, 0.999999f), 31);
 	const float beyond = 0.9f * sweep * sweep;
-	const Sweep unit = sweepFor(c.sr * 0.125f, beyond, c.sr, pitchFall, c.sr); // an eighth of a cycle a sample
 	p.sweepBy = {};
 	for (size_t i = 0; i < 6; i++) {
 		const float ratio = kMetalRatioLo[i] + color * (kMetalRatioHi[i] - kMetalRatioLo[i]);
 		const float hz = std::min(base * ratio, 0.49f * c.sr);
 		v.p_.inc[i] = static_cast<uint32_t>(hz * c.incPerHz);
-		p.sweepBy[i] = fixed(static_cast<float>(unit.by8) * (hz / c.sr * 8.f), 0);
+		p.sweepBy[i] = fixed(hz * c.incPerHz * beyond, 0); // of an envelope in q31
 	}
 	v.p_.half = false;
 	p.swept = beyond > 0.f;
 	const float index = 0.25f + 1.1f * shape * shape;
-	p.index = fixed16(index * 0.25f, 16);
-	p.halfIndex = fixed16(index * 0.125f, 16);
+	p.index = fixed(index, 29);
+	p.halfIndex = fixed(index * 0.5f, 29);
 	p.brightKeep = keepFor((contour < 0.01f) ? 1.f : decayFor(0.03f / (contour * contour * 0.99f + 0.01f), c.sr));
 	p.hp = poles(std::clamp(base * 1.5f, 300.f, 6000.f), 0.6f, false, kLevel, c.sr);
 	p.ring = poles(std::clamp(base * 2.5f, 500.f, 12000.f), 4.f, true, 0.35f, c.sr); // the cymbal's ringing band
@@ -763,64 +779,68 @@ CYC_SMALL void prepareMetal(Voice& v, const Ctx& c) {
 }
 
 /// The three pairs. Each pair's modulator is also rocked by the pair before it.
-[[gnu::noinline]] void metalLoop(Voice& v, int16_t* __restrict out, int32_t n, bool swept) {
+/// Six phases at every sample, three modulators and then their three carriers, rounded for the sine table
+[[gnu::noinline]] void metalPhases(Voice& v, uint32_t* __restrict out, int32_t n, bool swept) {
 	auto& m = v.s_.metal;
 	const auto& p = v.p_.e.metal;
-	std::array<uint32_t, 8> start{};
-	std::array<int16x8_t, 6> spread;
-	for (size_t k = 0; k < 6; k++) {
-		const Turn turn(v.phase_[k], v.p_.inc[k], false);
-		start[k] = turn.at;
-		spread[k] = turn.spread;
-	}
-	// All six phases side by side, and how far the sweep takes each beyond its own in a step
-	uint32x4x2_t at{vld1q_u32(&start[0]), vld1q_u32(&start[4])};
-	const uint32x4x2_t step{vshlq_n_u32(vld1q_u32(&v.p_.inc[0]), 3), vshlq_n_u32(vld1q_u32(&v.p_.inc[4]), 3)};
+	const uint32x4_t round = vdupq_n_u32(1u << (31 - sine_q31::kBits));
+	const uint32x4x2_t rest{vld1q_u32(&v.p_.inc[0]), vld1q_u32(&v.p_.inc[4])};
 	const int32x4x2_t sweepBy{vld1q_s32(&p.sweepBy[0]), vld1q_s32(&p.sweepBy[4])};
-	uint32x4x2_t gone{vdupq_n_u32(0), vdupq_n_u32(0)};
-	std::array<int16x8_t, 6> beyond{};
-	const int16x8_t shape = sweepShape(p.pitchKeep, false);
-	auto rocked = [](int16x8_t phase, int16x8_t by, int16_t depth) __attribute__((always_inline)) {
-		return roughSine8(vaddq_s16(phase, vshlq_n_s16(times(by, depth), 2)));
-	};
-	int16x8_t x0 = vld1q_s16(m.last[0]);
-	int16x8_t x1 = vld1q_s16(m.last[1]);
-	int16x8_t x2 = vld1q_s16(m.last[2]);
+	uint32x4x2_t at{vaddq_u32(vld1q_u32(&v.phase_[0]), round), vaddq_u32(vld1q_u32(&v.phase_[4]), round)};
+	uint32x4x2_t step = rest;
+	uint32x4x2_t slower{vdupq_n_u32(0), vdupq_n_u32(0)};
 	for (int32_t i = 0; i < n; i += 8) {
-		const int16x4_t lo = vreinterpret_s16_u16(vshrn_n_u32(at.val[0], 16));
-		const int16x4_t hi = vreinterpret_s16_u16(vshrn_n_u32(at.val[1], 16));
 		if (swept) {
-			const int32x4_t a = vqdmulhq_n_s32(sweepBy.val[0], m.pitchEnv);
-			const int32x4_t b = vqdmulhq_n_s32(sweepBy.val[1], m.pitchEnv);
-			const int16x4_t a16 = vshrn_n_s32(a, 16);
-			const int16x4_t b16 = vshrn_n_s32(b, 16);
-			beyond = {
-			    vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 0), 2), vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 1), 2),
-			    vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 2), 2), vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 3), 2),
-			    vshlq_n_s16(vqrdmulhq_lane_s16(shape, b16, 0), 2), vshlq_n_s16(vqrdmulhq_lane_s16(shape, b16, 1), 2)};
-			const uint32x4x2_t on{vreinterpretq_u32_s32(vshlq_n_s32(a, 2)), vreinterpretq_u32_s32(vshlq_n_s32(b, 2))};
-			gone = {vaddq_u32(gone.val[0], on.val[0]), vaddq_u32(gone.val[1], on.val[1])};
-			at = {vaddq_u32(at.val[0], on.val[0]), vaddq_u32(at.val[1], on.val[1])};
+			// The sweep's part of a step, in a straight line through these eight that comes to what its curve does
+			const int32_t from = kept(m.pitchEnv, p.lineFrom);
+			const int32_t fall = kept(m.pitchEnv, p.lineFall);
+			for (size_t k = 0; k < 2; k++) {
+				step.val[k] = vaddq_u32(rest.val[k], vreinterpretq_u32_s32(vqdmulhq_n_s32(sweepBy.val[k], from)));
+				slower.val[k] = vreinterpretq_u32_s32(vqdmulhq_n_s32(sweepBy.val[k], fall));
+			}
 			m.pitchEnv = kept(m.pitchEnv, p.pitchKeep.by8);
 		}
-		at = {vaddq_u32(at.val[0], step.val[0]), vaddq_u32(at.val[1], step.val[1])};
-		const std::array<int16x8_t, 6> turn{vdupq_lane_s16(lo, 0), vdupq_lane_s16(lo, 1), vdupq_lane_s16(lo, 2),
-		                                    vdupq_lane_s16(lo, 3), vdupq_lane_s16(hi, 0), vdupq_lane_s16(hi, 1)};
-		auto next = [&](size_t k)
-		                __attribute__((always_inline)) { return vaddq_s16(vaddq_s16(turn[k], spread[k]), beyond[k]); };
-		// Each as it was a sample ago, but for the first, whose is eight ago
-		const int16x8_t first = rocked(next(0), rocked(next(1), x2, p.halfIndex), p.index);
-		const int16x8_t second = rocked(next(2), rocked(next(3), vextq_s16(x0, first, 7), p.halfIndex), p.index);
-		x2 = rocked(next(4), rocked(next(5), vextq_s16(x1, second, 7), p.halfIndex), p.index);
-		x0 = first;
-		x1 = second;
-		vst1q_s16(out + i, vhaddq_s16(vhaddq_s16(x0, x1), vshrq_n_s16(x2, 1)));
+		for (size_t k = 0; k < 8; k++, out += 6) {
+			at.val[0] = vaddq_u32(at.val[0], step.val[0]);
+			at.val[1] = vaddq_u32(at.val[1], step.val[1]);
+			step.val[0] = vsubq_u32(step.val[0], slower.val[0]);
+			step.val[1] = vsubq_u32(step.val[1], slower.val[1]);
+			vst1q_u32(out, at.val[0]);
+			vst1_u32(out + 4, vget_low_u32(at.val[1]));
+		}
 	}
-	vst1q_u32(&v.phase_[0], vaddq_u32(vld1q_u32(&v.phase_[0]), gone.val[0]));
-	vst1q_u32(&v.phase_[4], vaddq_u32(vld1q_u32(&v.phase_[4]), gone.val[1]));
-	vst1q_s16(m.last[0], x0);
-	vst1q_s16(m.last[1], x1);
-	vst1q_s16(m.last[2], x2);
+	// (The resting increments are added elsewhere)
+	const uint32_t whole = static_cast<uint32_t>(n);
+	vst1q_u32(&v.phase_[0], vsubq_u32(vmlsq_n_u32(at.val[0], rest.val[0], whole), round));
+	vst1q_u32(&v.phase_[4], vsubq_u32(vmlsq_n_u32(at.val[1], rest.val[1], whole), round));
+}
+
+/// The three pairs, each modulator rocked by the sample the pair before has just made. With the depth they have, a link
+/// any later moves the partials about, so it's one sample at a time: a look-up each is quicker at that than working
+/// the sines out.
+[[gnu::noinline, gnu::hot]] void metalLoop(Voice& v, int16_t* __restrict out, int32_t n) {
+	auto& m = v.s_.metal;
+	const int32_t index = v.p_.e.metal.index;
+	const int32_t halfIndex = v.p_.e.metal.halfIndex;
+	std::array<uint32_t, kChunk * 6 + 2> phases;
+	metalPhases(v, phases.data(), n, v.p_.e.metal.swept && m.pitchEnv != 0);
+	auto sine = [](uint32_t phase, int32_t by, int32_t depth) __attribute__((always_inline)) {
+		return sine_q31::kTable[(phase + (static_cast<uint32_t>(mul(by, depth)) << 4)) >> (32 - sine_q31::kBits)];
+	};
+	int32_t x0 = m.last[0];
+	int32_t x1 = m.last[1];
+	int32_t x2 = m.last[2];
+	const uint32_t* at = phases.data();
+	for (const int16_t* end = out + n; out != end; at += 6) {
+		const int32_t a = sine(at[1], x2, halfIndex);
+		const int32_t b = sine(at[3], x0, halfIndex);
+		const int32_t d = sine(at[5], x1, halfIndex);
+		x0 = sine(at[0], a, index);
+		x1 = sine(at[2], b, index);
+		x2 = sine(at[4], d, index);
+		*out++ = static_cast<int16_t>(((x0 >> 2) + (x1 >> 2) + (x2 >> 2)) >> 16);
+	}
+	m.last = {x0, x1, x2};
 }
 
 void settleMetal(Voice& v) {
@@ -832,7 +852,7 @@ void settleMetal(Voice& v) {
 [[gnu::noinline]] void renderMetal(Voice& v, int16_t* __restrict out, int32_t n) {
 	auto& m = v.s_.metal;
 	const auto& p = v.p_.e.metal;
-	metalLoop(v, out, n, p.swept && m.pitchEnv != 0);
+	metalLoop(v, out, n);
 
 	// Their filters: a high pass, a ringing band on top, and Contour's one-pole low pass closing from wide open, so the
 	// top dies first
@@ -934,7 +954,7 @@ CYC_SMALL void preparePerc(Voice& v, const Ctx& c) {
 		v.p_.inc[i] = c.incFor(c.hz * ratios[i]);
 		p.sweep[i] = sweepFor(c.hz * ratios[i], depth, c.maxHz, fall, c.sr);
 	}
-	v.p_.half = c.hz * (std::max(1.26f, (p.levelC != 0) ? ratios[2] : 0.f) + 1.f) * (1.f + 0.5f * depth) < kHalfRateHz;
+	v.p_.half = c.hz * (std::max(1.26f, (p.levelC != 0) ? ratios[2] : 0.f) + 1.f) * (1.f + 0.5f * depth) < kDullPercHz;
 }
 
 [[gnu::noinline]] void renderPerc(Voice& v, int16_t* __restrict out, int32_t n, bool half) {
@@ -1033,10 +1053,14 @@ CYC_SMALL void prepareTone(Voice& v, const Ctx& c) {
 	    (contourKnob < 1.f) ? 1.f : decayFor(expf(interp(kToneContourKnob, kToneIndexTime, contourKnob)), c.sr));
 	p.burst = fixed16(burst * 0.25f, 16);
 	p.burstKeep = keepFor(decayFor(interp(kToneSweepKnob, kToneBurstTime, sweepKnob), c.sr));
-	v.p_.half = c.hz + modHz * (2.f + 6.28f * (index + burst)) < kHalfRateHz;
+	// The half rate, once the modulation is down to what fits it
+	p.restHz = c.hz + modHz * 2.f;
+	p.indexHz = modHz * 6.28f * index * 4.6566129e-10f; // of an envelope in q31
+	p.burstHz = modHz * 6.28f * burst * 4.6566129e-10f;
+	v.p_.half = p.restHz < kDullHz;
 }
 
-void settleTone(Voice& v) {
+bool settleTone(Voice& v) {
 	auto& d = v.s_.tone;
 	// The modulation moves the carrier's phase by up to idx cycles
 	constexpr float kGone = goneFor(Kind::TONE) / (kToneLevel * 6.2831853f * kToneMaxIndex);
@@ -1046,6 +1070,8 @@ void settleTone(Voice& v) {
 	if (under(d.burstEnv, kGone)) {
 		d.burstEnv = 0;
 	}
+	const auto& p = v.p_.e.tone;
+	return p.restHz + p.indexHz * static_cast<float>(d.indexEnv) + p.burstHz * static_cast<float>(d.burstEnv) < kDullHz;
 }
 
 [[gnu::noinline]] void renderTone(Voice& v, int16_t* __restrict out, int32_t n, bool half) {
@@ -1165,9 +1191,10 @@ constexpr std::array<std::array<int8_t, 4>, 8> kVoicings{{
 
 constexpr float kChordLevel = 0.045f;
 constexpr float kChordMaxWave = 0.22f + 0.12f; ///< The most of odd and fb together
+constexpr float kChordFed = 0.02f;             ///< Feedback, in cycles, from which it matters that it's a sample late
 
 CYC_SMALL void startChord(Voice& v) {
-	v.s_.chord.sweepEnv = kOne;
+	v.s_.chord = {.sweepEnv = kOne, .last = {}};
 	spreadPhases(v);
 	std::fill(v.phase_.begin() + 4, v.phase_.end(), 0); // The modulators start together
 }
@@ -1196,9 +1223,21 @@ CYC_SMALL void prepareChord(Voice& v, const Ctx& c) {
 	const float fb = 0.12f * std::max(sweep - 0.3f, 0.f) / 0.7f;
 	p.odd = fixed16(odd, 16);
 	p.fb = fixed16(fb, 16);
+	p.fed = (fb < kChordFed) ? 0 : fixed(fb, 29);
 	p.sweepKeep =
 	    keepFor((contour < 0.2f) ? 1.f : decayFor(0.15f / ((contour - 0.2f) * (contour - 0.2f) + 0.002f), c.sr));
-	v.p_.half = top * (1.f + ((odd > 0.f) ? 2.f + 12.57f * odd : 0.f) + 25.f * fb) < kHalfRateHz;
+	// The half rate, when what the wave adds fits it and the feedback is slight: at once, or from this much of its
+	// envelope
+	auto fits = [&](float env) {
+		return fb * env < kChordFed
+		       && top * (1.f + ((odd > 0.f) ? 2.f + 12.57f * odd * env : 0.f) + 25.f * fb * env) < kDullHz;
+	};
+	v.p_.half = top < kDullHz;
+	float env = 1.f;
+	while (env > 1e-3f && !fits(env)) {
+		env *= 0.7f;
+	}
+	p.halfFrom = (env == 1.f) ? INT32_MAX : fixed(fits(env) ? env : 0.f, 31);
 }
 
 /// Voices on the same pitch whose waves only differ by where they started are one, as loud as they are together. For
@@ -1210,7 +1249,7 @@ void gatherChord(Voice& v) {
 	for (size_t i = 0; i < 4; i++) {
 		// Feedback bends each from its own phase: not the same wave any more, once there's enough of it
 		auto same = [&](size_t k) {
-			return p.fb < 1300 && v.p_.inc[k] == v.p_.inc[i] && v.phase_[k + 4] == v.phase_[i + 4];
+			return p.fed == 0 && v.p_.inc[k] == v.p_.inc[i] && v.phase_[k + 4] == v.phase_[i + 4];
 		};
 		bool counted = false;
 		for (size_t k = 0; k < i; k++) {
@@ -1234,8 +1273,8 @@ void gatherChord(Voice& v) {
 	}
 }
 
-/// The chord's samples, with the odd harmonics (kOdd) and how many rounds of the feedback. What's off costs nothing.
-[[gnu::noinline]] void chordLoop(Voice& v, int16_t* __restrict out, int32_t n, bool half, bool rocked, int32_t rounds) {
+/// The chord's samples, with the odd harmonics (rocked) and a little feedback (fed).
+[[gnu::noinline]] void chordLoop(Voice& v, int16_t* __restrict out, int32_t n, bool half, bool rocked, bool fed) {
 	const int32_t env = v.s_.chord.sweepEnv;
 	const auto& p = v.p_.e.chord;
 	const int32_t steps = stepsFor(n, half);
@@ -1252,13 +1291,8 @@ void gatherChord(Voice& v) {
 			if (rocked) {
 				at = vaddq_s16(at, times(roughSine8(mod.next()), odd.next()));
 			}
-			if (rounds != 0) {
-				const int16x8_t depth = fb.next();
-				int16x8_t with = at;
-				for (int32_t round = 0; round < rounds; round++) {
-					with = vaddq_s16(at, times(roughSine8(with), depth));
-				}
-				at = with;
+			if (fed) { // With so little, its own sine will do for the sample before
+				at = vaddq_s16(at, times(roughSine8(at), fb.next()));
 			}
 			const int16x8_t x = times(sine8(at), voice.level);
 			vst1q_s16(out + i, (k == 0) ? x : vaddq_s16(vld1q_s16(out + i), x));
@@ -1266,19 +1300,72 @@ void gatherChord(Voice& v) {
 	}
 }
 
-void settleChord(Voice& v) {
+/// The same with enough feedback to hear that it's a sample late: at the full rate, the four voices side by side
+CYC_ONE_BY_ONE void chordFed(Voice& v, int16_t* __restrict out, int32_t n) {
+	auto& d = v.s_.chord;
+	const auto& p = v.p_.e.chord;
+	const int16_t kLevel = fixed16(4.f * kChordLevel * trimFor(Kind::CHORD) * 0.5f);
+	// Its phases go through the table on the way to sine8(): without the quarter that's ahead for, and to the nearest
+	// step
+	constexpr int32_t kBack = -16384 + (1 << (15 - sine_q31::kBits));
+	std::array<Turn, 8> turns; // the voices, then their modulators
+#pragma GCC unroll 1
+	for (size_t k = 0; k < 8; k++) {
+		turns[k] = Turn(v.phase_[k] + ((k < 4) ? static_cast<uint32_t>(kBack) << 16 : 0), v.p_.inc[k], false);
+	}
+	Fade odd(d.sweepEnv, p.sweepKeep, false, p.odd);
+	auto [x0, x1, x2, x3] = d.last;
+	int32_t env = d.sweepEnv;
+	alignas(16) std::array<int16_t, 32> at;
+	for (int32_t i = 0; i < n; i += 8) {
+		const int16x8_t depth = odd.next();
+		int16x8x4_t ph;
+		for (size_t k = 0; k < 4; k++) {
+			ph.val[k] = vaddq_s16(turns[k].next(), times(roughSine8(turns[k + 4].next()), depth));
+		}
+		vst4q_s16(at.data(), ph);
+		const int32_t fb = kept(env, p.fed);
+		env = kept(env, p.sweepKeep.by8);
+		auto next = [fb](int16_t& phase, int32_t last) __attribute__((always_inline)) {
+			const int32_t to = phase + (mul(last, fb) >> 12);
+			phase = static_cast<int16_t>(to);
+			return sine_q31::kTable[(static_cast<uint32_t>(to) >> (16 - sine_q31::kBits)) & (sine_q31::kSize - 1)];
+		};
+		for (size_t j = 0; j < 32; j += 4) {
+			x0 = next(at[j], x0);
+			x1 = next(at[j + 1], x1);
+			x2 = next(at[j + 2], x2);
+			x3 = next(at[j + 3], x3);
+		}
+		ph = vld4q_s16(at.data());
+		for (int16x8_t& to : ph.val) {
+			to = sine8(vsubq_s16(to, vdupq_n_s16(kBack)));
+		}
+		const int16x8_t low = vrhaddq_s16(ph.val[0], ph.val[1]);
+		const int16x8_t high = vrhaddq_s16(ph.val[2], ph.val[3]);
+		vst1q_s16(out + i, times(vrhaddq_s16(low, high), kLevel));
+	}
+	d.last = {x0, x1, x2, x3};
+}
+
+bool settleChord(Voice& v) {
 	// The wave moves each voice's phase by up to sweepEnv * (odd + fb) cycles
 	if (under(v.s_.chord.sweepEnv, goneFor(Kind::CHORD) / (4.f * kChordLevel * 6.2831853f * kChordMaxWave))) {
 		v.s_.chord.sweepEnv = 0;
 	}
+	return v.s_.chord.sweepEnv <= v.p_.e.chord.halfFrom;
 }
 
 void renderChord(Voice& v, int16_t* out, int32_t n, bool half) {
 	auto& d = v.s_.chord;
 	const auto& p = v.p_.e.chord;
 	const bool odd = d.sweepEnv != 0 && p.odd != 0;
-	const int32_t fb = (d.sweepEnv != 0 && p.fb != 0) ? ((p.fb < 1300) ? 1 : 3) : 0;
-	chordLoop(v, out, n, half, odd, odd ? fb : 0); // (There's no feedback without)
+	if (odd && !half && p.fed != 0) { // (There's no feedback without)
+		chordFed(v, out, n);
+	}
+	else {
+		chordLoop(v, out, n, half, odd, odd && p.fb != 0);
+	}
 	d.sweepEnv = after(d.sweepEnv, p.sweepKeep, n);
 }
 
@@ -1482,6 +1569,8 @@ float vsnrLevel(const Voice& v) {
 constexpr int32_t kClapBursts = 3;
 /// A clap's envelope below this is over: -75 dB, under a tail that has only just begun
 constexpr float kClapOver = 2e-4f;
+/// Its tail under this can do without some of its top
+constexpr float kClapFaint = 0.5f;
 
 CYC_SMALL void startClap(Voice& v, const Ctx& c) {
 	auto& d = v.s_.clap;
@@ -1528,9 +1617,9 @@ CYC_SMALL void prepareClap(Voice& v, const Ctx& c) {
 	tuneClap(v);
 }
 
-/// Whether the claps are over
+/// Whether the claps are over and the tail well on its way out
 bool settleClap(Voice& v) {
-	return v.s_.clap.burstIndex == kClapBursts && v.s_.clap.burstEnv < kClapOver;
+	return v.s_.clap.burstIndex == kClapBursts && v.s_.clap.burstEnv < kClapOver && v.common_.amp < kClapFaint;
 }
 
 /// Goes to half the rate, or back to all of it
@@ -1752,11 +1841,9 @@ bool settle(Voice& v, Kind kind) {
 		settlePerc(v);
 		return true;
 	case Kind::TONE:
-		settleTone(v);
-		return true;
+		return settleTone(v);
 	case Kind::CHORD:
-		settleChord(v);
-		return true;
+		return settleChord(v);
 	case Kind::VSNR:
 		settleVsnr(v);
 		return true;
