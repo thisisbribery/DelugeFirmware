@@ -18,6 +18,7 @@
 #include "dsp/drum_synth/dco_parts.h"
 #include "dsp/drum_synth/per_sample.h"
 #include "dsp/fast_math16.h"
+#include "dsp/oscillators/basic_waves.h"
 #include "processing/engines/cpu_variant.h"
 #include "util/fixedpoint.h"
 #include <algorithm>
@@ -26,6 +27,10 @@
 #include <cmath>
 #include <numeric>
 #include <type_traits>
+
+namespace AudioEngine {
+extern int32_t cpuDireness;
+}
 
 namespace deluge::dsp::drum_synth::broog {
 
@@ -273,6 +278,13 @@ struct Blamp {
 	};
 	const int32_t sixth = multiply_32x32_rshift32(bend, 715827883); // 2^32 / 6
 	return {multiply_32x32_rshift32(cube(f), sixth) << 2, multiply_32x32_rshift32(cube((1 << 30) - f), sixth) << 2};
+}
+
+/// Whether an oscillator plays its steps as they are: where stock's would be its raw ramp with the CPU this short, and
+/// only while it is short. (Test bit 16: never.)
+[[gnu::always_inline]] inline bool roughFor(uint32_t inc) {
+	const int32_t direness = ::AudioEngine::cpuDireness;
+	return direness > 0 && (cpu_meter::variant & 16) == 0 && getTableNumber(inc).first < direness + 6;
 }
 
 /// Works an oscillator's edges into a wave that has its line as at the first sample, and into the wave's area
@@ -935,10 +947,13 @@ void trigger(Voice& v, float slop, uint32_t seed) {
 		(void)rnd();
 		s = seed;
 	}
-	v.set = false;
+	v.set = v.holding = false;
 }
 
-void configure(Voice& v, const int32_t* raw, const uint8_t* switches) {
+namespace {
+
+/// Work out what has moved since the last buffer
+[[gnu::noinline]] void configure(Voice& v, const int32_t* raw, const uint8_t* switches) {
 	// Most buffers nothing has moved
 	static_assert(sizeof(Switches) == 13 && NUM_KNOBS == 10);
 	const auto* was = reinterpret_cast<const uint8_t*>(&v.switches);
@@ -1019,11 +1034,17 @@ void configure(Voice& v, const int32_t* raw, const uint8_t* switches) {
 		v.mods = mods | ((sw.sync != 0) ? Voice::SYNC_ON : 0);
 	}
 	v.plain = v.target[3] == 0 && v.mods == 0;
+	v.holding = false;
+	v.solo = Voice::kNone;
+	for (int32_t i = 0; i < 3; i++) {
+		if (v.plain && v.target[i] != 0 && (v.target[(i + 1) % 3] | v.target[(i + 2) % 3]) == 0
+		    && shapeFor(sw.wave[i], i == 2).edges == 1) {
+			v.solo = static_cast<uint8_t>(i);
+		}
+	}
 	std::copy_n(raw, NUM_KNOBS, v.raw.data());
 	v.set = true;
 }
-
-namespace {
 
 /// An oscillator's increment from the key's, with its wander
 [[gnu::always_inline]] inline uint32_t incrementFor(const Voice::Osc& o, uint32_t base) {
@@ -1726,23 +1747,9 @@ template <bool kCoarse>
 	}
 }
 
-} // namespace
-
-void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement,
-            FilterFm* filterFm) {
-	if (n <= 0) {
-		return;
-	}
-	if (!v.started) {
-		v.gain = v.target;
-		v.started = true;
-	}
-	// The slow wander, an oscillator a buffer in turn: each its own, back towards its key over a couple of seconds
-	if (v.wander != 0) {
-		v.turn = (v.turn >= 2) ? 0 : v.turn + 1;
-		auto& o = v.osc[v.turn];
-		o.drift += (multiply_32x32_rshift32(static_cast<int32_t>(nextRandom(v.seed)), v.wander) << 1) - (o.drift >> 8);
-	}
+/// Everything but a held sawtooth
+[[gnu::noinline]] void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t amplitude,
+                              int32_t amplitudeIncrement) {
 	if (v.plain && v.gain[3] == 0) [[likely]] {
 		uint32_t inc[3];
 		for (int32_t i = 0; i < 3; i++) {
@@ -1756,9 +1763,223 @@ void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t a
 			out += m;
 			n -= m;
 		} while (n > 0);
+		if (v.solo != Voice::kNone && inc[v.solo] < kNoArea) {
+			// From here on it's held
+			const int32_t level = std::min(v.target[v.solo], static_cast<int32_t>(kOne) - 1) << 3;
+			v.held = {keyFor(v, v.solo, baseIncrement), inc[v.solo], 0,
+			          (shapeFor(v.switches.wave[v.solo], v.solo == 2).edge[0].slope < 0) ? -level : level};
+			v.holding = true;
+		}
 		return;
 	}
-	renderRest(v, baseIncrement, out, n, amplitude, amplitudeIncrement, filterFm);
+	renderRest(v, baseIncrement, out, n, amplitude, amplitudeIncrement, &filterFm);
+}
+
+/// A held sawtooth's steps: band-limits them in out, and counts the samples after each
+[[gnu::noinline]] int32_t heldSteps(Voice& v, uint32_t before, int32_t* out, int32_t n, int32_t level,
+                                    int32_t amplitudeIncrement) {
+	Voice::Held& h = v.held;
+	const int32_t levelStep = multiply_32x32_rshift32_rounded(amplitudeIncrement, h.gain) << 1;
+	const uint32_t shift = __builtin_clz(h.inc);
+	if (h.recip == 0) {
+		h.recip = static_cast<uint32_t>(4611686018427387904.f / static_cast<float>(h.inc << shift));
+	}
+	const uint32_t was = v.rough;
+	const uint32_t rough = roughFor(h.inc) ? 1u << v.solo : 0;
+	v.rough = rough;
+	int32_t after = 0;
+	dco::forEachWrap(before, h.inc, h.recip, shift, n, [&](int32_t k, int32_t f) {
+		if (k > 0 && k < n) {
+			after += n - k;
+		}
+		// (one the last buffer began, it ends)
+		if (((k <= 1) ? was : rough) == 0) {
+			dco::addStep(out, n, k, f, -(level + levelStep * k));
+		}
+	});
+	return after;
+}
+
+// Whole fours, to the end of the last (as stock's oscillators do), on the integer side: at a buffer's 16 or so samples
+// that beats NEON and moving everything over to it. By hand, as the compiler won't load four at once.
+/// Adds a line to out
+[[gnu::always_inline]] inline void addStraight(int32_t* out, int32_t n, int32_t y, int32_t step) {
+#if defined(__arm__)
+	asm volatile("1:	ldm	%[out], {r4-r7}\n"
+	    "	add	r4, r4, %[y]\n	add	%[y], %[y], %[step]\n"
+	    "	add	r5, r5, %[y]\n	add	%[y], %[y], %[step]\n"
+	    "	add	r6, r6, %[y]\n	add	%[y], %[y], %[step]\n"
+	    "	add	r7, r7, %[y]\n	add	%[y], %[y], %[step]\n"
+	    "	subs	%[n], %[n], #4\n"
+	    "	stm	%[out]!, {r4-r7}\n"
+	    "	bgt	1b\n"
+	    : [out] "+r"(out), [n] "+r"(n), [y] "+r"(y)
+	    : [step] "r"(step)
+	    : "r4", "r5", "r6", "r7", "cc", "memory");
+#else
+	for (int32_t i = 0; i < ((n + 3) & ~3); i++) {
+		out[i] = static_cast<int32_t>(static_cast<uint32_t>(out[i]) + static_cast<uint32_t>(y));
+		y = static_cast<int32_t>(static_cast<uint32_t>(y) + static_cast<uint32_t>(step));
+	}
+#endif
+}
+/// Adds a ramp that wraps, times its level (which moves too, if kMoving), less a line
+template <bool kMoving>
+[[gnu::always_inline]] inline void addRamp(int32_t* out, int32_t n, int32_t x, int32_t inc, int32_t level,
+                                           int32_t levelStep, int32_t under, int32_t underStep) {
+#if defined(__arm__)
+#define BROOG_RAMP(R, MOVE)                                                                                            \
+	"	smmlar	" R ", %[x], %[level], " R "\n	add	%[x], %[x], %[inc]\n" MOVE "	sub	" R ", " R                              \
+	", %[under]\n	add	%[under], %[under], %[underStep]\n"
+#define BROOG_RAMPS(MOVE)                                                                                              \
+	"1:	ldm	%[out], {r4-r7}\n" BROOG_RAMP("r4", MOVE) BROOG_RAMP("r5", MOVE) BROOG_RAMP("r6", MOVE)                    \
+	    BROOG_RAMP("r7", MOVE) "	subs	%[n], %[n], #4\n	stm	%[out]!, {r4-r7}\n	bgt	1b\n"
+	if constexpr (kMoving) {
+		asm volatile(BROOG_RAMPS("	add	%[level], %[level], %[levelStep]\n")
+		    : [out] "+r"(out), [n] "+r"(n), [x] "+r"(x), [level] "+r"(level), [under] "+r"(under)
+		    : [inc] "r"(inc), [underStep] "r"(underStep), [levelStep] "r"(levelStep)
+		    : "r4", "r5", "r6", "r7", "cc", "memory");
+	}
+	else {
+		asm volatile(BROOG_RAMPS("")
+		    : [out] "+r"(out), [n] "+r"(n), [x] "+r"(x), [under] "+r"(under)
+		    : [inc] "r"(inc), [underStep] "r"(underStep), [level] "r"(level)
+		    : "r4", "r5", "r6", "r7", "cc", "memory");
+	}
+#undef BROOG_RAMPS
+#undef BROOG_RAMP
+#else
+	for (int32_t i = 0; i < ((n + 3) & ~3); i++) {
+		const int32_t y = multiply_32x32_rshift32_rounded(x, level) - under;
+		out[i] = static_cast<int32_t>(static_cast<uint32_t>(out[i]) + static_cast<uint32_t>(y));
+		x = static_cast<int32_t>(static_cast<uint32_t>(x) + static_cast<uint32_t>(inc));
+		level += levelStep;
+		under += underStep;
+	}
+#endif
+}
+
+/// A held sawtooth: up to kChunk samples. The ramp's own phase is the wave, times its level, and the coupling is a line
+/// under it.
+[[gnu::always_inline]] inline void renderHeld(Voice& v, int32_t* out, int32_t n, int32_t amplitude,
+                                              int32_t amplitudeIncrement) {
+	const uint32_t inc = v.held.inc;
+	const int32_t gain = v.held.gain;
+	uint32_t& phase = v.osc[v.solo].phase;
+	const uint32_t before = phase - inc, first = phase + inc;
+	phase += inc * static_cast<uint32_t>(n);
+	amplitude += amplitudeIncrement;
+	const int32_t level = multiply_32x32_rshift32_rounded(amplitude, gain) << 1;
+	uint32_t mean = first + (inc >> 1) * static_cast<uint32_t>(n - 1);
+	int32_t after = 0;
+	if (static_cast<uint64_t>(inc) * static_cast<uint32_t>(n + 3) > ~before) {
+		after = heldSteps(v, before, out, n, level, amplitudeIncrement);
+		mean -= static_cast<uint32_t>(after) * (static_cast<uint32_t>(kPerSample[n]) << 1);
+	}
+	auto swing = [](uint32_t p) { return static_cast<int32_t>(p ^ 0x80000000u); };
+	// The coupling, as couple(): its step a sample, 1 = 2^31
+	const int32_t from = v.low;
+	const int32_t away = (multiply_32x32_rshift32_rounded(swing(mean), gain) >> 2) - from;
+	const int32_t lowStep = multiply_32x32_rshift32_rounded(away, (kCoupling - kCouplingFade * n) << 3);
+	const int32_t low = from + ((lowStep * n) >> 3);
+	v.low = low;
+	const int32_t under = multiply_32x32_rshift32_rounded(from + (lowStep >> 3), amplitude) << 4;
+	int32_t underStep = multiply_32x32_rshift32_rounded(lowStep, amplitude) << 1;
+	const auto slope = static_cast<int32_t>(inc);
+	if ((after | amplitudeIncrement) == 0) [[likely]] {
+		const int32_t y = (multiply_32x32_rshift32_rounded(swing(first), level) << 1) - under;
+		addStraight(out, n, y, (multiply_32x32_rshift32_rounded(slope, level) << 1) - underStep);
+	}
+	else if (amplitudeIncrement == 0) {
+		addRamp<false>(out, n, swing(first), slope, level << 1, 0, under, underStep);
+	}
+	else {
+		const int32_t levelStep = multiply_32x32_rshift32_rounded(amplitudeIncrement, gain) << 1;
+		underStep += multiply_32x32_rshift32_rounded(low, amplitudeIncrement) << 4;
+		addRamp<true>(out, n, swing(first), slope, level << 1, levelStep << 1, under, underStep);
+	}
+}
+
+/// A longer one
+[[gnu::noinline]] void renderHeldLong(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+	for (; n > 0; n -= kChunk) {
+		renderHeld(v, out, std::min(n, kChunk), amplitude, amplitudeIncrement);
+		amplitude += amplitudeIncrement * kChunk;
+		out += kChunk;
+	}
+}
+
+/// Whether anything a held sawtooth hears has moved. The switches a word a buffer: Voice::updateSettings() may be three
+/// buffers late with those as it is.
+[[gnu::always_inline]] inline bool stillHeld(Voice& v, const uint8_t* switches, const int32_t* raw) {
+	const int32_t* const was = v.raw.data();
+	const int32_t tuned = (v.solo == 0) ? static_cast<int32_t>(FM) : v.solo - 1;
+	static_assert(OSC2_FREQ == 0 && OSC3_FREQ == 1);
+	const auto moved = (raw[MIX1] ^ was[MIX1]) | (raw[MIX2] ^ was[MIX2]) | (raw[MIX3] ^ was[MIX3])
+	                   | (raw[NOISE] ^ was[NOISE]) | (raw[MOD_AMOUNT] ^ was[MOD_AMOUNT]) | (raw[FM] ^ was[FM])
+	                   | (raw[tuned] ^ was[tuned]);
+	const uint32_t at = std::min<uint32_t>((v.looked++ & 3u) * 4, sizeof(Switches) - 4);
+	uint32_t now, then;
+	__builtin_memcpy(&now, switches + at, 4);
+	__builtin_memcpy(&then, reinterpret_cast<const uint8_t*>(&v.switches) + at, 4);
+	return (static_cast<uint32_t>(moved) | (now ^ then)) == 0;
+}
+
+/// The slow wander, an oscillator a buffer in turn: each its own, back towards its key over a couple of seconds
+[[gnu::always_inline]] inline void wander(Voice& v) {
+	v.turn = (v.turn >= 2) ? 0 : v.turn + 1;
+	auto& o = v.osc[v.turn];
+	o.drift += (multiply_32x32_rshift32(static_cast<int32_t>(nextRandom(v.seed)), v.wander) << 1) - (o.drift >> 8);
+}
+
+/// play(), but for a held sawtooth
+[[gnu::noinline]] void playAny(Voice& v, const uint8_t* switches, const int32_t* raw, int32_t* out, int32_t n,
+                               uint32_t baseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
+	configure(v, raw, switches);
+	if (!v.started) {
+		v.gain = v.target;
+		v.started = true;
+	}
+	if (v.wander != 0) {
+		wander(v);
+	}
+	render(v, baseIncrement, out, n, amplitude, amplitudeIncrement);
+}
+
+} // namespace
+
+void play(Voice& v, const uint8_t* switches, const int32_t* raw, int32_t* out, int32_t n, uint32_t baseIncrement,
+          int32_t amplitude, int32_t amplitudeIncrement) {
+	if (n <= 0) {
+		return;
+	}
+	if (!v.holding || !stillHeld(v, switches, raw)) [[unlikely]] {
+		playAny(v, switches, raw, out, n, baseIncrement, amplitude, amplitudeIncrement);
+		return;
+	}
+	const uint32_t base = keyFor(v, v.solo, baseIncrement);
+	uint32_t was = v.held.base;
+	if (v.wander != 0) {
+		wander(v);
+		was = (v.turn == v.solo) ? ~base : was;
+	}
+	if (base != was) {
+		v.held.base = base;
+		v.held.inc = incrementFor(v.osc[v.solo], base);
+		v.held.recip = 0;
+	}
+	// (far over any level a note has, the other way keeps it within bounds)
+	if (v.held.inc >= kNoArea
+	    || static_cast<uint32_t>(amplitude | (amplitude + amplitudeIncrement * n)) >= (1u << 29)) [[unlikely]] {
+		v.holding = false;
+		render(v, baseIncrement, out, n, amplitude, amplitudeIncrement);
+		return;
+	}
+	if (n > kChunk) [[unlikely]] {
+		renderHeldLong(v, out, n, amplitude, amplitudeIncrement);
+		return;
+	}
+	renderHeld(v, out, n, amplitude, amplitudeIncrement);
 }
 
 } // namespace deluge::dsp::drum_synth::broog
