@@ -69,8 +69,8 @@ public:
 	/// Start a note on the next render
 	void trigger() { pendingTrigger_ = true; }
 
-	/// Make the next numSamples: q31 at the level the Model:Cycles hands its mixer, 1 = full scale. phaseIncrement is
-	/// the note's pitch, 2^32 = one cycle per sample.
+	/// Make the next numSamples (a multiple of 8): q31 at the level the Model:Cycles hands its mixer, 1 = full scale.
+	/// phaseIncrement is the note's pitch, 2^32 = one cycle per sample.
 	void make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples);
 	/// What make() plays from here on. Only needs calling when something moved.
 	void use(const Settings& settings) {
@@ -88,67 +88,77 @@ public:
 
 	// Per-engine running state. Public for the engine functions in cyc.cpp; nothing else should touch them.
 	struct Common {
-		float amp;        ///< Amp envelope, at the next sample
-		float punchEnv;   ///< Punch's short boost
-		float level;      ///< What level() reports, as of the end of the last render
-		uint32_t rng;     ///< Noise generator state
-		uint32_t ampHold; ///< Samples before the amp decay starts
-		uint32_t pos;     ///< Samples since the note started. Work is done in chunks of 64 counted from here
-		bool ending;      ///< Fading out over the current chunk, then finished
+		float amp;                   ///< Amp envelope, at the next sample
+		float punchEnv;              ///< Punch's short boost
+		float level;                 ///< What level() reports, as of the end of the last render
+		uint32_t rng;                ///< Noise generator state
+		uint32_t ampHold;            ///< Samples before the amp decay starts
+		int32_t fading;              ///< Samples left of the fade out at its end, 0 before that
+		bool started;                ///< Some of the note has been made
+		bool halved;                 ///< Going at half the sample rate
+		bool pastDriven;             ///< The drive is in those already
+		std::array<int16_t, 3> past; ///< The last samples at that rate
 	};
-	struct Osc {
-		uint32_t phase;
-		int32_t last; ///< Last output, q31, for feedback
+	/// What an envelope is multiplied by over 8, 16 and 64 samples, q31
+	struct Keep {
+		int32_t by8, by16, by64;
 	};
-	using Svf = whole::Svf;
-	using SvfCoefs = whole::SvfCoefs;
+	/// See cyc.cpp
 	struct Sweep {
-		int32_t by, most;
+		int32_t by8, by16, most8;
+	};
+	/// Two poles, four samples at a time: what each sample of the input adds to it and the three after, and what the
+	/// last two outputs add to the four. The input comes in as what its zeros make of it: x - x2 for a band pass, x - 2
+	/// x1 + x2 for a high pass.
+	struct Poles {
+		struct State {
+			float y2, y1; ///< The output's last two
+		};
+		std::array<float, 4> in, from1, from2;
 	};
 	struct KikState {
-		Osc body;
-		int32_t pitchEnv, clickEnv, fold;
+		int32_t pitchEnv, clickEnv;
+		int16_t last; ///< Noise
 	};
 	struct SnrState {
-		Osc body, mod, rattle[1];
-		int32_t pitchEnv, rattleEnv, noiseEnv, bodyEnv, attack;
-		Svf noiseBp;
+		int32_t pitchEnv, rattleEnv, burstEnv;
+		int16_t attack;
 	};
 	struct MetalState {
-		std::array<Osc, 6> osc;
-		int32_t pitchEnv, brightEnv, lp;
-		Svf hp, ring;
+		int16_t last[3][8]; ///< Each pair's last eight samples
+		int32_t pitchEnv, brightEnv;
+		float in[2], lp;
+		Poles::State hp, ring;
 	};
 	struct PercState {
-		Osc car, mod, mod2, sub;
-		int32_t pitchEnv, indexEnv;
+		int32_t pitchEnv, overtoneEnv;
 	};
 	struct ToneState {
-		Osc car, mod;
-		int32_t pitchEnv, indexEnv;
+		int32_t indexEnv, burstEnv;
+		int16_t last; ///< The modulator's last sample
 	};
 	struct ChordState {
-		std::array<Osc, 4> osc;
-		std::array<Osc, 4> mod;
 		int32_t sweepEnv;
 	};
 	struct VsnrState {
-		Osc body, bodyMod;
-		std::array<Osc, 4> cluster;
 		int32_t pitchEnv, modEnv;
 		float clusterEnv;
 		float sqrtAmp; ///< sqrt(amp), followed from the start of each chunk
-		Svf noiseBp;
+		float in[2];
+		Poles::State bp;
 	};
 	struct ClapState {
-		int32_t burstEnv, tailEnv, bodyEnv;
+		float burstEnv; ///< At its level
+		int32_t tailEnv, bodyEnv;
 		int32_t burstIndex, samplesToBurst;
-		Svf bp1, bp2, hp;
-		uint32_t holdLeft; ///< Samples left on the held noise value
-		int32_t held;      ///< That value
+		Poles::State bp1, bp2, body;
+		float noise[2], bright[2]; ///< The last two of what goes into the filters
+		int32_t holdLeft;          ///< Samples left on the held noise value
+		float held;                ///< That value
 	};
 
 	Common common_;
+	std::array<uint32_t, 8> phase_; ///< Every engine's oscillators
 	union {
 		KikState kik;
 		SnrState snr;
@@ -160,56 +170,58 @@ public:
 		ClapState clap;
 	} s_;
 
-	// What each engine's settings make, worked out again only when the settings or the note change. "rest" phase
-	// increments are the ones once the pitch sweep has died away.
+	// What each engine's settings make, worked out again only when the settings or the note change
 	struct KikCoefs {
-		uint32_t restInc;
 		Sweep sweep;
-		int32_t pitchFall, spikeAmount, spikeNoise, norm, knock, clickFall;
-		float drive, wet, dry;
-		bool spikes;  ///< Shape adds spikes (or noise on them) above -110 dB
-		bool colored; ///< Color is up at all
+		Keep pitchKeep, clickKeep;
+		int16_t body, spike, hiss, drive, wet, dry, knock;
+		bool noisy; ///< Shape puts noise on the spikes
 	};
 	struct SnrCoefs {
-		uint32_t modInc, carInc, restInc;
 		Sweep sweep;
-		int32_t pitchFall, index, noiseAmount, rattleFall, bodyFall, attackStep;
-		SvfCoefs hp;
+		Keep pitchKeep, rattleKeep, bodyKeep;
+		int16_t index, noise, attackStep;
 	};
 	struct MetalCoefs {
-		std::array<uint32_t, 6> restInc;
-		std::array<Sweep, 6> sweep;
-		int32_t index, halfIndex; ///< Phase modulation depths, q29 cycles
-		int32_t pitchFall, brightFall, cutLo, cutBy;
-		SvfCoefs hp, ring;
+		std::array<int32_t, 8> sweepBy; ///< (Six, and room for a whole vector)
+		Keep pitchKeep, brightKeep;
+		float cutLo, cutBy;
+		int16_t index, halfIndex; ///< Phase modulation depths, a quarter of them
+		bool swept;
+		Poles hp, ring;
 	};
 	struct PercCoefs {
-		int32_t pitchFall, levelB, levelC, overtoneFall;
-		int32_t index;                   ///< Phase modulation depth, q29 cycles
-		std::array<uint32_t, 4> restInc; ///< car, mod, mod2, sub
 		std::array<Sweep, 4> sweep;
+		Keep pitchKeep, overtoneKeep;
+		int16_t index, levelB, levelC;
 	};
 	struct ToneCoefs {
-		uint32_t carInc, modInc;
-		int32_t index, indexFall, burst, burstFall;
+		Keep indexKeep, burstKeep;
+		int16_t index, burst; ///< Phase modulation depths, a quarter of them
 	};
 	struct ChordCoefs {
-		std::array<uint32_t, 4> inc, inc2;
-		int32_t odd, fb, sweepFall;
+		Keep sweepKeep;
+		struct {
+			uint8_t of; ///< The oscillator it follows
+			int16_t level;
+			uint32_t ahead; ///< Phase, of that oscillator
+		} voice[4];
+		int32_t voices;
+		int16_t odd, fb;
 	};
 	struct VsnrCoefs {
 		Sweep sweep, modSweep;
-		int32_t pitchFall, modDepth, modFall, roughness;
-		std::array<float, 4> clusterPow, sqrtAmpPow;
-		float clusterPow4, sqrtAmpPow4, clusterLevel, ampCoef64;
-		std::array<uint32_t, 4> modeInc;
-		uint32_t restInc, restModInc;
-		SvfCoefs bp;
+		Keep pitchKeep, modKeep;
+		float clusterFall, sqrtAmpFall, clusterLevel, ampCoef64;
+		int16_t modDepth, roughness;
+		Poles bp;
 	};
 	struct ClapCoefs {
 		int32_t spacing, holdSamples;
-		int32_t burstFall, bodyGain, darkFall, burstLevel, tailLevel, burstBright, tailFastFall;
-		SvfCoefs bp, bp2, body;
+		float burstFall, burstLevel, burstBright, tailLevel;
+		Keep bodyKeep, tailKeep;
+		Poles bp, bp2, body; ///< At half the rate if halved
+		bool halved;
 	};
 	struct Prepared {
 		// What these were made from
@@ -219,10 +231,11 @@ public:
 		Kind kind;
 		bool punch;
 		// For every engine
-		float hz; ///< The note's frequency
-		float ampCoef, driveGain, punchCoef;
-		std::array<float, 4> ampPow, punchPow; ///< 1, c, c^2, c^3 of ampCoef and punchCoef, for runs of four
-		float ampCoef4, punchCoef4;            ///< c^4 of each
+		bool half;                   ///< Nothing much above 8 kHz: the oscillators can go at half the sample rate
+		bool halfDrive;              ///< And the drive with them
+		std::array<uint32_t, 8> inc; ///< The oscillators' phase increments
+		float ampCoef, ampCoef64, driveGain, punchCoef, punchCoef64; ///< ...64 over that many samples
+		Keep ampKeep;
 		union {
 			KikCoefs kik;
 			SnrCoefs snr;
