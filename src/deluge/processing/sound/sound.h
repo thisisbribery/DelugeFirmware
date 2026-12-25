@@ -266,6 +266,7 @@ public:
 	               uint8_t midiChannel, Song* song) final;
 
 	bool hasFilters();
+	bool mayGoStraightFromMono(ParamManager* paramManager, bool delayOn, bool recording);
 
 	void sampleZoneChanged(MarkerType markerType, int32_t s, ModelStackWithSoundFlags* modelStack);
 	void setNumUnison(int32_t newNum, ModelStackWithSoundFlags* modelStack);

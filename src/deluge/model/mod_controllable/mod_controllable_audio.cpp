@@ -17,6 +17,7 @@
 
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "ModFXProcessor.h"
+#include "dsp/block_ops.h"
 #include "definitions_cxx.hpp"
 #include "deluge/dsp/granular/GranularProcessor.h"
 #include "deluge/model/settings/runtime_feature_settings.h"
@@ -151,8 +152,13 @@ void ModControllableAudio::initParams(ParamManager* paramManager) {
 }
 
 void ModControllableAudio::setSaturationDriveFromParams(ParamManager* paramManager) {
-	saturation.drive = deluge::dsp::SaturationSettings::driveFromParam(
-	    paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_SATURATION));
+	const int32_t value = paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_SATURATION);
+	if (value == std::numeric_limits<int32_t>::min()) [[likely]] { // Off
+		saturation.drive = 0.f;
+		legacyClippingAmount_ = 0;
+		return;
+	}
+	saturation.drive = deluge::dsp::SaturationSettings::driveFromParam(value);
 	legacyClippingAmount_ = deluge::dsp::SaturationSettings::legacyFromDrive(std::ceil(saturation.drive));
 }
 
@@ -248,12 +254,14 @@ void ModControllableAudio::processReverbSendAndVolume(std::span<StereoSample> bu
 
 	int32_t reverbSendAmountAndPostFXVolume = multiply_32x32_rshift32(postFXVolume, reverbSendAmount) << 5;
 
-	int32_t postFXAndReverbVolumeL, postFXAndReverbVolumeR, amplitudeIncrementL, amplitudeIncrementR;
+	int32_t postFXAndReverbVolumeL, postFXAndReverbVolumeR;
+	int32_t amplitudeIncrementL = 0;
+	int32_t amplitudeIncrementR = 0;
 	postFXAndReverbVolumeL = postFXAndReverbVolumeR = (multiply_32x32_rshift32(postReverbVolume, postFXVolume) << 5);
 
 	// The amplitude increment applies to the post-FX volume. We want to have it just so that we can respond better to
 	// sidechain volume ducking, which is done through post-FX volume.
-	if (doAmplitudeIncrement) {
+	if (doAmplitudeIncrement && postReverbVolume != postReverbVolumeLastTime) {
 		auto postReverbSendVolumeIncrement =
 		    (int32_t)((double)(postReverbVolume - postReverbVolumeLastTime) / (double)buffer.size());
 		amplitudeIncrementL = amplitudeIncrementR =
@@ -292,6 +300,41 @@ void ModControllableAudio::processReverbSendAndVolume(std::span<StereoSample> bu
 	// We've generated some sound. If reverb is happening, make note
 	if (reverbSendAmount != 0) {
 		AudioEngine::timeThereWasLastSomeReverb = AudioEngine::audioSampleTimer;
+	}
+	postReverbVolumeLastTime = postReverbVolume;
+}
+
+void ModControllableAudio::addMonoWithVolume(std::span<const q31_t> mono, std::span<StereoSample> output,
+                                             int32_t* reverbBuffer, int32_t postFXVolume, int32_t postReverbVolume,
+                                             int32_t reverbSendAmount, const int32_t* sidePan) {
+	using namespace deluge::dsp;
+	const auto n = static_cast<int32_t>(mono.size());
+	const int32_t send = multiply_32x32_rshift32(postFXVolume, reverbSendAmount) << 5;
+	int32_t left = multiply_32x32_rshift32(postReverbVolume, postFXVolume) << 5;
+	int32_t right = left;
+	int32_t leftStep = 0;
+	int32_t rightStep = 0;
+	if (postReverbVolume != postReverbVolumeLastTime) {
+		const auto step =
+		    static_cast<int32_t>(static_cast<double>(postReverbVolume - postReverbVolumeLastTime) / static_cast<double>(n));
+		leftStep = rightStep = multiply_32x32_rshift32(postFXVolume, step) << 5;
+	}
+	if (sidePan != nullptr) {
+		left = multiply_32x32_rshift32(left, sidePan[0]) << 2;
+		right = multiply_32x32_rshift32(right, sidePan[1]) << 2;
+		leftStep = multiply_32x32_rshift32(leftStep, sidePan[0]) << 2;
+		rightStep = multiply_32x32_rshift32(rightStep, sidePan[1]) << 2;
+		block_ops::addMonoToStereo<true, false>(mono.data(), output.data(), nullptr, n, left, right, leftStep,
+		                                        rightStep, 0);
+	}
+	else if (reverbSendAmount != 0) {
+		block_ops::addMonoToStereo<false, true>(mono.data(), output.data(), reverbBuffer, n, left, left, leftStep,
+		                                        leftStep, send);
+		AudioEngine::timeThereWasLastSomeReverb = AudioEngine::audioSampleTimer;
+	}
+	else {
+		block_ops::addMonoToStereo<false, false>(mono.data(), output.data(), nullptr, n, left, left, leftStep, leftStep,
+		                                         0);
 	}
 	postReverbVolumeLastTime = postReverbVolume;
 }

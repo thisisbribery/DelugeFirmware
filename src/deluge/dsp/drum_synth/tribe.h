@@ -82,10 +82,9 @@ public:
 	/// The controls the settings last came from, for the caller to see when they've moved
 	std::array<int32_t, NUM_KNOBS + 1> raw_;
 
-	/// Render numSamples, added into out: each sample (1 = full scale) times amplitude, which steps by
-	/// amplitudeIncrement before each. phaseIncrement is the note's pitch, 2^32 = one cycle per sample.
-	void renderAdd(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples,
-	               int32_t amplitude, int32_t amplitudeIncrement);
+	/// Make the next numSamples, a whole number of eights: q31, 1 = full scale. phaseIncrement is the note's pitch,
+	/// 2^32 = one cycle per sample.
+	void make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples);
 
 	[[nodiscard]] bool finished() const { return finished_; }
 	/// The loudest envelope, 0 to 1. The voice ends once this falls below -60 dB.
@@ -251,8 +250,6 @@ public:
 
 private:
 	void start(Kind kind, uint32_t phaseIncrement, float sampleRate);
-	/// A whole number of groups of four, starting on one, q26 before the drive
-	void renderGroups(int32_t* out, int32_t numSamples);
 	void prepare(Kind kind, uint32_t phaseIncrement, float sampleRate);
 	[[nodiscard]] bool preparedFor(Kind kind, uint32_t phaseIncrement, float sampleRate) const {
 		return prepared_ && !moved_ && p_.kind == kind && p_.phaseIncrement == phaseIncrement
@@ -260,9 +257,7 @@ private:
 	}
 
 	Settings settings_;
-	std::array<int32_t, 4> carry_; ///< The last group rendered, the end of it not yet handed out
-	int32_t carried_;              ///< How many of carry_ are still to hand out
-	uint32_t pos_;                 ///< Samples since the note started
+	uint32_t pos_; ///< Samples since the note started
 	float level_;
 	Kind kind_;
 	bool ending_;

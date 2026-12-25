@@ -1312,39 +1312,69 @@ float renderRim(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
 template <bool kGritty>
 void metalSource(Voice::State& s, const Voice::MetalP& p, float* __restrict out, float* __restrict rough, int32_t n,
                  const uint32_t* __restrict inc) {
-	std::array<uint32x4_t, 6> ph;
-	std::array<uint32x4_t, 6> step;
-	for (int32_t j = 0; j < 6; j++) {
-		ph[j] = phases4(s.phase[j], inc[j]);
-		step[j] = vdupq_n_u32(inc[j] << 2);
-		s.phase[j] += inc[j] * static_cast<uint32_t>(n);
-	}
-	const F4 sums = vdupq_n_f32(p.sums);
-	const F4 rings = vdupq_n_f32(p.rings);
-	for (int32_t i = 0; i < n; i += 4) {
-		// Below 0 or not, 0 or -1, added up: six squares, and the three pairs' products
-		const int32x4_t s0 = vreinterpretq_s32_u32(ph[0]);
-		const int32x4_t s2 = vreinterpretq_s32_u32(ph[2]);
-		const int32x4_t s4 = vreinterpretq_s32_u32(ph[4]);
-		const int32x4_t s1 = vreinterpretq_s32_u32(ph[1]);
-		const int32x4_t s3 = vreinterpretq_s32_u32(ph[3]);
-		const int32x4_t s5 = vreinterpretq_s32_u32(ph[5]);
-		int32x4_t sum = vshrq_n_s32(s0, 31);
-		int32x4_t ring = vshrq_n_s32(veorq_s32(s0, s1), 31);
-		sum = vsraq_n_s32(sum, s1, 31);
-		ring = vsraq_n_s32(ring, veorq_s32(s2, s3), 31);
-		sum = vsraq_n_s32(sum, s2, 31);
-		ring = vsraq_n_s32(ring, veorq_s32(s4, s5), 31);
-		sum = vsraq_n_s32(sum, s3, 31);
-		sum = vsraq_n_s32(sum, s4, 31);
-		sum = vsraq_n_s32(sum, s5, 31);
-		for (int32_t j = 0; j < 6; j++) {
-			ph[j] = vaddq_u32(ph[j], step[j]);
+	// Below 0 or not, 0 or -1, added up: six squares, and the three pairs' products. A pair at a time, eight samples of
+	// it at once.
+	alignas(16) std::array<int32_t, kRoom> sums;
+	alignas(16) std::array<int32_t, kRoom> rings;
+	const F4 sumLevel = vdupq_n_f32(p.sums);
+	const F4 ringLevel = vdupq_n_f32(p.rings);
+	auto pair = [&]<int32_t kPair>() __attribute__((always_inline)) {
+		uint32_t& from = s.phase[kPair * 2];
+		uint32_t& by = s.phase[kPair * 2 + 1];
+		U4 a0 = phases4(from, inc[kPair * 2]);
+		U4 b0 = phases4(by, inc[kPair * 2 + 1]);
+		U4 a1 = vaddq_u32(a0, vdupq_n_u32(inc[kPair * 2] << 2));
+		U4 b1 = vaddq_u32(b0, vdupq_n_u32(inc[kPair * 2 + 1] << 2));
+		const U4 stepA = vdupq_n_u32(inc[kPair * 2] << 3);
+		const U4 stepB = vdupq_n_u32(inc[kPair * 2 + 1] << 3);
+		from += inc[kPair * 2] * static_cast<uint32_t>(n);
+		by += inc[kPair * 2 + 1] * static_cast<uint32_t>(n);
+		for (int32_t i = 0; i < n; i += 8) {
+			const int32x4_t sa0 = vreinterpretq_s32_u32(a0);
+			const int32x4_t sa1 = vreinterpretq_s32_u32(a1);
+			const int32x4_t sb0 = vreinterpretq_s32_u32(b0);
+			const int32x4_t sb1 = vreinterpretq_s32_u32(b1);
+			int32x4_t sum0, sum1, ring0, ring1;
+			if constexpr (kPair == 0) {
+				sum0 = vshrq_n_s32(sa0, 31);
+				sum1 = vshrq_n_s32(sa1, 31);
+				ring0 = vshrq_n_s32(veorq_s32(sa0, sb0), 31);
+				ring1 = vshrq_n_s32(veorq_s32(sa1, sb1), 31);
+			}
+			else {
+				sum0 = vsraq_n_s32(vld1q_s32(&sums[i]), sa0, 31);
+				sum1 = vsraq_n_s32(vld1q_s32(&sums[i + 4]), sa1, 31);
+				ring0 = vsraq_n_s32(vld1q_s32(&rings[i]), veorq_s32(sa0, sb0), 31);
+				ring1 = vsraq_n_s32(vld1q_s32(&rings[i + 4]), veorq_s32(sa1, sb1), 31);
+			}
+			sum0 = vsraq_n_s32(sum0, sb0, 31);
+			sum1 = vsraq_n_s32(sum1, sb1, 31);
+			a0 = vaddq_u32(a0, stepA);
+			a1 = vaddq_u32(a1, stepA);
+			b0 = vaddq_u32(b0, stepB);
+			b1 = vaddq_u32(b1, stepB);
+			if constexpr (kPair < 2) {
+				vst1q_s32(&sums[i], sum0);
+				vst1q_s32(&sums[i + 4], sum1);
+				vst1q_s32(&rings[i], ring0);
+				vst1q_s32(&rings[i + 4], ring1);
+			}
+			else {
+				F4 x0 = vmlaq_f32(vdupq_n_f32(1.f), vcvtq_f32_s32(sum0), sumLevel);
+				F4 x1 = vmlaq_f32(vdupq_n_f32(1.f), vcvtq_f32_s32(sum1), sumLevel);
+				x0 = vmlaq_f32(x0, vcvtq_f32_s32(ring0), ringLevel);
+				x1 = vmlaq_f32(x1, vcvtq_f32_s32(ring1), ringLevel);
+				vst1q_f32(out + i, x0);
+				vst1q_f32(out + i + 4, x1);
+			}
 		}
-		F4 x = vmlaq_f32(vdupq_n_f32(1.f), vcvtq_f32_s32(sum), sums);
-		x = vmlaq_f32(x, vcvtq_f32_s32(ring), rings);
-		vst1q_f32(out + i, x);
-		if constexpr (kGritty) {
+	};
+	pair.template operator()<0>();
+	pair.template operator()<1>();
+	pair.template operator()<2>();
+	if constexpr (kGritty) {
+		for (int32_t i = 0; i < n; i += 4) {
+			const F4 x = vld1q_f32(out + i);
 			const int32x4_t steps = vrshrq_n_s32(vcvtq_n_s32_f32(vmulq_n_f32(x, 31.f), 16), 16);
 			vst1q_f32(rough + i, vmulq_n_f32(vcvtq_f32_s32(steps), 1.f / 31.f));
 		}
@@ -1746,56 +1776,25 @@ void Voice::start(Kind kind, uint32_t phaseIncrement, float sampleRate) {
 	finished_ = false;
 }
 
-void Voice::renderAdd(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples,
-                      int32_t amplitude, int32_t amplitudeIncrement) {
+void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples) {
 	if (pendingTrigger_ || kind != kind_) {
 		const bool trigger = pendingTrigger_;
 		pendingTrigger_ = false;
-		carried_ = 0; // what's left of the last note's group goes
 		if (!trigger && kind_ == Kind::NUM_KINDS) {
+			std::fill(out, out + numSamples, 0);
 			return;
 		}
 		start(kind, phaseIncrement, sampleRate);
 	}
-	if (finished_ && carried_ == 0) {
+	if (finished_) {
+		std::fill(out, out + numSamples, 0);
 		return;
 	}
 	if (!preparedFor(kind, phaseIncrement, sampleRate)) {
 		prepare(kind, phaseIncrement, sampleRate);
 	}
 	// The voice runs in groups of four samples counted from the note's start, so its envelopes can step and its
-	// oscillators run four at a time, and sound the same at any host block size: a group split by the host's blocks is
-	// rendered whole and the rest carried to the next call.
-	alignas(16) std::array<int32_t, kChunk + 16> buf;
-	while (numSamples > 0) {
-		const int32_t n = std::min(numSamples, kChunk);
-		int32_t have = carried_;
-		std::copy(carry_.begin(), carry_.begin() + have, buf.begin());
-		if (have < n) {
-			const int32_t more = (n - have + 3) & ~3;
-			renderGroups(buf.data() + have, more);
-			have += more;
-		}
-		carried_ = have - n;
-		std::copy(buf.begin() + n, buf.begin() + have, carry_.begin());
-		for (int32_t i = n; (i & 7) != 0; i++) {
-			buf[i] = 0; // the output stage runs eight at a time
-		}
-		// Level trim, then drive after the envelopes, so the tail cleans up as it dies away
-		static constexpr std::array<float, 4> kStill{1.f, 1.f, 1.f, 1.f};
-		(p_.driven ? whole::output<true> : whole::output<false>)(buf.data(), out, n, p_.trim * kPerOne, kStill, 1.f,
-		                                                         p_.driveGain, amplitude, amplitudeIncrement);
-		amplitude += amplitudeIncrement * n;
-		out += n;
-		numSamples -= n;
-	}
-}
-
-void Voice::renderGroups(int32_t* out, int32_t numSamples) {
-	if (finished_) {
-		std::fill(out, out + numSamples, 0);
-		return;
-	}
+	// oscillators run four at a time, and sound the same whatever numSamples is
 	alignas(16) std::array<int32_t, kRoom> buf;
 	while (numSamples > 0) {
 		const int32_t offset = static_cast<int32_t>(pos_ % kChunk);
@@ -1856,7 +1855,10 @@ void Voice::renderGroups(int32_t* out, int32_t numSamples) {
 		// Punch eases off to nothing in about a fifth of a second, then costs nothing
 		s_.punchEnv =
 		    (p_.punch && s_.punchEnv > 1e-3f) ? punch(buf.data(), n, s_.punchEnv, p_.punchCoef4, p_.trim) : 0.f;
-		std::copy(buf.begin(), buf.begin() + n, out);
+		// Level trim, then drive after the envelopes, so the tail cleans up as it dies away
+		static constexpr std::array<float, 4> kStill{1.f, 1.f, 1.f, 1.f};
+		(p_.driven ? whole::output<true, false> : whole::output<false, false>)(buf.data(), out, n, p_.trim * kPerOne,
+		                                                                       kStill, 1.f, p_.driveGain);
 		pos_ += n;
 		out += n;
 		numSamples -= n;

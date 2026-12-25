@@ -69,15 +69,10 @@ public:
 	/// Start a note on the next render
 	void trigger() { pendingTrigger_ = true; }
 
-	/// Render numSamples of the engine into out, replacing what is there. Samples are q31 at the level the Model:Cycles
-	/// hands its mixer. phaseIncrement is the note's pitch, 2^32 = one cycle per sample.
-	void render(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
-	            int32_t numSamples);
-	/// The same, added into out at the Deluge's level rather than replacing it: each sample (1 = full scale) times
-	/// amplitude, which steps on by amplitudeIncrement before each sample.
-	void renderAdd(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples,
-	               int32_t amplitude, int32_t amplitudeIncrement);
-	/// What renderAdd() plays from here on. Only needs calling when something moved.
+	/// Make the next numSamples: q31 at the level the Model:Cycles hands its mixer, 1 = full scale. phaseIncrement is
+	/// the note's pitch, 2^32 = one cycle per sample.
+	void make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples);
+	/// What make() plays from here on. Only needs calling when something moved.
 	void use(const Settings& settings) {
 		settings_ = settings;
 		moved_ = true;

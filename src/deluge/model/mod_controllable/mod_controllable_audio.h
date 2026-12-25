@@ -59,6 +59,11 @@ public:
 	void processReverbSendAndVolume(std::span<StereoSample> buffer, int32_t* reverbBuffer, int32_t postFXVolume,
 	                                int32_t postReverbVolume, int32_t reverbSendAmount, int32_t pan = 0,
 	                                bool doAmplitudeIncrement = false);
+	/// processReverbSendAndVolume(), and adding to the output, straight from mono samples nothing else has to touch.
+	/// sidePan is each side's level (q30), if there's a pan; then there can't be a reverb send.
+	void addMonoWithVolume(std::span<const q31_t> mono, std::span<StereoSample> output, int32_t* reverbBuffer,
+	                       int32_t postFXVolume, int32_t postReverbVolume, int32_t reverbSendAmount,
+	                       const int32_t* sidePan);
 	void writeAttributesToFile(Serializer& writer);
 	void writeTagsToFile(Serializer& writer);
 	virtual Error readTagFromFile(Deserializer& reader, char const* tagName, ParamManagerForTimeline* paramManager,

@@ -22,7 +22,6 @@ namespace cyc_detail {
 using namespace whole;
 
 constexpr float kPhaseToCycles = 1.f / 4294967296.f;
-constexpr float kFullScale = 2147483520.f; ///< The largest float below 2^31, so clipping can't wrap
 
 // The oscillators are integer: a phase is a uint32, 2^32 to the cycle, and a sine comes out q31. Phase modulation adds
 // a fixed point offset to the phase, so the 32-bit wrap takes it into the cycle for nothing.
@@ -590,7 +589,7 @@ void prepareMetal(Voice& v, const Ctx& c) {
 [[gnu::always_inline]] inline void renderMetal(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
 	auto& m = v.s_.metal;
 	const auto& p = v.p_.e.metal;
-	if (chunkStart && under(m.pitchEnv, kSweepOver / kMetalMaxDepth)) {
+	if ((chunkStart && under(m.pitchEnv, kSweepOver / kMetalMaxDepth)) || p.sweep[0].by == 0) {
 		m.pitchEnv = 0;
 	}
 	int32_t x0 = m.osc[0].last;
@@ -605,7 +604,7 @@ void prepareMetal(Voice& v, const Ctx& c) {
 	for (int32_t i = 0; i < n; i++) {
 		if (m.pitchEnv != 0) {
 			for (size_t k = 0; k < 6; k++) {
-				phase[k] += swept(p.restInc[k], m.pitchEnv, p.sweep[k]);
+				phase[k] += p.restInc[k] + (static_cast<uint32_t>(mul(m.pitchEnv, p.sweep[k].by)) << 3); // No limit
 			}
 			m.pitchEnv = fall(m.pitchEnv, p.pitchFall);
 		}
@@ -1475,26 +1474,19 @@ void Voice::prepare(Kind kind, const Settings& settings, uint32_t phaseIncrement
 	}
 }
 
-void Voice::render(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
-                   int32_t numSamples) {
-	// Added at full scale into a cleared buffer: the same samples as replacing it
-	std::fill(out, out + numSamples, 0);
-	use(settings);
-	renderAdd(kind, phaseIncrement, sampleRate, out, numSamples, static_cast<int32_t>(kFullScale), 0);
-}
-
-void Voice::renderAdd(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples,
-                      int32_t amplitude, int32_t amplitudeIncrement) {
+void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples) {
 	if (pendingTrigger_ || kind != kind_) {
 		const bool trigger = pendingTrigger_;
 		pendingTrigger_ = false;
 		if (!trigger && kind_ == Kind::NUM_KINDS) {
 			// Never triggered: nothing to play
+			std::fill(out, out + numSamples, 0);
 			return;
 		}
 		start(kind, settings_, phaseIncrement, sampleRate);
 	}
 	if (finished_) {
+		std::fill(out, out + numSamples, 0);
 		return;
 	}
 	if (!preparedFor(kind, phaseIncrement, sampleRate)) {
@@ -1569,10 +1561,17 @@ void Voice::renderAdd(Kind kind, uint32_t phaseIncrement, float sampleRate, int3
 		static constexpr std::array<float, 4> kStill{1.f, 1.f, 1.f, 1.f};
 		const bool inAlready = kind == Kind::VSNR && !p_.punch;
 		const bool still = holding || inAlready;
-		(p_.drive > 0.f ? output<true> : output<false>)(buf, out, n, inAlready ? trim : common_.amp * trim,
-		                                                still ? kStill : p_.ampPow, still ? 1.f : p_.ampCoef4,
-		                                                p_.driveGain, amplitude, amplitudeIncrement);
-		amplitude += amplitudeIncrement * n;
+		// Under -40 dB the drive's curve is a straight line, to -115 dB. Vtg Snr's snares are over its envelope.
+		const bool straight = kind != Kind::VSNR && common_.amp * p_.driveGain < 0.01f;
+		const bool driven = p_.drive > 0.f && !straight;
+		const float level0 = (inAlready ? trim : common_.amp * trim) * (straight ? p_.driveGain : 1.f);
+		if (still) {
+			(driven ? output<true, false> : output<false, false>)(buf, out, n, level0, kStill, 1.f, p_.driveGain);
+		}
+		else {
+			(driven ? output<true, true> : output<false, true>)(buf, out, n, level0, p_.ampPow, p_.ampCoef4,
+			                                                    p_.driveGain);
+		}
 		if (!holding) {
 			common_.amp = fallen(common_.amp, p_.ampPow, p_.ampCoef4, n);
 		}
@@ -1589,6 +1588,7 @@ void Voice::renderAdd(Kind kind, uint32_t phaseIncrement, float sampleRate, int3
 			common_.level = level * static_cast<float>(kChunk - offset - n) * (1.f / kChunk);
 		}
 		else {
+			std::fill(out, out + numSamples, 0);
 			finished_ = true;
 			common_.amp = 0.f;
 			common_.level = 0.f;

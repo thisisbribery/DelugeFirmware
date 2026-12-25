@@ -78,27 +78,23 @@ struct SvfOut {
 	return {lp, v1 << 1, x - (mul(c.k, v1) << 4) - lp};
 }
 
-/// The amp envelope, level trim and drive after it, so the tail cleans up as it dies away. Added into out at the
-/// Deluge's level: each sample (1 = full scale) times amplitude, which steps by amplitudeIncrement before each sample.
-/// in is read in whole groups of eight, past n to the end of the group. The envelope starts at amp and falls by the
-/// coefficient whose powers these are.
-template <bool kDriven>
+/// The amp envelope, level trim and drive after it, so the tail cleans up as it dies away, into q31 (1 = full scale,
+/// where it clips). in is read in whole groups of eight, past n to the end of the group. The envelope starts at amp and,
+/// if it's kFalling, falls by the coefficient whose powers these are.
+template <bool kDriven, bool kFalling>
 [[gnu::hot]] void output(const int32_t* __restrict in, int32_t* __restrict out, int32_t n, float amp,
-                         const std::array<float, 4>& pow, float pow4, float gain, int32_t amplitude,
-                         int32_t amplitudeIncrement) {
+                         const std::array<float, 4>& pow, float pow4, float gain) {
 #if defined(__ARM_NEON)
-	const float32x4_t powers = vld1q_f32(pow.data());
-	const float pow8 = pow4 * pow4;
 	if constexpr (kDriven) {
 		amp *= gain;
 	}
 	float32x4x2_t env;
-	env.val[0] = vmulq_n_f32(powers, amp);
-	env.val[1] = vmulq_n_f32(env.val[0], pow4);
-	int32x4x2_t amps;
-	amps.val[0] = vmlaq_n_s32(vdupq_n_s32(amplitude), int32x4_t{1, 2, 3, 4}, amplitudeIncrement);
-	amps.val[1] = vaddq_s32(amps.val[0], vdupq_n_s32(amplitudeIncrement * 4));
-	const int32x4_t step = vdupq_n_s32(amplitudeIncrement * 8);
+	env.val[0] = env.val[1] = vdupq_n_f32(amp);
+	if constexpr (kFalling) {
+		env.val[0] = vmulq_n_f32(vld1q_f32(pow.data()), amp);
+		env.val[1] = vmulq_n_f32(env.val[0], pow4);
+	}
+	const float pow8 = pow4 * pow4;
 	// Eight at a time, each step for both halves: the second is under way while the first one's result is on its way
 	for (int32_t i = 0; i < n; i += 8) {
 		float32x4_t a = vcvtq_f32_s32(vld1q_s32(in + i));
@@ -106,52 +102,45 @@ template <bool kDriven>
 		a = vmulq_f32(a, env.val[0]);
 		b = vmulq_f32(b, env.val[1]);
 		if constexpr (kDriven) {
-			// softClip(): x (27 + x^2) / (27 + 9 x^2)
+			// softClip(), x (27 + x^2) / (27 + 9 x^2), as x (1 / 9 + 8 / 3 / (3 + x^2)). Its own clip, at 3 either way,
+			// comes to 1, and it only grows from there: the one below does for it.
 			const float32x4_t three = vdupq_n_f32(3.f);
-			a = vminq_f32(a, three);
-			b = vminq_f32(b, three);
-			a = vmaxq_f32(a, vdupq_n_f32(-3.f));
-			b = vmaxq_f32(b, vdupq_n_f32(-3.f));
-			const float32x4_t a2 = vmulq_f32(a, a);
-			const float32x4_t b2 = vmulq_f32(b, b);
-			const float32x4_t c27 = vdupq_n_f32(27.f);
-			const float32x4_t denA = vmlaq_n_f32(c27, a2, 9.f);
-			const float32x4_t denB = vmlaq_n_f32(c27, b2, 9.f);
-			a = vmulq_f32(a, vaddq_f32(a2, c27));
-			b = vmulq_f32(b, vaddq_f32(b2, c27));
-			float32x4_t ra = vrecpeq_f32(denA);
-			float32x4_t rb = vrecpeq_f32(denB);
-			a = vmulq_f32(a, ra);
-			b = vmulq_f32(b, rb);
-			ra = vrecpsq_f32(denA, ra); // One step more: 16 bits
-			rb = vrecpsq_f32(denB, rb);
+			const float32x4_t a2 = vmlaq_f32(three, a, a);
+			const float32x4_t b2 = vmlaq_f32(three, b, b);
+			float32x4_t ra = vrecpeq_f32(a2);
+			float32x4_t rb = vrecpeq_f32(b2);
+			const float32x4_t stepA = vrecpsq_f32(a2, ra); // One step: 16 bits
+			const float32x4_t stepB = vrecpsq_f32(b2, rb);
+			ra = vmulq_f32(ra, stepA);
+			rb = vmulq_f32(rb, stepB);
+			const float32x4_t ninth = vdupq_n_f32(1.f / 9.f);
+			ra = vmlaq_n_f32(ninth, ra, 8.f / 3.f);
+			rb = vmlaq_n_f32(ninth, rb, 8.f / 3.f);
 			a = vmulq_f32(a, ra);
 			b = vmulq_f32(b, rb);
 		}
 		// To q31, which clips at 1
 		int32x4_t outA = vcvtq_n_s32_f32(a, 31);
 		int32x4_t outB = vcvtq_n_s32_f32(b, 31);
-		outA = vqdmulhq_s32(outA, amps.val[0]);
-		outB = vqdmulhq_s32(outB, amps.val[1]);
-		env.val[0] = vmulq_n_f32(env.val[0], pow8);
-		env.val[1] = vmulq_n_f32(env.val[1], pow8);
-		amps.val[0] = vaddq_s32(amps.val[0], step);
-		amps.val[1] = vaddq_s32(amps.val[1], step);
+		if constexpr (kFalling) {
+			env.val[0] = vmulq_n_f32(env.val[0], pow8);
+			env.val[1] = vmulq_n_f32(env.val[1], pow8);
+		}
 		if (n - i >= 8) [[likely]] {
-			vst1q_s32(out + i, vaddq_s32(vld1q_s32(out + i), outA));
-			vst1q_s32(out + i + 4, vaddq_s32(vld1q_s32(out + i + 4), outB));
+			vst1q_s32(out + i, outA);
+			vst1q_s32(out + i + 4, outB);
 		}
 		else {
 			int32_t k = i;
 			if (n - i >= 4) {
-				vst1q_s32(out + i, vaddq_s32(vld1q_s32(out + i), outA));
+				vst1q_s32(out + i, outA);
 				outA = outB;
 				k += 4;
 			}
 			std::array<int32_t, 4> rest;
 			vst1q_s32(rest.data(), outA);
 			for (int32_t from = k; k < n; k++) {
-				out[k] += rest[k - from];
+				out[k] = rest[k - from];
 			}
 		}
 	}

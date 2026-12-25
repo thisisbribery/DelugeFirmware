@@ -702,23 +702,33 @@ public:
 	/// drum's pitch envelope. amplitude / amplitudeIncrement are the source's gain ramp, as for the other oscillators.
 	void render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
 	            uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
-	/// The same for an engine that works ahead (RINGS, 64 samples at a time) while what it has lasts, which needs no
-	/// controls: it only looks at them for its next 64. False, and nothing done, if it's time for render().
+	/// The same for an engine that works ahead (the kits and RINGS, 64 samples at a time) while what it has lasts, which
+	/// needs no controls: it only looks at them for its next ones. False, and nothing done, if it's time for render().
 	[[nodiscard]] bool renderAhead(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
 	                               int32_t amplitudeIncrement) {
-		return ringsPlays_ && isRings(static_cast<Engine>(patch.bytes()[Patch::ENGINE]))
+		const auto engine = static_cast<Engine>(patch.bytes()[Patch::ENGINE]);
+		if (madeLeft() >= numSamples && engine == settings_.engine && !pendingTrigger_) {
+			handOut<true>(buffer, numSamples, amplitude, amplitudeIncrement);
+			return true;
+		}
+		return ringsPlays_ && isRings(engine)
 		       && rings::renderMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement);
 	}
 
 	/// The same, but over what's in the buffer instead of added to it
 	[[nodiscard]] bool putAhead(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
 	                            int32_t amplitudeIncrement) {
-		return ringsPlays_ && isRings(static_cast<Engine>(patch.bytes()[Patch::ENGINE]))
+		const auto engine = static_cast<Engine>(patch.bytes()[Patch::ENGINE]);
+		if (madeLeft() >= numSamples && engine == settings_.engine && !pendingTrigger_) {
+			handOut<false>(buffer, numSamples, amplitude, amplitudeIncrement);
+			return true;
+		}
+		return ringsPlays_ && isRings(engine)
 		       && rings::putMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement);
 	}
 
-	/// True once an XIA or Cyc engine's own envelope has finished, so the Deluge voice can be freed
-	[[nodiscard]] bool finished() const { return xiaFinished_; }
+	/// True once a kit engine's own envelope has finished and been played, so the Deluge voice can be freed
+	[[nodiscard]] bool finished() const { return xiaFinished_ && madeLeft() == 0; }
 	/// True once the engine's own decay has fallen 40 dB, so culling can treat the voice like a releasing one
 	[[nodiscard]] bool quiet() const;
 
@@ -759,26 +769,36 @@ private:
 		int32_t held = 0; ///< Current sample-and-hold value, for noise
 	};
 
-	void renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-	               int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	/// The kits' engines work a block ahead. Each of these makes numSamples (a whole number of eights) of q31 into out.
+	/// (makeXia: xia::kBlockSize of them.)
+	void makeXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+	             uint32_t basePhaseIncrement);
 	void startXia(Engine engine);
-	void renderLxr(int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-	               int32_t amplitudeIncrement, int32_t driveKnob, int32_t decayKnob);
-	void renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
-	               int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-	               int32_t amplitudeIncrement);
-	void renderGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-	               int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
-	void renderUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-	                    int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	void makeLxr(int32_t* out, int32_t numSamples, uint32_t basePhaseIncrement, int32_t driveKnob, int32_t decayKnob);
+	void makeCyc(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+	             int32_t numSamples, uint32_t basePhaseIncrement);
+	void makeGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+	             int32_t numSamples, uint32_t basePhaseIncrement);
+	void makeUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+	                  int32_t numSamples, uint32_t basePhaseIncrement);
+	void makeTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+	               int32_t numSamples, uint32_t basePhaseIncrement);
+	/// The engine that plays, given its memory (clean, if another had it) and any new note
+	void readyKit();
+	/// Makes the next block, enough for as many of numSamples as fit in one, or a whole one with nothing moving
+	void makeBlock(const DrumControls& controls, int32_t numSamples, uint32_t basePhaseIncrement, bool moving);
+	/// How much of the block is still to be handed out
+	[[nodiscard]] int32_t madeLeft() const { return kBlock - madeFrom_; }
+	/// The next n samples made, at the amplitude, which steps by amplitudeIncrement before each: added to out, or put
+	/// there
+	template <bool kAdd>
+	void handOut(int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderRings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                 int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                   int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                    int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
-	void renderTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-	                 int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                 int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
@@ -821,8 +841,7 @@ private:
 	uint32_t random_ = 0x12345678;
 	int32_t samplesUntilTick_ = 0;
 
-	// XIA engines render whole blocks; samples left over from the last one wait here. The Cyc engines' and GIN's state
-	// share the memory, as only one engine plays at a time.
+	// Only one engine plays at a time, so their states share the memory
 	union {
 		xia::TiaState tia;
 		xia::IiaState iia;
@@ -835,8 +854,13 @@ private:
 		brash101::VcoVoice brash101Vco;
 		tribe::Voice tribe;
 	} xia_{};
-	std::array<int32_t, xia::kBlockSize> xiaBlock_{};
-	int32_t xiaBlockPos_ = xia::kBlockSize;
+	/// What a kit engine has made ahead, q31, up to the end of the block, and where the part not yet handed out starts
+	static constexpr int32_t kBlock = 64;
+	static_assert(kBlock % xia::kBlockSize == 0, "The XIA engines only make whole blocks of their own");
+	alignas(16) std::array<int32_t, kBlock> made_{};
+	int32_t madeFrom_ = kBlock;
+	uint32_t madePitch_ = 0;  ///< The pitch it was made at
+	uint8_t madeShift_ = 2;   ///< How far up the amplitude goes for it
 	Engine xiaEngine_ = Engine::DRUM;     ///< The XIA engine xia_ holds, or DRUM for none
 	bool cycReady_ = false;               ///< xia_ holds a Cyc engine's state
 	bool ginReady_ = false;               ///< xia_ holds GIN's state
