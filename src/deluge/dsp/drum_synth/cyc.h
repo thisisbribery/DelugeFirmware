@@ -183,7 +183,7 @@ public:
 		int16_t index, noise, attackStep;
 	};
 	struct MetalCoefs {
-		std::array<int32_t, 6> sweepBy;
+		std::array<int32_t, 8> sweepBy; ///< (Six, and room for a whole vector)
 		Keep pitchKeep, brightKeep;
 		float cutLo, cutBy;
 		int16_t index, halfIndex; ///< Phase modulation depths, a quarter of them

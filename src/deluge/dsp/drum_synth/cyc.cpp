@@ -709,8 +709,8 @@ void finishSnr(Voice& v, int16_t* __restrict out, int32_t n) {
 // Cyc Metal -----------------------------------------------------------------------------------------------------------
 // Three phase modulation pairs at inharmonic ratios around five times the note, cross-coupled, driven hard enough to
 // spread into a dense forest of partials, then high passed. Each pair's modulator is rocked by the pair before
-// it, eight samples late, so they all run side by side and eight samples at a time. Hats at short decays, cymbals and
-// bells at long ones.
+// it, a sample late, and for the first of them eight, so they run eight samples at a time. Hats at short decays,
+// cymbals and bells at long ones.
 // - Color: how far the ratios are pulled apart, from clustered to wide and bright
 // - Shape: modulation depth, from a few metallic tones to dense noise
 // - Sweep: a pitch drop on all partials at the start
@@ -741,6 +741,7 @@ CYC_SMALL void prepareMetal(Voice& v, const Ctx& c) {
 	p.pitchKeep = keepFor(pitchFall);
 	const float beyond = 0.9f * sweep * sweep;
 	const Sweep unit = sweepFor(c.sr * 0.125f, beyond, c.sr, pitchFall, c.sr); // an eighth of a cycle a sample
+	p.sweepBy = {};
 	for (size_t i = 0; i < 6; i++) {
 		const float ratio = kMetalRatioLo[i] + color * (kMetalRatioHi[i] - kMetalRatioLo[i]);
 		const float hz = std::min(base * ratio, 0.49f * c.sr);
@@ -762,25 +763,24 @@ CYC_SMALL void prepareMetal(Voice& v, const Ctx& c) {
 	p.cutBy = (cutHi - cutLo) * 4.6566129e-10f; // of an envelope in q31
 }
 
-/// The three pairs. Each pair's modulator is also rocked by the pair before it, as it was eight samples ago.
+/// The three pairs. Each pair's modulator is also rocked by the pair before it.
 [[gnu::noinline]] void metalLoop(Voice& v, int16_t* __restrict out, int32_t n, bool swept) {
 	auto& m = v.s_.metal;
 	const auto& p = v.p_.e.metal;
-	std::array<uint32_t, 6> at;
+	std::array<uint32_t, 8> start{};
 	std::array<int16x8_t, 6> spread;
 	for (size_t k = 0; k < 6; k++) {
 		const Turn turn(v.phase_[k], v.p_.inc[k], false);
-		at[k] = turn.at;
+		start[k] = turn.at;
 		spread[k] = turn.spread;
 	}
-	std::array<int16x8_t, 6> beyond{}; // the sweep's part of a step
-	std::array<uint32_t, 6> on;
+	// All six phases side by side, and how far the sweep takes each beyond its own in a step
+	uint32x4x2_t at{vld1q_u32(&start[0]), vld1q_u32(&start[4])};
+	const uint32x4x2_t step{vshlq_n_u32(vld1q_u32(&v.p_.inc[0]), 3), vshlq_n_u32(vld1q_u32(&v.p_.inc[4]), 3)};
+	const int32x4x2_t sweepBy{vld1q_s32(&p.sweepBy[0]), vld1q_s32(&p.sweepBy[4])};
+	uint32x4x2_t gone{vdupq_n_u32(0), vdupq_n_u32(0)};
+	std::array<int16x8_t, 6> beyond{};
 	const int16x8_t shape = sweepShape(p.pitchKeep, false);
-	auto next = [&](size_t k) __attribute__((always_inline)) {
-		const int16x8_t ph = vaddq_s16(vdupq_n_s16(static_cast<int16_t>(at[k] >> 16)), spread[k]);
-		at[k] += v.p_.inc[k] << 3;
-		return vaddq_s16(ph, beyond[k]);
-	};
 	auto rocked = [](int16x8_t phase, int16x8_t by, int16_t depth) __attribute__((always_inline)) {
 		return roughSine8(vaddq_s16(phase, vshlq_n_s16(times(by, depth), 2)));
 	};
@@ -788,28 +788,37 @@ CYC_SMALL void prepareMetal(Voice& v, const Ctx& c) {
 	int16x8_t x1 = vld1q_s16(m.last[1]);
 	int16x8_t x2 = vld1q_s16(m.last[2]);
 	for (int32_t i = 0; i < n; i += 8) {
+		const int16x4_t lo = vreinterpret_s16_u16(vshrn_n_u32(at.val[0], 16));
+		const int16x4_t hi = vreinterpret_s16_u16(vshrn_n_u32(at.val[1], 16));
 		if (swept) {
-			for (size_t k = 0; k < 6; k++) {
-				const int32_t d = kept(m.pitchEnv, p.sweepBy[k]);
-				beyond[k] = vshlq_n_s16(times(shape, static_cast<int16_t>(d >> 16)), 2);
-				on[k] = static_cast<uint32_t>(d) << 2;
-			}
-		}
-		const int16x8_t a = rocked(next(1), x2, p.halfIndex);
-		const int16x8_t b = rocked(next(3), x0, p.halfIndex);
-		const int16x8_t d = rocked(next(5), x1, p.halfIndex);
-		x0 = rocked(next(0), a, p.index);
-		x1 = rocked(next(2), b, p.index);
-		x2 = rocked(next(4), d, p.index);
-		vst1q_s16(out + i, vhaddq_s16(vhaddq_s16(x0, x1), vshrq_n_s16(x2, 1)));
-		if (swept) {
+			const int32x4_t a = vqdmulhq_n_s32(sweepBy.val[0], m.pitchEnv);
+			const int32x4_t b = vqdmulhq_n_s32(sweepBy.val[1], m.pitchEnv);
+			const int16x4_t a16 = vshrn_n_s32(a, 16);
+			const int16x4_t b16 = vshrn_n_s32(b, 16);
+			beyond = {
+			    vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 0), 2), vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 1), 2),
+			    vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 2), 2), vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 3), 2),
+			    vshlq_n_s16(vqrdmulhq_lane_s16(shape, b16, 0), 2), vshlq_n_s16(vqrdmulhq_lane_s16(shape, b16, 1), 2)};
+			const uint32x4x2_t on{vreinterpretq_u32_s32(vshlq_n_s32(a, 2)), vreinterpretq_u32_s32(vshlq_n_s32(b, 2))};
+			gone = {vaddq_u32(gone.val[0], on.val[0]), vaddq_u32(gone.val[1], on.val[1])};
+			at = {vaddq_u32(at.val[0], on.val[0]), vaddq_u32(at.val[1], on.val[1])};
 			m.pitchEnv = kept(m.pitchEnv, p.pitchKeep.by8);
-			for (size_t k = 0; k < 6; k++) {
-				at[k] += on[k];
-				v.phase_[k] += on[k];
-			}
 		}
+		at = {vaddq_u32(at.val[0], step.val[0]), vaddq_u32(at.val[1], step.val[1])};
+		const std::array<int16x8_t, 6> turn{vdupq_lane_s16(lo, 0), vdupq_lane_s16(lo, 1), vdupq_lane_s16(lo, 2),
+		                                    vdupq_lane_s16(lo, 3), vdupq_lane_s16(hi, 0), vdupq_lane_s16(hi, 1)};
+		auto next = [&](size_t k)
+		                __attribute__((always_inline)) { return vaddq_s16(vaddq_s16(turn[k], spread[k]), beyond[k]); };
+		// Each as it was a sample ago, but for the first, whose is eight ago
+		const int16x8_t first = rocked(next(0), rocked(next(1), x2, p.halfIndex), p.index);
+		const int16x8_t second = rocked(next(2), rocked(next(3), vextq_s16(x0, first, 7), p.halfIndex), p.index);
+		x2 = rocked(next(4), rocked(next(5), vextq_s16(x1, second, 7), p.halfIndex), p.index);
+		x0 = first;
+		x1 = second;
+		vst1q_s16(out + i, vhaddq_s16(vhaddq_s16(x0, x1), vshrq_n_s16(x2, 1)));
 	}
+	vst1q_u32(&v.phase_[0], vaddq_u32(vld1q_u32(&v.phase_[0]), gone.val[0]));
+	vst1q_u32(&v.phase_[4], vaddq_u32(vld1q_u32(&v.phase_[4]), gone.val[1]));
 	vst1q_s16(m.last[0], x0);
 	vst1q_s16(m.last[1], x1);
 	vst1q_s16(m.last[2], x2);
