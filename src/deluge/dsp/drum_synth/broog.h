@@ -33,6 +33,7 @@ struct FilterFm {
 	alignas(16) std::array<float, kMaxSamples> octaves;
 	int32_t numSamples = 0; ///< 0 = nothing waiting
 	bool held = false;      ///< The modulation is slow: the first is for the whole buffer
+	bool coarse = false;    ///< One for every four samples, their mean
 };
 extern FilterFm filterFm;
 
@@ -68,7 +69,7 @@ struct Voice {
 	bool plain; ///< No noise, modulation or sync: just the oscillators
 	bool started;
 	uint8_t mods; ///< Unless it's plain, what is on (a bit each: OSC_MOD on)
-	enum Mods : uint8_t { OSC_MOD = 1, FILTER_MOD = 2, FM_ON = 4, NOISE_MODS = 8, SYNC_ON = 16 };
+	enum Mods : uint8_t { OSC_MOD = 1, FILTER_MOD = 2, FM_ON = 4, NOISE_MODS = 8, SYNC_ON = 16, COARSE = 32 };
 	std::array<int32_t, 4> target; ///< The mixer: the oscillators and the noise, 1 = 2^28
 	/// The modulation through the wheel, as octaves: its rest, and its shares of oscillator 3 and of the noise
 	struct Reach {
@@ -84,11 +85,15 @@ struct Voice {
 	int32_t osc3;                ///< Oscillator 3's last sample (the modulation's source), 1 = 2^28
 	int32_t spill[2][2];         ///< What their last edges have left to add, modulated
 	int32_t late;                ///< Oscillator 2's last sample while it's synced
+	bool along;                  ///< Synced, oscillator 1 left it alone last time: late and its spill are yet to be known
 
 	uint32_t seed;
 	uint32_t white[4]; ///< The noise: four samples' generators and the last three
 	int32_t tail[4];
-	int32_t pink[3], red, band; ///< 1 = 2^26
+	float poles[4], band; ///< Its pink's three poles and red's, and its band
+	int32_t over[4];      ///< Those come in fours: the ones the last buffer had left,
+	float overRead[4];    ///< as the modulation reads them,
+	int32_t left;         ///< and how many
 	int32_t noiseLow;           ///< Its high pass: what that's taking off, 1 = 2^30
 };
 
