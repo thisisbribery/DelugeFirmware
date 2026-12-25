@@ -1569,6 +1569,8 @@ float vsnrLevel(const Voice& v) {
 constexpr int32_t kClapBursts = 3;
 /// A clap's envelope below this is over: -75 dB, under a tail that has only just begun
 constexpr float kClapOver = 2e-4f;
+/// Its tail under this can do without some of its top
+constexpr float kClapFaint = 0.5f;
 
 CYC_SMALL void startClap(Voice& v, const Ctx& c) {
 	auto& d = v.s_.clap;
@@ -1615,9 +1617,9 @@ CYC_SMALL void prepareClap(Voice& v, const Ctx& c) {
 	tuneClap(v);
 }
 
-/// Whether the claps are over
+/// Whether the claps are over and the tail well on its way out
 bool settleClap(Voice& v) {
-	return v.s_.clap.burstIndex == kClapBursts && v.s_.clap.burstEnv < kClapOver;
+	return v.s_.clap.burstIndex == kClapBursts && v.s_.clap.burstEnv < kClapOver && v.common_.amp < kClapFaint;
 }
 
 /// Goes to half the rate, or back to all of it
