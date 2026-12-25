@@ -102,25 +102,20 @@ template <bool kDriven, bool kFalling>
 		a = vmulq_f32(a, env.val[0]);
 		b = vmulq_f32(b, env.val[1]);
 		if constexpr (kDriven) {
-			// softClip(): x (27 + x^2) / (27 + 9 x^2)
+			// softClip(), x (27 + x^2) / (27 + 9 x^2), as x (1 / 9 + 8 / 3 / (3 + x^2)). Its own clip, at 3 either way,
+			// comes to 1, and it only grows from there: the one below does for it.
 			const float32x4_t three = vdupq_n_f32(3.f);
-			a = vminq_f32(a, three);
-			b = vminq_f32(b, three);
-			a = vmaxq_f32(a, vdupq_n_f32(-3.f));
-			b = vmaxq_f32(b, vdupq_n_f32(-3.f));
-			const float32x4_t a2 = vmulq_f32(a, a);
-			const float32x4_t b2 = vmulq_f32(b, b);
-			const float32x4_t c27 = vdupq_n_f32(27.f);
-			const float32x4_t denA = vmlaq_n_f32(c27, a2, 9.f);
-			const float32x4_t denB = vmlaq_n_f32(c27, b2, 9.f);
-			a = vmulq_f32(a, vaddq_f32(a2, c27));
-			b = vmulq_f32(b, vaddq_f32(b2, c27));
-			float32x4_t ra = vrecpeq_f32(denA);
-			float32x4_t rb = vrecpeq_f32(denB);
-			a = vmulq_f32(a, ra);
-			b = vmulq_f32(b, rb);
-			ra = vrecpsq_f32(denA, ra); // One step more: 16 bits
-			rb = vrecpsq_f32(denB, rb);
+			const float32x4_t a2 = vmlaq_f32(three, a, a);
+			const float32x4_t b2 = vmlaq_f32(three, b, b);
+			float32x4_t ra = vrecpeq_f32(a2);
+			float32x4_t rb = vrecpeq_f32(b2);
+			const float32x4_t stepA = vrecpsq_f32(a2, ra); // One step: 16 bits
+			const float32x4_t stepB = vrecpsq_f32(b2, rb);
+			ra = vmulq_f32(ra, stepA);
+			rb = vmulq_f32(rb, stepB);
+			const float32x4_t ninth = vdupq_n_f32(1.f / 9.f);
+			ra = vmlaq_n_f32(ninth, ra, 8.f / 3.f);
+			rb = vmlaq_n_f32(ninth, rb, 8.f / 3.f);
 			a = vmulq_f32(a, ra);
 			b = vmulq_f32(b, rb);
 		}
