@@ -373,6 +373,12 @@ void Voice::drive(float* __restrict body, int32_t n) const {
 
 /// The output again, eased towards full scale above -1 dB
 /// The body less its DC, by its gain, and the sub, into out. Returns the loudest of them.
+namespace {
+constexpr float kMostInHalves = 20.f; ///< The most gain after a sine in 16 bits
+// sin(x pi / 2) = x + x (kThird + kFifth x^2 + kSeventh x^4), q15
+constexpr int16_t kThird = 18688, kFifth = -21041, kSeventh = 2355;
+} // namespace
+
 bool Voice::foldAndDrive(const float* in, float* body, int32_t n, float top) const {
 	const Prepared& p = p_;
 	const DriveType type = p.settings.driveType;
@@ -430,6 +436,31 @@ bool Voice::foldAndDrive(const float* in, float* body, int32_t n, float top) con
 		    four::held(float32x2_t{k * g2 * vget_lane_f32(sine.k13, 0), k * g2 * g2 * g2 * vget_lane_f32(sine.k13, 1)});
 		driven([&](Two x)
 		           __attribute__((always_inline)) { return plus(Two{bias, bias}, x, curve(k0, k2, k13, squared(x))); });
+		return true;
+	}
+	if (p.foldMix * turnedUp < kMostInHalves) {
+		// The folder's sine in 16 bits, eight at a time: narrowing its phase wraps it
+		const float32x2_t gains = four::held(float32x2_t{p.foldGain, (1.f - p.foldMix) * turnedUp});
+		const float32x2_t wet = four::held(vdup_n_f32(p.foldMix * turnedUp));
+		const int16x8_t quarter = four::held(vdupq_n_s16(0x4000));
+		const int16x8_t top = four::held(vdupq_n_s16(32767));
+		const int16x8_t fifth = four::held(vdupq_n_s16(kFifth));
+		const int16x8_t third = four::held(vdupq_n_s16(kThird));
+		const int16x4_t seventh = four::held(vdup_n_s16(kSeventh));
+		driven([&](Two x) __attribute__((always_inline)) {
+			const F4 a = vmlaq_lane_f32(bias, x.a, gains, 1);
+			const F4 b = vmlaq_lane_f32(bias, x.b, gains, 1);
+			const int32x4_t atA = vcvtq_n_s32_f32(vmulq_lane_f32(x.a, gains, 0), 28);
+			const int32x4_t atB = vcvtq_n_s32_f32(vmulq_lane_f32(x.b, gains, 0), 28);
+			int16x8_t t = vsubq_s16(vcombine_s16(vshrn_n_s32(atA, 12), vshrn_n_s32(atB, 12)), quarter);
+			t = vsubq_s16(top, vshlq_n_s16(vqabsq_s16(t), 1));
+			const int16x8_t t2 = vqrdmulhq_s16(t, t);
+			int16x8_t y = vaddq_s16(vqrdmulhq_lane_s16(t2, seventh, 0), fifth);
+			y = vaddq_s16(vqrdmulhq_s16(y, t2), third);
+			y = vqaddq_s16(t, vqrdmulhq_s16(y, t));
+			return Two{vmlaq_lane_f32(a, vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(y)), 15), wet, 0),
+			           vmlaq_lane_f32(b, vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(y)), 15), wet, 0)};
+		});
 		return true;
 	}
 	const four::Sine wet(p.foldMix * turnedUp);
