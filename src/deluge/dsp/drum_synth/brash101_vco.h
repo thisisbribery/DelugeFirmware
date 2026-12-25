@@ -13,6 +13,7 @@
 #pragma once
 
 #include "dsp/drum_synth/brash101.h"
+#include "dsp/drum_synth/dco_parts.h"
 #include <cstdint>
 
 namespace deluge::dsp::drum_synth::brash101 {
@@ -26,14 +27,21 @@ struct VcoSettings {
 
 /// One voice's running state. All zeros, then triggerVco(), is a valid start.
 struct VcoVoice {
-	uint32_t phase4;                           ///< Four VCO cycles are 2^32: the top two bits are the sub's flip-flops
+	// First what a plain saw looks at every buffer, close together
+	uint32_t phase4;       ///< Four VCO cycles are 2^32: the top two bits are the sub's flip-flops
+	uint32_t baseFor, inc; ///< As bruno106::DcoVoice's
+	int32_t saw;           ///< The saw's level where the last buffer ended, 1 = 2^29
+	int32_t rawPulse, rawSaw, rawSub, rawNoise, rawPw; ///< The raw controls the settings' knobs came from
+	bool plain;                                        ///< The last buffer ended with the saw alone, or nothing
+	bool started;
+
 	uint32_t pwPhase;                          ///< Where the pulse falls, in the VCO's phase
 	uint32_t pitchMul;                         ///< This note's tuning, from Slop: 1 = 2^31
 	int32_t perKnob, subPerKnob, noisePerKnob; ///< This note's levels, from Slop, per knob step
-	int32_t pulse, saw, sub, noise;            ///< Levels where the last buffer ended, 1 = 2^29
-	uint32_t recipFor, recip, recipShift;      ///< As bruno106::DcoVoice's
-	uint32_t seeds[4];                         ///< The noise's next four
-	bool started;
+	int32_t pulse, sub, noise;                 ///< The others' levels where the last buffer ended
+	dco::Reciprocal reciprocal;
+	uint32_t seeds[4];    ///< The noise's next four
+	VcoSettings settings; ///< The render's settings
 };
 
 /// A new note. The VCO runs free: a voice carrying on keeps its phase, a fresh one starts somewhere random. slop (0 to
