@@ -594,17 +594,15 @@ void Voice::noiseBursts(float* __restrict out, int32_t n) {
 				return static_cast<uint32_t>((cycles - static_cast<float>(static_cast<int32_t>(cycles)))
 				                             * 4294967040.f);
 			};
-			const four::Sine sine;
+			const four::Sine sine(ringGain_);
 			const uint32_t step = turn(kInvSampleRate * invRingPeriod_);
 			static constexpr uint32x4_t kLanes{0, 1, 2, 3};
 			U4 a = vmlaq_n_u32(vdupq_n_u32(0x40000000u + turn(dt * invRingPeriod_)), kLanes, step);
 			U4 b = vaddq_u32(a, vdupq_n_u32(step * 4));
 			const U4 on = vdupq_n_u32(step * 8);
 			for (int32_t i = held; i < n; i += 8) {
-				const F4 ca = vmulq_n_f32(sine(a), ringGain_);
-				const F4 cb = vmulq_n_f32(sine(b), ringGain_);
-				vst1q_f32(out + i, vmulq_f32(vld1q_f32(out + i), ca));
-				vst1q_f32(out + i + 4, vmulq_f32(vld1q_f32(out + i + 4), cb));
+				vst1q_f32(out + i, vmulq_f32(vld1q_f32(out + i), sine(a)));
+				vst1q_f32(out + i + 4, vmulq_f32(vld1q_f32(out + i + 4), sine(b)));
 				a = vaddq_u32(a, on);
 				b = vaddq_u32(b, on);
 			}
