@@ -65,12 +65,6 @@ constexpr float kBend = 0.73006653f, kBend2 = 0.01942467f, kMost = 2.7f;
 
 } // namespace
 
-bool LightLadders::fits(const LpLadderFilter& low, const HpLadderFilter* high) {
-	return low.lpfMode == FilterMode::TRANSISTOR_24DB && low.dryFade < 0.001f
-	       && (high == nullptr
-	           || (high->morph_ == 0 && high->hpfProcessedResonance <= 750000000 && high->dryFade < 0.001f));
-}
-
 /// The low pass. Each pole is, with a = 1 - 2 G and G how far it moves,
 ///     out = (was + is) / 2,   is = a was + 2 G in
 /// So with every state over 2 G^n, and what one adds to the next summed on the way, only a is left to multiply with.
@@ -131,8 +125,7 @@ template <bool kHigh, bool kSaturate>
 	const float32x2_t into = vadd_f32(level, level);
 	const float32x4_t scales = vmulq_lane_f32(gs, into, 1);
 	const float32x4_t of = vcombine_f32(vext_f32(into, moveAndDivide, 1), scalesH);
-	float32x4_t over = vrecpeq_f32(of);
-	over = vmulq_f32(over, vrecpsq_f32(of, over));
+	float32x4_t over = vrecpeq_f32(of); // (once refined it is within 2^-16: a state lost to that takes seconds to go)
 	over = vmulq_f32(over, vrecpsq_f32(of, over));
 	const float32x4_t overs = vmulq_lane_f32(powers(vrev64_f32(vget_low_f32(over))), vget_low_f32(over), 0);
 
@@ -454,14 +447,20 @@ template <bool kHigh, bool kSaturate>
 	}
 }
 
-void LightLadders::render(LpLadderFilter& low, HpLadderFilter* high, q31_t* sample, q31_t* end) {
+bool LightLadders::render(LpLadderFilter& low, HpLadderFilter* high, q31_t* sample, q31_t* end) {
+	if (low.dryFade >= 0.001f) [[unlikely]] {
+		return false;
+	}
 	const bool saturates = low.morph > 0 || low.processedResonance > 510000000;
-	if (high != nullptr) {
-		saturates ? play<true, true>(low, high, sample, end) : play<true, false>(low, high, sample, end);
-	}
-	else {
+	if (high == nullptr) {
 		saturates ? play<false, true>(low, high, sample, end) : play<false, false>(low, high, sample, end);
+		return true;
 	}
+	if (high->morph_ != 0 || high->hpfProcessedResonance > 750000000 || high->dryFade >= 0.001f) [[unlikely]] {
+		return false;
+	}
+	saturates ? play<true, true>(low, high, sample, end) : play<true, false>(low, high, sample, end);
+	return true;
 }
 
 } // namespace deluge::dsp::filter

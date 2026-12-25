@@ -246,12 +246,9 @@ q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate ster
 	}
 
 	if (lightStereo && feedback == 0 && LPFOn && lpfMode_ == FilterMode::TRANSISTOR_24DB
-	    && (!HPFOn || (hpfMode_ == FilterMode::HPLADDER && routing_ == FilterRoute::HIGH_TO_LOW))) {
-		HpLadderFilter* const high = HPFOn ? &hpfilter.ladder : nullptr;
-		if (LightLadders::fits(lpfilter.ladder, high)) {
-			LightLadders::render(lpfilter.ladder, high, startSample, endSample);
-			return;
-		}
+	    && (!HPFOn || (hpfMode_ == FilterMode::HPLADDER && routing_ == FilterRoute::HIGH_TO_LOW))
+	    && LightLadders::render(lpfilter.ladder, HPFOn ? &hpfilter.ladder : nullptr, startSample, endSample)) {
+		return;
 	}
 
 	switch (routing_) {

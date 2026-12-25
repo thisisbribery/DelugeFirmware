@@ -32,11 +32,10 @@
 namespace deluge::dsp::filter {
 
 struct LightLadders {
-	/// Whether they can play these settings: a 24 dB low pass, and a high pass (nullptr = off) short of the resonance
-	/// where it saturates. Neither fading in
-	static bool fits(const LpLadderFilter& low, const HpLadderFilter* high);
-	/// The high pass if there is one, then the low pass, over interleaved stereo
-	static void render(LpLadderFilter& low, HpLadderFilter* high, q31_t* sample, q31_t* end);
+	/// The high pass if there is one (nullptr = off), then the low pass, over interleaved stereo. False, and nothing
+	/// done, if it can't play these settings: only a 24 dB low pass, and a high pass short of the resonance where it
+	/// saturates, neither of them fading in
+	static bool render(LpLadderFilter& low, HpLadderFilter* high, q31_t* sample, q31_t* end);
 
 private:
 	template <bool kHigh, bool kSaturate>
