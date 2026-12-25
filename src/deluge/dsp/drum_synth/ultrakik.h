@@ -86,7 +86,7 @@ public:
 	/// Start a note on the next render
 	void trigger() { pendingTrigger_ = true; }
 
-	/// Render numSamples into out, replacing what is there, q31, peaking a little under full scale at the defaults.
+	/// Render numSamples, a whole number of eights, into out, replacing what is there, q31, peaking a little under full scale at the defaults.
 	/// phaseIncrement is the note's pitch, 2^32 = one cycle per sample.
 	void render(const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples);
 
@@ -128,6 +128,11 @@ private:
 
 	void start(const Settings& settings, uint32_t phaseIncrement, float sampleRate);
 	void prepare(const Settings& settings, uint32_t phaseIncrement, float sampleRate);
+	static void oscillate(Wave wave, const uint32_t* phases, const uint32_t* steps, const float* env, float* sub,
+	                      float* body, int32_t n);
+	void drive(float* body, int32_t n) const;
+	void crush(float* body, int32_t n);
+	static void knee(const float* x, int32_t* out, int32_t n);
 
 	Prepared p_;
 	uint32_t phase_;
@@ -147,7 +152,7 @@ private:
 	uint32_t zapPhase_;
 	float clickLpState_, clickHpState_;
 	float gritLp_;
-	float dcIn_, dcOut_;
+	float dcLow_; ///< What the DC blocker takes away
 	float crushHeld_;
 	float level_;
 	bool ending_;

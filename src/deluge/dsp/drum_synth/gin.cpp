@@ -9,6 +9,7 @@
  */
 
 #include "dsp/drum_synth/gin.h"
+#include "dsp/drum_synth/four.h"
 #include <algorithm>
 #include <cmath>
 
@@ -64,78 +65,27 @@ float mixNoiseGain(float mix) {
 	return (pan >= 0.f) ? 1.f : (1.f + pan) * dbToGain(25.f * pan);
 }
 
-// Filters: the RBJ cookbook biquads, as libpo32 designs them
-// -----------------------------------------------------------
+// Filters: the RBJ cookbook's responses, as libpo32 has them
+// ----------------------------------------------------------
 
-using Biquad = Voice::Biquad;
-
-Biquad biquad(float b0, float b1, float b2, float a0, float a1, float a2) {
-	return {b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0};
-}
-
-Biquad noiseFilterFor(NoiseFilter type, float hz, float q) {
-	const float w0 = kTwoPi * hz * kInvSampleRate;
-	const float alpha = std::sin(w0) / (2.f * q);
-	const float c = std::cos(w0);
+void noiseFilterFor(four::Pole2& f, NoiseFilter type, float hz, float q) {
+	const float k = 1.f / q;
+	const four::Tpt t(std::tan(kTwoPi * 0.5f * hz * kInvSampleRate), k);
 	switch (type) {
 	case NoiseFilter::LOW_PASS:
-		return biquad((1.f - c) * 0.5f, 1.f - c, (1.f - c) * 0.5f, 1.f + alpha, -2.f * c, 1.f - alpha);
+		return four::makeTpt(f, t, 0.f, 0.f, 1.f);
 	case NoiseFilter::BAND_PASS:
-		return biquad(alpha, 0.f, -alpha, 1.f + alpha, -2.f * c, 1.f - alpha);
+		return four::makeTpt(f, t, 0.f, k, 0.f);
 	case NoiseFilter::HIGH_PASS:
-		return biquad((1.f + c) * 0.5f, -(1.f + c), (1.f + c) * 0.5f, 1.f + alpha, -2.f * c, 1.f - alpha);
-	default:
-		return {1.f, 0.f, 0.f, 0.f, 0.f}; // Off: the noise as it is
+		return four::makeTpt(f, t, 1.f, -k, -1.f);
+	default: // Off: the noise as it is
+		return;
 	}
 }
 
-Biquad peakFor(float hz, float db) {
+void peakFor(four::Pole2& f, float hz, float db) {
 	const float a = std::pow(10.f, db / 40.f);
-	const float w0 = kTwoPi * hz * kInvSampleRate;
-	const float alpha = std::sin(w0) * 0.5f;
-	const float c = std::cos(w0);
-	return biquad(1.f + alpha * a, -2.f * c, 1.f - alpha * a, 1.f + alpha / a, -2.f * c, 1.f - alpha / a);
-}
-
-/// Transposed direct form II
-inline float process(const Biquad& f, float& z1, float& z2, float x) {
-	const float y = f.b0 * x + z1;
-	z1 = f.b1 * x - f.a1 * y + z2;
-	z2 = f.b2 * x - f.a2 * y;
-	return y;
-}
-
-// Per sample helpers
-// ---------------------------------------------------------------------------------------------------
-
-/// sin(2 pi phase / 2^32), to about -100 dB, without a table
-inline float sine(uint32_t phase) {
-	float x = static_cast<float>(static_cast<int32_t>(phase)) * kPhaseToCycles;
-	if (x > 0.25f) {
-		x = 0.5f - x;
-	}
-	else if (x < -0.25f) {
-		x = -0.5f - x;
-	}
-	const float x2 = x * x;
-	return x * (6.283185307f + x2 * (-41.341702f + x2 * (81.605249f + x2 * (-76.705859f + x2 * 42.058693f))));
-}
-
-/// 2^x, to about 1e-7, for the pitch modulation
-inline float exp2Fast(float x) {
-	x = std::clamp(x, -120.f, 120.f);
-	int32_t i = static_cast<int32_t>(x);
-	if (x < static_cast<float>(i)) {
-		i--;
-	}
-	const float f = x - static_cast<float>(i);
-	const float p =
-	    1.f + f * (0.69314718f + f * (0.24022650f + f * (0.05550411f + f * (0.00961813f + f * 0.00133336f))));
-	union {
-		uint32_t u;
-		float f;
-	} scale{static_cast<uint32_t>(i + 127) << 23};
-	return p * scale.f;
+	four::makeTpt(f, four::Tpt(std::tan(kTwoPi * 0.5f * hz * kInvSampleRate), 1.f / a), 1.f, a - 1.f / a, 0.f);
 }
 
 /// libpo32's noise: a linear congruential generator, 0 to 1
@@ -144,10 +94,30 @@ inline float randomUnit(uint32_t& state) {
 	return static_cast<float>(state & 0x7fffffffu) * (1.f / 2147483647.f);
 }
 
-inline float symLimit(float x) {
-	return 0.5f * (std::abs(x + 1.f) - std::abs(x - 1.f));
-}
+using namespace four;
+using Noise = four::Lcg<1103515245u, 12345u>;
+constexpr int32_t kChunk = 64;
+constexpr int32_t kRoom = kChunk + 8;
+using Buffer = std::array<float, kRoom>;
 
+/// An envelope n samples on (in eights), from its coefficient over eight
+inline float fallenBy(float env, float coef8, int32_t n) {
+	for (; n > 0; n -= 8) {
+		env *= coef8;
+	}
+	return env;
+}
+inline float eighth(float coef) {
+	coef *= coef;
+	coef *= coef;
+	return coef * coef;
+}
+/// How many samples are before a time
+inline int32_t samplesTo(float seconds) {
+	const float n = seconds * kSampleRate;
+	const int32_t whole = static_cast<int32_t>(n);
+	return whole + (static_cast<float>(whole) < n);
+}
 } // namespace
 
 float levelGain(float level) {
@@ -168,6 +138,7 @@ void Voice::reset() {
 	prepared_ = false;
 	pendingTrigger_ = false;
 	finished_ = true;
+	noiseFilter_ = eq_ = {};
 	start();
 	finished_ = true;
 }
@@ -181,13 +152,12 @@ void Voice::start() {
 	nEnv_ = kEnvFloor;
 	nSynced_ = false;
 	modEnv_ = 1.f;
-	modS_ = 1.f;
-	modC_ = 0.f;
+	modPhase_ = 0x40000000u; // It starts at its top
 	modState_ = 0.f;
 	if (prepared_ && preparedFor_.modMode == ModMode::NOISE) {
 		modState_ = randomUnit(rand_) * 2.f - 1.f;
 	}
-	nz1_ = nz2_ = ez1_ = ez2_ = 0.f;
+	nz_ = ez_ = {};
 	finished_ = false;
 }
 
@@ -219,8 +189,8 @@ void Voice::prepare(const Settings& s) {
 	modAlpha_ = std::clamp(1.f - std::exp(-kTwoPi * hz * kInvSampleRate), 0.f, 1.f);
 	// The sweep's rate zero holds its starting pitch
 	modDcyCoef_ = (decayMod && rate > 0.f) ? std::pow(kEnvFloor, kInvSampleRate * 3.f * rate / (1.03f - rate)) : 1.f;
-	rotS_ = std::sin(kTwoPi * hz * kInvSampleRate);
-	rotC_ = std::cos(kTwoPi * hz * kInvSampleRate);
+	modDcyCoef8_ = eighth(modDcyCoef_);
+	modStep_ = static_cast<uint32_t>(hz * (4294967296.f * kInvSampleRate));
 
 	// The modulated noise envelope's bursts
 	ringPeriod_ = 0.f;
@@ -241,8 +211,9 @@ void Voice::prepare(const Settings& s) {
 	noiseGain_ = mixNoiseGain(s.mix);
 
 	const float maxHz = 0.45f * kSampleRate;
-	noiseFilter_ =
-	    noiseFilterFor(s.noiseFilter, std::min(paramToHz(s.noiseFreq), maxHz), 0.1f * std::pow(100000.f, s.noiseQ));
+	four::remakePole2(noiseFilter_, nz_, [&](four::Pole2& f) {
+		noiseFilterFor(f, s.noiseFilter, std::min(paramToHz(s.noiseFreq), maxHz), 0.1f * std::pow(100000.f, s.noiseQ));
+	});
 	filterNoise_ = s.noiseFilter != NoiseFilter::OFF;
 
 	// A boost takes half its dB off the whole channel
@@ -253,7 +224,8 @@ void Voice::prepare(const Settings& s) {
 	}
 	useEq_ = std::abs(eqDb) > 0.5f;
 	if (useEq_) {
-		eq_ = peakFor(std::min(paramToHz(s.eqFreq), maxHz), eqDb);
+		four::remakePole2(eq_, ez_,
+		                  [&](four::Pole2& f) { peakFor(f, std::min(paramToHz(s.eqFreq), maxHz), eqDb); });
 	}
 
 	// Distortion: gentle below a drive of 1, a folding clipper above
@@ -299,169 +271,264 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, int32_t* out, int
 		std::fill(out, out + numSamples, 0);
 		return;
 	}
-
-	// Keep the sine LFO's rotation on the unit circle: it drifts over a long note otherwise
-	const float r = modS_ * modS_ + modC_ * modC_;
-	if (r > 0.f) {
-		const float norm = 1.f / std::sqrt(r);
-		modS_ *= norm;
-		modC_ *= norm;
+	while (numSamples > 0) {
+		const int32_t n = std::min(numSamples, kChunk);
+		renderChunk(static_cast<float>(phaseIncrement), out, n);
+		n_ += static_cast<uint32_t>(n);
+		out += n;
+		numSamples -= n;
 	}
+	finished_ = static_cast<float>(n_) * kInvSampleRate > endTime_;
+}
 
-	const float baseStep = static_cast<float>(phaseIncrement);
-	const bool modActive = modPitchScale_ != 0.f;
-	const bool distort = distDrive_ > 0.f;
+/// An exponential attack from -60 dB, then an exponential decay
+void Voice::envelope(float* out, int32_t n, float& env, bool& synced, float attack, float decay, float attackCoef,
+                     float decayCoef) const {
+	const int32_t rising = std::clamp<int32_t>(samplesTo(attack) - static_cast<int32_t>(n_), 0, n);
+	if (rising > 0) {
+		env = fillFall(out, rising, env, attackCoef);
+	}
+	if (rising < n) {
+		if (!synced) {
+			env = std::pow(kEnvFloor, (static_cast<float>(n_ + rising) * kInvSampleRate - attack) / decay);
+			synced = true;
+		}
+		env = fillFall(out + rising, n - rising, env, decayCoef);
+	}
+}
+
+/// The phase of each of the next n samples, bent by the pitch modulation
+void Voice::phases(uint32_t* __restrict out, float* __restrict noise, float baseStep, int32_t n) {
+	alignas(16) Buffer mod;
+	const float scale = modPitchScale_;
+	switch (preparedFor_.modMode) {
+	case ModMode::DECAY:
+		if (std::abs(modEnv_ * scale) < 0x1p-20f) {
+			modEnv_ = fallenBy(modEnv_, modDcyCoef8_, n);
+			break; // It has got there
+		}
+		modEnv_ = fillFall(mod.data(), n, modEnv_, modDcyCoef_);
+		goto bent;
+	case ModMode::SINE: {
+		static constexpr uint32x4_t kLanes{0, 1, 2, 3};
+		const four::Sine sine;
+		U4 a = vmlaq_n_u32(vdupq_n_u32(modPhase_), kLanes, modStep_);
+		const U4 on = vdupq_n_u32(modStep_ * 8);
+		U4 b = vaddq_u32(a, vdupq_n_u32(modStep_ * 4));
+		for (int32_t i = 0; i < n; i += 8) {
+			const F4 one = sine(a);
+			const F4 two = sine(b);
+			vst1q_f32(&mod[i], one);
+			vst1q_f32(&mod[i + 4], two);
+			a = vaddq_u32(a, on);
+			b = vaddq_u32(b, on);
+		}
+		modPhase_ += modStep_ * static_cast<uint32_t>(n);
+		goto bent;
+	}
+	default:
+		if (noiseGain_ > 0.f) {
+			// In turn with the noise layer's: this one's first
+			alignas(16) std::array<float, 2 * kRoom> both;
+			rand_ = Noise::fill<1>(both.data(), 2 * n, rand_);
+			for (int32_t i = 0; i < n; i += 4) {
+				const float32x4x2_t x = vld2q_f32(&both[2 * i]);
+				vst1q_f32(&mod[i], x.val[0]);
+				vst1q_f32(noise + i, x.val[1]);
+			}
+		}
+		else {
+			rand_ = Noise::fill<1>(mod.data(), n, rand_);
+		}
+		modState_ = runPole1<false>(modAlpha_, modState_, mod.data(), n);
+	bent:
+		if (scale == 0.f) {
+			break;
+		}
+		uint32x2_t phase = vdup_n_u32(phase_);
+		const four::Exp2 exp2;
+		const F4 most = four::held(vdupq_n_f32(2147483520.f));
+		const float32x2_t scales = four::held(float32x2_t{scale, baseStep});
+		for (int32_t i = 0; i < n; i += 8) {
+			F4 a = exp2(vmulq_lane_f32(vld1q_f32(&mod[i]), scales, 0));
+			F4 b = exp2(vmulq_lane_f32(vld1q_f32(&mod[i + 4]), scales, 0));
+			a = vminq_f32(vmulq_lane_f32(a, scales, 1), most);
+			b = vminq_f32(vmulq_lane_f32(b, scales, 1), most);
+			U4 pa = vcvtq_u32_f32(a);
+			U4 pb = vcvtq_u32_f32(b);
+			sumPhases(phase, pa, pb);
+			vst1q_u32(out + i, pa);
+			vst1q_u32(out + i + 4, pb);
+		}
+		phase_ = vget_lane_u32(phase, 1);
+		return;
+	}
+	static constexpr uint32x4_t kLanes{1, 2, 3, 4};
+	const uint32_t step = static_cast<uint32_t>(std::min(baseStep, 2147483520.f));
+	U4 a = vmlaq_n_u32(vdupq_n_u32(phase_), kLanes, step);
+	const U4 on = vdupq_n_u32(step * 4);
+	for (int32_t i = 0; i < n; i += 4) {
+		vst1q_u32(out + i, a);
+		a = vaddq_u32(a, on);
+	}
+	phase_ += step * static_cast<uint32_t>(n);
+}
+
+void Voice::renderChunk(float baseStep, int32_t* __restrict out, int32_t n) {
 	// A layer the mix has turned all the way off isn't rendered: hats and claps are all noise, many kicks all tone.
 	// Its envelope still runs, so it comes in right if the mix moves.
 	const bool toneOn = oscGain_ > 0.f;
 	const bool noiseOn = noiseGain_ > 0.f;
-
-	for (int32_t i = 0; i < numSamples; i++) {
-		const float t = static_cast<float>(n_ + i) * kInvSampleRate;
-
-		// Tone envelope: exponential attack from -60 dB, then exponential decay
-		float oscEnv;
-		if (oscAtk_ > 0.f && t < oscAtk_) {
-			oscEnv = oscEnv_;
-			oscEnv_ *= oscAtkCoef_;
-		}
-		else {
-			if (!oscSynced_) {
-				oscEnv_ = std::pow(kEnvFloor, (t - oscAtk_) / oscDcy_);
-				oscSynced_ = true;
+	alignas(16) Buffer x;
+	alignas(16) Buffer env;
+	alignas(16) Buffer noise;
+	envelope(env.data(), n, oscEnv_, oscSynced_, oscAtk_, oscDcy_, oscAtkCoef_, oscDcyCoef_);
+	if (toneOn) {
+		alignas(16) std::array<uint32_t, kRoom> phase;
+		phases(phase.data(), noise.data(), baseStep, n);
+		const Wave wave = preparedFor_.wave;
+		const four::Sine sine;
+		for (int32_t i = 0; i < n; i += 8) {
+			const U4 pa = vld1q_u32(&phase[i]);
+			const U4 pb = vld1q_u32(&phase[i + 4]);
+			const F4 ea = vmulq_n_f32(vld1q_f32(&env[i]), oscGain_);
+			const F4 eb = vmulq_n_f32(vld1q_f32(&env[i + 4]), oscGain_);
+			F4 a, b;
+			if (wave == Wave::SINE) {
+				a = sine(pa);
+				b = sine(pb);
 			}
-			oscEnv = oscEnv_;
-			oscEnv_ *= oscDcyCoef_;
-		}
-
-		float osc = 0.f;
-		if (toneOn) {
-			float modSig;
-			switch (preparedFor_.modMode) {
-			case ModMode::DECAY:
-				modSig = modEnv_;
-				modEnv_ *= modDcyCoef_;
-				break;
-			case ModMode::SINE: {
-				const float ms = modS_ * rotC_ + modC_ * rotS_;
-				const float mc = modC_ * rotC_ - modS_ * rotS_;
-				modSig = modS_;
-				modS_ = ms;
-				modC_ = mc;
-				break;
-			}
-			default: {
-				const float noiseIn = randomUnit(rand_) * 2.f - 1.f;
-				modState_ = modState_ * (1.f - modAlpha_) + noiseIn * modAlpha_;
-				modSig = modState_;
-				break;
-			}
-			}
-
-			const float mult = modActive ? exp2Fast(modSig * modPitchScale_) : 1.f;
-			phase_ += static_cast<uint32_t>(std::min(baseStep * mult, 2147483520.f));
-
-			switch (preparedFor_.wave) {
-			case Wave::SINE:
-				osc = sine(phase_);
-				break;
-			case Wave::TRIANGLE:
-				osc = 2.f * std::abs(2.f * (static_cast<float>(phase_) * kPhaseToCycles) - 1.f) - 1.f;
-				break;
-			default:
-				osc = 2.f * (static_cast<float>(phase_) * kPhaseToCycles) - 1.f;
-				break;
-			}
-			osc *= oscEnv;
-		}
-
-		// Noise envelope
-		float nEnv;
-		switch (preparedFor_.noiseEnv) {
-		case NoiseEnv::MOD:
-			if (t < nAtk_) {
-				nEnv = 1.f;
+			else if (wave == Wave::TRIANGLE) {
+				const U4 quarter = vdupq_n_u32(0x40000000u);
+				a = sine.triangle(vaddq_u32(pa, quarter));
+				b = sine.triangle(vaddq_u32(pb, quarter));
 			}
 			else {
-				const float dt = t - nAtk_;
-				if (!nSynced_) {
-					nEnv_ = std::pow(kEnvFloor, dt / nDcy_);
-					nSynced_ = true;
-				}
-				const float decay = nEnv_;
-				nEnv_ *= nDcyCoef_;
-				if (ringPeriod_ > 0.f) {
-					// A triangle through each burst period, through cos(pi x): a burst at each end
-					float saw = dt * invRingPeriod_;
-					saw -= static_cast<float>(static_cast<int32_t>(saw));
-					const float tri = 1.f - 2.f * std::abs(saw - 0.5f);
-					const float cosine = sine(static_cast<uint32_t>((0.25f + 0.5f * tri) * 4294967040.f));
-					nEnv = cosine * decay * ringGain_;
-				}
-				else {
-					nEnv = decay;
-				}
+				const U4 half = vdupq_n_u32(0x80000000u);
+				a = vcvtq_n_f32_s32(vreinterpretq_s32_u32(veorq_u32(pa, half)), 31);
+				b = vcvtq_n_f32_s32(vreinterpretq_s32_u32(veorq_u32(pb, half)), 31);
 			}
-			break;
-		case NoiseEnv::LINEAR:
-			if (t < linAtk_) {
-				nEnv = t * invLinAtk_;
-			}
-			else if (t < linAtk_ + linDcy_) {
-				nEnv = 1.f - (t - linAtk_) * invLinDcy_;
-			}
-			else {
-				nEnv = 0.f;
-			}
-			break;
-		default:
-			if (nAtk_ > 0.f && t < nAtk_) {
-				nEnv = nEnv_;
-				nEnv_ *= nAtkCoef_;
-			}
-			else {
-				if (!nSynced_) {
-					nEnv_ = std::pow(kEnvFloor, (t - nAtk_) / nDcy_);
-					nSynced_ = true;
-				}
-				nEnv = nEnv_;
-				nEnv_ *= nDcyCoef_;
-			}
-			break;
+			vst1q_f32(&x[i], vmulq_f32(a, ea));
+			vst1q_f32(&x[i + 4], vmulq_f32(b, eb));
 		}
-
-		float noise = 0.f;
-		if (noiseOn) {
-			noise = randomUnit(rand_) * 2.f - 1.f;
-			// With the filter off its biquad passes the noise straight through, so skip it
-			if (filterNoise_) {
-				noise = process(noiseFilter_, nz1_, nz2_, noise);
-			}
-			noise *= nEnv;
-		}
-		float x = osc * oscGain_ + noise * noiseGain_;
-
-		if (distort) {
-			if (distDrive_ < 1.f) {
-				float xc = std::clamp(x - kOneThird, -distClip_, distClip_);
-				x = (xc * (distDrive_ * (std::abs(xc) - xc * xc) + 1.f) - distBias_) * distGain_;
-			}
-			else {
-				float xc = symLimit(x * distDrive_ - kOneThird);
-				const float pos = xc * (std::abs(xc) - xc * xc + 1.f) - distBias_;
-				xc = symLimit(-x * distDrive_ - kOneThird);
-				const float neg = xc * (std::abs(xc) - xc * xc + 1.f) - distBias_;
-				x = 0.5f * (pos - neg) * distGain_;
-			}
-		}
-		if (useEq_) {
-			x = process(eq_, ez1_, ez2_, x);
-		}
-		x = std::clamp(x * level_, -1.f, 1.f);
-		out[i] = static_cast<int32_t>(x * 2147483520.f);
 	}
-	n_ += static_cast<uint32_t>(numSamples);
-	finished_ = static_cast<float>(n_) * kInvSampleRate > endTime_;
+
+	const NoiseEnv shapeOf = preparedFor_.noiseEnv;
+	if (shapeOf == NoiseEnv::EXP) {
+		envelope(env.data(), n, nEnv_, nSynced_, nAtk_, nDcy_, nAtkCoef_, nDcyCoef_);
+	}
+	else if (shapeOf == NoiseEnv::MOD) {
+		noiseBursts(env.data(), n);
+	}
+	else {
+		static constexpr float32x4_t kLanes{0.f, 1.f, 2.f, 3.f};
+		F4 t = vmulq_n_f32(vaddq_f32(vdupq_n_f32(static_cast<float>(n_)), kLanes), kInvSampleRate);
+		for (int32_t i = 0; i < n; i += 4) {
+			const F4 up = vmulq_n_f32(t, invLinAtk_);
+			const F4 down = vmlsq_n_f32(vdupq_n_f32(1.f), vsubq_f32(t, vdupq_n_f32(linAtk_)), invLinDcy_);
+			vst1q_f32(&env[i], vbslq_f32(vcltq_f32(t, vdupq_n_f32(linAtk_)), up, vmaxq_f32(down, vdupq_n_f32(0.f))));
+			t = vaddq_f32(t, vdupq_n_f32(4.f * kInvSampleRate));
+		}
+	}
+	if (noiseOn) {
+		if (!(toneOn && preparedFor_.modMode == ModMode::NOISE)) {
+			rand_ = Noise::fill<1>(noise.data(), n, rand_);
+		}
+		// With the filter off its biquad passes the noise straight through, so skip it
+		if (filterNoise_) {
+			runPole2(noiseFilter_, nz_.data(), noise.data(), n);
+		}
+		for (int32_t i = 0; i < n; i += 8) {
+			F4 a = vmulq_f32(vld1q_f32(&noise[i]), vmulq_n_f32(vld1q_f32(&env[i]), noiseGain_));
+			F4 b = vmulq_f32(vld1q_f32(&noise[i + 4]), vmulq_n_f32(vld1q_f32(&env[i + 4]), noiseGain_));
+			if (toneOn) {
+				a = vaddq_f32(a, vld1q_f32(&x[i]));
+				b = vaddq_f32(b, vld1q_f32(&x[i + 4]));
+			}
+			vst1q_f32(&x[i], a);
+			vst1q_f32(&x[i + 4], b);
+		}
+	}
+
+	if (distDrive_ > 0.f) {
+		distort(x.data(), n);
+	}
+	if (useEq_) {
+		runPole2(eq_, ez_.data(), x.data(), n);
+	}
+	for (int32_t i = 0; i < n; i += 8) {
+		vst1q_s32(out + i, vcvtq_n_s32_f32(vmulq_n_f32(vld1q_f32(&x[i]), level_), 31)); // It clips at 1
+		vst1q_s32(out + i + 4, vcvtq_n_s32_f32(vmulq_n_f32(vld1q_f32(&x[i + 4]), level_), 31));
+	}
+}
+
+void Voice::distort(float* __restrict x, int32_t n) const {
+	const F4 third = vdupq_n_f32(kOneThird);
+	if (distDrive_ < 1.f) {
+		const F4 top = vdupq_n_f32(distClip_);
+		const F4 bottom = vnegq_f32(top);
+		const F4 bias = vdupq_n_f32(-distBias_ * distGain_);
+		const float32x2_t gains{distGain_, distDrive_ * distGain_};
+		for (int32_t i = 0; i < n; i += 8) {
+			F4 a = vminq_f32(vmaxq_f32(vsubq_f32(vld1q_f32(x + i), third), bottom), top);
+			F4 b = vminq_f32(vmaxq_f32(vsubq_f32(vld1q_f32(x + i + 4), third), bottom), top);
+			const F4 cubeA = vmulq_f32(a, vmlsq_f32(vabsq_f32(a), a, a));
+			const F4 cubeB = vmulq_f32(b, vmlsq_f32(vabsq_f32(b), b, b));
+			a = vmlaq_lane_f32(vmlaq_lane_f32(bias, a, gains, 0), cubeA, gains, 1);
+			b = vmlaq_lane_f32(vmlaq_lane_f32(bias, b, gains, 0), cubeB, gains, 1);
+			vst1q_f32(x + i, a);
+			vst1q_f32(x + i + 4, b);
+		}
+		return;
+	}
+	// Both halves of it, whose biases cancel
+	const F4 one = vdupq_n_f32(1.f);
+	const F4 minus = vdupq_n_f32(-1.f);
+	const float32x2_t gains{distDrive_, 0.5f * distGain_};
+	auto half = [&](F4 c) __attribute__((always_inline)) {
+		c = vminq_f32(vmaxq_f32(c, minus), one);
+		return vmlaq_f32(c, c, vmlsq_f32(vabsq_f32(c), c, c));
+	};
+	for (int32_t i = 0; i < n; i += 4) {
+		const F4 a = vmulq_lane_f32(vld1q_f32(x + i), gains, 0);
+		const F4 pos = half(vsubq_f32(a, third));
+		const F4 neg = half(vaddq_f32(a, third)); // the other way up
+		vst1q_f32(x + i, vmulq_lane_f32(vaddq_f32(pos, neg), gains, 1));
+	}
+}
+
+/// The modulated noise envelope: held through its attack, then falling in bursts
+void Voice::noiseBursts(float* __restrict out, int32_t n) {
+	const int32_t held = std::clamp<int32_t>(samplesTo(nAtk_) - static_cast<int32_t>(n_), 0, n);
+	if (held < n) {
+		const float dt = static_cast<float>(n_ + held) * kInvSampleRate - nAtk_;
+		if (!nSynced_) {
+			nEnv_ = std::pow(kEnvFloor, dt / nDcy_);
+			nSynced_ = true;
+		}
+		nEnv_ = fillFall(out + held, n - held, nEnv_, nDcyCoef_);
+		if (ringPeriod_ > 0.f) {
+			// A cosine through each burst period: a burst at each end
+			auto turn = [](float cycles) {
+				return static_cast<uint32_t>((cycles - static_cast<float>(static_cast<int32_t>(cycles))) * 4294967040.f);
+			};
+			const four::Sine sine;
+			const uint32_t step = turn(kInvSampleRate * invRingPeriod_);
+			static constexpr uint32x4_t kLanes{0, 1, 2, 3};
+			U4 a = vmlaq_n_u32(vdupq_n_u32(0x40000000u + turn(dt * invRingPeriod_)), kLanes, step);
+			U4 b = vaddq_u32(a, vdupq_n_u32(step * 4));
+			const U4 on = vdupq_n_u32(step * 8);
+			for (int32_t i = held; i < n; i += 8) {
+				const F4 ca = vmulq_n_f32(sine(a), ringGain_);
+				const F4 cb = vmulq_n_f32(sine(b), ringGain_);
+				vst1q_f32(out + i, vmulq_f32(vld1q_f32(out + i), ca));
+				vst1q_f32(out + i + 4, vmulq_f32(vld1q_f32(out + i + 4), cb));
+				a = vaddq_u32(a, on);
+				b = vaddq_u32(b, on);
+			}
+		}
+	}
+	std::fill(out, out + held, 1.f);
 }
 
 bool Voice::quiet() const {

@@ -4,32 +4,58 @@
  */
 
 #include "dsp/drum_synth/ultrakik.h"
-#include "dsp/drum_synth/sine_q31.h"
+#include "dsp/drum_synth/four.h"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 
 namespace deluge::dsp::drum_synth::ultrakik {
 
 namespace {
 
-// The body is an integer phase, 2^32 to the cycle, read from a q31 sine table like the Cyc engines'. Everything after
-// it is float, a sample at a time, with the work that doesn't change worked out once per chunk or per settings change.
+// The body is an integer phase, 2^32 to the cycle, and its sine. Everything after it is float, four samples at a time,
+// with the work that doesn't change worked out once per chunk or per settings change.
 
-/// sin(2 pi phase / 2^32), -1 to 1
-[[gnu::always_inline]] inline float sine(uint32_t phase) {
-	return sine_q31::sinef(phase); // the drum synth's shared table (sine_q31.h)
+using four::F4;
+using four::U4;
+
+/// Plain noise, -1 to 1, into n samples. Returns the state after them.
+[[gnu::noinline, gnu::hot]] uint32_t fillNoise(float* __restrict out, int32_t n, uint32_t state) {
+	std::array<int32_t, 8> some;
+	for (; n > 0; n -= 8, out += 8) {
+		for (int32_t& x : some) {
+			state ^= state << 13;
+			state ^= state >> 17;
+			state ^= state << 5;
+			x = static_cast<int32_t>(state);
+		}
+		vst1q_f32(out, vcvtq_n_f32_s32(vld1q_s32(some.data()), 31));
+		vst1q_f32(out + 4, vcvtq_n_f32_s32(vld1q_s32(some.data() + 4), 31));
+	}
+	return state;
 }
 
-/// A phase offset in cycles, under 8 either way, wrapped into the cycle
-[[gnu::always_inline]] inline uint32_t cyclesOffset(float c) {
-	return static_cast<uint32_t>(static_cast<int32_t>(c * 268435456.f)) << 4;
+/// Two groups of four at a time through a chunk
+template <typename F>
+[[gnu::always_inline]] inline void overEights(float* __restrict x, int32_t n, F f) {
+	for (int32_t i = 0; i < n; i += 8) {
+		const F4 a = f(vld1q_f32(x + i));
+		const F4 b = f(vld1q_f32(x + i + 4));
+		vst1q_f32(x + i, a);
+		vst1q_f32(x + i + 4, b);
+	}
 }
 
-[[gnu::always_inline]] inline float noise(uint32_t& state) {
-	state ^= state << 13;
-	state ^= state >> 17;
-	state ^= state << 5;
-	return static_cast<float>(static_cast<int32_t>(state)) * (1.f / 2147483648.f);
+/// x += y z level
+[[gnu::always_inline]] inline void addProduct(float* __restrict x, const float* __restrict y, const float* __restrict z,
+                                              float level, int32_t n) {
+	for (int32_t i = 0; i < n; i += 8) {
+		const F4 a = vmulq_n_f32(vld1q_f32(z + i), level);
+		const F4 b = vmulq_n_f32(vld1q_f32(z + i + 4), level);
+		vst1q_f32(x + i, vmlaq_f32(vld1q_f32(x + i), vld1q_f32(y + i), a));
+		vst1q_f32(x + i + 4, vmlaq_f32(vld1q_f32(x + i + 4), vld1q_f32(y + i + 4), b));
+	}
 }
 
 /// Per sample multiplier that falls by 60 dB in t60 seconds
@@ -54,6 +80,7 @@ inline float onePole(float hz, float sampleRate) {
 }
 
 constexpr int32_t kChunk = 64;
+using Buffer = std::array<float, kChunk + 8>;
 constexpr float kEndLevel = 1e-3f;   ///< -60 dB
 constexpr float kHoldDecay = 0.995f; ///< Decay at or above this holds
 constexpr float kGone = 1e-5f;       ///< An envelope below this is off: -100 dB
@@ -97,7 +124,7 @@ void Voice::start(const Settings& settings, uint32_t phaseIncrement, float sampl
 	zapEnv_ = 1.f;
 	zapPhase_ = 0;
 	clickLpState_ = clickHpState_ = gritLp_ = 0.f;
-	dcIn_ = dcOut_ = 0.f;
+	dcLow_ = 0.f;
 	crushHeld_ = 0.f;
 	level_ = 1.f;
 	ending_ = false;
@@ -198,6 +225,133 @@ void Voice::prepare(const Settings& s, uint32_t phaseIncrement, float sr) {
 	p.dcCoef = 1.f - 6.2831853f * 6.f / sr;
 }
 
+/// The body's wave, and a clean sine of it, at the envelope's level
+void Voice::oscillate(Wave wave, const uint32_t* __restrict phases, const uint32_t* __restrict steps,
+                      const float* __restrict env, float* __restrict sub, float* __restrict body, int32_t n) {
+	const four::Sine sine;
+	auto each = [&](auto other) __attribute__((always_inline)) {
+		for (int32_t i = 0; i < n; i += 8) {
+			const U4 pa = vld1q_u32(phases + i);
+			const U4 pb = vld1q_u32(phases + i + 4);
+			const F4 ea = vld1q_f32(env + i);
+			const F4 eb = vld1q_f32(env + i + 4);
+			const F4 ta = sine.triangle(pa);
+			const F4 tb = sine.triangle(pb);
+			const F4 a = vmulq_f32(sine.round(ta), ea);
+			const F4 b = vmulq_f32(sine.round(tb), eb);
+			vst1q_f32(sub + i, a);
+			vst1q_f32(sub + i + 4, b);
+			vst1q_f32(body + i, other(a, ta, ea, pa, i));
+			vst1q_f32(body + i + 4, other(b, tb, eb, pb, i + 4));
+		}
+	};
+	if (wave == Wave::SINE) {
+		each([](F4 made, F4, F4, U4, int32_t) __attribute__((always_inline)) { return made; });
+	}
+	else if (wave == Wave::SAW) {
+		// Rising through zero at the start of the cycle, the jump half way, smoothed by a polyBLEP
+		const U4 top = four::held(vdupq_n_u32(1u << 31));
+		each([&](F4, F4, F4 e, U4 phase, int32_t i) __attribute__((always_inline)) {
+			const F4 y = vcvtq_n_f32_s32(vreinterpretq_s32_u32(phase), 31);
+			// How many steps the jump is away, up to one, and squared from there
+			const F4 from = vcvtq_n_f32_s32(vreinterpretq_s32_u32(veorq_u32(phase, top)), 31);
+			const F4 step = vcvtq_n_f32_u32(vld1q_u32(steps + i), 31);
+			const F4 near = vsubq_f32(sine.one, vminq_f32(vmulq_f32(vabsq_f32(from), four::over(step)), sine.one));
+			const F4 smooth = vbslq_f32(top, from, vmulq_f32(near, near));
+			return vmulq_f32(vaddq_f32(y, smooth), e);
+		});
+	}
+	else {
+		// A triangle, and rounded
+		const float32x2_t k = (wave == Wave::ROUND) ? float32x2_t{1.35f, 0.35f} : float32x2_t{1.f, 0.f};
+		each([&](F4, F4 t, F4 e, U4, int32_t) __attribute__((always_inline)) {
+			const F4 x = vmulq_f32(t, e);
+			return vmlsq_f32(vmulq_lane_f32(x, k, 0), x, vmulq_lane_f32(vmulq_f32(t, t), k, 1));
+		});
+	}
+}
+
+void Voice::drive(float* __restrict body, int32_t n) const {
+	const Prepared& p = p_;
+	const float mix = std::min(1.f, p.settings.drive * 10.f);
+	const F4 one = four::held(vdupq_n_f32(1.f));
+	const F4 minus = four::held(vdupq_n_f32(-1.f));
+	const float32x2_t gains = four::held(float32x2_t{p.driveGain, 1.f - mix});
+	const float32x2_t wet = four::held(float32x2_t{mix * p.driveNorm, 0.8f});
+	auto clip = [&](F4 x) __attribute__((always_inline)) { return vminq_f32(vmaxq_f32(x, minus), one); };
+	const DriveType type = p.settings.driveType;
+	if (type == DriveType::HARD) {
+		overEights(body, n, [&](F4 x) __attribute__((always_inline)) {
+			return vmlaq_lane_f32(vmulq_lane_f32(x, gains, 1), clip(vmulq_lane_f32(x, gains, 0)), wet, 0);
+		});
+	}
+	else if (type == DriveType::FUZZ) {
+		const F4 down = vdupq_n_f32(-0.4f);
+		overEights(body, n, [&](F4 x) __attribute__((always_inline)) {
+			const F4 u = vmulq_lane_f32(x, gains, 0);
+			const F4 fuzzed = clip(vaddq_f32(u, vmlaq_lane_f32(down, vabsq_f32(u), wet, 1)));
+			return vmlaq_lane_f32(vmulq_lane_f32(x, gains, 1), fuzzed, wet, 0);
+		});
+	}
+	else {
+		// The cubic clip, the tube's pushed off centre
+		const bool tube = type == DriveType::TUBE;
+		const F4 bias = vdupq_n_f32(tube ? p.tubeBias : 0.f);
+		const F4 offset = vdupq_n_f32(tube ? -p.tubeOffset * mix * p.driveNorm : 0.f);
+		const float32x2_t cubic = four::held(float32x2_t{1.5f * mix * p.driveNorm, 0.5f * mix * p.driveNorm});
+		overEights(body, n, [&](F4 x) __attribute__((always_inline)) {
+			const F4 c = clip(vmlaq_lane_f32(bias, x, gains, 0));
+			const F4 y = vmlaq_lane_f32(vmlaq_lane_f32(offset, x, gains, 1), c, cubic, 0);
+			return vmlsq_f32(y, vmulq_lane_f32(c, cubic, 1), vmulq_f32(c, c));
+		});
+	}
+}
+
+void Voice::crush(float* __restrict body, int32_t n) {
+	const Prepared& p = p_;
+	const U4 sign = vdupq_n_u32(1u << 31);
+	const F4 half = vdupq_n_f32(0.5f);
+	const float32x2_t scales{p.crushInvStep, p.crushStep};
+	overEights(body, n, [&](F4 x) __attribute__((always_inline)) {
+		const F4 q = vmulq_lane_f32(x, scales, 0);
+		return vmulq_lane_f32(vcvtq_f32_s32(vcvtq_s32_f32(vaddq_f32(q, vbslq_f32(sign, q, half)))), scales, 1);
+	});
+	const uint32_t step = static_cast<uint32_t>(p.crushInc);
+	if (p.crushInc >= 4294967040.f) {
+		crushHeld_ = body[n - 1];
+		crushPhase_ += step * static_cast<uint32_t>(n);
+		return;
+	}
+	// (as whole numbers, which stay in the core)
+	uint32_t held = std::bit_cast<uint32_t>(crushHeld_);
+	uint32_t phase = crushPhase_;
+	uint32_t* const words = reinterpret_cast<uint32_t*>(body);
+	for (int32_t i = 0; i < n; i++) {
+		uint32_t now;
+		__builtin_memcpy(&now, words + i, 4);
+		if (__builtin_add_overflow(phase, step, &phase)) {
+			held = now;
+		}
+		__builtin_memcpy(words + i, &held, 4);
+	}
+	crushPhase_ = phase;
+	crushHeld_ = std::bit_cast<float>(held);
+}
+
+/// The output again, eased towards full scale above -1 dB
+void Voice::knee(const float* __restrict x, int32_t* __restrict out, int32_t n) {
+	const F4 top = vdupq_n_f32(kLevel);
+	const F4 one = vdupq_n_f32(1.f);
+	for (int32_t i = 0; i < n; i += 4) {
+		const F4 y = vld1q_f32(x + i);
+		const F4 a = vabsq_f32(y);
+		// k + (1 - k) z / (1 + z) is 1 - (1 - k) / (1 + z)
+		const F4 z = vmlaq_n_f32(one, vsubq_f32(a, top), 1.f / (1.f - kLevel));
+		const F4 eased = vbslq_f32(vcgtq_f32(a, top), vmlsq_n_f32(one, four::over(z), 1.f - kLevel), a);
+		vst1q_s32(out + i, vcvtq_n_s32_f32(vbslq_f32(vdupq_n_u32(1u << 31), y, eased), 31));
+	}
+}
+
 void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t* out, int32_t numSamples) {
 	if (pendingTrigger_) {
 		pendingTrigger_ = false;
@@ -255,240 +409,176 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 		const bool clicking = clicking_;
 		const bool gritty = gritty_;
 		const float bendStep = bendStep_;
-		float bendMul = bendMul_;
 		const bool folding = p.foldMix > 0.f;
 		const float driveMix = std::min(1.f, p.settings.drive * 10.f);
 		const Wave wave = p.settings.wave;
-		const DriveType driveType = p.settings.driveType;
 		const Click clickType = p.settings.clickType;
 
-		// Each stage runs over the chunk in its own pass: the samples of a pass don't depend on each other, so an
-		// in-order FPU can overlap them (and the drive can go four at a time), where one long chain per sample would
-		// stall on every step. State the passes carry lives in locals.
-		float body[kChunk];
-		float sub[kChunk];
-		float amp = amp_;
-		uint32_t rng = rng_;
+		// Each stage runs over the chunk in its own pass, four samples at a time. State the passes carry lives in
+		// locals.
+		alignas(16) Buffer body;
+		alignas(16) Buffer sub;
+		alignas(16) Buffer env;
+		alignas(16) Buffer some;
+		alignas(16) std::array<uint32_t, kChunk + 8> phases;
+		alignas(16) std::array<uint32_t, kChunk + 8> steps; // The saw's edge wants them
 
-		// Oscillator, pitch and amp envelope
-		{
-			float pitchEnv = pitchEnv_;
-			float punchEnv = punchEnv_;
-			uint32_t holdLeft = holdLeft_;
-			uint32_t phase = phase_;
-			const bool moving = sweeping || bendStep != 0.f;
-			const uint32_t restInc = static_cast<uint32_t>(std::min(p.baseInc * bendMul, p.maxInc));
-			for (int32_t i = 0; i < n; i++) {
-				uint32_t inc = restInc;
-				if (moving) {
-					// The note, bent, swept down from above
-					const float incF =
-					    p.baseInc * bendMul * (1.f + p.depth * pitchEnv) * (1.f + p.punchDepth * punchEnv);
-					inc = static_cast<uint32_t>(std::min(incF, p.maxInc));
-					pitchEnv *= p.pitchCoef;
-					punchEnv *= p.punchCoef;
-					bendMul += bendStep;
+		// The pitch
+		const uint32_t restInc = static_cast<uint32_t>(std::min(p.baseInc * bendMul_, p.maxInc));
+		if (sweeping || bendStep != 0.f) {
+			// The note, bent, swept down from above
+			static constexpr float32x4_t kLanes{0.f, 1.f, 2.f, 3.f};
+			F4 noteA = vmulq_n_f32(vmlaq_n_f32(vdupq_n_f32(bendMul_), kLanes, bendStep), p.baseInc);
+			F4 noteB = vaddq_f32(noteA, vdupq_n_f32(4.f * bendStep * p.baseInc));
+			const F4 noteStep = vdupq_n_f32(8.f * bendStep * p.baseInc);
+			bendMul_ += bendStep * static_cast<float>(n);
+			const F4 most = vdupq_n_f32(p.maxInc);
+			uint32x2_t phase = vdup_n_u32(phase_);
+			auto put = [&](int32_t i, F4 incA, F4 incB) __attribute__((always_inline)) {
+				U4 a = vcvtq_u32_f32(vminq_f32(incA, most));
+				U4 b = vcvtq_u32_f32(vminq_f32(incB, most));
+				vst1q_u32(&steps[i], a);
+				vst1q_u32(&steps[i + 4], b);
+				four::sumPhases(phase, a, b);
+				vst1q_u32(&phases[i], a);
+				vst1q_u32(&phases[i + 4], b);
+				noteA = vaddq_f32(noteA, noteStep);
+				noteB = vaddq_f32(noteB, noteStep);
+			};
+			if (sweeping) {
+				pitchEnv_ = four::fillFall(env.data(), n, pitchEnv_, p.pitchCoef);
+				punchEnv_ = four::fillFall(some.data(), n, punchEnv_, p.punchCoef);
+				const float32x2_t depths{p.depth, p.punchDepth};
+				for (int32_t i = 0; i < n; i += 8) {
+					const F4 a = vmlaq_f32(noteA, vmulq_lane_f32(vld1q_f32(&env[i]), depths, 0), noteA);
+					const F4 b = vmlaq_f32(noteB, vmulq_lane_f32(vld1q_f32(&env[i + 4]), depths, 0), noteB);
+					put(i, vmlaq_f32(a, vmulq_lane_f32(vld1q_f32(&some[i]), depths, 1), a),
+					    vmlaq_f32(b, vmulq_lane_f32(vld1q_f32(&some[i + 4]), depths, 1), b));
 				}
-				phase += inc;
-				// Hold, then the decay. It sits before the folder and the drive, as a VCA into a pedal: the more drive,
-				// the longer the body stays full
-				if (holdLeft != 0) {
-					holdLeft--;
-				}
-				else {
-					amp *= p.ampCoef;
-				}
-				const float s = sine(phase) * amp;
-				sub[i] = s;
-				float x;
-				switch (wave) {
-				case Wave::ROUND: {
-					const float t = 1.f
-					                - std::abs(static_cast<float>(static_cast<int32_t>(phase - 0x40000000u)))
-					                      * (1.f / 1073741824.f);
-					x = t * (1.35f - 0.35f * t * t) * amp;
-					break;
-				}
-				case Wave::TRI:
-					x = (1.f
-					     - std::abs(static_cast<float>(static_cast<int32_t>(phase - 0x40000000u)))
-					           * (1.f / 1073741824.f))
-					    * amp;
-					break;
-				case Wave::SAW: {
-					// Rising through zero at the start of the cycle, the jump half way, smoothed by a polyBLEP
-					const uint32_t h = phase + 0x80000000u; // 0 at the jump
-					float y = static_cast<float>(static_cast<int32_t>(phase)) * (1.f / 2147483648.f);
-					const float dt = static_cast<float>(inc) * (1.f / 4294967296.f);
-					const float t = static_cast<float>(h) * (1.f / 4294967296.f);
-					if (t < dt) {
-						const float u = t / dt;
-						y -= u + u - u * u - 1.f;
-					}
-					else if (t > 1.f - dt) {
-						const float u = (t - 1.f) / dt;
-						y -= u * u + u + u + 1.f;
-					}
-					x = y * amp;
-					break;
-				}
-				default:
-					x = s;
-					break;
-				}
-				body[i] = x;
 			}
-			pitchEnv_ = pitchEnv;
-			punchEnv_ = punchEnv;
-			holdLeft_ = holdLeft;
-			phase_ = phase;
-			bendMul_ = bendMul;
+			else {
+				for (int32_t i = 0; i < n; i += 8) {
+					put(i, noteA, noteB);
+				}
+			}
+			phase_ = vget_lane_u32(phase, 1);
 		}
+		else {
+			static constexpr uint32x4_t kLanes{1, 2, 3, 4};
+			U4 at = vmlaq_n_u32(vdupq_n_u32(phase_), kLanes, restInc);
+			const U4 on = vdupq_n_u32(4 * restInc);
+			for (int32_t i = 0; i < n; i += 4) {
+				vst1q_u32(&phases[i], at);
+				at = vaddq_u32(at, on);
+			}
+			phase_ += restInc * static_cast<uint32_t>(n);
+			if (wave == Wave::SAW) {
+				steps.fill(restInc);
+			}
+		}
+
+		// Hold, then the decay. It sits before the folder and the drive, as a VCA into a pedal: the more drive, the
+		// longer the body stays full
+		{
+			const int32_t held = static_cast<int32_t>(std::min(holdLeft_, static_cast<uint32_t>(n)));
+			std::fill(env.begin(), env.begin() + held, amp_);
+			if (held < n) {
+				four::fillFall(&env[held], n - held, amp_ * p.ampCoef, p.ampCoef);
+				amp_ = env[n - 1];
+			}
+			holdLeft_ -= static_cast<uint32_t>(held);
+		}
+		oscillate(wave, phases.data(), steps.data(), env.data(), sub.data(), body.data(), n);
 
 		if (folding) {
-			for (int32_t i = 0; i < n; i++) {
-				const float x = body[i];
-				body[i] = x + p.foldMix * (sine(cyclesOffset(x * p.foldGain)) - x);
-			}
+			const four::Sine sine;
+			const float32x2_t gains{p.foldGain, p.foldMix};
+			overEights(body.data(), n, [&](F4 x) __attribute__((always_inline)) {
+				// Under 8 cycles either way, wrapped into one
+				const U4 at = vreinterpretq_u32_s32(vshlq_n_s32(vcvtq_n_s32_f32(vmulq_lane_f32(x, gains, 0), 28), 4));
+				return vmlaq_lane_f32(x, vsubq_f32(sine(at), x), gains, 1);
+			});
 		}
-
 		if (driven) {
-			const float g = p.driveGain;
-			const float norm = p.driveNorm;
-			switch (driveType) {
-			case DriveType::HARD:
-				for (int32_t i = 0; i < n; i++) {
-					const float x = body[i];
-					body[i] = x + driveMix * (std::clamp(x * g, -1.f, 1.f) * norm - x);
-				}
-				break;
-			case DriveType::TUBE:
-				for (int32_t i = 0; i < n; i++) {
-					const float x = body[i];
-					body[i] = x + driveMix * ((cubicClip(x * g + p.tubeBias) - p.tubeOffset) * norm - x);
-				}
-				break;
-			case DriveType::FUZZ:
-				for (int32_t i = 0; i < n; i++) {
-					const float x = body[i];
-					const float u = x * g;
-					body[i] = x + driveMix * (std::clamp(u + 0.8f * (std::abs(u) - 0.5f), -1.f, 1.f) * norm - x);
-				}
-				break;
-			default:
-				for (int32_t i = 0; i < n; i++) {
-					const float x = body[i];
-					body[i] = x + driveMix * (cubicClip(x * g) * norm - x);
-				}
-				break;
-			}
+			drive(body.data(), n);
 		}
 
 		if (gritty) {
 			// Darkened noise riding on the driven body's peaks: the louder the body, the more it rattles, like a
 			// speaker pushed past what it can take
-			float gritLp = gritLp_;
-			for (int32_t i = 0; i < n; i++) {
-				gritLp += 0.6f * (noise(rng) - gritLp);
-				const float x = body[i];
-				body[i] = x + p.grit * gritLp * x * x;
+			rng_ = fillNoise(some.data(), n, rng_);
+			gritLp_ = four::runPole1<false>(0.6f, gritLp_, some.data(), n);
+			for (int32_t i = 0; i < n; i += 8) {
+				const F4 a = vld1q_f32(&body[i]);
+				const F4 b = vld1q_f32(&body[i + 4]);
+				const F4 ga = vmulq_n_f32(vld1q_f32(&some[i]), p.grit);
+				const F4 gb = vmulq_n_f32(vld1q_f32(&some[i + 4]), p.grit);
+				vst1q_f32(&body[i], vmlaq_f32(a, ga, vmulq_f32(a, a)));
+				vst1q_f32(&body[i + 4], vmlaq_f32(b, gb, vmulq_f32(b, b)));
 			}
-			gritLp_ = gritLp;
 		}
 
 		// The click goes in after the drive, so it stays sharp however hard the body is driven
 		if (clicking) {
-			float clickEnv = clickEnv_;
-			uint32_t clickRng = clickRng_;
+			clickEnv_ = four::fillFall(env.data(), n, clickEnv_, p.clickCoef);
 			switch (clickType) {
-			case Click::THUD: {
-				float lp = clickLpState_;
-				for (int32_t i = 0; i < n; i++) {
-					lp += p.clickLp * (noise(clickRng) - lp);
-					body[i] += p.clickLevel * clickEnv * lp;
-					clickEnv *= p.clickCoef;
-				}
-				clickLpState_ = lp;
+			case Click::THUD:
+				clickRng_ = fillNoise(some.data(), n, clickRng_);
+				clickLpState_ = four::runPole1<false>(p.clickLp, clickLpState_, some.data(), n);
 				break;
-			}
 			case Click::TICK:
-				for (int32_t i = 0; i < n; i++) {
-					body[i] += p.clickLevel * clickEnv;
-					clickEnv *= p.clickCoef;
-				}
+				some.fill(1.f);
 				break;
-			case Click::NOISE: {
-				float hp = clickHpState_;
-				for (int32_t i = 0; i < n; i++) {
-					const float nz = noise(clickRng);
-					hp += p.clickHp * (nz - hp);
-					body[i] += p.clickLevel * clickEnv * (nz - hp);
-					clickEnv *= p.clickCoef;
-				}
-				clickHpState_ = hp;
+			case Click::NOISE:
+				clickRng_ = fillNoise(some.data(), n, clickRng_);
+				clickHpState_ = four::runPole1<true>(p.clickHp, clickHpState_, some.data(), n);
 				break;
-			}
 			default: { // ZAP: a sine of its own, falling from kHz to the body's pitch in a few ms
-				float zapEnv = zapEnv_;
-				uint32_t zapPhase = zapPhase_;
-				const uint32_t restInc = static_cast<uint32_t>(std::min(p.baseInc, p.maxInc));
-				for (int32_t i = 0; i < n; i++) {
-					zapPhase += static_cast<uint32_t>(p.zapDepth * zapEnv) + restInc;
-					zapEnv *= p.zapCoef;
-					body[i] += p.clickLevel * clickEnv * sine(zapPhase);
-					clickEnv *= p.clickCoef;
+				zapEnv_ = four::fillFall(some.data(), n, zapEnv_, p.zapCoef);
+				const four::Sine sine;
+				const U4 rest = vdupq_n_u32(static_cast<uint32_t>(std::min(p.baseInc, p.maxInc)));
+				uint32x2_t phase = vdup_n_u32(zapPhase_);
+				for (int32_t i = 0; i < n; i += 8) {
+					U4 a = vaddq_u32(vcvtq_u32_f32(vmulq_n_f32(vld1q_f32(&some[i]), p.zapDepth)), rest);
+					U4 b = vaddq_u32(vcvtq_u32_f32(vmulq_n_f32(vld1q_f32(&some[i + 4]), p.zapDepth)), rest);
+					four::sumPhases(phase, a, b);
+					vst1q_f32(&some[i], sine(a));
+					vst1q_f32(&some[i + 4], sine(b));
 				}
-				zapEnv_ = zapEnv;
-				zapPhase_ = zapPhase;
+				zapPhase_ = vget_lane_u32(phase, 1);
 				break;
 			}
 			}
-			clickEnv_ = clickEnv;
-			clickRng_ = clickRng;
+			addProduct(body.data(), some.data(), env.data(), p.clickLevel, n);
 		}
-		rng_ = rng;
 
 		if (p.crushing) {
-			uint32_t crushPhase = crushPhase_;
-			float crushHeld = crushHeld_;
-			const uint32_t crushInc = static_cast<uint32_t>(p.crushInc);
-			const bool every = p.crushInc >= 4294967040.f;
-			for (int32_t i = 0; i < n; i++) {
-				const uint32_t before = crushPhase;
-				crushPhase += crushInc;
-				if (crushPhase < before || every) {
-					const float q = body[i] * p.crushInvStep;
-					crushHeld = static_cast<float>(static_cast<int32_t>(q + std::copysign(0.5f, q))) * p.crushStep;
-				}
-				body[i] = crushHeld;
-			}
-			crushPhase_ = crushPhase;
-			crushHeld_ = crushHeld;
+			crush(body.data(), n);
 		}
 
 		// DC blocker on the body (the tube, fuzz, saw and click all leave some), the clean sine under it, then a soft
 		// knee above -1 dB towards full scale to catch the click and grit on top of a full body
+		dcLow_ = four::runPole1<true>(1.f - p.dcCoef, dcLow_, body.data(), n);
 		{
-			float dcIn = dcIn_;
-			float dcOut = dcOut_;
-			const float bodyGain = p.bodyMix * p.outGain;
-			const float subGain = p.sub * p.outGain;
-			for (int32_t i = 0; i < n; i++) {
-				const float x = body[i];
-				dcOut = x - dcIn + p.dcCoef * dcOut;
-				dcIn = x;
-				float y = bodyGain * dcOut + subGain * sub[i];
-				const float a = std::abs(y);
-				if (a > kLevel) {
-					const float z = (a - kLevel) * (1.f / (1.f - kLevel));
-					y = std::copysign(kLevel + (1.f - kLevel) * z / (1.f + z), y);
-				}
-				out[i] = static_cast<int32_t>(std::min(y, 0.99999994f) * 2147483648.f);
+			const float32x2_t gains{p.bodyMix * p.outGain / p.dcCoef, p.sub * p.outGain};
+			F4 peak = vdupq_n_f32(0.f);
+			for (int32_t i = 0; i < n; i += 8) {
+				F4 a = vmulq_lane_f32(vld1q_f32(&body[i]), gains, 0);
+				F4 b = vmulq_lane_f32(vld1q_f32(&body[i + 4]), gains, 0);
+				a = vmlaq_lane_f32(a, vld1q_f32(&sub[i]), gains, 1);
+				b = vmlaq_lane_f32(b, vld1q_f32(&sub[i + 4]), gains, 1);
+				peak = vmaxq_f32(peak, vmaxq_f32(vabsq_f32(a), vabsq_f32(b)));
+				vst1q_f32(&body[i], a);
+				vst1q_f32(&body[i + 4], b);
+				vst1q_s32(out + i, vcvtq_n_s32_f32(a, 31));
+				vst1q_s32(out + i + 4, vcvtq_n_s32_f32(b, 31));
 			}
-			dcIn_ = dcIn;
-			dcOut_ = dcOut;
+			const float32x2_t two = vpmax_f32(vget_low_f32(peak), vget_high_f32(peak));
+			if (vget_lane_f32(vpmax_f32(two, two), 0) > kLevel) {
+				knee(body.data(), out, n);
+			}
 		}
-		amp_ = amp;
+		const float amp = amp_;
 
 		if (ending_) {
 			for (int32_t i = 0; i < n; i++) {

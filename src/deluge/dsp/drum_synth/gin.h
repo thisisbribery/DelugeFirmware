@@ -37,6 +37,8 @@
 
 #pragma once
 
+#include "dsp/drum_synth/four.h"
+#include <array>
 #include <cstdint>
 
 namespace deluge::dsp::drum_synth::gin {
@@ -87,8 +89,8 @@ public:
 	/// Start a hit on the next render
 	void trigger() { pendingTrigger_ = true; }
 
-	/// Render numSamples into out, replacing what is there, as q31, clipped at full scale. phaseIncrement is the note's
-	/// pitch, 2^32 = one cycle per sample. The sample rate is the Deluge's 44.1 kHz.
+	/// Render numSamples, a whole number of eights, into out, replacing what is there, as q31, clipped at full scale.
+	/// phaseIncrement is the note's pitch, 2^32 = one cycle per sample. The sample rate is the Deluge's 44.1 kHz.
 	void render(const Settings& settings, uint32_t phaseIncrement, int32_t* out, int32_t numSamples);
 
 	/// True once both envelopes have died away, so the Deluge voice can be freed
@@ -96,13 +98,15 @@ public:
 	/// True once every layer is 40 dB down
 	[[nodiscard]] bool quiet() const;
 
-	struct Biquad {
-		float b0, b1, b2, a1, a2;
-	};
-
 private:
 	void prepare(const Settings& s);
 	void start();
+	void renderChunk(float baseStep, int32_t* out, int32_t n);
+	void phases(uint32_t* out, float* noise, float baseStep, int32_t n);
+	void envelope(float* out, int32_t n, float& env, bool& synced, float attack, float decay, float attackCoef,
+	              float decayCoef) const;
+	void noiseBursts(float* out, int32_t n);
+	void distort(float* x, int32_t n) const;
 
 	// What the settings make, worked out again only when they change
 	Settings preparedFor_;
@@ -111,7 +115,9 @@ private:
 	float oscAtkCoef_, oscDcyCoef_, nAtkCoef_, nDcyCoef_;
 	float linAtk_, linDcy_, invLinAtk_, invLinDcy_;
 	float modPitchScale_; ///< Octaves at full modulation
-	float modDcyCoef_, rotS_, rotC_, modAlpha_;
+	float modDcyCoef_, modAlpha_;
+	float modDcyCoef8_; ///< Over eight samples
+	uint32_t modStep_;  ///< The pitch LFO's
 	float ringPeriod_, invRingPeriod_, ringGain_;
 	float oscGain_, noiseGain_, level_;
 	float distDrive_, distGain_, distClip_, distBias_;
@@ -119,15 +125,16 @@ private:
 	bool filterNoise_; ///< The noise filter is on (off, its biquad passes the noise straight through)
 	float endTime_;    ///< Seconds after the hit when both envelopes are 60 dB down
 	float quietTime_;  ///< And 40 dB down
-	Biquad noiseFilter_, eq_;
+	four::Pole2 noiseFilter_, eq_;
 
 	// Running state
 	uint32_t n_; ///< Samples since the hit
 	uint32_t phase_;
+	uint32_t modPhase_; ///< The pitch LFO's
 	uint32_t rand_;
-	float oscEnv_, nEnv_, modEnv_, modS_, modC_, modState_;
+	float oscEnv_, nEnv_, modEnv_, modState_;
 	bool oscSynced_, nSynced_;
-	float nz1_, nz2_, ez1_, ez2_;
+	std::array<float, 2> nz_, ez_; ///< The filters'
 	bool pendingTrigger_;
 	bool finished_;
 };
