@@ -16,6 +16,7 @@
  */
 
 #include "processing/sound/sound.h"
+#include "definitions.h"
 #include "definitions_cxx.hpp"
 #include "dsp/block_ops.h"
 #include "dsp/dx/engine.h"
@@ -504,7 +505,7 @@ void Sound::sendKickToSidechain(char const* name) {
 	}
 }
 
-void Sound::setDrumSynthKnobs(deluge::dsp::drum_synth::Engine engine) {
+PLACE_SDRAM_TEXT void Sound::setDrumSynthKnobs(deluge::dsp::drum_synth::Engine engine) {
 	using deluge::dsp::drum_synth::DrumControls;
 	using deluge::dsp::drum_synth::Engine;
 	using deluge::dsp::drum_synth::kDrumControlParams;
@@ -687,7 +688,7 @@ void Sound::setTb303Knobs(bool tb303) {
 	restore(7, 0, kBitcrush);
 }
 
-char const* Sound::getPatchedParamDisplayNameOverride(int32_t p) {
+PLACE_SDRAM_TEXT char const* Sound::getPatchedParamDisplayNameOverride(int32_t p) {
 	using deluge::dsp::drum_synth::DrumControls;
 	using deluge::dsp::drum_synth::Patch;
 	using enum deluge::l10n::String;
@@ -3013,10 +3014,165 @@ static int32_t cpuMeterKind(const Sound& sound) {
 	return cpu::kKindSubtractive;
 }
 
+// FIXME(@stellar-aria): if we have simulataneous sounds rendering, they'll overwrite
+// each other in this buffer. It probably should be object or thread-local
+alignas(CACHE_LINE_SIZE) static q31_t sound_memory[SSI_TX_BUFFER_NUM_SAMPLES * 2];
+
+[[gnu::always_inline]] inline Sound::FiltersNeeded Sound::filtersNeeded(ParamManagerForTimeline& paramManager) {
+	if (!hasFilters()) {
+		return {false, false};
+	}
+	const PatchCableSet& cables = *paramManager.getPatchCableSet();
+	PatchedParamSet& patched = *paramManager.getPatchedParamSet();
+	q31_t lpfMorph = getSmoothedPatchedParamValue(params::LOCAL_LPF_MORPH, patched);
+	q31_t lpfFreq = getSmoothedPatchedParamValue(params::LOCAL_LPF_FREQ, patched);
+	q31_t hpfMorph = getSmoothedPatchedParamValue(params::LOCAL_HPF_MORPH, patched);
+	q31_t hpfFreq = getSmoothedPatchedParamValue(params::LOCAL_HPF_FREQ, patched);
+	return {.lpf = lpfMode == FilterMode::TRANSISTOR_24DB_DRIVE || cables.lpfFreqCabled || lpfFreq < 0x7FFFFFD2
+	               || lpfMorph > std::numeric_limits<q31_t>::min(),
+	        .hpf = cables.hpfFreqCabled || hpfFreq != std::numeric_limits<q31_t>::min()
+	               || hpfMorph > std::numeric_limits<q31_t>::min()};
+}
+
+bool Sound::renderStraight(ModelStackWithSoundFlags* modelStack, std::span<StereoSample> output, int32_t* reverbBuffer,
+                           int32_t reverbSendAmount, int32_t pitchAdjust) {
+	namespace ds = deluge::dsp::drum_synth;
+	namespace cpu = deluge::cpu_meter;
+	ParamManagerForTimeline& paramManager = *(ParamManagerForTimeline*)modelStack->paramManager;
+	UnpatchedParamSet& unpatched = *paramManager.getUnpatchedParamSet();
+	PatchedParamSet& patched = *paramManager.getPatchedParamSet();
+	const q31_t compThreshold = unpatched.getValue(params::UNPATCHED_COMPRESSOR_THRESHOLD);
+	// (BRUNO106's HPF and the synth engines' ceilings are engineFx_'s, or ask for it)
+	if (voices_.empty() || synthMode == SynthMode::TB303 || modFXType_ != ModFXType::NONE || modfx.brunoChorusRunning
+	    || paramFinalValues[params::GLOBAL_DELAY_FEEDBACK - params::FIRST_GLOBAL] >= 256 || delay.isActive()
+	    || delay.repeatsUntilAbandon != 0 || engineFx_.get() != nullptr || compThreshold > 0
+	    || unpatched.getValue(params::UNPATCHED_SAMPLE_RATE_REDUCTION) != std::numeric_limits<q31_t>::min()
+	    || unpatched.getValue(params::UNPATCHED_BITCRUSHING) >= -2113929216
+	    || unpatched.getValue(params::UNPATCHED_BASS) != 0 || unpatched.getValue(params::UNPATCHED_TREBLE) != 0
+	    || stutterer.isStuttering(this) || cpu::probing()) {
+		return false;
+	}
+	const bool drumSynth = sources[0].oscType == OscType::DRUM_SYNTH;
+	if (drumSynth && ds::isSynthEngine(sources[0].drumPatch().engine())) {
+		return false;
+	}
+	const auto n = static_cast<int32_t>(output.size());
+	std::array<int32_t, 2> sidePan;
+	const bool doPanning = AudioEngine::renderInStereo
+	                       && shouldDoPanning(patched.getValue(params::LOCAL_PAN) >> 1, &sidePan[0], &sidePan[1]);
+	if (doPanning && reverbSendAmount != 0) {
+		return false;
+	}
+
+	const auto [doLPF, doHPF] = filtersNeeded(paramManager);
+	const PatchCableSet& cables = *paramManager.getPatchCableSet();
+	const uint32_t cabled = cables.sourcesPatchedToAnything[GLOBALITY_LOCAL];
+	constexpr uint32_t kMoving = 0b1111u << util::to_underlying(PatchSource::ENVELOPE_0)
+	                             | 1u << util::to_underlying(PatchSource::LFO_LOCAL_1)
+	                             | 1u << util::to_underlying(PatchSource::LFO_LOCAL_2);
+	// Whether the voices may be able to do without render(): see Voice::renderStraight()
+	const bool straightVoices =
+	    drumSynth && synthMode == SynthMode::SUBTRACTIVE && numUnison == 1 && !oscillatorSync && saturation.drive == 0.f
+	    && (cabled & kMoving) == 0 && (sourcesChanged & cabled & ~cables.sourcesPatchedToModulatorsOnly) == 0
+	    && !expressionSourcesChangedAtSynthLevel.any() && !(doHPF && hpfMode != FilterMode::OFF)
+	    && (!doLPF || lpfMode == FilterMode::OFF || lpfMode == FilterMode::TRANSISTOR_24DB)
+	    && getSmoothedPatchedParamValue(params::LOCAL_OSC_A_VOLUME, patched) != std::numeric_limits<q31_t>::min()
+	    && getSmoothedPatchedParamValue(params::LOCAL_OSC_B_VOLUME, patched) == std::numeric_limits<q31_t>::min();
+
+	// One mono part each: only a pan of its own puts it in stereo
+	if (straightVoices ? AudioEngine::renderInStereo && (cables.panCabled || voiceSpreadActive())
+	                   : renderingVoicesInStereo(modelStack)) {
+		return false;
+	}
+
+	const int32_t postFXVolume = paramFinalValues[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL];
+	const int32_t postReverbVolume = paramFinalValues[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL];
+	if (postReverbVolumeLastTime == -1) {
+		postReverbVolumeLastTime = postReverbVolume;
+	}
+
+	constexpr int32_t kUnity = 1 << 27;
+	Voice::Straight to{.out = sound_memory, .numSamples = n, .stereo = false, .volumeFrom = kUnity, .volumeTo = kUnity};
+	if (!doPanning && reverbSendAmount == 0) {
+		// addMonoWithVolume()'s: from the new volume on, by as much again as it has moved
+		to.out = &output.data()->l;
+		to.stereo = true;
+		to.volumeFrom = to.volumeTo = multiply_32x32_rshift32(postReverbVolume, postFXVolume) << 5;
+		if (postReverbVolume != postReverbVolumeLastTime) {
+			to.volumeTo = add_saturate(
+			    to.volumeFrom, multiply_32x32_rshift32(postReverbVolume - postReverbVolumeLastTime, postFXVolume) << 5);
+		}
+	}
+
+	// What can't go straight to the output is added up in mono first
+	bool monoUsed = !straightVoices || !to.stereo;
+	if (monoUsed) {
+		memset(sound_memory, 0, n * sizeof(q31_t));
+	}
+
+	ds::soundRender.ready = false; // The first voice to need it reads it again
+	bool anyOver = false;
+	for (const ActiveVoice& voice : voices_) {
+		const bool timing = cpu::timingVoices();
+		const uint32_t startTicks = timing ? getSystemTicks() : 0;
+		auto result = straightVoices ? voice->renderStraight(modelStack, to, pitchAdjust) : Voice::StraightResult::NO;
+		if (result == Voice::StraightResult::NO) {
+			if (!monoUsed) {
+				monoUsed = true;
+				memset(sound_memory, 0, n * sizeof(q31_t));
+			}
+			result = voice->render(modelStack, sound_memory, n, false, false, sourcesChanged, doLPF, doHPF, pitchAdjust)
+			             ? Voice::StraightResult::DONE
+			             : Voice::StraightResult::OVER;
+		}
+		if (timing) {
+			const uint32_t endTicks = getSystemTicks();
+			cpu::voices.add(startTicks, endTicks, n);
+			cpu::kinds[cpuMeterKind(*this)].add(startTicks, endTicks, n);
+		}
+		if (result == Voice::StraightResult::OVER) {
+			anyOver = true;
+			this->checkVoiceExists(voice, "E201");
+			this->freeActiveVoice(voice, modelStack, false);
+		}
+	}
+	if (monoUsed) {
+		addMonoWithVolume({sound_memory, output.size()}, output, reverbBuffer, postFXVolume, postReverbVolume,
+		                  reverbSendAmount, doPanning ? sidePan.data() : nullptr);
+	}
+	postReverbVolumeLastTime = postReverbVolume;
+
+	// What the effects that are off leave behind in render()
+	sampleRateReductionOnLastTime = false;
+	if (FxState* fx = fxState_.get()) {
+		fx->crusher.active = false;
+	}
+	if (compressor.getThreshold() != compThreshold) { // (With it off last time too, it has been reset)
+		compressor.setThreshold(compThreshold);
+		compressor.reset();
+	}
+
+	sourcesChanged = 0;
+	expressionSourcesChangedAtSynthLevel.reset();
+	for (Source& source : sources) {
+		source.dxPatchChanged = false;
+	}
+	startSkippingRenderingAtTime = 0; // As reassessRenderSkippingStatus() does while there are voices
+	if (anyOver) {
+		std::erase_if(voices_, [](const ActiveVoice& voice) { return voice->shouldBeDeleted(); });
+		if (voices_.empty()) {
+			reassessRenderSkippingStatus(modelStack);
+		}
+	}
+	doParamLPF(n, modelStack);
+	return true;
+}
+
 void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSample> output, int32_t* reverbBuffer,
                    int32_t sideChainHitPending, int32_t reverbAmountAdjust, bool shouldLimitDelayFeedback,
                    int32_t pitchAdjust, SampleRecorder* recorder) {
-	deluge::cpu_meter::Scope soundTimer(deluge::cpu_meter::soundKinds[cpuMeterKind(*this)], output.size());
+	deluge::cpu_meter::Scope soundTimer(
+	    deluge::cpu_meter::soundKinds[deluge::cpu_meter::timingVoices() ? cpuMeterKind(*this) : 0], output.size());
 
 	// By the time a sound plays, everything loaded with it has been through resetOldDrumSynthControls()
 	if (sources[0].drumPatch().needsControlDefaults()) {
@@ -3040,8 +3196,13 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		    paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_CHOP_LENGTH));
 	}
 
+	const PatchCableSet& cables = *paramManager->getPatchCableSet();
+	const uint32_t cabled =
+	    cables.sourcesPatchedToAnything[GLOBALITY_LOCAL] | cables.sourcesPatchedToAnything[GLOBALITY_GLOBAL];
+	auto isCabled = [cabled](PatchSource s) { return (cabled & (1u << util::to_underlying(s))) != 0; };
+
 	// Do global LFO
-	if (paramManager->getPatchCableSet()->isSourcePatchedToSomething(PatchSource::LFO_GLOBAL_1)) {
+	if (isCabled(PatchSource::LFO_GLOBAL_1)) {
 		const auto patchSourceLFOGlobalUnderlying = util::to_underlying(PatchSource::LFO_GLOBAL_1);
 
 		int32_t old = globalSourceValues[patchSourceLFOGlobalUnderlying];
@@ -3054,7 +3215,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		uint32_t anyChange = (old != globalSourceValues[patchSourceLFOGlobalUnderlying]);
 		sourcesChanged |= anyChange << patchSourceLFOGlobalUnderlying;
 	}
-	if (paramManager->getPatchCableSet()->isSourcePatchedToSomething(PatchSource::LFO_GLOBAL_2)) {
+	if (isCabled(PatchSource::LFO_GLOBAL_2)) {
 		const auto patchSourceLFOGlobalUnderlying = util::to_underlying(PatchSource::LFO_GLOBAL_2);
 
 		int32_t old = globalSourceValues[patchSourceLFOGlobalUnderlying];
@@ -3075,7 +3236,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	}
 
 	// Do sidechain
-	if (paramManager->getPatchCableSet()->isSourcePatchedToSomething(PatchSource::SIDECHAIN)) {
+	if (isCabled(PatchSource::SIDECHAIN)) {
 		if (sideChainHitPending) {
 			sidechain.registerHit(sideChainHitPending);
 		}
@@ -3107,37 +3268,42 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	UnpatchedParamSet* unpatchedParams = paramManager->getUnpatchedParamSet();
 
 	ArpeggiatorSettings* arpSettings = getArpSettings();
-	if (arpSettings != nullptr) {
-		arpSettings->updateParamsFromUnpatchedParamSet(unpatchedParams);
+	const bool arpOn = arpSettings != nullptr && arpSettings->mode != ArpMode::OFF;
+	if (!arpOn && recorder == nullptr
+	    && renderStraight(modelStackWithSoundFlags, output, reverbBuffer, reverbSendAmount, pitchAdjust)) {
+		return;
 	}
-	ArpReturnInstruction instruction;
 
-	if (arpSettings != nullptr && arpSettings->mode != ArpMode::OFF) {
+	// (While it's off, whatever reads its settings takes them from the params itself: noteOn(), the ticks)
+	if (arpOn) {
+		arpSettings->updateParamsFromUnpatchedParamSet(unpatchedParams);
+		ArpReturnInstruction instruction;
 		uint32_t gateThreshold = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_GATE) + 2147483648;
 		uint32_t phaseIncrement =
 		    arpSettings->getPhaseIncrement(paramFinalValues[params::GLOBAL_ARP_RATE - params::FIRST_GLOBAL]);
 
 		getArp()->render(arpSettings, &instruction, output.size(), gateThreshold, phaseIncrement);
-	}
-	bool atLeastOneOff = false;
-	for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
-		if (instruction.glideNoteCodeOffPostArp[n] == ARP_NOTE_NONE) {
-			break;
+
+		bool atLeastOneOff = false;
+		for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+			if (instruction.glideNoteCodeOffPostArp[n] == ARP_NOTE_NONE) {
+				break;
+			}
+			atLeastOneOff = true;
+			noteOffPostArpeggiator(modelStackWithSoundFlags, instruction.glideNoteCodeOffPostArp[n]);
 		}
-		atLeastOneOff = true;
-		noteOffPostArpeggiator(modelStackWithSoundFlags, instruction.glideNoteCodeOffPostArp[n]);
-	}
-	for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
-		if (instruction.noteCodeOffPostArp[n] == ARP_NOTE_NONE) {
-			break;
+		for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+			if (instruction.noteCodeOffPostArp[n] == ARP_NOTE_NONE) {
+				break;
+			}
+			atLeastOneOff = true;
+			noteOffPostArpeggiator(modelStackWithSoundFlags, instruction.noteCodeOffPostArp[n]);
 		}
-		atLeastOneOff = true;
-		noteOffPostArpeggiator(modelStackWithSoundFlags, instruction.noteCodeOffPostArp[n]);
+		if (atLeastOneOff) {
+			invertReversed = false;
+		}
+		startArpNoteOns(modelStackWithSoundFlags, instruction);
 	}
-	if (atLeastOneOff) {
-		invertReversed = false;
-	}
-	startArpNoteOns(modelStackWithSoundFlags, instruction);
 
 	// Setup delay
 	Delay::State delayWorkingState{};
@@ -3167,9 +3333,6 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	// Render each voice into a local buffer here
 	bool voice_rendered_in_stereo = !renderingTb303 && renderingVoicesInStereo(modelStackWithSoundFlags);
 
-	// FIXME(@stellar-aria): if we have simulataneous sounds rendering, they'll overwrite
-	// each other in this buffer. It probably should be object or thread-local
-	alignas(CACHE_LINE_SIZE) static q31_t sound_memory[SSI_TX_BUFFER_NUM_SAMPLES * 2];
 	memset(sound_memory, 0, output.size() * sizeof(q31_t) * (voice_rendered_in_stereo ? 2 : 1));
 
 	std::span sound_mono{sound_memory, output.size()};
@@ -3184,10 +3347,8 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 
 		// Very often, we'll just apply panning here at the Sound level rather than the Voice level
 		// VOICE > SPREAD also needs every voice to pan itself
-		bool applyingPanAtVoiceLevel =
-		    !renderingTb303 && AudioEngine::renderInStereo
-		    && (voiceSpreadActive()
-		        || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN));
+		bool applyingPanAtVoiceLevel = !renderingTb303 && AudioEngine::renderInStereo
+		                               && (voiceSpreadActive() || paramManager->getPatchCableSet()->panCabled);
 
 		if (renderingTb303) {
 			const bool timing303 = deluge::cpu_meter::timingVoices();
@@ -3200,19 +3361,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		}
 
 		// Setup filters
-		bool thisHasFilters = hasFilters();
-		q31_t lpfMorph = getSmoothedPatchedParamValue(params::LOCAL_LPF_MORPH, *paramManager);
-		q31_t lpfFreq = getSmoothedPatchedParamValue(params::LOCAL_LPF_FREQ, *paramManager);
-		q31_t hpfMorph = getSmoothedPatchedParamValue(params::LOCAL_HPF_MORPH, *paramManager);
-		q31_t hpfFreq = getSmoothedPatchedParamValue(params::LOCAL_HPF_FREQ, *paramManager);
-		bool doLPF = thisHasFilters
-		             && (lpfMode == FilterMode::TRANSISTOR_24DB_DRIVE
-		                 || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_LPF_FREQ)
-		                 || (lpfFreq < 0x7FFFFFD2) || (lpfMorph > std::numeric_limits<q31_t>::min()));
-		bool doHPF =
-		    thisHasFilters
-		    && (paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ)
-		        || (hpfFreq != std::numeric_limits<q31_t>::min()) || (hpfMorph > std::numeric_limits<q31_t>::min()));
+		const auto [doLPF, doHPF] = filtersNeeded(*paramManager);
 		const int32_t cpuKind = cpuMeterKind(*this);
 		deluge::dsp::drum_synth::soundRender.ready = false; // The first voice to need it reads it again
 		for (auto it = voices_.begin(); it != voices_.end();) {
@@ -6115,7 +6264,7 @@ bool Sound::renderingVoicesInStereo(ModelStackWithSoundFlags* modelStack) {
 		return true;
 	}
 
-	if (modelStack->paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN)) {
+	if (((ParamManagerForTimeline*)modelStack->paramManager)->getPatchCableSet()->panCabled) {
 		return true;
 	}
 

@@ -267,6 +267,16 @@ public:
 
 	bool hasFilters();
 	bool mayGoStraightFromMono(ParamManager* paramManager, bool delayOn, bool recording, bool panning);
+	/// The rest of render(), once the global patching is done, for a sound of mono voices with nothing on after them
+	/// but its volume, and a pan or reverb send. False, and nothing done, if that's not what it is
+	bool renderStraight(ModelStackWithSoundFlags* modelStack, std::span<StereoSample> output, int32_t* reverbBuffer,
+	                    int32_t reverbSendAmount, int32_t pitchAdjust);
+	/// Whether the voices need their filters: they may be there but wide open
+	struct FiltersNeeded {
+		bool lpf;
+		bool hpf;
+	};
+	FiltersNeeded filtersNeeded(ParamManagerForTimeline& paramManager);
 	/// BRUNO106's HPF slider as it is now, FLAT on any other engine
 	[[nodiscard]] deluge::dsp::drum_synth::bruno106::Hpf brunoHpfNow(ParamManager* paramManager) const {
 		const bool isBruno = sources[0].oscType == OscType::DRUM_SYNTH
@@ -382,6 +392,9 @@ public:
 			return paramLPF.currentValue;
 		}
 		return paramManager.getPatchedParamSet()->getValue(p);
+	}
+	[[gnu::always_inline]] int32_t getSmoothedPatchedParamValue(int32_t p, PatchedParamSet& patched) const {
+		return (paramLPF.p == p) ? paramLPF.currentValue : patched.getValue(p);
 	}
 
 	void notifyValueChangeViaLPF(int32_t p, bool shouldDoParamLPF, ModelStackWithThreeMainThings const* modelStack,

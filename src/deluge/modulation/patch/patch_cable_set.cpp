@@ -136,6 +136,7 @@ static bool onlyForModulators(int32_t p) {
 
 void PatchCableSet::setupPatching(ModelStackWithParamCollection const* modelStack) {
 	sourcesPatchedToModulatorsOnly = 0;
+	panCabled = lpfFreqCabled = hpfFreqCabled = false;
 
 	// Deallocate any old memory
 	freeDestinationMemory(false);
@@ -345,6 +346,9 @@ goAgainWithoutIncrement:
 		}
 		sourcesPatchedToModulatorsOnly = sourcesPatchedToAnything[GLOBALITY_LOCAL] & ~elsewhere;
 	}
+	panCabled = doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN);
+	lpfFreqCabled = doesParamHaveSomethingPatchedToIt(params::LOCAL_LPF_FREQ);
+	hpfFreqCabled = doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ);
 
 	// Also, as we've just re-arranged patched cables, we need to check again whether any have interpolation active, or
 	// are even automated.

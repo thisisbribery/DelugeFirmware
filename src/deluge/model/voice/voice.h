@@ -108,6 +108,24 @@ public:
 	            bool soundRenderingInStereo, bool applyingPanAtVoiceLevel, uint32_t sourcesChanged, bool doLPF,
 	            bool doHPF, int32_t externalPitchAdjust);
 
+	/// Where Sound::renderStraight() wants a voice: added to a mono buffer or to both sides of the output, there at the
+	/// sound's volume, which goes from one to the other over the samples
+	struct Straight {
+		int32_t* out;
+		int32_t numSamples;
+		bool stereo;
+		int32_t volumeFrom; ///< q27
+		int32_t volumeTo;
+	};
+	enum class StraightResult : uint8_t {
+		NO /**< and nothing done */,
+		DONE,
+		OVER /**< Done, and it wants unassigning */
+	};
+	/// render() for a kit engine that's going on with its note and has nothing between it and the output but levels.
+	/// Sound::renderStraight() has seen to all that goes for the whole sound
+	StraightResult renderStraight(ModelStackWithSoundFlags* modelStack, const Straight& to,
+	                              int32_t externalPitchAdjust);
 	void calculatePhaseIncrements(ModelStackWithSoundFlags* modelStack);
 	bool sampleZoneChanged(ModelStackWithSoundFlags* modelStack, int32_t s, MarkerType markerType);
 	bool noteOn(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBeforeArpeggiation,
@@ -163,6 +181,10 @@ private:
 	PlainDrumSynth playPlainDrumSynth(ParamManagerForTimeline& paramManager, int32_t* buffer, int32_t numSamples,
 	                                  int32_t overallPitchAdjust, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderPolyModEnvelope(ParamManagerForTimeline& paramManager, int32_t numSamples);
+	/// The patched pitch with that from outside (the Kit's) and the bends
+	int32_t bentPitch(ParamManagerForTimeline& paramManager, int32_t externalPitchAdjust) const;
+	/// With filterSet off and nothing else in the way, whether the LPF, a 24 dB ladder, is open enough to leave out
+	[[nodiscard]] bool lpfIsOpen() const;
 	void playSynthEngine(ParamManagerForTimeline& paramManager, int32_t s, const deluge::dsp::drum_synth::Patch& patch,
 	                     deluge::dsp::drum_synth::Voice& drumVoice, int32_t* buffer, int32_t numSamples,
 	                     uint32_t phaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);

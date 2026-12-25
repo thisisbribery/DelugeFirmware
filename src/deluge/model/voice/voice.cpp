@@ -29,6 +29,7 @@
 #include "io/debug/log.h"
 #include "memory/general_memory_allocator.h"
 #include "model/clip/instrument_clip.h"
+#include "model/global_effectable/output_stage_gain.h"
 #include "model/model_stack.h"
 #include "model/sample/sample.h"
 #include "model/sample/sample_cache.h"
@@ -956,6 +957,49 @@ inline bool putMadeAhead(const VoiceUnisonPartSource& part, const deluge::dsp::d
 }
 } // namespace
 
+int32_t Voice::bentPitch(ParamManagerForTimeline& paramManager, int32_t externalPitchAdjust) const {
+	int32_t overallPitchAdjust = paramFinalValues[params::LOCAL_PITCH_ADJUST];
+
+	// Pitch adjust from "external" - e.g. the Kit
+	if (externalPitchAdjust != kMaxSampleValue) {
+		int32_t output = multiply_32x32_rshift32_rounded(overallPitchAdjust, externalPitchAdjust);
+		if (output > 8388607) {
+			output = 8388607; // Limit it a bit. Not really quite sure if necessary?
+		}
+		overallPitchAdjust = output << 8;
+	}
+
+	// Pitch adjust via MIDI pitch bend and MPE
+	const int32_t mainBend = sound.monophonicExpressionValues[0];
+	const int32_t fingerBend = localExpressionSourceValuesBeforeSmoothing[0];
+	if ((mainBend | fingerBend) == 0) [[likely]] {
+		return overallPitchAdjust & ~3; // What getExp() makes of it
+	}
+	uint8_t const* bendRanges = FlashStorage::defaultBendRange;
+	ExpressionParamSet* expressionParams = paramManager.getExpressionParamSet();
+	if (expressionParams) {
+		bendRanges = expressionParams->bendRanges;
+	}
+
+	int32_t totalBendAmount = // Comes out as a 32-bit number representing a range of +-192 semitones
+	    (mainBend / 192) * bendRanges[BEND_RANGE_MAIN] + (fingerBend / 192) * bendRanges[BEND_RANGE_FINGER_LEVEL];
+
+	return getExp(overallPitchAdjust, totalBendAmount >> 1);
+}
+
+bool Voice::lpfIsOpen() const {
+	constexpr int32_t kOpenFilterSkipMaxResonance = 268435456; // resonance knob 25 (of 50)
+	static int32_t openFreq = 0;                               // Worked out once
+	if (openFreq == 0) [[unlikely]] {
+		openFreq = getFinalParameterValueExp(paramNeutralValues[params::LOCAL_LPF_FREQ],
+		                                     multiply_32x32_rshift32(0x7FFFFFD2, paramRanges[params::LOCAL_LPF_FREQ]));
+	}
+	return paramFinalValues[params::LOCAL_LPF_MORPH] <= 0
+	       && paramFinalValues[params::LOCAL_LPF_RESONANCE] <= kOpenFilterSkipMaxResonance
+	       && paramFinalValues[params::LOCAL_VOICE_FEEDBACK] <= 0
+	       && paramFinalValues[params::LOCAL_LPF_FREQ] >= openFreq;
+}
+
 // Before calling this, you must set the filterSetConfig's doLPF and doHPF to default values
 
 // Returns false if became inactive and needs unassigning
@@ -1090,29 +1134,7 @@ inline bool putMadeAhead(const VoiceUnisonPartSource& part, const deluge::dsp::d
 	unisonParts[0].sources[0].fetchAheadMore();
 
 	// Sort out pitch
-	int32_t overallPitchAdjust = paramFinalValues[params::LOCAL_PITCH_ADJUST];
-
-	// Pitch adjust from "external" - e.g. the Kit
-	if (externalPitchAdjust != kMaxSampleValue) {
-		int32_t output = multiply_32x32_rshift32_rounded(overallPitchAdjust, externalPitchAdjust);
-		if (output > 8388607) {
-			output = 8388607; // Limit it a bit. Not really quite sure if necessary?
-		}
-		overallPitchAdjust = output << 8;
-	}
-
-	// Pitch adjust via MIDI pitch bend and MPE
-	uint8_t const* bendRanges = FlashStorage::defaultBendRange;
-	ExpressionParamSet* expressionParams = paramManager->getExpressionParamSet();
-	if (expressionParams) {
-		bendRanges = expressionParams->bendRanges;
-	}
-
-	int32_t totalBendAmount = // Comes out as a 32-bit number representing a range of +-192 semitones
-	    (sound.monophonicExpressionValues[0] / 192) * bendRanges[BEND_RANGE_MAIN]
-	    + (localExpressionSourceValuesBeforeSmoothing[0] / 192) * bendRanges[BEND_RANGE_FINGER_LEVEL];
-
-	overallPitchAdjust = getExp(overallPitchAdjust, totalBendAmount >> 1);
+	int32_t overallPitchAdjust = bentPitch(*paramManager, externalPitchAdjust);
 
 	// Porta
 	if (portaEnvelopePos < 8388608) {
@@ -1295,16 +1317,8 @@ skipAutoRelease: {}
 	// for the rest of the voice, so there's never an on -> off jump mid-note; off -> on fades in as when the knob
 	// leaves fully open. Only the 24 dB ladder (the default): 12 dB, DRIVE, SVF and the engine filters always run as
 	// before.
-	constexpr int32_t kOpenFilterSkipMaxResonance = 268435456; // resonance knob 25 (of 50)
-	if (lpfMode == FilterMode::TRANSISTOR_24DB && !filterSet.isLPFOn() && paramFinalValues[params::LOCAL_LPF_MORPH] <= 0
-	    && paramFinalValues[params::LOCAL_LPF_RESONANCE] <= kOpenFilterSkipMaxResonance
-	    && paramFinalValues[params::LOCAL_VOICE_FEEDBACK] <= 0) {
-		const int32_t openFreq =
-		    getFinalParameterValueExp(paramNeutralValues[params::LOCAL_LPF_FREQ],
-		                              multiply_32x32_rshift32(0x7FFFFFD2, paramRanges[params::LOCAL_LPF_FREQ]));
-		if (paramFinalValues[params::LOCAL_LPF_FREQ] >= openFreq) {
-			lpfMode = FilterMode::OFF;
-		}
+	if (lpfMode == FilterMode::TRANSISTOR_24DB && !filterSet.isLPFOn() && lpfIsOpen()) {
+		lpfMode = FilterMode::OFF;
 	}
 	const bool lpfWasOn = filterSet.isLPFOn();
 	filterGain = filterSet.setConfig(
@@ -2481,10 +2495,10 @@ namespace {
 /// random, MPE, ...). The Patcher's final values for these params are made for the FM operators, so the cables are
 /// summed here instead, the same way for every control: a cable at 50 with its source at full moves a control 64 steps,
 /// from the centre to either end.
-deluge::dsp::drum_synth::DrumControls withCables(const deluge::dsp::drum_synth::SoundRender& now,
-                                                 ParamManagerForTimeline& paramManager,
-                                                 std::span<const int32_t> sourceValues,
-                                                 std::span<const int32_t> globalSourceValues) {
+[[gnu::noinline]] deluge::dsp::drum_synth::DrumControls withCables(const deluge::dsp::drum_synth::SoundRender& now,
+                                                                   ParamManagerForTimeline& paramManager,
+                                                                   std::span<const int32_t> sourceValues,
+                                                                   std::span<const int32_t> globalSourceValues) {
 	deluge::dsp::drum_synth::DrumControls controls = now.controls;
 	PatchCableSet& cables = *paramManager.getPatchCableSet();
 	for (uint32_t i = 0; i < now.numCabled; i++) {
@@ -2607,6 +2621,125 @@ deluge::dsp::drum_synth::DrumControls withCables(const deluge::dsp::drum_synth::
 		return PlainDrumSynth::OVER;
 	}
 	return PlainDrumSynth::DONE;
+}
+
+Voice::StraightResult Voice::renderStraight(ModelStackWithSoundFlags* modelStack, const Straight& to,
+                                            int32_t externalPitchAdjust) {
+	namespace ds = deluge::dsp::drum_synth;
+	VoiceUnisonPartSource& part = unisonParts[0].sources[0];
+	const ds::Patch& patch = sound.sources[0].drumPatch();
+	// The first render of a note, and any with something else going on, are render()'s
+	if (!doneFirstRender || previouslyIgnoredNoteOff || !part.active || part.drumVoice == nullptr
+	    || !part.drumVoice->isGoing(patch) || filterSet.isOn() || portaEnvelopePos < 8388608
+	    || saturatorChannels[0].prevHardness >= 0.f
+	    || (expressionSourcesCurrentlySmoothing | expressionSourcesFinalValueChanged).any()
+	    || paramFinalValues[params::LOCAL_NOISE_VOLUME] != 0 || paramFinalValues[params::LOCAL_FOLD] > 0
+	    || ((sound.lpfMode == FilterMode::TRANSISTOR_24DB) ? !lpfIsOpen()
+	                                                       : paramFinalValues[params::LOCAL_VOICE_FEEDBACK] > 0)) {
+		return StraightResult::NO;
+	}
+	ds::Voice& drumVoice = *part.drumVoice;
+	std::array<int32_t, kNumSources> levels;
+	const bool hasFilters = sound.hasFilters();
+	if (hasFilters) {
+		// (FilterSet::setConfig()'s with both off)
+		const int32_t filterGain = multiply_32x32_rshift32(sound.volumeNeutralValueForUnison << 1, kFilterSetGainAdjust)
+		                           << 1;
+		if (filterGain != filterGainLastTime) {
+			return StraightResult::NO;
+		}
+		for (int32_t s = 0; s < kNumSources; s++) {
+			levels[s] = multiply_32x32_rshift32_rounded(paramFinalValues[params::LOCAL_OSC_A_VOLUME + s], filterGain);
+		}
+	}
+	else {
+		for (int32_t s = 0; s < kNumSources; s++) {
+			levels[s] = paramFinalValues[params::LOCAL_OSC_A_VOLUME + s] >> 4;
+		}
+	}
+	// The envelope's level and one other may move at once, not all three
+	if (levels[0] != sourceAmplitudesLastTime[0] && to.volumeTo != to.volumeFrom) {
+		return StraightResult::NO;
+	}
+	const bool enoughMade = drumVoice.hasMade(to.numSamples);
+	uint32_t phaseIncrement = part.phaseIncrementStoredValue;
+	if (!enoughMade) {
+		if (!adjustPitch(phaseIncrement,
+		                 bentPitch(*(ParamManagerForTimeline*)modelStack->paramManager, externalPitchAdjust))
+		    || !adjustPitch(phaseIncrement, paramFinalValues[params::LOCAL_OSC_A_PITCH_ADJUST])) {
+			return StraightResult::NO;
+		}
+	}
+	if (!ds::Voice::Mix::fits(sourceAmplitudesLastTime[0], to.volumeFrom)
+	    || !ds::Voice::Mix::fits(levels[0], to.volumeTo)) {
+		return StraightResult::NO;
+	}
+
+	// From here on it's done
+	int32_t& envelopeValue = sourceValues[util::to_underlying(PatchSource::ENVELOPE_0)];
+	const uint32_t sustain = paramFinalValues[params::LOCAL_ENV_0_SUSTAIN];
+	if (!envelopes[0].isHolding(envelopeValue, sustain)) {
+		int32_t release = paramFinalValues[params::LOCAL_ENV_0_RELEASE];
+		if (overrideAmplitudeEnvelopeReleaseRate != 0) {
+			release = overrideAmplitudeEnvelopeReleaseRate;
+		}
+		envelopeValue = envelopes[0].render(to.numSamples, paramFinalValues[params::LOCAL_ENV_0_ATTACK],
+		                                    paramFinalValues[params::LOCAL_ENV_0_DECAY], sustain, release,
+		                                    decayTableSmall8, patch.get(ds::Patch::SNAPPY_DECAY) != 0);
+	}
+	bool over = envelopes[0].state == EnvelopeStage::OFF
+	            || (envelopes[0].state > EnvelopeStage::DECAY && envelopeValue == std::numeric_limits<int32_t>::min());
+	const int32_t overall = lshiftAndSaturate<2>(
+	    multiply_32x32_rshift32(paramFinalValues[params::LOCAL_VOLUME], (envelopeValue >> 1) + 1073741824));
+
+	// All the levels as one gain
+	const int32_t levelsNow = ds::Voice::Mix::together(levels[0], to.volumeTo);
+	ds::Voice::Mix mix{.out = to.out, .stereo = to.stereo, .gain = 0};
+	if (overall == overallOscAmplitudeLastTime && levels[0] == sourceAmplitudesLastTime[0]
+	    && to.volumeTo == to.volumeFrom) {
+		mix.gain = ds::Voice::Mix::gainAt(levelsNow, overall);
+	}
+	else {
+		mix.go(ds::Voice::Mix::together(sourceAmplitudesLastTime[0], to.volumeFrom), overallOscAmplitudeLastTime,
+		       levelsNow, overall, to.numSamples);
+	}
+	const bool timing = deluge::cpu_meter::timingDrumVoice();
+	const uint32_t startTicks = timing ? getSystemTicks() : 0;
+	if (enoughMade) {
+		drumVoice.mix(mix, to.numSamples);
+	}
+	else {
+		ParamManagerForTimeline& paramManager = *(ParamManagerForTimeline*)modelStack->paramManager;
+		ds::SoundRender& now = ds::soundRender;
+		if (!now.ready) {
+			readSoundRender(now, paramManager);
+		}
+		if (now.numCabled == 0) {
+			drumVoice.mixOn(patch, now.controls, phaseIncrement, mix, to.numSamples);
+		}
+		else {
+			drumVoice.mixOn(patch, withCables(now, paramManager, sourceValues, sound.globalSourceValues),
+			                phaseIncrement, mix, to.numSamples);
+		}
+	}
+	if (timing) {
+		deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), to.numSamples);
+	}
+	if (drumVoice.finished()) {
+		part.unassign(false);
+		over = over || areAllUnisonPartsInactive(*modelStack);
+	}
+
+	// As render() leaves them, for when it's next
+	for (int32_t s = 0; s < kNumSources; s++) {
+		sourceAmplitudesLastTime[s] = levels[s];
+		sourceWaveIndexesLastTime[s] = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s];
+	}
+	for (int32_t m = 0; m < kNumModulators; m++) {
+		modulatorAmplitudeLastTime[m] = paramFinalValues[params::LOCAL_MODULATOR_0_VOLUME + m];
+	}
+	overallOscAmplitudeLastTime = overall;
+	return over ? StraightResult::OVER : StraightResult::DONE;
 }
 
 /// BROPHET's poly mod reads envelope 2 whether or not anything is patched to it, so if nothing is, it's rendered here.

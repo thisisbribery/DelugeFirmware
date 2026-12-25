@@ -1583,18 +1583,32 @@ bool Voice::takeUp(const Patch& patch, uint32_t& generation, const DrumControls&
 
 void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
                    uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
-	// Before updateSettings() takes note of them. (The kits have no switches on control slots for it to miss.)
-	const bool moving = !isSynthEngine(settings_.engine) // (it was one until now)
-	                    && (basePhaseIncrement != madePitch_
-	                        || !sameWords(controls.values.data(), rawControls_.data(), sizeof(rawControls_)));
-	updateSettings(patch, controls);
-	if (isRings(settings_.engine)) {
+	if (isRings(patch.engine())) {
+		updateSettings(patch, controls);
 		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ =
 		    brash101Ready_ = false;
 		xiaEngine_ = Engine::DRUM;
 		renderRings(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
 		return;
 	}
+	Mix to{.out = buffer, .stereo = false, .gain = amplitude, .step = amplitudeIncrement};
+	mixOn(patch, controls, basePhaseIncrement, to, numSamples);
+}
+
+namespace {
+/// a plus x at a gain (q31)
+[[gnu::always_inline]] inline int32x2_t plusTimes(int32x2_t a, int32x2_t x, int32x2_t gain) {
+	return vadd_s32(a, vqrdmulh_s32(x, gain));
+}
+} // namespace
+
+void Voice::mixOn(const Patch& patch, const DrumControls& controls, uint32_t basePhaseIncrement, Mix& to,
+                  int32_t numSamples) {
+	// Before updateSettings() takes note of them. (The kits have no switches on control slots for it to miss.)
+	const bool moving = !isSynthEngine(settings_.engine) // (it was one until now)
+	                    && (basePhaseIncrement != madePitch_
+	                        || !sameWords(controls.values.data(), rawControls_.data(), sizeof(rawControls_)));
+	updateSettings(patch, controls);
 	// The kits' engines work a block ahead: the end of the last one first, unless there's a new note
 	if (pendingTrigger_) {
 		madeFrom_ = kBlock;
@@ -1606,72 +1620,67 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 	while (true) {
 		const int32_t n = std::min(numSamples, madeLeft());
 		if (n > 0) {
-			handOut<true>(buffer, n, amplitude, amplitudeIncrement);
-			amplitude += amplitudeIncrement * n;
-			buffer += n;
+			mix(to, n);
 			numSamples -= n;
 		}
-		if (numSamples <= 0) {
-			return;
-		}
-		if (xiaFinished_) {
-			return; // It has all been played: finished() says so
+		if (numSamples <= 0 || xiaFinished_) {
+			return; // (Finished, it has all been played: finished() says so)
 		}
 		makeBlock(controls, numSamples, basePhaseIncrement, moving);
 	}
 }
 
-template <bool kAdd>
-void Voice::handOut(int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
-	const int32_t* in = &made_[madeFrom_];
+void Voice::mix(Mix& to, int32_t n) {
+	const int32_t* __restrict__ in = &made_[madeFrom_];
 	madeFrom_ += n;
+	int32_t* __restrict__ out = to.out;
 	// Every drum engine comes to q30 at unity amplitude, 12 dB under a sample row at the same volume (VoiceSample
 	// shifts a sample's amplitude up 3 bits; q30 here plus the << 2 at the end comes to 2 bits less than that). Up 2
 	// bits, so a drum synth kit hits as hard as a factory sample kit. The amplitude comes in under 2^27, so it keeps
 	// its headroom.
-	amplitude <<= madeShift_;
-	amplitudeIncrement = static_cast<int32_t>(static_cast<uint32_t>(amplitudeIncrement) << madeShift_);
-	int32x4_t ampsA = vmlaq_n_s32(vdupq_n_s32(amplitude), int32x4_t{1, 2, 3, 4}, amplitudeIncrement);
-	const int32x4_t half = vshlq_n_s32(vdupq_n_s32(amplitudeIncrement), 2);
-	int32x4_t ampsB = vaddq_s32(ampsA, half);
-	const int32x4_t step = vaddq_s32(half, half);
-	for (; n >= 8; n -= 8, in += 8, out += 8) {
-		int32x4_t a = vqdmulhq_s32(vld1q_s32(in), ampsA);
-		int32x4_t b = vqdmulhq_s32(vld1q_s32(in + 4), ampsB);
-		ampsA = vaddq_s32(ampsA, step);
-		ampsB = vaddq_s32(ampsB, step);
-		if constexpr (kAdd) {
-			a = vaddq_s32(a, vld1q_s32(out));
-			b = vaddq_s32(b, vld1q_s32(out + 4));
+	// (Unsigned, as those of the samples past the last one may wrap)
+	const uint32_t gain = to.gain;
+	const uint32_t step = to.step;
+	const uint32_t curve = to.curve;
+	const uint32_t samples = n;
+	to.gain = static_cast<int32_t>(gain + (step + curve * samples) * samples);
+	to.step = static_cast<int32_t>(step + curve * samples * 2);
+	to.out = out + (to.stereo ? n * 2 : n);
+	auto all = [shift = madeShift_](uint32_t x)
+	               __attribute__((always_inline)) { return vdupq_n_s32(static_cast<int32_t>(x << shift)); };
+	const int32x4_t i{1, 2, 3, 4};
+	int32x4_t gains = vmlaq_s32(all(gain), i, vmlaq_s32(all(step), i, all(curve)));
+	int32x4_t by = vmlaq_s32(all((step + curve * 4) * 4), i, all(curve * 8));
+	const int32x4_t byMore = all(curve * 32);
+	if (!to.stereo) {
+		for (; n >= 4; n -= 4, in += 4, out += 4) {
+			vst1q_s32(out, vaddq_s32(vld1q_s32(out), vqrdmulhq_s32(vld1q_s32(in), gains)));
+			gains = vaddq_s32(gains, by);
+			by = vaddq_s32(by, byMore);
 		}
+		for (; n > 0; n--) {
+			vst1_lane_s32(out, plusTimes(vld1_dup_s32(out), vld1_dup_s32(in), vget_low_s32(gains)), 0);
+			gains = vextq_s32(gains, gains, 1);
+			in++, out++;
+		}
+		return;
+	}
+	for (; n >= 4; n -= 4, in += 4, out += 8) {
+		const int32x4_t x = vqrdmulhq_s32(vld1q_s32(in), gains);
+		gains = vaddq_s32(gains, by);
+		by = vaddq_s32(by, byMore);
+		const int32x4x2_t both = vzipq_s32(x, x);
+		const int32x4_t a = vaddq_s32(vld1q_s32(out), both.val[0]);
+		const int32x4_t c = vaddq_s32(vld1q_s32(out + 4), both.val[1]);
 		vst1q_s32(out, a);
-		vst1q_s32(out + 4, b);
+		vst1q_s32(out + 4, c);
 	}
-	if (n >= 4) {
-		int32x4_t a = vqdmulhq_s32(vld1q_s32(in), ampsA);
-		if constexpr (kAdd) {
-			a = vaddq_s32(a, vld1q_s32(out));
-		}
-		vst1q_s32(out, a);
-		ampsA = ampsB;
-		n -= 4, in += 4, out += 4;
-	}
-	if (n >= 2) {
-		int32x2_t a = vqdmulh_s32(vld1_s32(in), vget_low_s32(ampsA));
-		if constexpr (kAdd) {
-			a = vadd_s32(a, vld1_s32(out));
-		}
-		vst1_s32(out, a);
-		ampsA = vcombine_s32(vget_high_s32(ampsA), vget_high_s32(ampsA));
-		n -= 2, in += 2, out += 2;
-	}
-	if (n > 0) {
-		const int32_t a = vget_lane_s32(vqdmulh_s32(vld1_dup_s32(in), vget_low_s32(ampsA)), 0);
-		*out = kAdd ? *out + a : a;
+	for (; n > 0; n--) {
+		vst1_s32(out, plusTimes(vld1_s32(out), vld1_dup_s32(in), vdup_lane_s32(vget_low_s32(gains), 0)));
+		gains = vextq_s32(gains, gains, 1);
+		in++, out += 2;
 	}
 }
-template void Voice::handOut<true>(int32_t*, int32_t, int32_t, int32_t);
-template void Voice::handOut<false>(int32_t*, int32_t, int32_t, int32_t);
 
 void Voice::readyKit() {
 	const Engine engine = settings_.engine;

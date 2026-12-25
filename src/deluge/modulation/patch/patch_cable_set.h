@@ -112,6 +112,10 @@ public:
 	PatchCable patchCables[kMaxNumPatchCables]; // TODO: store these in dynamic memory.
 	uint8_t numUsablePatchCables;
 	uint8_t numPatchCables;
+	/// Whether anything is patched to these, which every render of a sound asks. Only valid after setupPatching()
+	bool panCabled : 1 = false;
+	bool lpfFreqCabled : 1 = false;
+	bool hpfFreqCabled : 1 = false;
 
 	Destination* destinations[2];
 
