@@ -487,12 +487,12 @@ template <bool kPink, bool kRead>
 
 /// The noise over a line: white in its band, or pink in its. The modulation takes pink (white selected) or red (pink).
 /// Back comes what the noise comes to over the buffer.
-int64_t fillNoise(Voice& v, Scratch& sc, int32_t n, bool modulating, Line line) {
+int64_t fillNoise(Voice& v, int32_t* wave, float* read, int32_t n, bool modulating, Line line) {
 	const bool pink = v.switches.pink != 0;
 	alignas(16) int32_t noise[kChunk + 8];
 	int64_t area = 0;
 	if (pink || modulating) {
-		(!pink ? runPoles<false, true> : modulating ? runPoles<true, true> : runPoles<true, false>)(v, noise, sc.noise, n);
+		(!pink ? runPoles<false, true> : modulating ? runPoles<true, true> : runPoles<true, false>)(v, noise, read, n);
 		area = sumOf(noise, n);
 	}
 	else {
@@ -538,7 +538,7 @@ int64_t fillNoise(Voice& v, Scratch& sc, int32_t n, bool modulating, Line line) 
 	const int32x4_t dLow4 = vdupq_n_s32(dLow * 4), dGain4 = vdupq_n_s32(dGain * 4), dx = vdupq_n_s32(line.step * 4);
 	for (int32_t i = 0; i < n; i += 4) {
 		const int32x4_t y = vshlq_n_s32(vqrdmulhq_s32(vsubq_s32(vld1q_s32(noise + i), low), gain), 1);
-		vst1q_s32(sc.wave + i, vaddq_s32(x, y));
+		vst1q_s32(wave + i, vaddq_s32(x, y));
 		x = vaddq_s32(x, dx);
 		low = vaddq_s32(low, dLow4);
 		gain = vaddq_s32(gain, dGain4);
@@ -1562,7 +1562,7 @@ template <bool kCoarse>
 	const Line* first = &line; // (what the first into the wave lays down with it)
 	const bool modNoise = (mods & M::NOISE_MODS) != 0;
 	if (noiseHeard || modNoise) {
-		line.area += fillNoise(v, sc, n, modNoise, line);
+		line.area += fillNoise(v, sc.wave, sc.noise, n, modNoise, line);
 		v.gain[3] = v.target[3];
 		first = nullptr;
 	}
@@ -1635,6 +1635,33 @@ template <bool kCoarse>
 	emit<true>(out, n, sc.wave, couple(v, line.area, n), amplitude, amplitudeIncrement);
 }
 
+/// Up to kChunk samples of the oscillators, each at its pitch, and the noise
+[[gnu::noinline]] void renderNoisy(Voice& v, const uint32_t* inc, int32_t* out, int32_t n, int32_t amplitude,
+                                   int32_t amplitudeIncrement) {
+	alignas(16) int32_t wave[kChunk + 8];
+	Line line{0, 0};
+	Run runs[3];
+	int32_t edgy = 0;
+	for (int32_t i = 0; i < 3; i++) {
+		auto& o = v.osc[i];
+		if ((v.gain[i] | v.target[i]) != 0) {
+			const Run r{&shapeFor(v.switches.wave[i], i == 2), o.phase, inc[i], v.gain[i], v.target[i]};
+			addLine(line, r, n);
+			if (hasEdges(r, n)) {
+				runs[edgy++] = r;
+			}
+			v.gain[i] = v.target[i];
+		}
+		o.phase += inc[i] * static_cast<uint32_t>(n);
+	}
+	line.area += fillNoise(v, wave, nullptr, n, false, line);
+	v.gain[3] = v.target[3];
+	for (int32_t i = 0; i < edgy; i++) {
+		addEdges(wave, n, runs[i], line.area);
+	}
+	emit<true>(out, n, wave, couple(v, line.area, n), amplitude, amplitudeIncrement);
+}
+
 /// The key's pitch, or A4's for an oscillator 3 that doesn't follow the keys
 [[gnu::always_inline]] inline uint32_t keyFor(const Voice& v, int32_t i, uint32_t baseIncrement) {
 	return (i == 2 && v.switches.osc3Keys == 0) ? kA4Increment : baseIncrement;
@@ -1646,6 +1673,15 @@ template <bool kCoarse>
 	uint32_t inc[3];
 	for (int32_t i = 0; i < 3; i++) {
 		inc[i] = incrementFor(v.osc[i], keyFor(v, i, baseIncrement));
+	}
+	if (v.mods == 0) {
+		// Noise alone
+		for (int32_t done = 0; done < n; done += kChunk) {
+			const int32_t m = std::min(kChunk, n - done);
+			renderNoisy(v, inc, out + done, m, amplitude, amplitudeIncrement);
+			amplitude += amplitudeIncrement * m;
+		}
+		return;
 	}
 	float* octaves = nullptr;
 	uint32_t mods = v.mods;
