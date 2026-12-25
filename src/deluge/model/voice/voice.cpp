@@ -992,6 +992,10 @@ inline bool putMadeAhead(const VoiceUnisonPartSource& part, const deluge::dsp::d
 		const deluge::dsp::drum_synth::Patch& patch = sound.sources[0].drumPatch();
 		// A drum synth sound can ask for a steeper amp envelope
 		snappyAmp = patch.get(deluge::dsp::drum_synth::Patch::SNAPPY_DECAY) != 0;
+		// A synth's voice comes from memory while the envelopes and patching are worked out
+		if (deluge::dsp::drum_synth::isSynthEngine(patch.engine()) && unisonParts[0].sources[0].drumVoice != nullptr) {
+			unisonParts[0].sources[0].drumVoice->fetch();
+		}
 		if (deluge::dsp::drum_synth::isBrophet(patch.engine())) {
 			if (deluge::dsp::drum_synth::soundRender.polyModEnvelopeIdle
 			    && polyModEnvelopeOwes + numSamples <= SSI_TX_BUFFER_NUM_SAMPLES) {
@@ -2487,7 +2491,8 @@ namespace {
 /// from the centre to either end.
 deluge::dsp::drum_synth::DrumControls withCables(const deluge::dsp::drum_synth::SoundRender& now,
                                                  ParamManagerForTimeline& paramManager,
-                                                 std::span<const int32_t> sourceValues) {
+                                                 std::span<const int32_t> sourceValues,
+                                                 std::span<const int32_t> globalSourceValues) {
 	deluge::dsp::drum_synth::DrumControls controls = now.controls;
 	PatchCableSet& cables = *paramManager.getPatchCableSet();
 	for (uint32_t i = 0; i < now.numCabled; i++) {
@@ -2496,7 +2501,10 @@ deluge::dsp::drum_synth::DrumControls withCables(const deluge::dsp::drum_synth::
 		int32_t total = controls.values[slot] >> 2;
 		for (int32_t c = firstCable; c < endCable; c++) {
 			PatchCable& cable = cables.patchCables[c];
-			const int32_t source = cable.toPolarity(sourceValues[util::to_underlying(cable.from)]);
+			// Those of the whole sound may have moved with nothing here to patch
+			const int32_t source =
+			    cable.toPolarity((cable.from < kFirstLocalSource) ? globalSourceValues[util::to_underlying(cable.from)]
+			                                                      : sourceValues[util::to_underlying(cable.from)]);
 			total = add_saturate(
 			    total, cable.applyRangeAdjustment(multiply_32x32_rshift32(source, cable.param.getCurrentValue())));
 		}
@@ -2522,15 +2530,9 @@ deluge::dsp::drum_synth::DrumControls withCables(const deluge::dsp::drum_synth::
 		                      amplitudeIncrement);
 	}
 	else {
-		readGlobalSources();
-		drumVoice.renderSynth(patch, now, s, withCables(now, paramManager, sourceValues), buffer, numSamples,
-		                      phaseIncrement, amplitude, amplitudeIncrement);
+		drumVoice.renderSynth(patch, now, s, withCables(now, paramManager, sourceValues, sound.globalSourceValues),
+		                      buffer, numSamples, phaseIncrement, amplitude, amplitudeIncrement);
 	}
-}
-
-/// Those of the whole sound may have moved with nothing here to patch
-inline void Voice::readGlobalSources() {
-	std::copy_n(sound.globalSourceValues.begin(), util::to_underlying(kFirstLocalSource), sourceValues.begin());
 }
 
 /// One part's DRUM_SYNTH, added to the buffer. False if it's over: its engine has finished, or it never had one.
@@ -2560,9 +2562,8 @@ inline void Voice::readGlobalSources() {
 			drumVoice->render(patch, now.controls, buffer, numSamples, phaseIncrement, amplitude, amplitudeIncrement);
 		}
 		else {
-			readGlobalSources();
-			drumVoice->render(patch, withCables(now, paramManager, sourceValues), buffer, numSamples, phaseIncrement,
-			                  amplitude, amplitudeIncrement);
+			drumVoice->render(patch, withCables(now, paramManager, sourceValues, sound.globalSourceValues), buffer,
+			                  numSamples, phaseIncrement, amplitude, amplitudeIncrement);
 		}
 	}
 

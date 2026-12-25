@@ -1121,7 +1121,10 @@ void Voice::makeSettings(const Patch& patch, const DrumControls& controls) {
 	settingsValid_ = true;
 
 	Settings& s = settings_;
-	s.engine = engine;
+	s.engine = engine_ = engine;
+	if (isSynthEngine(engine)) {
+		return; // The rest are the LXR engines', worked out when one of those takes over (every note starts here)
+	}
 	s.oscWave = static_cast<Wave>(effective[Patch::OSC_WAVE]);
 	s.modWave = static_cast<Wave>(effective[Patch::MOD_WAVE]);
 	s.mod2Wave = static_cast<Wave>(effective[Patch::MOD2_WAVE]);
@@ -1499,7 +1502,7 @@ bool Voice::takeUp(const Patch& patch, uint32_t& generation, const DrumControls&
 	}
 	held_ = same && cabledSlots == 0 && !wasCabled_;
 	wasCabled_ = cabledSlots != 0;
-	switch (settings_.engine) {
+	switch (engine_) {
 	case Engine::BROPHET:
 		renderBrophet(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
 		break;

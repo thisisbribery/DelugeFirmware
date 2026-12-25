@@ -3420,11 +3420,8 @@ bool Sound::mayGoStraightFromMono(ParamManager* paramManager, bool delayOn, bool
 	       || (!panning && brunoHpfNow(paramManager) == ds::bruno106::Hpf::FLAT);
 }
 
-deluge::dsp::drum_synth::bruno106::Hpf Sound::brunoHpfNow(ParamManager* paramManager) const {
+deluge::dsp::drum_synth::bruno106::Hpf Sound::brunoHpfSetting(ParamManager* paramManager) const {
 	namespace ds = deluge::dsp::drum_synth;
-	if (sources[0].oscType != OscType::DRUM_SYNTH || !ds::isBruno106(sources[0].drumPatch().engine())) {
-		return ds::bruno106::Hpf::FLAT;
-	}
 	// Its param (automation and parameter locks) picks it above 0, else the saved switch
 	const int32_t value = ds::DrumControls::toKnob(
 	    paramManager->getPatchedParamSet()->getValue(ds::kDrumControlParams[ds::DrumControls::BRUNO_HPF_SW]));

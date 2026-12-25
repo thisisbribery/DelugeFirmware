@@ -758,6 +758,13 @@ public:
 
 	/// True once a kit engine's own envelope has finished and been played, so the Deluge voice can be freed
 	[[nodiscard]] bool finished() const { return xiaFinished_ && madeLeft() == 0; }
+	/// A render is coming up: have what a synth engine's reads first brought into the cache meanwhile (three lines)
+	void fetch() const {
+		const auto* const hot = reinterpret_cast<const uint8_t*>(&xiaEngine_);
+		__builtin_prefetch(hot);
+		__builtin_prefetch(hot + 32);
+		__builtin_prefetch(hot + 64);
+	}
 	/// True once the engine's own decay has fallen 40 dB, so culling can treat the voice like a releasing one
 	[[nodiscard]] bool quiet() const;
 
@@ -890,8 +897,9 @@ private:
 	/// The synth engines: nothing in the patch or the controls has moved since this voice's last render, so what its
 	/// engine worked out from them still holds (if the engine had its memory then: see the ...Ready_ flags)
 	bool held_ = false;
-	bool wasCabled_ = false;  ///< Cables moved the controls it last played from
-	uint32_t generation_ = 0; ///< The SoundRender::generation settings_ and rawControls_ are from, 0 for none
+	bool wasCabled_ = false;       ///< Cables moved the controls it last played from
+	Engine engine_ = Engine::DRUM; ///< settings_.engine again, for renderSynth() to have it here
+	uint32_t generation_ = 0;      ///< The SoundRender::generation settings_ and rawControls_ are from, 0 for none
 	int32_t polyModEnvelope_ = INT32_MIN; ///< BROPHET's poly mod envelope, as the Deluge gives it
 	static constexpr int32_t kBlock = 64; ///< How far ahead the kits' engines work (see made_)
 	int32_t madeFrom_ = kBlock;

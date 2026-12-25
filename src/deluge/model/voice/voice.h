@@ -168,7 +168,6 @@ private:
 	void playSynthEngine(ParamManagerForTimeline& paramManager, int32_t s, const deluge::dsp::drum_synth::Patch& patch,
 	                     deluge::dsp::drum_synth::Voice& drumVoice, int32_t* buffer, int32_t numSamples,
 	                     uint32_t phaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
-	void readGlobalSources();
 	bool playDrumSynth(ParamManagerForTimeline& paramManager, int32_t s, VoiceUnisonPartSource& part, int32_t* buffer,
 	                   int32_t numSamples, uint32_t phaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManager, int32_t s, int32_t* oscBuffer,
