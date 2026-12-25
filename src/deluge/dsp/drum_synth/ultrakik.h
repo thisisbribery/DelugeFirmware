@@ -137,7 +137,9 @@ private:
 	void prepare(const Settings& settings, uint32_t phaseIncrement, float sampleRate);
 	static void oscillate(Wave wave, const uint32_t* phases, const uint32_t* steps, const float* env, float* sub,
 	                      float* body, int32_t n);
-	void fold(float* body, int32_t n, float top) const;
+	/// A whole chunk of a sine falling by coef a sample from env, without its phases, if its pitch is still or near it
+	bool spin(float* __restrict out, float env, float coef, bool sweeping);
+	void fold(const float* in, float* body, int32_t n, float top) const;
 	void drive(float* body, int32_t n) const;
 	float finish(const float* body, const float* sub, int32_t* out, int32_t n, float gain);
 	/// Returns the peak there was
