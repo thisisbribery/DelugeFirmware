@@ -39,32 +39,29 @@ struct Pole2 {
 /// One sample's step, as above: a is (1 from 1, 1 from 2, 2 from 1, 2 from 2)
 [[gnu::noinline]] inline void makePole2(Pole2& p, const std::array<float, 4>& a, float b1, float b2, float c1, float c2,
                                         float d) {
-	p.trace = a[0] + a[3];
-	const float in1 = b1;
-	const float in2 = b2;
-	p.h[0] = d;
-	for (int32_t i = 0; i < 4; i++) {
-		p.c1[i] = c1;
-		p.c2[i] = c2;
-		if (i < 3) {
-			p.h[i + 1] = c1 * in1 + c2 * in2;
-		}
-		const float next = c1 * a[0] + c2 * a[2];
-		c2 = c1 * a[1] + c2 * a[3];
-		c1 = next;
-		p.b[6 - 2 * i] = b1;
-		p.b[7 - 2 * i] = b2;
-		const float on = a[0] * b1 + a[1] * b2;
-		b2 = a[2] * b1 + a[3] * b2;
-		b1 = on;
-	}
-	// a squared, twice
-	const float cross = a[1] * a[2];
-	const float sum = a[0] + a[3];
-	const std::array<float, 4> two{a[0] * a[0] + cross, a[1] * sum, a[2] * sum, a[3] * a[3] + cross};
-	const float cross2 = two[1] * two[2];
-	const float sum2 = two[0] + two[3];
-	p.a = {two[0] * two[0] + cross2, two[2] * sum2, two[1] * sum2, two[3] * two[3] + cross2};
+	// Each row C A^i and column A^i B is the last by the trace, less the one before by the determinant, and so is the
+	// impulse response, and A^4 is A and a diagonal
+	const float trace = a[0] + a[3];
+	const float det = a[0] * a[3] - a[1] * a[2];
+	const float trace2 = trace * trace - 2.f * det;
+	const float32x2_t on{trace, det};
+	const F4 q0{c1, c2, b1, b2};
+	const F4 q1 = vmlaq_f32(vmulq_f32(q0, F4{a[0], a[3], a[0], a[3]}), vrev64q_f32(q0), F4{a[2], a[1], a[1], a[2]});
+	const F4 q2 = vmlsq_lane_f32(vmulq_lane_f32(q1, on, 0), q0, on, 1);
+	const F4 q3 = vmlsq_lane_f32(vmulq_lane_f32(q2, on, 0), q1, on, 1);
+	const float32x4x2_t c = vuzpq_f32(vcombine_f32(vget_low_f32(q0), vget_low_f32(q1)),
+	                                  vcombine_f32(vget_low_f32(q2), vget_low_f32(q3)));
+	vst1q_f32(p.c1.data(), c.val[0]);
+	vst1q_f32(p.c2.data(), c.val[1]);
+	vst1q_f32(p.b.data(), vcombine_f32(vget_high_f32(q3), vget_high_f32(q2)));
+	vst1q_f32(p.b.data() + 4, vcombine_f32(vget_high_f32(q1), vget_high_f32(q0)));
+	const float h1 = c1 * b1 + c2 * b2;
+	const float h2 = vgetq_lane_f32(q1, 0) * b1 + vgetq_lane_f32(q1, 1) * b2;
+	p.h = {d, h1, h2, trace * h2 - det * h1};
+	const float up = trace2 * trace;
+	const float less = det * (trace2 + det);
+	p.a = {a[0] * up - less, a[2] * up, a[1] * up, a[3] * up - less};
+	p.trace = trace;
 }
 
 /// A state variable filter, after Andrew Simper's: y = x direct + band mb + low ml. The band's peak is 1 / k. It keeps
@@ -72,6 +69,7 @@ struct Pole2 {
 struct Tpt {
 	float a1, a2, a3;
 	/// g = tan(pi hz / rate), k = 1 / Q
+	Tpt() = default;
 	Tpt(float g, float k) : a1(1.f / (1.f + g * (g + k))), a2(g * a1), a3(g * a2) {}
 };
 inline void makeTpt(Pole2& p, const Tpt& t, float direct, float mb, float ml) {
@@ -92,7 +90,7 @@ void remakePole2(Pole2& p, std::array<float, 2>& state, F make) {
 	state = {(now * p.c2[1] - next * p.c2[0]) * over, (next * p.c1[0] - now * p.c1[1]) * over};
 }
 
-/// Run one over n samples in place
+/// Run one over n samples in place (a whole number of fours: the last eight may go past it)
 [[gnu::noinline, gnu::hot]] inline void runPole2(const Pole2& p, float* __restrict state, float* __restrict x,
                                                  int32_t n) {
 	const F4 h0 = vld1q_f32(p.h.data());
@@ -105,8 +103,10 @@ void remakePole2(Pole2& p, std::array<float, 2>& state, F make) {
 	const F4 a = vld1q_f32(p.a.data());
 	const float32x4x2_t b{{vld1q_f32(p.b.data()), vld1q_f32(p.b.data() + 4)}};
 	float32x2_t s = vld1_f32(state);
+	float32x2_t half = s;
+	const float* end = x + n;
 	// What two groups' inputs do first, side by side, while the states before them are still being waited for
-	for (const float* end = x + n; x < end; x += 8) {
+	for (; x < end; x += 8) {
 		const F4 in1 = vld1q_f32(x);
 		const F4 in2 = vld1q_f32(x + 4);
 		F4 y1 = vmulq_lane_f32(h0, vget_low_f32(in1), 0);
@@ -135,8 +135,9 @@ void remakePole2(Pole2& p, std::array<float, 2>& state, F make) {
 		y2 = vmlaq_lane_f32(y2, c2, s1, 1);
 		vst1q_f32(x, y1);
 		vst1q_f32(x + 4, y2);
+		half = s1;
 	}
-	vst1_f32(state, s);
+	vst1_f32(state, (x == end) ? s : half);
 }
 
 /// A one pole low pass, y += k (x - y), over n samples in place, or what it takes away (the high pass)
@@ -184,7 +185,7 @@ struct Lcg {
 	/// Eight steps on
 	static constexpr uint32_t kMul8 = kMul[3] * kMul[3];
 	static constexpr uint32_t kAdd8 = kAdd[3] * (1 + kMul[3]);
-	/// n of them (a whole number of eights) as -1 to 1, from their top bits but the first kShift. Returns the last.
+	/// n of them (a whole number of fours) as -1 to 1, from their top bits but the first kShift. Returns the last.
 	template <int32_t kShift>
 	[[gnu::noinline, gnu::hot]] static uint32_t fill(float* __restrict out, int32_t n, uint32_t state) {
 		U4 a = vmlaq_n_u32(vld1q_u32(kAdd.data()), vld1q_u32(kMul.data()), state);
@@ -199,7 +200,7 @@ struct Lcg {
 			out += 8;
 			n -= 8;
 			if (n <= 0) {
-				return vgetq_lane_u32(b, 3);
+				return vgetq_lane_u32((n == 0) ? b : a, 3);
 			}
 			a = vmlaq_lane_u32(add, a, mul, 0);
 			b = vmlaq_lane_u32(add, b, mul, 0);
@@ -316,6 +317,35 @@ struct Exp2 {
 }
 [[gnu::always_inline]] inline F4 clamp(F4 x, float lo, float hi) {
 	return vminq_f32(vmaxq_f32(x, vdupq_n_f32(lo)), vdupq_n_f32(hi));
+}
+
+// Crush ---------------------------------------------------------------------------------------------------------------
+
+/// Bits cut to steps, and each held until the phase wraps
+[[gnu::noinline, gnu::hot]] inline void crush(float* __restrict x, int32_t n, float invStep, float step,
+                                              uint32_t& phase, uint32_t inc, float& hold) {
+	const U4 sign = vdupq_n_u32(1u << 31);
+	const F4 half = vdupq_n_f32(0.5f);
+	const float32x2_t scales{invStep, step};
+	alignas(16) std::array<uint32_t, 8> cut; // As whole numbers, which stay in the core
+	uint32_t last = std::bit_cast<uint32_t>(hold);
+	uint32_t at = phase;
+	for (const float* end = x + n; x < end; x += 8) {
+		F4 a = vmulq_lane_f32(vld1q_f32(x), scales, 0);
+		F4 b = vmulq_lane_f32(vld1q_f32(x + 4), scales, 0);
+		a = vcvtq_f32_s32(vcvtq_s32_f32(vaddq_f32(a, vbslq_f32(sign, a, half))));
+		b = vcvtq_f32_s32(vcvtq_s32_f32(vaddq_f32(b, vbslq_f32(sign, b, half))));
+		vst1q_u32(cut.data(), vreinterpretq_u32_f32(vmulq_lane_f32(a, scales, 1)));
+		vst1q_u32(cut.data() + 4, vreinterpretq_u32_f32(vmulq_lane_f32(b, scales, 1)));
+		for (uint32_t& y : cut) {
+			last = __builtin_add_overflow(at, inc, &at) ? y : last;
+			y = last;
+		}
+		vst1q_f32(x, vreinterpretq_f32_u32(vld1q_u32(cut.data())));
+		vst1q_f32(x + 4, vreinterpretq_f32_u32(vld1q_u32(cut.data() + 4)));
+	}
+	phase = at;
+	hold = std::bit_cast<float>(last);
 }
 
 } // namespace deluge::dsp::drum_synth::four

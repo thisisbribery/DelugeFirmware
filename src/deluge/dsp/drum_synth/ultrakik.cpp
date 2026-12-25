@@ -7,7 +7,6 @@
 #include "dsp/drum_synth/four.h"
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 
 namespace deluge::dsp::drum_synth::ultrakik {
@@ -307,37 +306,6 @@ void Voice::drive(float* __restrict body, int32_t n) const {
 	}
 }
 
-void Voice::crush(float* __restrict body, int32_t n) {
-	const Prepared& p = p_;
-	const U4 sign = vdupq_n_u32(1u << 31);
-	const F4 half = vdupq_n_f32(0.5f);
-	const float32x2_t scales{p.crushInvStep, p.crushStep};
-	overEights(body, n, [&](F4 x) __attribute__((always_inline)) {
-		const F4 q = vmulq_lane_f32(x, scales, 0);
-		return vmulq_lane_f32(vcvtq_f32_s32(vcvtq_s32_f32(vaddq_f32(q, vbslq_f32(sign, q, half)))), scales, 1);
-	});
-	const uint32_t step = static_cast<uint32_t>(p.crushInc);
-	if (p.crushInc >= 4294967040.f) {
-		crushHeld_ = body[n - 1];
-		crushPhase_ += step * static_cast<uint32_t>(n);
-		return;
-	}
-	// (as whole numbers, which stay in the core)
-	uint32_t held = std::bit_cast<uint32_t>(crushHeld_);
-	uint32_t phase = crushPhase_;
-	uint32_t* const words = reinterpret_cast<uint32_t*>(body);
-	for (int32_t i = 0; i < n; i++) {
-		uint32_t now;
-		__builtin_memcpy(&now, words + i, 4);
-		if (__builtin_add_overflow(phase, step, &phase)) {
-			held = now;
-		}
-		__builtin_memcpy(words + i, &held, 4);
-	}
-	crushPhase_ = phase;
-	crushHeld_ = std::bit_cast<float>(held);
-}
-
 /// The output again, eased towards full scale above -1 dB
 void Voice::knee(const float* __restrict x, int32_t* __restrict out, int32_t n) {
 	const F4 top = vdupq_n_f32(kLevel);
@@ -553,7 +521,14 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 		}
 
 		if (p.crushing) {
-			crush(body.data(), n);
+			uint32_t step = 0xFFFFFFFFu;
+			if (p.crushInc >= 4294967040.f) {
+				crushPhase_ = step; // Every sample wraps
+			}
+			else {
+				step = static_cast<uint32_t>(p.crushInc);
+			}
+			four::crush(body.data(), n, p.crushInvStep, p.crushStep, crushPhase_, step, crushHeld_);
 		}
 
 		// DC blocker on the body (the tube, fuzz, saw and click all leave some), the clean sine under it, then a soft

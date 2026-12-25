@@ -6,6 +6,7 @@
  */
 
 #include "dsp/drum_synth/tribe.h"
+#include "dsp/drum_synth/four.h"
 #include "dsp/drum_synth/whole.h"
 #include <algorithm>
 #include <bit>
@@ -148,10 +149,59 @@ inline WaveShape waveShape(float shape, float square) {
 	const float keep = 1.f - shape;
 	return {1.f + 15.f * square * square, kSin1 + shape * (1.f - kSin1), kSin3 * keep, kSin5 * keep};
 }
-using SvfCoefs = Voice::SvfCoefs;
+using Direct = Voice::Direct;
 
-inline SvfCoefs svfCoefs(float hz, float q, float sr) {
-	return whole::svfCoefsFrom(fastTan(3.14159265f * std::clamp(hz, 10.f, 0.45f * sr) / sr), 1.f / q);
+/// The band or high pass of a state variable filter, as a biquad: y = in (x - x two before) or in (x - 2 x before + x
+/// two before), and y1 and y2 of its last two outputs. The band's peak is its Q.
+inline Direct filterFor(float hz, float q, float sr, bool band) {
+	const float g = fastTan(3.14159265f * std::clamp(hz, 10.f, 0.45f * sr) / sr);
+	const float over = 1.f / (1.f + g * (g + 1.f / q));
+	const int32_t y2 = fixed((g * (1.f / q - g) - 1.f) * over, 30);
+	// At a low pitch y1's last bits are everything: there it's worked out from what the two leave of a steady input
+	const int32_t y1 = (g > 0.5f) ? fixed(2.f * (1.f - g * g) * over, 30)
+	                              : ((1 << 30) - fixed(4.f * g * g * over, 30)) - y2;
+	return {fixed(band ? g * over : over, 30), y1, y2};
+}
+inline Direct bandPass(float hz, float q, float sr) {
+	return filterFor(hz, q, sr, true);
+}
+inline Direct highPass(float hz, float q, float sr) {
+	return filterFor(hz, q, sr, false);
+}
+
+/// g^2 / (1 + g / Q + g^2) of a filter (q32): what its poles leave of a steady input
+inline float steadyOf(const Direct& f) {
+	return static_cast<float>((int64_t{1} << 30) - f.y1 - f.y2);
+}
+/// What a filter's two states make next, from the state variable filter's own states (which a change of settings leaves
+/// as they are): its output with no input, and the rest of the one after. band and high are its mix of the two.
+struct FilterStates {
+	float a = 1.f, b = 0.f, c = 0.f, d = 1.f;
+	FilterStates() = default;
+	FilterStates(const Direct& f, float band, float high) {
+		const float a1 = (1.f + (static_cast<float>(f.y1) - static_cast<float>(f.y2)) * 0x1p-30f) * 0.25f;
+		const float a3 = steadyOf(f) * 0x1p-32f;
+		const float a2 = std::sqrt(a1 * std::max(a3, 1e-9f));
+		const float k = (1.f + static_cast<float>(f.y2) * 0x1p-30f) * 0.5f / a2;
+		const float trace = static_cast<float>(f.y1) * 0x1p-30f;
+		const float mix = band - high * k;
+		a = mix * a1 - high * a2;
+		b = -mix * a2 - high * (1.f - a3);
+		c = a * (2.f * a1 - 1.f) + b * 2.f * a2 - trace * a;
+		d = -a * 2.f * a2 + b * (1.f - 2.f * a3) - trace * b;
+	}
+};
+/// Carries a filter on from its old settings to its new ones as the state variable filter would
+void carry(std::array<int32_t, 2>& state, const FilterStates& from, const FilterStates& to) {
+	const float det = from.a * from.d - from.b * from.c;
+	if ((state[0] | state[1]) == 0 || det == 0.f) {
+		return;
+	}
+	const float x = static_cast<float>(state[0]) / det;
+	const float y = static_cast<float>(state[1]) / det;
+	const float ic1 = from.d * x - from.b * y;
+	const float ic2 = from.a * y - from.c * x;
+	state = {fixed(to.a * ic1 + to.b * ic2, 0), fixed(to.c * ic1 + to.d * ic2, 0)};
 }
 
 /// Soft clip with unity slope at zero, reaching +-1 at +-3 and flat beyond (the Cyc engines' drive curve)
@@ -309,6 +359,7 @@ struct MetalEnd {
 	float gate;      ///< The VCA's turn-on: the level falls away faster and faster to nothing, as the 808's do
 	float lowHp;     ///< Cymbal: the high pass after the low band
 };
+constexpr float kMetalQ = 0.7f;      ///< The high passes'
 constexpr float kGritRate = 32000.f; ///< The 909's cymbal sample rate
 TRIBE_END MetalEnd kHat808{0.f, 0.295f, 7701.f, 3.906f, 5124.f, 1.46f, 0.f, 0.f, 0.f, 0.f, 0.5835f, 1000.f};
 TRIBE_END MetalEnd kHat909{0.534f, 2.8f, 5532.f, 0.464f, 260.f, 0.942f, 0.f, 0.f, 0.f, 4.48f, 0.f, 1000.f};
@@ -438,9 +489,15 @@ void prepareSnare(Voice& v, const Knobs& k, float m, float sr) {
 	// its band pass comes in to sing at the cutoff
 	const float res = k[CHARACTER];
 	// The snappy's filters run at half the rate (its band sits well under that Nyquist), every other sample filled in
-	p.noiseHp = svfCoefs(geo(a.hp, b.hp, m) * noiseTone, 0.7f + 40.f * res * res * res, sr * 0.5f);
-	p.resBp = fixed(1.5f * res, 29);
-	p.noiseLp = fixed(onePole(geo(a.lp, b.lp, m) * noiseTone, sr * 0.5f), 31);
+	p.noiseHp = highPass(geo(a.hp, b.hp, m) * noiseTone, 0.7f + 40.f * res * res * res, sr * 0.5f);
+	{
+		// Its band pass mixed in with the resonance: g times the high pass's gain
+		const float g = fastTan(3.14159265f * std::clamp(geo(a.hp, b.hp, m) * noiseTone, 10.f, 0.225f * sr) / (sr * 0.5f));
+		p.noiseBand = fixed(1.5f * res * g, 27);
+		// Two one poles: both machines fall away above 8 kHz
+		const float k = onePole(geo(a.lp, b.lp, m) * noiseTone, sr * 0.5f);
+		p.noiseLp = {fixed(k * k, 30), fixed(2.f * (1.f - k), 30), fixed(-(1.f - k) * (1.f - k), 30)};
+	}
 	p.noiseHold = static_cast<int32_t>(mix(a.noiseHold, b.noiseHold, m) * around(k[NOISE_DECAY], 4.f) * sr + 2.f) & ~3;
 	const float gate = mix(a.gate, b.gate, m);
 	p.gate = gate;
@@ -457,9 +514,9 @@ void prepareClap(Voice& v, const Knobs& k, float m, float sr) {
 	const float tone = centred(k[TONE]);
 	const float bp = geo(a.bp, b.bp, m) * pitch * fastPow(3.f, tone);
 	const float q = geo(a.q, b.q, m) * around(k[CHARACTER], 4.f);
-	p.bp = svfCoefs(bp, q, sr * 0.5f);
+	p.bp = bandPass(bp, q, sr * 0.5f);
 	p.tailBp =
-	    svfCoefs(bp * geo(a.tailRatio, b.tailRatio, m) * fastPow(3.f, centred(k[NOISE_TONE])), q * 0.8f, sr * 0.5f);
+	    bandPass(bp * geo(a.tailRatio, b.tailRatio, m) * fastPow(3.f, centred(k[NOISE_TONE])), q * 0.8f, sr * 0.5f);
 	p.spacing = std::max<int32_t>(1, static_cast<int32_t>(geo(a.spacing, b.spacing, m) * around(k[SWEEP], 3.f) * sr));
 	const float bursts = mix(a.bursts, b.bursts, m) + 4.f * centred(k[SWEEP_TIME]);
 	p.bursts = std::clamp<int32_t>(static_cast<int32_t>(bursts + 0.5f), 1, 8);
@@ -535,7 +592,7 @@ void prepareRim(Voice& v, const Knobs& k, float m, float sr) {
 	    fixed(onePole(geo(mix(kRim808.hp, kRim909.hp, m), kClave.hp, clave) * fastPow(4.f, centred(k[TONE])), sr), 31);
 	p.noise = mix(mix(kRim808.noise, kRim909.noise, m), 0.f, clave) * amount(k[NOISE], 3.f);
 	p.noiseFall = fall4(decayFor(0.02f * around(k[NOISE_DECAY], 4.f), sr));
-	p.noiseHp = svfCoefs(4000.f * fastPow(3.f, centred(k[NOISE_TONE])), 0.7f, sr * 0.5f);
+	p.noiseHp = highPass(4000.f * fastPow(3.f, centred(k[NOISE_TONE])), 0.7f, sr * 0.5f);
 	// The clave barely touches the clipper: brought up after it to sit with the rim
 	v.p_.trim *= (1.f + 1.4f * clave) / std::max(0.3f, softClip(p.clipGain));
 }
@@ -572,7 +629,7 @@ void prepareMetal(Voice& v, const Knobs& k, float m, float sr, bool cymbal) {
 	p.gritInc = incFor(kGritRate * pitch, sr);
 	const float noise =
 	    2.f * mix(a.noise, b.noise, m) * amount(k[NOISE], 2.f) + 1.2f * std::max(0.f, centred(k[NOISE]));
-	p.noise = fixed(noise * (cymbal ? 1.f : trim), 27);
+	p.noise = noise * (cymbal ? 1.f : trim);
 	p.noiseLp = fixed(onePole(14000.f * fastPow(3.f, std::min(0.f, centred(k[NOISE_TONE]))), sr), 31);
 	const float tone = fastPow(2.f, centred(k[TONE]));
 	p.pulse = fixed(4.f * mix(a.pulse, b.pulse, m) * amount(k[ATTACK], 3.f) * (cymbal ? 1.f : trim), 27);
@@ -581,26 +638,25 @@ void prepareMetal(Voice& v, const Knobs& k, float m, float sr, bool cymbal) {
 	p.gateNorm = 1.f / (1.f - p.gate);
 	p.lowHp = fixed(onePole(geo(a.lowHp, b.lowHp, m) * tone, sr), 31);
 	if (!cymbal) {
-		p.bp = svfCoefs(geo(a.bp, b.bp, m) * tone, geo(a.q, b.q, m), sr);
-		p.hp = svfCoefs(geo(a.hp, b.hp, m) * tone, 0.7f, sr);
+		p.bp = bandPass(geo(a.bp, b.bp, m) * tone, geo(a.q, b.q, m), sr);
+		p.hp = highPass(geo(a.hp, b.hp, m) * tone, kMetalQ, sr);
 		p.ampFall = fall4(mainCoef(geo(a.t60, b.t60, m), k[DECAY], sr, kHatRange));
 		// NOISE DECAY: the noise against the metal, shorter or longer
-		p.noiseFall = fallFor(mainCoef(geo(a.t60, b.t60, m) * around(k[NOISE_DECAY], 4.f), k[DECAY], sr, kHatRange));
-		p.lowFall = 0;
-		p.low = 0;
+		p.noiseFall = mainCoef(geo(a.t60, b.t60, m) * around(k[NOISE_DECAY], 4.f), k[DECAY], sr, kHatRange);
+		p.low = 0.f;
 		p.high = trim;
 	}
 	else {
 		// TONE: the balance of the low band against the high, and both a little brighter
 		const float balance = centred(k[TONE]);
-		p.bp = svfCoefs(geo(a.bp, b.bp, m) * fastPow(1.5f, balance), geo(a.q, b.q, m) * around(k[NOISE_TONE], 3.f), sr);
-		p.hp = svfCoefs(geo(a.hp, b.hp, m) * fastPow(1.5f, balance), 0.7f, sr);
-		p.low = fixed(mix(a.low, b.low, m) * fastPow(2.f, -balance) * trim, 27);
+		p.bp = bandPass(geo(a.bp, b.bp, m) * fastPow(1.5f, balance), geo(a.q, b.q, m) * around(k[NOISE_TONE], 3.f), sr);
+		p.hp = highPass(geo(a.hp, b.hp, m) * fastPow(1.5f, balance), kMetalQ, sr);
+		p.low = mix(a.low, b.low, m) * fastPow(2.f, -balance) * trim;
 		p.high = mix(a.high, b.high, m) * fastPow(2.f, balance) * trim;
 		const float amp = mainCoef(geo(a.t60, b.t60, m), k[DECAY], sr);
 		p.ampFall = fall4(amp);
-		p.lowFall = fallFor(mainCoef(geo(a.lowT60, b.lowT60, m) * around(k[NOISE_DECAY], 4.f), k[DECAY], sr));
-		p.noiseFall = fallFor(amp);
+		p.lowFall = mainCoef(geo(a.lowT60, b.lowT60, m) * around(k[NOISE_DECAY], 4.f), k[DECAY], sr);
+		p.noiseFall = amp;
 	}
 }
 
@@ -623,9 +679,9 @@ void prepareBell(Voice& v, const Knobs& k, float m, float sr) {
 		p.d[i] = depth(static_cast<float>(p.inc[i]), d);
 		p.perInc[i] = 0.5f / static_cast<float>(p.inc[i]);
 	}
-	p.shape = fixed(mix(a.shape, b.shape, m), 31);
-	p.ring = fixed(std::clamp(mix(a.ring, b.ring, m) + centred(k[CHARACTER]), 0.f, 1.f), 31);
-	p.bp = svfCoefs(geo(a.bp, b.bp, m) * pitch * fastPow(2.f, centred(k[TONE])),
+	p.shape = mix(a.shape, b.shape, m);
+	p.ring = std::clamp(mix(a.ring, b.ring, m) + centred(k[CHARACTER]), 0.f, 1.f);
+	p.bp = bandPass(geo(a.bp, b.bp, m) * pitch * fastPow(2.f, centred(k[TONE])),
 	                geo(a.q, b.q, m) * around(k[NOISE_TONE], 3.f), sr);
 	p.fast = mix(a.fast, b.fast, m) * amount(k[NOISE], 1.6f);
 	p.fast = std::min(p.fast, 0.95f);
@@ -636,12 +692,13 @@ void prepareBell(Voice& v, const Knobs& k, float m, float sr) {
 }
 
 // Render --------------------------------------------------------------------------------------------------------------
-// Each fills out[] with n samples, a whole number of groups of four, envelopes applied, and returns the loudest of its
-// envelopes (times their levels) as of the end, for when to end. What doesn't feed back on itself runs four samples at
-// a time in floats, two fours together so that neither waits on the other's results, and may go on up to four samples
-// past n: every buffer has room. Filters and noise run a sample at a time in whole numbers.
+// Each fills out[] with n samples, a whole number of groups of eight, envelopes applied, and returns the loudest of its
+// envelopes (times their levels) as of the end, for when to end. Nearly all of it runs four samples at a time in
+// floats, two fours together so that neither waits on the other's results, and may go on up to eight samples past n:
+// every buffer has room. What's made at half the rate, and noise through one pole, runs a sample at a time in whole
+// numbers.
 
-constexpr int32_t kBits = 26; ///< Samples are q26, +-32: plenty over full scale for a resonating filter
+constexpr int32_t kBits = 26; ///< Whole number samples are q26, +-32: plenty over full scale for a resonating filter
 constexpr float kPerOne = 1.f / (1 << kBits);
 constexpr int32_t kRoom = kChunk + 8;
 constexpr int32_t kGroups = kRoom / 4;
@@ -652,6 +709,8 @@ using F4 = float32x4_t;
 using U4 = uint32x4_t;
 using Fall4 = Voice::Fall4;
 using Incs = std::array<uint32_t, kGroups>; ///< Phase increments, one for each group of four
+using Phases = std::array<uint32_t, kRoom>;
+using Floats = std::array<float, kRoom>;
 
 /// White noise, q31: a linear congruential generator, one multiply-add a sample (its top bits, all used here, are
 /// plenty random for noise)
@@ -667,87 +726,253 @@ using Incs = std::array<uint32_t, kGroups>; ///< Phase increments, one for each 
 [[gnu::always_inline]] inline int32_t onePoleOn(int32_t state, int32_t coef, int32_t x) {
 	return mla(state, coef, (x - state) << 1);
 }
-/// An envelope after n more samples (a whole number of groups)
-inline float fallenBy(float env, const Fall4& fall, int32_t n) {
-	for (; n > 0; n -= 4) {
-		env *= fall[3];
+/// White noise, q28, through a one-pole low pass. Returns the filter's state.
+[[gnu::noinline, gnu::hot]] int32_t darkNoise(int32_t* __restrict out, int32_t n, uint32_t& state, int32_t lp,
+                                              int32_t coef) {
+	uint32_t rng = state;
+	for (const int32_t* end = out + n; out < end; out += 2) {
+#pragma GCC unroll 2
+		for (int32_t i = 0; i < 2; i++) {
+			lp = onePoleOn(lp, coef, white(rng) >> 3);
+			out[i] = lp;
+		}
 	}
-	return env;
+	state = rng;
+	return lp;
 }
 
-/// The phases after each of the next four samples
-[[gnu::always_inline]] inline U4 phases4(uint32_t phase, uint32_t inc) {
-	static constexpr uint32x4_t kLanes{1, 2, 3, 4};
-	return vmlaq_n_u32(vdupq_n_u32(phase), kLanes, inc);
+/// A band pass in place, and if it's kHigh a one-pole high pass after it (coef, q31, its state in lp). As a biquad in
+/// the transposed direct form II: one step waits on the one before for one multiply. Each input's own is done a step
+/// early, so that it never waits its turn: it reads one sample past the end.
+template <bool kHigh = false>
+[[gnu::noinline, gnu::hot]] void runBand(int32_t* __restrict x, int32_t n, std::array<int32_t, 2>& state, Direct c,
+                                         int32_t coef = 0, int32_t* __restrict lp = nullptr) {
+	auto [s1, s2] = state;
+	int32_t low = kHigh ? *lp : 0;
+	int32_t in = mul(c.in, *x);
+	for (const int32_t* end = x + n; x < end; x++) {
+		const int32_t y = (s1 + in) << 2;
+		s1 = mla(s2, c.y1, y);
+		s2 = mla(-in, c.y2, y);
+		in = mul(c.in, x[1]);
+		if constexpr (kHigh) {
+			low = onePoleOn(low, coef, y);
+			*x = y - low;
+		}
+		else {
+			*x = y;
+		}
+	}
+	state = {s1, s2};
+	if constexpr (kHigh) {
+		*lp = low;
+	}
 }
-[[gnu::always_inline]] inline F4 triangle4(U4 phase) {
-	const int32x4_t p = vqabsq_s32(vreinterpretq_s32_u32(vaddq_u32(phase, vdupq_n_u32(0x40000000u))));
-	return vsubq_f32(vcvtq_n_f32_s32(p, 30), vdupq_n_f32(1.f));
+/// A high pass in place, and if it's kSwing the swing VCA before it: a gain for each half, q30. It reads two samples past
+/// the end.
+template <bool kSwing = false>
+[[gnu::noinline, gnu::hot]] void runHigh(int32_t* __restrict x, int32_t n, std::array<int32_t, 2>& state, Direct c,
+                                         int32_t pos = 0, int32_t neg = 0) {
+	auto [s1, s2] = state;
+	auto from = [&](int32_t a) __attribute__((always_inline)) {
+		return kSwing ? mul(a, (a > 0) ? pos : neg) << 2 : a;
+	};
+	int32_t in = mul(c.in, from(x[0]));
+	int32_t next = from(x[1]);
+	for (const int32_t* end = x + n; x < end; x++) {
+		const int32_t y = (s1 + in) << 2;
+		s1 = mla(s2 - (in << 1), c.y1, y);
+		s2 = mla(in, c.y2, y);
+		in = mul(c.in, next);
+		next = from(x[2]);
+		*x = y;
+	}
+	state = {s1, s2};
 }
+/// A low pass that takes only its last two outputs, in place
+void runLow(int32_t* __restrict x, int32_t n, std::array<int32_t, 2>& state, Direct c) {
+	auto [s1, s2] = state;
+	for (const int32_t* end = x + n; x < end; x++) {
+		const int32_t y = mla(s1, c.in, *x) << 2;
+		s1 = mla(s2, c.y1, y);
+		s2 = mul(c.y2, y);
+		*x = y;
+	}
+	state = {s1, s2};
+}
+/// A one-pole high pass in place. Returns its state.
+[[gnu::noinline, gnu::hot]] int32_t runHigh1(int32_t* __restrict x, int32_t n, int32_t low, int32_t coef) {
+	for (const int32_t* end = x + n; x < end; x += 2) {
+#pragma GCC unroll 2
+		for (int32_t i = 0; i < 2; i++) {
+			low = onePoleOn(low, coef, x[i]);
+			x[i] -= low;
+		}
+	}
+	return low;
+}
+
+/// What a render function makes: floats, or whole numbers if that's what its last step makes
+struct alignas(16) Samples {
+	union {
+		Floats part;
+		std::array<int32_t, kRoom> whole;
+	};
+	bool isWhole = false;
+	Samples() {}
+	float& operator[](int32_t i) { return part[i]; }
+};
+
 [[gnu::always_inline]] inline F4 clamp4(F4 x, float lo, float hi) {
 	return vminq_f32(vmaxq_f32(x, vdupq_n_f32(lo)), vdupq_n_f32(hi));
 }
-/// The soft clip on four samples. The divide is a reciprocal estimate and two Newton steps, to a couple of bits of
-/// float.
-[[gnu::always_inline]] inline F4 softClip4(F4 x) {
-	x = clamp4(x, -3.f, 3.f);
-	const F4 x2 = vmulq_f32(x, x);
-	const F4 num = vmulq_f32(x, vaddq_f32(vdupq_n_f32(27.f), x2));
-	const F4 den = vmlaq_n_f32(vdupq_n_f32(27.f), x2, 9.f);
-	F4 r = vrecpeq_f32(den);
-	r = vmulq_f32(r, vrecpsq_f32(den, r));
-	r = vmulq_f32(r, vrecpsq_f32(den, r));
-	return vmulq_f32(num, r);
-}
-template <bool kSquared>
-[[gnu::always_inline]] inline F4 shapedWave4(U4 phase, const Voice::Wave& w) {
-	F4 t = triangle4(phase);
-	if constexpr (kSquared) {
-		t = clamp4(vmulq_n_f32(t, w.gain), -1.f, 1.f);
+/// softClip() on two fours, x (27 + x^2) / (27 + 9 x^2) as x (1 / 9 + 8 / 3 / (3 + x^2)), to 16 bits
+struct SoftClip {
+	F4 most = four::held(vdupq_n_f32(3.f));
+	F4 least = four::held(vdupq_n_f32(-3.f));
+	F4 ninth = four::held(vdupq_n_f32(1.f / 9.f));
+	F4 k = four::held(vdupq_n_f32(8.f / 3.f));
+	[[gnu::always_inline]] void operator()(F4& a, F4& b) const {
+		a = vminq_f32(vmaxq_f32(a, least), most);
+		b = vminq_f32(vmaxq_f32(b, least), most);
+		const F4 ra = four::over(vmlaq_f32(most, a, a));
+		const F4 rb = four::over(vmlaq_f32(most, b, b));
+		a = vmulq_f32(a, vmlaq_f32(ninth, ra, k));
+		b = vmulq_f32(b, vmlaq_f32(ninth, rb, k));
 	}
-	const F4 t2 = vmulq_f32(t, t);
-	return vmulq_f32(t, vmlaq_f32(vdupq_n_f32(w.c1), t2, vmlaq_n_f32(vdupq_n_f32(w.c3), t2, w.c5)));
-}
+};
 constexpr Voice::Wave kSine{1.f, kSin1, kSin3, kSin5};
 
 /// Each group's phase increment, from half the note's and what the pitch envelopes add to that
 [[gnu::always_inline]] inline uint32_t incAt(uint32_t half) {
 	return std::min(half, kMaxHalfInc) << 1;
 }
-/// The phase after n samples, and an increment for the group past the end
-inline uint32_t finish(uint32_t phase, Incs& incs, int32_t n) {
-	const int32_t groups = n >> 2;
-	for (int32_t g = 0; g < groups; g++) {
-		phase += incs[g] << 2;
+/// The phases after each sample, and on, at one increment throughout or, where they're given, one for each group
+[[gnu::noinline, gnu::hot]] void run(Phases& __restrict out, int32_t n, uint32_t& phase, uint32_t inc,
+                                     const Incs* __restrict incs) {
+	static constexpr uint32x4_t kLanes{1, 2, 3, 4};
+	if (incs == nullptr) {
+		U4 a = vmlaq_n_u32(vdupq_n_u32(phase), kLanes, inc);
+		U4 b = vaddq_u32(a, vdupq_n_u32(inc * 4));
+		const U4 on = vdupq_n_u32(inc * 8);
+		for (int32_t i = 0; i < n; i += 8) {
+			vst1q_u32(&out[i], a);
+			vst1q_u32(&out[i + 4], b);
+			a = vaddq_u32(a, on);
+			b = vaddq_u32(b, on);
+		}
+		phase += inc * static_cast<uint32_t>(n);
+		return;
 	}
-	incs[groups] = incs[groups - 1];
-	return phase;
+	U4 at = vdupq_n_u32(phase);
+	const uint32_t* from = incs->data();
+	for (int32_t i = 0; i < n; i += 4) {
+		at = vmlaq_u32(vdupq_lane_u32(vget_high_u32(at), 1), kLanes, vld1q_dup_u32(from++));
+		vst1q_u32(&out[i], at);
+	}
+	phase = out[n - 1];
 }
 
-/// An oscillator of a wave made from a triangle, at a falling envelope: the first into out, any others added
-template <bool kFirst>
-void addWave(float* __restrict out, int32_t n, uint32_t phase, const Incs& incs, const Voice::Wave& w, float env,
-             const Fall4& fall) {
-	const F4 powers = vld1q_f32(fall.data());
-	const uint32_t* inc = incs.data();
-	for (int32_t i = 0; i < n; i += 8, inc += 2) {
-		const U4 phaseA = phases4(phase, inc[0]);
-		phase += inc[0] << 2;
-		const U4 phaseB = phases4(phase, inc[1]);
-		phase += inc[1] << 2;
-		F4 a = shapedWave4<false>(phaseA, w);
-		F4 b = shapedWave4<false>(phaseB, w);
-		a = vmulq_f32(a, vmulq_n_f32(powers, env));
-		env *= fall[3];
-		b = vmulq_f32(b, vmulq_n_f32(powers, env));
-		env *= fall[3];
-		if constexpr (!kFirst) {
-			a = vaddq_f32(a, vld1q_f32(out + i));
-			b = vaddq_f32(b, vld1q_f32(out + i + 4));
-		}
-		vst1q_f32(out + i, a);
-		vst1q_f32(out + i + 4, b);
+/// An envelope over two fours, and on
+struct Fall {
+	F4 a, b;
+	float32x2_t on;
+	/// From env, whose first sample here is after one more of its falls
+	[[gnu::always_inline]] Fall(float env, const Fall4& fall) {
+		a = vmulq_n_f32(vld1q_f32(fall.data()), env);
+		b = vmulq_n_f32(a, fall[3]);
+		on = vdup_n_f32(fall[3] * fall[3]);
 	}
+	[[gnu::always_inline]] void next() {
+		a = vmulq_lane_f32(a, on, 0);
+		b = vmulq_lane_f32(b, on, 0);
+	}
+};
+/// Two at once
+inline Fall4 times(const Fall4& a, const Fall4& b) {
+	return {a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]};
+}
+/// An envelope after n more samples (a whole number of eights)
+inline float fallenBy(float env, const Fall4& fall, int32_t n) {
+	const float fall8 = fall[3] * fall[3];
+	for (; n > 0; n -= 8) {
+		env *= fall8;
+	}
+	return env;
+}
+
+/// An oscillator of a wave made from a triangle, at a falling envelope: the first into out, any others added. Returns
+/// the envelope after them.
+template <bool kFirst>
+[[gnu::noinline, gnu::hot]] float addWave(Floats& __restrict out, int32_t n, const Phases& __restrict phases,
+                                          const Voice::Wave& w, float env, float level, const Fall4& fall) {
+	const four::Sine tri;
+	const F4 c1 = vdupq_n_f32(w.c1);
+	const F4 c3 = vdupq_n_f32(w.c3);
+	const float32x2_t c5 = vdup_n_f32(w.c5);
+	Fall e(env * level, fall);
+	for (int32_t i = 0; i < n; i += 8) {
+		F4 a = tri.triangle(vld1q_u32(&phases[i]));
+		F4 b = tri.triangle(vld1q_u32(&phases[i + 4]));
+		const F4 a2 = vmulq_f32(a, a);
+		const F4 b2 = vmulq_f32(b, b);
+		a = vmulq_f32(a, e.a);
+		b = vmulq_f32(b, e.b);
+		a = vmulq_f32(a, vmlaq_f32(c1, a2, vmlaq_lane_f32(c3, a2, c5, 0)));
+		b = vmulq_f32(b, vmlaq_f32(c1, b2, vmlaq_lane_f32(c3, b2, c5, 0)));
+		e.next();
+		if constexpr (!kFirst) {
+			a = vaddq_f32(a, vld1q_f32(&out[i]));
+			b = vaddq_f32(b, vld1q_f32(&out[i + 4]));
+		}
+		vst1q_f32(&out[i], a);
+		vst1q_f32(&out[i + 4], b);
+	}
+	return fallenBy(env, fall, n);
+}
+
+/// The same of a sine whose pitch has settled. After its first sixteen samples each eight are the last by twice the
+/// cosine of how far eight move it, less the eight before.
+template <bool kFirst>
+[[gnu::noinline, gnu::hot]] float addSine(Floats& __restrict out, int32_t n, uint32_t& phase, uint32_t inc, float env,
+                                          float level, const Fall4& fall) {
+	alignas(16) Phases phases;
+	const uint32_t start = phase;
+	run(phases, 16, phase, inc, nullptr);
+	phase = start + inc * static_cast<uint32_t>(n);
+	const four::Sine sine;
+	Fall e(env * level, fall);
+	F4 a0 = vmulq_f32(sine(vld1q_u32(&phases[0])), e.a);
+	F4 b0 = vmulq_f32(sine(vld1q_u32(&phases[4])), e.b);
+	e.next();
+	F4 a1 = vmulq_f32(sine(vld1q_u32(&phases[8])), e.a);
+	F4 b1 = vmulq_f32(sine(vld1q_u32(&phases[12])), e.b);
+	const float32x2_t half = vget_low_f32(sine(vdupq_n_u32(inc * 4)));
+	const float32x2_t cosine = vmls_n_f32(vdup_n_f32(1.f), vmul_f32(half, half), 2.f);
+	const float32x2_t twice = vmul_n_f32(vmul_f32(cosine, e.on), 2.f);
+	const float32x2_t less = vmul_f32(e.on, e.on);
+	for (int32_t i = 0; i < n; i += 8) {
+		vst1q_f32(&out[i], kFirst ? a0 : vaddq_f32(vld1q_f32(&out[i]), a0));
+		vst1q_f32(&out[i + 4], kFirst ? b0 : vaddq_f32(vld1q_f32(&out[i + 4]), b0));
+		const F4 a2 = vmlsq_lane_f32(vmulq_lane_f32(a1, twice, 0), a0, less, 0);
+		const F4 b2 = vmlsq_lane_f32(vmulq_lane_f32(b1, twice, 0), b0, less, 0);
+		a0 = a1;
+		b0 = b1;
+		a1 = a2;
+		b1 = b2;
+	}
+	return fallenBy(env, fall, n);
+}
+/// Whichever of those is due, incs being nullptr once its pitch has settled
+template <bool kFirst>
+float oscillate(Floats& __restrict out, int32_t n, uint32_t& phase, uint32_t inc, const Incs* incs,
+                const Voice::Wave& w, float env, float level, const Fall4& fall) {
+	if (incs == nullptr && w.c5 == kSin5 && n >= 24) {
+		return addSine<kFirst>(out, n, phase, inc, env, level, fall);
+	}
+	alignas(16) Phases phases;
+	run(phases, n, phase, inc, incs);
+	return addWave<kFirst>(out, n, phases, w, env, level, fall);
 }
 
 /// Four samples from two made at half the rate, the ones between filled in along the line. half points at the one
@@ -760,7 +985,15 @@ template <int32_t kPoint>
 	return vcvtq_n_f32_s32(vcombine_s32(z.val[0], z.val[1]), kPoint);
 }
 
-float renderKick(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
+/// Adds whole numbers in
+void addWhole(Samples& __restrict out, const std::array<int32_t, kRoom>& __restrict x, int32_t n) {
+	for (int32_t i = 0; i < n; i += 8) {
+		vst1q_f32(&out[i], vaddq_f32(vld1q_f32(&out[i]), vcvtq_n_f32_s32(vld1q_s32(&x[i]), kBits)));
+		vst1q_f32(&out[i + 4], vaddq_f32(vld1q_f32(&out[i + 4]), vcvtq_n_f32_s32(vld1q_s32(&x[i + 4]), kBits)));
+	}
+}
+
+[[gnu::noinline, gnu::hot]] float renderKick(Voice& v, Samples& __restrict out, int32_t n, bool chunkStart) {
 	auto& s = v.s_;
 	const auto& p = v.p_.v.kick;
 	if (chunkStart) {
@@ -774,35 +1007,38 @@ float renderKick(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) 
 	}
 	Incs incs;
 	const int32_t groups = n >> 2;
-	if (s.pitchFast != 0 || s.pitchSlow != 0) {
+	const bool sweeping = s.pitchFast != 0 || s.pitchSlow != 0;
+	if (sweeping) {
+		int32_t fast = s.pitchFast;
+		int32_t slow = s.pitchSlow;
 		for (int32_t g = 0; g < groups; g++) {
-			incs[g] = incAt(p.halfInc + mul(p.d1, s.pitchFast) + mul(p.d2, s.pitchSlow));
+			incs[g] = incAt(p.halfInc + mul(p.d1, fast) + mul(p.d2, slow));
 			if (s.toBurst > 0) {
 				s.toBurst -= 4; // The 808's step holds
 			}
 			else {
-				s.pitchFast = fall(s.pitchFast, p.c1);
+				fast = fall(fast, p.c1);
 			}
-			s.pitchSlow = fall(s.pitchSlow, p.c2);
+			slow = fall(slow, p.c2);
 		}
+		s.pitchFast = fast;
+		s.pitchSlow = slow;
 	}
-	else {
-		std::fill(incs.begin(), incs.begin() + groups, incAt(p.halfInc));
-	}
-	uint32_t phase = s.phase[0];
-	s.phase[0] = finish(phase, incs, n);
+	const uint32_t before = s.phase[0];
+	alignas(16) Phases phases;
+	run(phases, n, s.phase[0], incAt(p.halfInc), sweeping ? &incs : nullptr);
 
 	const bool subbed = p.sub != 0.f;
 	std::array<int32_t, kRoom> sub;
 	if (subbed) {
 		// The sub flips on every wrap of the main oscillator (0 below), every second or every fourth
-		uint32_t at = phase;
+		uint32_t last = before;
 		uint32_t wraps = static_cast<uint32_t>(s.burst);
 		int32_t lp = s.lp[1];
 		for (int32_t i = 0; i < n; i++) {
-			const uint32_t last = at;
-			at += incs[i >> 2];
+			const uint32_t at = phases[i];
 			wraps += static_cast<uint32_t>(at < last);
+			last = at;
 			const uint32_t bit = (p.subShift == 0) ? (at >> 31) : (wraps >> (p.subShift - 1)) & 1u;
 			lp = onePoleOn(lp, p.subLp, bit ? -(1 << kBits) : (1 << kBits));
 			sub[i] = lp;
@@ -811,64 +1047,65 @@ float renderKick(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) 
 		s.lp[1] = lp;
 	}
 
-	const F4 powers = vld1q_f32(p.ampFall.data());
-	float amp = s.env[0];
-	int32_t hold = s.hold;
-	auto run = [&]<bool kPlain>() {
-		// Kept close: the compiler can't tell these stay put
-		const Voice::Wave w = p.wave;
-		const float even = p.even;
-		const float fall4 = p.ampFall[3];
-		const bool folded = !kPlain && p.foldMix != 0.f;
+	// The amp: held, then falling
+	alignas(16) Floats env;
+	{
+		const int32_t held = std::min(s.hold, n);
+		std::fill(env.begin(), env.begin() + held, s.env[0]);
+		s.hold -= held;
+		if (held < n) {
+			four::fillFall(&env[held], n - held, s.env[0] * p.ampFall[0], p.ampFall[0]);
+			s.env[0] = env[n - 1];
+		}
+	}
+	auto shape = [&]<bool kPlain>() {
+		const four::Sine tri;
+		const F4 c1 = vdupq_n_f32(p.wave.c1);
+		const F4 c3 = vdupq_n_f32(p.wave.c3);
+		const float32x2_t c5{p.wave.c5, p.even};
+		const float gain = p.wave.gain;
 		const float fold = p.fold;
 		const float foldMix = p.foldMix;
-		const uint32_t* inc = incs.data();
-		auto shape = [&](U4 ph) __attribute__((always_inline)) {
-			F4 x = shapedWave4<!kPlain>(ph, w);
-			x = vmlaq_n_f32(x, vmulq_f32(x, x), even);
-			if (folded) {
+		const float subLevel = p.sub;
+		for (int32_t i = 0; i < n; i += 8) {
+			F4 a = tri.triangle(vld1q_u32(&phases[i]));
+			F4 b = tri.triangle(vld1q_u32(&phases[i + 4]));
+			if constexpr (!kPlain) {
+				a = clamp4(vmulq_n_f32(a, gain), -1.f, 1.f);
+				b = clamp4(vmulq_n_f32(b, gain), -1.f, 1.f);
+			}
+			const F4 a2 = vmulq_f32(a, a);
+			const F4 b2 = vmulq_f32(b, b);
+			a = vmulq_f32(a, vmlaq_f32(c1, a2, vmlaq_lane_f32(c3, a2, c5, 0)));
+			b = vmulq_f32(b, vmlaq_f32(c1, b2, vmlaq_lane_f32(c3, b2, c5, 0)));
+			a = vmlaq_lane_f32(a, vmulq_f32(a, a), c5, 1);
+			b = vmlaq_lane_f32(b, vmulq_f32(b, b), c5, 1);
+			if constexpr (!kPlain) {
 				// A wavefolder: the wave read round a triangle, rounded by a cubic
-				const F4 f = triangle4(vreinterpretq_u32_s32(vcvtq_n_s32_f32(vmulq_n_f32(x, fold), 30)));
-				const F4 r = vmulq_f32(f, vmlsq_n_f32(vdupq_n_f32(1.5f), vmulq_f32(f, f), 0.5f));
-				x = vmlaq_n_f32(x, vsubq_f32(r, x), foldMix);
+				auto folded = [&](F4 x) __attribute__((always_inline)) {
+					const F4 f = tri.triangle(vreinterpretq_u32_s32(vcvtq_n_s32_f32(vmulq_n_f32(x, fold), 30)));
+					const F4 r = vmulq_f32(f, vmlsq_n_f32(vdupq_n_f32(1.5f), vmulq_f32(f, f), 0.5f));
+					return vmlaq_n_f32(x, vsubq_f32(r, x), foldMix);
+				};
+				if (foldMix != 0.f) {
+					a = folded(a);
+					b = folded(b);
+				}
+				if (subbed) {
+					a = vmlaq_n_f32(a, vcvtq_n_f32_s32(vld1q_s32(&sub[i]), kBits), subLevel);
+					b = vmlaq_n_f32(b, vcvtq_n_f32_s32(vld1q_s32(&sub[i + 4]), kBits), subLevel);
+				}
 			}
-			return x;
-		};
-		auto envelope = [&]() __attribute__((always_inline)) {
-			if (hold > 0) [[unlikely]] {
-				hold -= 4;
-				return vdupq_n_f32(amp);
-			}
-			const F4 e = vmulq_n_f32(powers, amp);
-			amp *= fall4;
-			return e;
-		};
-		for (int32_t i = 0; i < n; i += 8, inc += 2) {
-			const U4 phaseA = phases4(phase, inc[0]);
-			phase += inc[0] << 2;
-			const U4 phaseB = phases4(phase, inc[1]);
-			phase += inc[1] << 2;
-			F4 a = shape(phaseA);
-			F4 b = shape(phaseB);
-			if (subbed) {
-				a = vmlaq_n_f32(a, vcvtq_n_f32_s32(vld1q_s32(&sub[i]), kBits), p.sub);
-				b = vmlaq_n_f32(b, vcvtq_n_f32_s32(vld1q_s32(&sub[i + 4]), kBits), p.sub);
-			}
-			a = vmulq_f32(a, envelope());
-			b = vmulq_f32(b, envelope());
-			vst1q_s32(out + i, vcvtq_n_s32_f32(a, kBits));
-			vst1q_s32(out + i + 4, vcvtq_n_s32_f32(b, kBits));
+			vst1q_f32(&out[i], vmulq_f32(a, vld1q_f32(&env[i])));
+			vst1q_f32(&out[i + 4], vmulq_f32(b, vld1q_f32(&env[i + 4])));
 		}
 	};
-	if (p.wave.gain == 1.f && p.foldMix == 0.f) {
-		run.template operator()<true>();
+	if (p.wave.gain == 1.f && p.foldMix == 0.f && !subbed) {
+		shape.template operator()<true>();
 	}
 	else {
-		run.template operator()<false>();
+		shape.template operator()<false>();
 	}
-	const int32_t held = std::min(s.hold, n);
-	s.hold -= held;
-	s.env[0] = fallenBy(s.env[0], p.ampFall, n - held);
 
 	if (s.click != 0 || s.clickNoise != 0) {
 		int32_t lp = s.lp[0];
@@ -883,17 +1120,18 @@ float renderKick(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) 
 				noiseEnv = fall(noiseEnv, p.clickNoiseFall);
 			}
 			lp = onePoleOn(lp, p.clickLp, c);
-			out[i] += lp;
+			sub[i] = lp;
 		}
 		s.lp[0] = lp;
 		s.click = click;
 		s.clickNoise = noiseEnv;
+		addWhole(out, sub, n);
 	}
 	return std::max({s.env[0], static_cast<float>(levelOf(p.pulse, s.click)) * kPerOne,
 	                 static_cast<float>(levelOf(p.clickNoise, s.clickNoise)) * kPerOne});
 }
 
-float renderSnare(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
+[[gnu::noinline, gnu::hot]] float renderSnare(Voice& v, Samples& __restrict out, int32_t n, bool chunkStart) {
 	auto& s = v.s_;
 	const auto& p = v.p_.v.snare;
 	if (chunkStart) {
@@ -903,8 +1141,8 @@ float renderSnare(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart)
 		if (levelOf(p.pulse, s.click) < kGoneLevel) {
 			s.click = 0;
 		}
-		if (s.env[2] * p.noise < kGone) {
-			s.env[2] = 0.f;
+		if (s.env[2] <= p.gate || s.env[2] * p.noise < kGone) {
+			s.env[2] = 0.f; // Silent from the moment its VCA shuts
 		}
 		if (s.env[1] * p.a2 < kGone) {
 			s.env[1] = 0.f;
@@ -914,116 +1152,107 @@ float renderSnare(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart)
 	const bool upper = s.env[1] != 0.f;
 	const int32_t groups = n >> 2;
 	// The heads, their pitch moving every four samples
-	std::array<Incs, 2> incs;
-	const int32_t heads = upper ? 2 : 1;
-	if (s.pitchFast != 0) {
-		for (int32_t g = 0; g < groups; g++) {
-			for (int32_t j = 0; j < heads; j++) {
-				incs[j][g] = incAt(p.halfInc[j] + mul(p.d[j], s.pitchFast));
+	const bool sweeping = s.pitchFast != 0;
+	int32_t pitch = s.pitchFast;
+	for (int32_t j = 0; j < (upper ? 2 : 1); j++) {
+		Incs incs;
+		if (sweeping) {
+			pitch = s.pitchFast;
+			for (int32_t g = 0; g < groups; g++) {
+				incs[g] = incAt(p.halfInc[j] + mul(p.d[j], pitch));
+				pitch = fall(pitch, p.pc);
 			}
-			s.pitchFast = fall(s.pitchFast, p.pc);
 		}
+		s.env[j] = (j == 0 ? oscillate<true> : oscillate<false>)(
+		    out.part, n, s.phase[j], incAt(p.halfInc[j]), sweeping ? &incs : nullptr, p.wave, s.env[j],
+		    (j == 0) ? 1.f : p.a2, (j == 0) ? p.fall1 : p.fall2);
 	}
-	else {
-		for (int32_t j = 0; j < heads; j++) {
-			std::fill(incs[j].begin(), incs[j].begin() + groups, incAt(p.halfInc[j]));
-		}
-	}
-	alignas(16) std::array<float, kRoom> body;
-	uint32_t phase = s.phase[0];
-	s.phase[0] = finish(phase, incs[0], n);
-	addWave<true>(body.data(), n, phase, incs[0], p.wave, s.env[0], p.fall1);
-	s.env[0] = fallenBy(s.env[0], p.fall1, n);
-	if (upper) {
-		phase = s.phase[1];
-		s.phase[1] = finish(phase, incs[1], n);
-		addWave<false>(body.data(), n, phase, incs[1], p.wave, s.env[1] * p.a2, p.fall2);
-		s.env[1] = fallenBy(s.env[1], p.fall2, n);
-	}
+	s.pitchFast = pitch;
 
-	// The snappy, two samples of every four at half the rate, q24
+	// The snappy, two samples of every four at half the rate, q24, after the last one before
 	constexpr int32_t kNoiseBits = 24;
 	std::array<int32_t, kRoom / 2 + 1> half;
+	const int32_t halves = n / 2;
 	const bool clicking = s.click != 0;
-	std::array<int32_t, kRoom / 2> drawn;
+	std::array<int32_t, kRoom> stick;
 	if (clicking) {
 		// The stick, on the same noise in turn: two for the snappy, four for the stick
 		int32_t click = s.click;
 		for (int32_t i = 0; i < n; i++) {
 			if ((i & 3) == 0 && noisy) {
-				drawn[i / 2] = white(s.rng);
-				drawn[i / 2 + 1] = white(s.rng);
+				half[i / 2 + 1] = white(s.rng) >> (31 - kNoiseBits);
+				half[i / 2 + 2] = white(s.rng) >> (31 - kNoiseBits);
 			}
 			const int32_t rough = fixed(0.6f, 31) + mul(white(s.rng), fixed(0.8f, 31));
-			out[i] = mul(levelOf(p.pulse, click), rough) << 1;
+			stick[i] = mul(levelOf(p.pulse, click), rough) << 1;
 			click = fall(click, p.pulseFall);
 		}
 		s.click = click;
 	}
-	if (noisy) {
-		Voice::Svf hp = s.svf[0];
-		int32_t lp0 = s.lp[0];
-		int32_t lp1 = s.lp[1];
-		half[0] = lp1;
-		for (int32_t j = 1; j <= n / 2; j++) {
-			const SvfOut o = svf(hp, p.noiseHp, (clicking ? drawn[j - 1] : white(s.rng)) >> (31 - kNoiseBits));
-			lp0 = onePoleOn(lp0, p.noiseLp, o.hp + (mul(p.resBp, o.bp) << 3));
-			lp1 = onePoleOn(lp1, p.noiseLp, lp0); // two poles: both machines fall away above 8 kHz
-			half[j] = lp1;
+	else if (noisy) {
+		uint32_t rng = s.rng;
+		for (int32_t j = 1; j <= halves; j++) {
+			half[j] = white(rng) >> (31 - kNoiseBits);
 		}
-		s.svf[0] = hp;
-		s.lp[0] = lp0;
-		s.lp[1] = lp1;
+		s.rng = rng;
+	}
+	if (noisy) {
+		half[0] = s.lp[0];
+		{
+			auto [s1, s2] = s.filter[0];
+			const Direct c = p.noiseHp;
+			const int32_t band = p.noiseBand;
+			for (int32_t j = 1; j <= halves; j++) {
+				const int32_t in = mul(c.in, half[j]);
+				const int32_t more = mul(in, band) << 5;
+				const int32_t y = (s1 + in + more) << 2;
+				s1 = mla(s2 - (in << 1), c.y1, y);
+				s2 = mla(in - more, c.y2, y);
+				half[j] = y;
+			}
+			s.filter[0] = {s1, s2};
+		}
+		runLow(&half[1], halves, s.filter[1], p.noiseLp);
+		s.lp[0] = half[halves];
 	}
 
-	const F4 powers = vld1q_f32(p.noiseFall.data());
-	const float even = p.even;
-	const float gate = p.gate;
-	const float noiseLevel = p.noise * p.gateNorm;
-	float env = s.env[2];
-	int32_t hold = s.toBurst;
 	// The snappy's envelope: held (the 909's), then falling, through the VCA's turn-on
-	auto envelope = [&]() __attribute__((always_inline)) {
-		F4 e;
-		if (hold > 0) {
-			hold -= 4;
-			e = vdupq_n_f32(env);
-		}
-		else {
-			e = vmulq_n_f32(powers, env);
-			env *= p.noiseFall[3];
-		}
-		return vmulq_n_f32(vmaxq_f32(vsubq_f32(e, vdupq_n_f32(gate)), vdupq_n_f32(0.f)), noiseLevel);
-	};
-	for (int32_t i = 0; i < n; i += 8) {
-		F4 a = vld1q_f32(&body[i]);
-		F4 b = vld1q_f32(&body[i + 4]);
-		a = vmlaq_n_f32(a, vmulq_f32(a, a), even);
-		b = vmlaq_n_f32(b, vmulq_f32(b, b), even);
-		if (noisy) {
-			a = vmlaq_f32(a, filledIn<kNoiseBits>(&half[i / 2]), envelope());
-			b = vmlaq_f32(b, filledIn<kNoiseBits>(&half[i / 2 + 2]), envelope());
-		}
-		int32x4_t outA = vcvtq_n_s32_f32(a, kBits);
-		int32x4_t outB = vcvtq_n_s32_f32(b, kBits);
-		if (clicking) {
-			outA = vqaddq_s32(outA, vld1q_s32(out + i));
-			outB = vqaddq_s32(outB, vld1q_s32(out + i + 4));
-		}
-		vst1q_s32(out + i, outA);
-		vst1q_s32(out + i + 4, outB);
-	}
+	alignas(16) Floats env;
 	if (noisy) {
 		const int32_t held = std::min(s.toBurst, n);
+		std::fill(env.begin(), env.begin() + held, s.env[2]);
 		s.toBurst -= held;
-		s.env[2] = fallenBy(s.env[2], p.noiseFall, n - held);
+		if (held < n) {
+			four::fillFall(&env[held], n - held, s.env[2] * p.noiseFall[0], p.noiseFall[0]);
+			s.env[2] = env[n - 1];
+		}
+	}
+	const F4 none = four::held(vdupq_n_f32(0.f));
+	const F4 gate = four::held(vdupq_n_f32(p.gate));
+	const float32x2_t levels = four::held(float32x2_t{p.noise * p.gateNorm, p.even});
+	for (int32_t i = 0; i < n; i += 8) {
+		F4 a = vld1q_f32(&out[i]);
+		F4 b = vld1q_f32(&out[i + 4]);
+		a = vmlaq_lane_f32(a, vmulq_f32(a, a), levels, 1);
+		b = vmlaq_lane_f32(b, vmulq_f32(b, b), levels, 1);
+		if (noisy) {
+			const F4 ea = vmulq_lane_f32(vmaxq_f32(vsubq_f32(vld1q_f32(&env[i]), gate), none), levels, 0);
+			const F4 eb = vmulq_lane_f32(vmaxq_f32(vsubq_f32(vld1q_f32(&env[i + 4]), gate), none), levels, 0);
+			a = vmlaq_f32(a, filledIn<kNoiseBits>(&half[i / 2]), ea);
+			b = vmlaq_f32(b, filledIn<kNoiseBits>(&half[i / 2 + 2]), eb);
+		}
+		vst1q_f32(&out[i], a);
+		vst1q_f32(&out[i + 4], b);
+	}
+	if (clicking) {
+		addWhole(out, stick, n);
 	}
 
-	return std::max({s.env[0], s.env[1] * p.a2, s.env[2] * p.noise * (1.f / 1.4f),
+	return std::max({s.env[0], s.env[1] * p.a2, (s.env[2] > p.gate) ? s.env[2] * p.noise * (1.f / 1.4f) : 0.f,
 	                 static_cast<float>(levelOf(p.pulse, s.click)) * kPerOne});
 }
 
-float renderClap(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
+[[gnu::noinline, gnu::hot]] float renderClap(Voice& v, Samples& __restrict out, int32_t n, bool chunkStart) {
 	auto& s = v.s_;
 	const auto& p = v.p_.v.clap;
 	// env[0]: the burst, env[1]: the tail, env[2]: the whole clap. The noise's band passes run at half the rate (its
@@ -1082,29 +1311,44 @@ float renderClap(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) 
 	envs[0][groups] = envs[1][groups] = 0.f;
 	const bool bursting = striking || s.env[0] != 0.f;
 	const uint32_t seed = s.rng;
-	auto band = [&](int32_t j, const Voice::SvfCoefs& c, int32_t from) {
-		Voice::Svf bp = s.svf[j];
+	auto band = [&](int32_t j, std::array<int32_t, 2>& state, const Direct& c, int32_t from) {
 		uint32_t rng = seed;
+		int32_t* const x = &half[j][1];
 		half[j][0] = s.lp[j];
-		for (int32_t i = 1; i <= from; i++) {
-			white(rng);
-			half[j][i] = 0;
+		for (int32_t i = 0; i < n / 2; i++) {
+			const int32_t noise = white(rng) >> (31 - kBits);
+			x[i] = (i < from) ? 0 : noise;
 		}
-		for (int32_t i = from + 1; i <= n / 2; i++) {
-			half[j][i] = svf(bp, c, white(rng) >> (31 - kBits)).bp;
-		}
-		s.lp[j] = half[j][n / 2];
-		s.svf[j] = bp;
 		s.rng = rng;
+		runBand(x, n / 2, state, c);
+		s.lp[j] = half[j][n / 2];
 	};
 	if (bursting) {
-		band(0, p.bp, 0);
+		band(0, s.filter[0], p.bp, 0);
 	}
 	else {
 		half[0].fill(0);
 	}
-	band(1, p.tailBp, tailFrom);
+	band(1, s.filter[1], p.tailBp, tailFrom);
 
+	if (!striking) {
+		Fall tail(envs[1][0] * s.env[2] * p.level, times(p.tailFall, p.ampFall));
+		Fall burst(envs[0][0] * s.env[2] * p.level, times(p.burstFall, p.ampFall));
+		for (int32_t i = 0; i < n; i += 8) {
+			F4 a = vmulq_f32(filledIn<kBits>(&half[1][i / 2]), tail.a);
+			F4 b = vmulq_f32(filledIn<kBits>(&half[1][i / 2 + 2]), tail.b);
+			tail.next();
+			if (bursting) {
+				a = vmlaq_f32(a, filledIn<kBits>(&half[0][i / 2]), burst.a);
+				b = vmlaq_f32(b, filledIn<kBits>(&half[0][i / 2 + 2]), burst.b);
+				burst.next();
+			}
+			vst1q_f32(&out[i], a);
+			vst1q_f32(&out[i + 4], b);
+		}
+		s.env[2] = fallenBy(s.env[2], p.ampFall, n);
+		return (s.burst < p.bursts) ? s.env[2] : s.env[2] * std::max(s.env[0] * p.burstLevel, s.env[1] * p.tail);
+	}
 	const F4 powers0 = vld1q_f32(p.burstFall.data());
 	const F4 powers1 = vld1q_f32(p.tailFall.data());
 	const F4 powers2 = vld1q_f32(p.ampFall.data());
@@ -1116,13 +1360,13 @@ float renderClap(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) 
 		}
 		x = vmulq_f32(x, vmulq_n_f32(powers2, amp));
 		amp *= p.ampFall[3];
-		vst1q_s32(out + i, vcvtq_n_s32_f32(x, kBits));
+		vst1q_f32(&out[i], x);
 	}
 	s.env[2] = fallenBy(s.env[2], p.ampFall, n);
 	return (s.burst < p.bursts) ? s.env[2] : s.env[2] * std::max(s.env[0] * p.burstLevel, s.env[1] * p.tail);
 }
 
-float renderTom(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
+[[gnu::noinline, gnu::hot]] float renderTom(Voice& v, Samples& __restrict out, int32_t n, bool chunkStart) {
 	auto& s = v.s_;
 	const auto& p = v.p_.v.tom;
 	const bool bent = p.bendSemis != 0.f;
@@ -1155,8 +1399,9 @@ float renderTom(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
 	const bool noisy = s.env[1] != 0.f;
 	const bool clicking = s.click != 0;
 	const int32_t groups = n >> 2;
-	std::array<Incs, 2> incs;
-	if (s.pitchFast != 0 || bent) {
+	const bool moving = s.pitchFast != 0 || bent;
+	Incs incs;
+	if (moving) {
 		for (int32_t g = 0; g < groups; g++) {
 			uint32_t inc = std::min(p.halfInc + mul(p.d, s.pitchFast), kMaxHalfInc);
 			s.pitchFast = fall(s.pitchFast, p.pc);
@@ -1166,73 +1411,60 @@ float renderTom(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
 				      << (32 - kBendBits);
 				s.bendMul += s.bendStep;
 			}
-			incs[0][g] = incAt(inc);
+			incs[g] = incAt(inc);
 		}
 	}
-	else {
-		std::fill(incs[0].begin(), incs[0].begin() + groups, incAt(p.halfInc));
-	}
-	alignas(16) std::array<float, kRoom> body;
-	uint32_t phase = s.phase[0];
-	s.phase[0] = finish(phase, incs[0], n);
-	addWave<true>(body.data(), n, phase, incs[0], p.wave, s.env[0], p.ampFall);
-	s.env[0] = fallenBy(s.env[0], p.ampFall, n);
+	const uint32_t rest = incAt(p.halfInc);
+	const Incs* const moves = moving ? &incs : nullptr;
+	s.env[0] = oscillate<true>(out.part, n, s.phase[0], rest, moves, p.wave, s.env[0], 1.f, p.ampFall);
 	if (overtone) {
-		for (int32_t g = 0; g < groups; g++) {
-			const int32_t eighth = mul(static_cast<int32_t>(incs[0][g] >> 1), p.overtoneRatio);
-			incs[1][g] = incAt(static_cast<uint32_t>(std::min(eighth, static_cast<int32_t>(kMaxHalfInc >> 3))) << 3);
-		}
-		phase = s.phase[1];
-		s.phase[1] = finish(phase, incs[1], n);
-		addWave<false>(body.data(), n, phase, incs[1], kSine, s.env[2] * p.overtone, p.overtoneFall);
-		s.env[2] = fallenBy(s.env[2], p.overtoneFall, n);
-	}
-
-	std::array<int32_t, kRoom> skin;
-	std::array<int32_t, kRoom> stick;
-	if (noisy || clicking) {
-		int32_t lp = s.lp[0];
-		int32_t stickLp = s.lp[1];
-		for (int32_t i = 0; i < n; i++) {
-			const int32_t nz = white(s.rng);
-			lp = onePoleOn(lp, p.noiseLp, nz >> (31 - kBits));
-			skin[i] = lp;
-			if (clicking) {
-				stickLp += ((nz >> 2) - stickLp) >> 1; // q29
-				stick[i] = mul(levelOf(p.pulse, s.click), (1 << 30) + (stickLp << 1)) << 1;
-				s.click = fall(s.click, p.pulseFall);
+		auto over = [&](uint32_t inc) {
+			const int32_t eighth = mul(static_cast<int32_t>(inc >> 1), p.overtoneRatio);
+			return incAt(static_cast<uint32_t>(std::min(eighth, static_cast<int32_t>(kMaxHalfInc >> 3))) << 3);
+		};
+		if (moving) {
+			for (int32_t g = 0; g < groups; g++) {
+				incs[g] = over(incs[g]);
 			}
 		}
-		s.lp[0] = lp;
-		s.lp[1] = stickLp;
+		s.env[2] = oscillate<false>(out.part, n, s.phase[1], over(rest), moves, kSine, s.env[2], p.overtone, p.overtoneFall);
 	}
-	const F4 powers = vld1q_f32(p.noiseFall.data());
-	float env = s.env[1] * p.noise;
-	for (int32_t i = 0; i < n; i += 8) {
-		F4 a = vld1q_f32(&body[i]);
-		F4 b = vld1q_f32(&body[i + 4]);
+
+	if (noisy || clicking) {
+		std::array<int32_t, kRoom> skin; // q28
+		const uint32_t seed = s.rng;
+		s.lp[0] = darkNoise(skin.data(), n, s.rng, s.lp[0], p.noiseLp);
 		if (noisy) {
-			a = vmlaq_f32(a, vcvtq_n_f32_s32(vld1q_s32(&skin[i]), kBits), vmulq_n_f32(powers, env));
-			env *= p.noiseFall[3];
-			b = vmlaq_f32(b, vcvtq_n_f32_s32(vld1q_s32(&skin[i + 4]), kBits), vmulq_n_f32(powers, env));
-			env *= p.noiseFall[3];
+			Fall e(s.env[1] * p.noise, p.noiseFall);
+			for (int32_t i = 0; i < n; i += 8) {
+				const F4 a = vcvtq_n_f32_s32(vld1q_s32(&skin[i]), 28);
+				const F4 b = vcvtq_n_f32_s32(vld1q_s32(&skin[i + 4]), 28);
+				vst1q_f32(&out[i], vmlaq_f32(vld1q_f32(&out[i]), a, e.a));
+				vst1q_f32(&out[i + 4], vmlaq_f32(vld1q_f32(&out[i + 4]), b, e.b));
+				e.next();
+			}
+			s.env[1] = fallenBy(s.env[1], p.noiseFall, n);
 		}
-		vst1q_s32(out + i, vcvtq_n_s32_f32(a, kBits));
-		vst1q_s32(out + i + 4, vcvtq_n_s32_f32(b, kBits));
-	}
-	if (noisy) {
-		s.env[1] = fallenBy(s.env[1], p.noiseFall, n);
-	}
-	if (clicking) {
-		for (int32_t i = 0; i < n; i++) {
-			out[i] += stick[i];
+		if (clicking) {
+			// The stick, on the same noise
+			uint32_t rng = seed;
+			int32_t stickLp = s.lp[1];
+			int32_t click = s.click;
+			for (int32_t i = 0; i < n; i++) {
+				stickLp += ((white(rng) >> 2) - stickLp) >> 1; // q29
+				skin[i] = mul(levelOf(p.pulse, click), (1 << 30) + (stickLp << 1)) << 1;
+				click = fall(click, p.pulseFall);
+			}
+			s.lp[1] = stickLp;
+			s.click = click;
+			addWhole(out, skin, n);
 		}
 	}
 	return std::max({s.env[0], s.env[1] * p.noise * (1.f / 1.5f), s.env[2] * p.overtone,
 	                 static_cast<float>(levelOf(p.pulse, s.click)) * kPerOne});
 }
 
-float renderRim(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
+[[gnu::noinline, gnu::hot]] float renderRim(Voice& v, Samples& __restrict out, int32_t n, bool chunkStart) {
 	auto& s = v.s_;
 	const auto& p = v.p_.v.rim;
 	if (chunkStart) {
@@ -1251,138 +1483,128 @@ float renderRim(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
 	const bool noisy = s.env[3] != 0.f;
 	const int32_t groups = n >> 2;
 	const int32_t modes = (s.env[2] != 0.f) ? 3 : 2;
-	std::array<int32_t, kGroups> sweep;
-	if (s.pitchFast != 0) {
-		for (int32_t g = 0; g < groups; g++) {
-			sweep[g] = s.pitchFast;
-			s.pitchFast = fall(s.pitchFast, p.pc);
-		}
-	}
-	else {
-		std::fill(sweep.begin(), sweep.begin() + groups, 0);
-	}
-	alignas(16) std::array<float, kRoom> body;
+	const bool sweeping = s.pitchFast != 0;
+	int32_t pitch = s.pitchFast;
 	for (int32_t j = 0; j < modes; j++) {
 		Incs incs;
-		for (int32_t g = 0; g < groups; g++) {
-			incs[g] = incAt(p.halfInc[j] + mul(p.d[j], sweep[g]));
+		if (sweeping) {
+			pitch = s.pitchFast;
+			for (int32_t g = 0; g < groups; g++) {
+				incs[g] = incAt(p.halfInc[j] + mul(p.d[j], pitch));
+				pitch = fall(pitch, p.pc);
+			}
 		}
-		const uint32_t phase = s.phase[j];
-		s.phase[j] = finish(phase, incs, n);
-		(j == 0 ? addWave<true> : addWave<false>)(body.data(), n, phase, incs, kSine, s.env[j] * p.amp[j], p.fall[j]);
-		s.env[j] = fallenBy(s.env[j], p.fall[j], n);
+		s.env[j] = (j == 0 ? oscillate<true> : oscillate<false>)(out.part, n, s.phase[j], incAt(p.halfInc[j]),
+		                                                         sweeping ? &incs : nullptr, kSine, s.env[j], p.amp[j],
+		                                                         p.fall[j]);
 	}
-	std::array<int32_t, kRoom / 2 + 1> half;
+	s.pitchFast = pitch;
 	if (noisy) {
 		// Its high passed noise at half the rate, every other sample filled in
-		Voice::Svf hp = s.svf[0];
+		std::array<int32_t, kRoom / 2 + 1> half;
 		half[0] = s.lp[1];
 		for (int32_t j = 1; j <= n / 2; j++) {
-			half[j] = svf(hp, p.noiseHp, white(s.rng) >> (31 - kBits)).hp;
+			half[j] = white(s.rng) >> (31 - kBits);
 		}
+		runHigh(&half[1], n / 2, s.filter[0], p.noiseHp);
 		s.lp[1] = half[n / 2];
-		s.svf[0] = hp;
-	}
-	const F4 powers = vld1q_f32(p.noiseFall.data());
-	float env = s.env[3] * p.noise;
-	for (int32_t i = 0; i < n; i += 4) {
-		F4 x = vld1q_f32(&body[i]);
-		if (noisy) {
-			x = vmlaq_f32(x, filledIn<kBits>(&half[i / 2]), vmulq_n_f32(powers, env));
-			env *= p.noiseFall[3];
+		Fall e(s.env[3] * p.noise, p.noiseFall);
+		for (int32_t i = 0; i < n; i += 8) {
+			vst1q_f32(&out[i], vmlaq_f32(vld1q_f32(&out[i]), filledIn<kBits>(&half[i / 2]), e.a));
+			vst1q_f32(&out[i + 4], vmlaq_f32(vld1q_f32(&out[i + 4]), filledIn<kBits>(&half[i / 2 + 2]), e.b));
+			e.next();
 		}
-		// The 808's swing VCA clips the rim hard
-		vst1q_s32(out + i, vcvtq_n_s32_f32(softClip4(vmulq_n_f32(x, p.clipGain)), kBits));
-	}
-	if (noisy) {
 		s.env[3] = fallenBy(s.env[3], p.noiseFall, n);
 	}
-	// Then a high pass takes the thump out
-	int32_t lp = s.lp[0];
-	const int32_t coef = p.hp;
-	for (int32_t i = 0; i < n; i++) {
-		lp = onePoleOn(lp, coef, out[i]);
-		out[i] -= lp;
+	// The 808's swing VCA clips the rim hard
+	const SoftClip clip;
+	const F4 gain = vdupq_n_f32(p.clipGain);
+	for (int32_t i = 0; i < n; i += 8) {
+		F4 a = vmulq_f32(vld1q_f32(&out[i]), gain);
+		F4 b = vmulq_f32(vld1q_f32(&out[i + 4]), gain);
+		clip(a, b);
+		vst1q_s32(&out.whole[i], vcvtq_n_s32_f32(a, kBits));
+		vst1q_s32(&out.whole[i + 4], vcvtq_n_s32_f32(b, kBits));
 	}
-	s.lp[0] = lp;
+	// Then a high pass takes the thump out
+	s.lp[0] = runHigh1(out.whole.data(), n, s.lp[0], p.hp);
+	out.isWhole = true;
 	return std::max({s.env[0] * p.amp[0], s.env[1] * p.amp[1], s.env[2] * p.amp[2], s.env[3] * p.noise});
 }
 
-/// The six squares, summed and ring modulated in pairs, -1 to 1. With the grit, their 6 bit version too.
-template <bool kGritty>
-void metalSource(Voice::State& s, const Voice::MetalP& p, float* __restrict out, float* __restrict rough, int32_t n,
-                 const uint32_t* __restrict inc) {
-	// Below 0 or not, 0 or -1, added up: six squares, and the three pairs' products. A pair at a time, eight samples of
-	// it at once.
-	alignas(16) std::array<int32_t, kRoom> sums;
-	alignas(16) std::array<int32_t, kRoom> rings;
-	const F4 sumLevel = vdupq_n_f32(p.sums);
-	const F4 ringLevel = vdupq_n_f32(p.rings);
-	auto pair = [&]<int32_t kPair>() __attribute__((always_inline)) {
-		uint32_t& from = s.phase[kPair * 2];
-		uint32_t& by = s.phase[kPair * 2 + 1];
-		U4 a0 = phases4(from, inc[kPair * 2]);
-		U4 b0 = phases4(by, inc[kPair * 2 + 1]);
-		U4 a1 = vaddq_u32(a0, vdupq_n_u32(inc[kPair * 2] << 2));
-		U4 b1 = vaddq_u32(b0, vdupq_n_u32(inc[kPair * 2 + 1] << 2));
-		const U4 stepA = vdupq_n_u32(inc[kPair * 2] << 3);
-		const U4 stepB = vdupq_n_u32(inc[kPair * 2 + 1] << 3);
-		from += inc[kPair * 2] * static_cast<uint32_t>(n);
-		by += inc[kPair * 2 + 1] * static_cast<uint32_t>(n);
-		for (int32_t i = 0; i < n; i += 8) {
-			const int32x4_t sa0 = vreinterpretq_s32_u32(a0);
-			const int32x4_t sa1 = vreinterpretq_s32_u32(a1);
-			const int32x4_t sb0 = vreinterpretq_s32_u32(b0);
-			const int32x4_t sb1 = vreinterpretq_s32_u32(b1);
-			int32x4_t sum0, sum1, ring0, ring1;
-			if constexpr (kPair == 0) {
-				sum0 = vshrq_n_s32(sa0, 31);
-				sum1 = vshrq_n_s32(sa1, 31);
-				ring0 = vshrq_n_s32(veorq_s32(sa0, sb0), 31);
-				ring1 = vshrq_n_s32(veorq_s32(sa1, sb1), 31);
-			}
-			else {
-				sum0 = vsraq_n_s32(vld1q_s32(&sums[i]), sa0, 31);
-				sum1 = vsraq_n_s32(vld1q_s32(&sums[i + 4]), sa1, 31);
-				ring0 = vsraq_n_s32(vld1q_s32(&rings[i]), veorq_s32(sa0, sb0), 31);
-				ring1 = vsraq_n_s32(vld1q_s32(&rings[i + 4]), veorq_s32(sa1, sb1), 31);
-			}
-			sum0 = vsraq_n_s32(sum0, sb0, 31);
-			sum1 = vsraq_n_s32(sum1, sb1, 31);
-			a0 = vaddq_u32(a0, stepA);
-			a1 = vaddq_u32(a1, stepA);
-			b0 = vaddq_u32(b0, stepB);
-			b1 = vaddq_u32(b1, stepB);
-			if constexpr (kPair < 2) {
-				vst1q_s32(&sums[i], sum0);
-				vst1q_s32(&sums[i + 4], sum1);
-				vst1q_s32(&rings[i], ring0);
-				vst1q_s32(&rings[i + 4], ring1);
-			}
-			else {
-				F4 x0 = vmlaq_f32(vdupq_n_f32(1.f), vcvtq_f32_s32(sum0), sumLevel);
-				F4 x1 = vmlaq_f32(vdupq_n_f32(1.f), vcvtq_f32_s32(sum1), sumLevel);
-				x0 = vmlaq_f32(x0, vcvtq_f32_s32(ring0), ringLevel);
-				x1 = vmlaq_f32(x1, vcvtq_f32_s32(ring1), ringLevel);
-				vst1q_f32(out + i, x0);
-				vst1q_f32(out + i + 4, x1);
-			}
+/// A square's flips, one after another
+struct Square {
+	uint32_t at; ///< Through the half cycle, at sample k
+	int32_t k;
+	uint32_t inc, per;
+	int32_t low; ///< -1 in its lower half
+	/// On to its next flip. A sample past the end will do for any there.
+	[[gnu::always_inline]] void next(int32_t n) {
+		const int32_t whole =
+		    static_cast<int32_t>((static_cast<uint64_t>(0x80000000u - at) * per) >> 52);
+		k += whole;
+		if (k >= n) {
+			k = n + 1;
+			return;
 		}
-	};
-	pair.template operator()<0>();
-	pair.template operator()<1>();
-	pair.template operator()<2>();
-	if constexpr (kGritty) {
-		for (int32_t i = 0; i < n; i += 4) {
-			const F4 x = vld1q_f32(out + i);
-			const int32x4_t steps = vrshrq_n_s32(vcvtq_n_s32_f32(vmulq_n_f32(x, 31.f), 16), 16);
-			vst1q_f32(rough + i, vmulq_n_f32(vcvtq_f32_s32(steps), 1.f / 31.f));
+		at += static_cast<uint32_t>(whole) * inc;
+		do {
+			at += inc;
+			k++;
+		} while (static_cast<int32_t>(at) >= 0 && k <= n);
+		at &= 0x7FFFFFFFu;
+	}
+};
+/// 2^52 over each of four increments, a millionth under: how many whole steps fit in what's left of a half cycle, from
+/// the top of one long multiply. Never over, one under once in a blue moon.
+void overIncs(uint32_t* over, const uint32_t* incs) {
+	const F4 inc = vcvtq_f32_u32(vld1q_u32(incs));
+	F4 r = vrecpeq_f32(inc);
+	r = vmulq_f32(r, vrecpsq_f32(inc, r));
+	r = vmulq_f32(r, vrecpsq_f32(inc, r));
+	vst1q_u32(over, vcvtq_u32_f32(vmulq_n_f32(r, 0x1p52f * (1.f - 0x1p-20f))));
+}
+
+/// The six squares, summed and ring modulated in pairs, -1 to 1, q28. They flip only every dozens of samples, so it's
+/// the flips that are worked out, not the samples.
+[[gnu::noinline, gnu::hot]] void metalSource(Voice::State& s, const Voice::MetalP& p,
+                                             std::array<int32_t, kRoom + 1>& __restrict out, int32_t n) {
+	alignas(16) std::array<uint32_t, 8> per;
+	overIncs(per.data(), &p.inc[0]);
+	const std::array<uint32_t, 4> last{p.inc[4], p.inc[5], p.inc[4], p.inc[5]};
+	overIncs(&per[4], last.data());
+	out.fill(0);
+	const int32_t sum = fixed(p.sums, 28);
+	const int32_t ring = fixed(p.rings, 28);
+	int32_t from = 1 << 28;
+	for (int32_t j = 0; j < 6; j += 2) {
+		auto square = [&](int32_t i) __attribute__((always_inline)) {
+			const uint32_t phase = s.phase[i];
+			s.phase[i] = phase + p.inc[i] * static_cast<uint32_t>(n);
+			return Square{phase & 0x7FFFFFFFu, 0, p.inc[i], per[i], static_cast<int32_t>(phase) >> 31};
+		};
+		Square a = square(j);
+		Square b = square(j + 1);
+		from += (a.low + b.low) * sum + (a.low ^ b.low) * ring;
+		a.next(n);
+		b.next(n);
+		while (true) {
+			Square& c = (a.k <= b.k) ? a : b;
+			if (c.k > n) {
+				break;
+			}
+			// Out of its lower half is up, and into two alike is
+			const int32_t alike = a.low ^ b.low;
+			out[c.k - 1] += ((c.low != 0) ? sum : -sum) + ((alike != 0) ? ring : -ring);
+			c.low = ~c.low;
+			c.next(n);
 		}
 	}
+	out[0] += from;
 }
 
 template <bool kCymbal>
-float renderMetal(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
+[[gnu::noinline, gnu::hot]] float renderMetal(Voice& v, Samples& __restrict out, int32_t n, bool chunkStart) {
 	auto& s = v.s_;
 	const auto& p = v.p_.v.metal;
 	if (chunkStart) {
@@ -1392,174 +1614,300 @@ float renderMetal(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart)
 		if (levelOf(p.pulse, s.click) < kGoneLevel) {
 			s.click = 0;
 		}
-		if (levelOf(p.noise, s.pitchSlow) < kGoneLevel) {
-			s.pitchSlow = 0;
+		if (p.noise * s.noiseEnv < kGone) {
+			s.noiseEnv = 0.f;
 		}
-		if (levelOf(p.low, s.clickNoise) < kGoneLevel) {
-			s.clickNoise = 0;
+		if (p.low * s.lowEnv < kGone) {
+			s.lowEnv = 0.f;
 		}
 	}
-	// pitchSlow is the noise's envelope here, and clickNoise the low band's
-	const bool noisy = s.pitchSlow != 0;
+	const bool open = s.env[0] > p.gate; ///< Its VCA, which shuts long before the noise or the low band is done
+	if constexpr (!kCymbal) {
+		if (!open) {
+			s.click = 0;
+		}
+	}
+	const bool ringing = kCymbal && s.lowEnv != 0.f;
+	const bool noisy = s.noiseEnv != 0.f;
 	const bool clicking = s.click != 0;
-	const bool gritty = p.grit != 0.f;
-	alignas(16) std::array<float, kRoom> metal;
-	alignas(16) std::array<float, kRoom> rough;
-	if (s.pitchFast != 0) {
-		for (int32_t i = 0; i < n; i += 4) {
-			std::array<uint32_t, 6> inc;
-			const int32_t f = mul(p.d, s.pitchFast); // q28
-			for (int32_t j = 0; j < 6; j++) {
-				inc[j] = p.inc[j] + (static_cast<uint32_t>(mul(static_cast<int32_t>(p.inc[j]), f)) << 4);
+	const bool sounding = open || ringing; ///< Whether the squares are heard at all
+	const bool gritty = sounding && p.grit != 0.f;
+	std::array<int32_t, kRoom + 1> metal; ///< Its steps, then itself, q28
+	std::array<int32_t, kRoom> held;
+	if (!sounding) {
+		metal.fill(0);
+	}
+	else if (s.pitchFast != 0) {
+		// The drop, moving every four samples
+		int32_t last = 0;
+		for (int32_t i = 0; i < n; i++) {
+			const int32_t f = ((i & 3) == 0) ? mul(p.d, s.pitchFast) : last; // q28
+			if ((i & 3) == 0) {
+				last = f;
+				s.pitchFast = fall(s.pitchFast, p.pc);
 			}
-			metalSource<true>(s, p, &metal[i], &rough[i], 4, inc.data());
-			s.pitchFast = fall(s.pitchFast, p.pc);
+			int32_t sums = 0;
+			int32_t rings = 0;
+			int32_t before = 0;
+			for (int32_t j = 0; j < 6; j++) {
+				s.phase[j] += p.inc[j] + (static_cast<uint32_t>(mul(static_cast<int32_t>(p.inc[j]), f)) << 4);
+				const int32_t low = static_cast<int32_t>(s.phase[j]) >> 31;
+				sums += low;
+				rings += ((j & 1) != 0) ? low ^ before : 0;
+				before = low;
+			}
+			held[i] = (1 << 28) + sums * fixed(p.sums, 28) + rings * fixed(p.rings, 28);
+		}
+		int32_t was = 0;
+		for (int32_t i = 0; i < n; i++) {
+			metal[i] = held[i] - was;
+			was = held[i];
 		}
 	}
 	else {
-		(gritty ? metalSource<true> : metalSource<false>)(s, p, metal.data(), rough.data(), n, p.inc.data());
+		metalSource(s, p, metal, n);
 	}
-	if (gritty) {
-		// The 909's samples: 6 bits, held at 32 kHz
-		uint32_t phase = s.jitter;
-		uint32_t held = std::bit_cast<uint32_t>(s.held);
-		for (int32_t i = 0; i < n; i++) {
-			const uint32_t before = phase;
-			const uint32_t now = std::bit_cast<uint32_t>(rough[i]);
-			phase += p.gritInc;
-			held = (phase < before) ? now : held;
-			rough[i] = std::bit_cast<float>(held);
-		}
-		s.jitter = phase;
-		s.held = std::bit_cast<float>(held);
-	}
-	// The VCA: past its turn-on the level falls away to nothing. The hat's goes before its filters, the cymbal's after.
-	alignas(16) std::array<int32_t, kRoom> amps; ///< q27
 	{
-		const F4 powers = vld1q_f32(p.ampFall.data());
-		const float level = kCymbal ? p.high * p.gateNorm : p.gateNorm;
-		float env = s.env[0];
-		for (int32_t i = 0; i < n; i += 4) {
-			F4 a = vmulq_n_f32(powers, env);
-			env *= p.ampFall[3];
-			F4 x = vld1q_f32(&metal[i]);
-			a = vmaxq_f32(vsubq_f32(a, vdupq_n_f32(p.gate)), vdupq_n_f32(0.f));
-			a = vmulq_n_f32(a, level);
-			if (gritty) {
-				x = vmlaq_n_f32(x, vsubq_f32(vld1q_f32(&rough[i]), x), p.grit);
+		// The steps added up. The 909's samples hold theirs at 32 kHz (and are 6 bits, below).
+		int32_t now = 0;
+		if (gritty) {
+			uint32_t phase = s.jitter;
+			int32_t hold = s.held;
+			for (int32_t i = 0; i < n; i++) {
+				now += metal[i];
+				hold = __builtin_add_overflow(phase, p.gritInc, &phase) ? now : hold;
+				metal[i] = now;
+				held[i] = (hold - (hold >> 5) + (1 << 22)) >> 23; // 31 steps either way
 			}
-			if (!kCymbal) {
-				x = vmulq_f32(x, vmulq_n_f32(a, p.high));
-			}
-			if (kCymbal || clicking) {
-				vst1q_s32(&amps[i], vcvtq_n_s32_f32(a, 27));
-			}
-			vst1q_s32(out + i, vcvtq_n_s32_f32(x, kBits));
+			s.jitter = phase;
+			s.held = hold;
 		}
-		s.env[0] = env;
-	}
-	if (noisy || clicking) {
-		int32_t lp = s.lp[0];
-		int32_t env = s.pitchSlow;
-		const int32_t coef = p.noiseLp;
-		const int32_t noiseFall = p.noiseFall;
-		const int32_t level = kCymbal ? p.noise >> 1 : p.noise; // q26 for the cymbal's, whose envelope is its VCA's
-		for (int32_t i = 0; i < n; i++) {
-			const int32_t w = white(s.rng);
-			lp = onePoleOn(lp, coef, w >> 3); // q28
-			if (noisy) {
-				out[i] += mul(kCymbal ? level : levelOf(level, env), lp) << 4;
-			}
-			env = fall(env, noiseFall);
-			if (clicking) {
-				int32_t c = mul(levelOf(p.pulse, s.click), w) << 1;
-				if (!kCymbal) {
-					c = mul(c, amps[i]) << 5;
+		else if (sounding) {
+			for (int32_t i = 0; i < n; i += 4) {
+#pragma GCC unroll 4
+				for (int32_t j = i; j < i + 4; j++) {
+					now += metal[j];
+					metal[j] = now;
 				}
-				out[i] += c;
-				s.click = fall(s.click, p.pulseFall);
 			}
 		}
-		s.lp[0] = lp;
-		s.pitchSlow = noisy ? env : 0;
 	}
 
-	const int32_t swingPos = p.swingPos;
-	const int32_t swingNeg = p.swingNeg;
-	const bool swinging = p.swinging;
-	const Voice::SvfCoefs hpc = p.hp;
-	Voice::Svf hp = s.svf[1];
-	if constexpr (!kCymbal) {
-		const Voice::SvfCoefs bpc = p.bp;
-		Voice::Svf bp = s.svf[0];
-		for (int32_t i = 0; i < n; i++) {
-			int32_t x = svf(bp, bpc, out[i]).bp;
-			if (swinging) {
-				x = mul(x, (x > 0) ? swingPos : swingNeg) << 2;
+	std::array<int32_t, kRoom> dark;
+	const uint32_t seed = s.rng;
+	if (noisy || clicking) {
+		s.lp[0] = darkNoise(dark.data(), n, s.rng, s.lp[0], p.noiseLp);
+	}
+	// The VCA: past its turn-on the level falls away to nothing. The hat's goes before its filters, the cymbal's after.
+	alignas(16) Floats amps;
+	int32_t* const x = out.whole.data();
+	out.isWhole = true;
+	{
+		Fall e(s.env[0], p.ampFall);
+		s.env[0] = fallenBy(s.env[0], p.ampFall, n);
+		// The cymbal's noise has no envelope of its own but its VCA's
+		const Fall4 noiseFall = fall4(kCymbal ? 1.f : p.noiseFall);
+		Fall noise(noisy ? (kCymbal ? p.noise : p.noise * s.noiseEnv) : 0.f, noiseFall);
+		const F4 none = four::held(vdupq_n_f32(0.f));
+		const F4 gate = four::held(vdupq_n_f32(p.gate));
+		const float32x2_t level{p.high * p.gateNorm, p.gateNorm};
+		const float32x2_t grit{p.grit * (1.f / 31.f), 1.f - p.grit};
+		auto rough = [&](F4 x, const int32_t* from) __attribute__((always_inline)) {
+			return vmlaq_lane_f32(vmulq_lane_f32(x, grit, 1), vcvtq_f32_s32(vld1q_s32(from)), grit, 0);
+		};
+		for (int32_t i = 0; i < n; i += 8) {
+			const F4 a = vmaxq_f32(vsubq_f32(e.a, gate), none);
+			const F4 b = vmaxq_f32(vsubq_f32(e.b, gate), none);
+			e.next();
+			F4 xa = vcvtq_n_f32_s32(vld1q_s32(&metal[i]), 28);
+			F4 xb = vcvtq_n_f32_s32(vld1q_s32(&metal[i + 4]), 28);
+			if (gritty) {
+				xa = rough(xa, &held[i]);
+				xb = rough(xb, &held[i + 4]);
 			}
-			out[i] = svf(hp, hpc, x).hp;
+			if (kCymbal || clicking) {
+				vst1q_f32(&amps[i], vmulq_lane_f32(a, level, kCymbal ? 0 : 1));
+				vst1q_f32(&amps[i + 4], vmulq_lane_f32(b, level, kCymbal ? 0 : 1));
+			}
+			if constexpr (!kCymbal) {
+				xa = vmulq_f32(xa, vmulq_lane_f32(a, level, 0));
+				xb = vmulq_f32(xb, vmulq_lane_f32(b, level, 0));
+			}
+			if (noisy) {
+				xa = vmlaq_f32(xa, vcvtq_n_f32_s32(vld1q_s32(&dark[i]), 28), noise.a);
+				xb = vmlaq_f32(xb, vcvtq_n_f32_s32(vld1q_s32(&dark[i + 4]), 28), noise.b);
+				noise.next();
+			}
+			vst1q_s32(&x[i], vcvtq_n_s32_f32(xa, kBits));
+			vst1q_s32(&x[i + 4], vcvtq_n_s32_f32(xb, kBits));
 		}
-		s.svf[0] = bp;
+		if (noisy) {
+			s.noiseEnv = fallenBy(s.noiseEnv, kCymbal ? p.ampFall : noiseFall, n);
+		}
+	}
+	if (clicking) {
+		// The stick, on the same noise
+		uint32_t rng = seed;
+		int32_t click = s.click;
+		for (int32_t i = 0; i < n; i++) {
+			dark[i] = mul(levelOf(p.pulse, click), white(rng)) << 1;
+			click = fall(click, p.pulseFall);
+		}
+		s.click = click;
+		for (int32_t i = 0; i < n; i += 4) {
+			int32x4_t c = vld1q_s32(&dark[i]);
+			if constexpr (!kCymbal) {
+				c = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_s32(c), vld1q_f32(&amps[i])));
+			}
+			vst1q_s32(&x[i], vaddq_s32(vld1q_s32(&x[i]), c));
+		}
+	}
+
+	if constexpr (!kCymbal) {
+		runBand(x, n, s.filter[0], p.bp);
+		if (p.swinging) {
+			runHigh<true>(x, n, s.filter[1], p.hp, p.swingPos, p.swingNeg);
+		}
+		else {
+			runHigh(x, n, s.filter[1], p.hp);
+		}
 	}
 	else {
 		std::array<int32_t, kRoom> low;
-		const bool ringing = s.clickNoise != 0;
 		if (ringing) {
-			// The low band, then its own high pass (one pole)
-			const Voice::SvfCoefs bpc = p.bp;
-			Voice::Svf bp = s.svf[0];
-			int32_t lp = s.lp[2];
-			int32_t env = s.clickNoise;
-			for (int32_t i = 0; i < n; i++) {
-				const int32_t b = svf(bp, bpc, out[i]).bp;
-				lp = onePoleOn(lp, p.lowHp, b);
-				low[i] = mul(levelOf(p.low, env), b - lp) << 6;
-				env = fall(env, p.lowFall);
-			}
-			s.svf[0] = bp;
-			s.lp[2] = lp;
-			s.clickNoise = env;
+			// The low band, then its own high pass
+			low = out.whole;
+			runBand<true>(low.data(), n, s.filter[0], p.bp, p.lowHp, &s.low);
 		}
-		int32_t dc = s.lp[1];
-		for (int32_t i = 0; i < n; i++) {
-			int32_t hi = mul(svf(hp, hpc, out[i]).hp, amps[i]) << 5;
-			if (swinging) {
-				// The swing VCA, then a DC blocker for what its lopsided gain leaves behind
-				hi = mul(hi, (hi > 0) ? swingPos : swingNeg) << 2;
-				dc = onePoleOn(dc, fixed(0.01f, 31), hi);
-				hi -= dc;
-			}
-			out[i] = hi;
+		if (open) {
+			runHigh(x, n, s.filter[1], p.hp);
 		}
-		s.lp[1] = dc;
-		if (ringing) {
-			for (int32_t i = 0; i < n; i++) {
-				out[i] += low[i];
+		if (open && p.swinging) {
+			// The swing VCA's gain on either half, as one on the sample and one on its size
+			const float pos = static_cast<float>(p.swingPos) * 0x1p-31f;
+			const float neg = static_cast<float>(p.swingNeg) * 0x1p-31f;
+			const float32x2_t swing{pos + neg, pos - neg};
+			for (int32_t i = 0; i < n; i += 4) {
+				const F4 hi = vmulq_f32(vcvtq_f32_s32(vld1q_s32(&x[i])), vld1q_f32(&amps[i]));
+				vst1q_s32(&x[i], vcvtq_s32_f32(vmlaq_lane_f32(vmulq_lane_f32(hi, swing, 0), vabsq_f32(hi), swing, 1)));
+			}
+			// A DC blocker for what its lopsided gain leaves behind
+			s.dc = runHigh1(x, n, s.dc, fixed(0.01f, 31));
+		}
+		if (!open || !p.swinging || ringing) {
+			const Fall4 lowFall = fall4(p.lowFall);
+			Fall e(ringing ? s.lowEnv * p.low / p.lowFall : 0.f, lowFall);
+			for (int32_t i = 0; i < n; i += 8) {
+				F4 a = vdupq_n_f32(0.f);
+				F4 b = a;
+				if (open) {
+					a = vcvtq_n_f32_s32(vld1q_s32(&x[i]), kBits);
+					b = vcvtq_n_f32_s32(vld1q_s32(&x[i + 4]), kBits);
+					if (!p.swinging) {
+						a = vmulq_f32(a, vld1q_f32(&amps[i]));
+						b = vmulq_f32(b, vld1q_f32(&amps[i + 4]));
+					}
+				}
+				if (ringing) {
+					a = vmlaq_f32(a, vcvtq_n_f32_s32(vld1q_s32(&low[i]), kBits), e.a);
+					b = vmlaq_f32(b, vcvtq_n_f32_s32(vld1q_s32(&low[i + 4]), kBits), e.b);
+					e.next();
+				}
+				vst1q_f32(&out[i], a);
+				vst1q_f32(&out[i + 4], b);
+			}
+			out.isWhole = false;
+			if (ringing) {
+				s.lowEnv = fallenBy(s.lowEnv, lowFall, n);
 			}
 		}
 	}
-	s.svf[1] = hp;
 	// The high band (with the noise in it) at its level, the low band at its, as they were before the trim
-	const float trims = p.untrim * kPerOne;
-	const float sourceTrims = kCymbal ? kPerOne : trims;
-	return std::max({s.env[0] * p.high * p.untrim, static_cast<float>(levelOf(p.low, s.clickNoise)) * trims,
-	                 static_cast<float>(levelOf(p.noise, s.pitchSlow)) * sourceTrims * 0.5f,
-	                 static_cast<float>(levelOf(p.pulse, s.click)) * sourceTrims * 0.25f});
-}
-
-/// A band limited square, q26: softened by the square of how near the closest edge is, within a sample either side
-[[gnu::always_inline]] inline int32_t softSquare(uint32_t phase, uint32_t inc, float perInc) {
-	int32_t x = (1 << kBits) ^ (static_cast<int32_t>(phase) >> 31);
-	const uint32_t twice = static_cast<uint32_t>(std::abs(static_cast<int32_t>(phase << 1)));
-	if (twice < inc << 1) [[unlikely]] {
-		const float away = 1.f - static_cast<float>(twice) * perInc;
-		const int32_t soft = static_cast<int32_t>(away * away * (1 << kBits));
-		x += (x < 0) ? soft : -soft;
+	const float sourceTrim = kCymbal ? 1.f : p.untrim;
+	if (kCymbal && !open && s.lowEnv == 0.f) {
+		return 0.f;
 	}
-	return x;
+	return std::max({(s.env[0] > p.gate) ? s.env[0] * p.high * p.untrim : 0.f, p.low * s.lowEnv * p.untrim,
+	                 p.noise * s.noiseEnv * sourceTrim * (open ? 0.5f : 1.f), // alone, it's heard to its end
+	                 static_cast<float>(levelOf(p.pulse, s.click)) * kPerOne * sourceTrim * 0.25f});
 }
 
-float renderBell(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) {
+/// The cowbell's two band limited squares, halved, q24: softened by the square of how near the closest edge is, within a
+/// sample either side. By their flips again.
+[[gnu::noinline, gnu::hot]] void bellSquares(Voice::State& s, const Voice::BellP& p, int32_t* __restrict out,
+                                             int32_t n) {
+	const std::array<uint32_t, 4> incs{p.inc[0], p.inc[1], p.inc[0], p.inc[1]};
+	alignas(16) std::array<uint32_t, 4> per;
+	overIncs(per.data(), incs.data());
+	std::array<int32_t, kRoom + 4> step{}; ///< from the sample before the first
+	constexpr int32_t kHalf = 1 << (kBits - 3);
+	int32_t now = 0;
+	for (int32_t j = 0; j < 2; j++) {
+		const uint32_t phase = s.phase[j];
+		s.phase[j] = phase + p.inc[j] * static_cast<uint32_t>(n);
+		Square a{phase & 0x7FFFFFFFu, 0, p.inc[j], per[j], static_cast<int32_t>(phase) >> 31};
+		int32_t to = (a.low != 0) ? kHalf : -kHalf; ///< Where it flips to next
+		now -= to;
+		for (a.next(n + 1); a.k <= n + 1; a.next(n + 1)) {
+			// How far past the edge its first sample is, and short of it the last one before, of 2^15
+			const auto past = static_cast<int32_t>((static_cast<uint64_t>(a.at) * per[j]) >> 37);
+			const int32_t left = (1 << 15) - past;
+			const int32_t before = (to >> 23) * ((past * past) >> (30 - (kBits - 3)));
+			const int32_t after = (to >> 23) * ((left * left) >> (30 - (kBits - 3)));
+			step[a.k - 1] += before;
+			step[a.k] += 2 * to - before - after;
+			step[a.k + 1] += after;
+			to = -to;
+		}
+	}
+	now += step[0];
+	for (int32_t i = 0; i < n; i += 4) {
+#pragma GCC unroll 4
+		for (int32_t j = i; j < i + 4; j++) {
+			now += step[j + 1];
+			out[j] = now;
+		}
+	}
+}
+/// The same while they sweep, or rounded towards triangles and ring modulated
+[[gnu::noinline]] void bellWaves(Voice::State& s, const Voice::BellP& p, int32_t* __restrict out, int32_t n) {
+	const bool sweeping = s.pitchFast != 0;
+	int32_t pitch = s.pitchFast;
+	std::array<Phases, 2> phases;
+	for (int32_t j = 0; j < 2; j++) {
+		Incs incs;
+		if (sweeping) {
+			pitch = s.pitchFast;
+			for (int32_t g = 0; g < (n >> 2); g++) {
+				incs[g] = p.inc[j] + (static_cast<uint32_t>(mul(p.d[j], pitch)) << 1);
+				pitch = fall(pitch, p.pc);
+			}
+		}
+		run(phases[j], n, s.phase[j], p.inc[j], sweeping ? &incs : nullptr);
+	}
+	s.pitchFast = pitch;
+	const four::Sine tri;
+	const F4 none = four::held(vdupq_n_f32(0.f));
+	const U4 top = four::held(vdupq_n_u32(1u << 31));
+	// How near the closest edge is: 1 at it, 0 a sample away
+	const float32x2_t per = four::held(float32x2_t{p.perInc[0] * 0x1p31f, p.perInc[1] * 0x1p31f});
+	const float32x2_t blend = four::held(float32x2_t{p.shape, p.ring});
+	auto square = [&]<int32_t kLane>(U4 phase) __attribute__((always_inline)) {
+		const F4 away = vabsq_f32(vcvtq_n_f32_s32(vreinterpretq_s32_u32(vshlq_n_u32(phase, 1)), 31));
+		const F4 near = vmaxq_f32(vmlsq_lane_f32(tri.one, away, per, kLane), none);
+		const F4 x = vbslq_f32(top, vreinterpretq_f32_u32(phase), vmlsq_f32(tri.one, near, near));
+		return vmlaq_lane_f32(x, vsubq_f32(tri.triangle(phase), x), blend, 0);
+	};
+	for (int32_t i = 0; i < n; i += 4) {
+		const F4 a = square.template operator()<0>(vld1q_u32(&phases[0][i]));
+		const F4 b = square.template operator()<1>(vld1q_u32(&phases[1][i]));
+		F4 x = vmulq_n_f32(vaddq_f32(a, b), 0.5f);
+		x = vmlaq_lane_f32(x, vsubq_f32(vmulq_f32(a, b), x), blend, 1);
+		vst1q_s32(&out[i], vcvtq_n_s32_f32(x, kBits - 2));
+	}
+}
+
+[[gnu::noinline, gnu::hot]] float renderBell(Voice& v, Samples& __restrict out, int32_t n, bool chunkStart) {
 	auto& s = v.s_;
 	const auto& p = v.p_.v.bell;
 	if (chunkStart) {
@@ -1570,64 +1918,39 @@ float renderBell(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) 
 			s.click = 0;
 		}
 	}
-	const bool clicking = s.click != 0;
-	const bool sweeping = s.pitchFast != 0;
-	std::array<uint32_t, 2> phase{s.phase[0], s.phase[1]};
-	Voice::Svf bp = s.svf[0];
-	const Voice::SvfCoefs bpc = p.bp;
-	auto run = [&]<bool kPlain>() {
-		std::array<uint32_t, 2> inc = p.inc;
-		const std::array<uint32_t, 2> edge = p.inc;
-		const std::array<float, 2> perInc = p.perInc;
-		for (int32_t i = 0; i < n; i++) {
-			if (sweeping && (i & 3) == 0) {
-				for (int32_t j = 0; j < 2; j++) {
-					inc[j] = p.inc[j] + (static_cast<uint32_t>(mul(p.d[j], s.pitchFast)) << 1);
-				}
-				s.pitchFast = fall(s.pitchFast, p.pc);
-			}
-			phase[0] += inc[0];
-			phase[1] += inc[1];
-			int32_t a = softSquare(phase[0], edge[0], perInc[0]);
-			int32_t b = softSquare(phase[1], edge[1], perInc[1]);
-			if constexpr (!kPlain) {
-				auto triangle = [](uint32_t ph) __attribute__((always_inline)) {
-					const int32_t t = static_cast<int32_t>(ph + 0x40000000u) >> 4;
-					return (t < 0 ? -t : t) - (1 << kBits); // 0 to 2^27, less 2^26
-				};
-				a = mla(a, p.shape, (triangle(phase[0]) - a) << 1);
-				b = mla(b, p.shape, (triangle(phase[1]) - b) << 1);
-			}
-			int32_t x = (a + b) >> 1;
-			if constexpr (!kPlain) {
-				x = mla(x, p.ring, (mul(a << 3, b << 3) - x) << 1);
-			}
-			if (clicking) {
-				x += mul(levelOf(p.pulse, s.click), white(s.rng)) << 1;
-				s.click = fall(s.click, p.pulseFall);
-			}
-			out[i] = svf(bp, bpc, x >> 2).bp; // two bits down: near the top of its range the filter rings past +-32
-		}
-	};
-	if (p.shape == 0 && p.ring == 0) {
-		run.template operator()<true>();
+	// Two bits down: near the top of its range the filter rings past +-32
+	int32_t* const x = out.whole.data();
+	out.isWhole = false;
+	if (s.pitchFast == 0 && p.shape == 0.f && p.ring == 0.f && std::max(p.inc[0], p.inc[1]) < (1u << 30)) {
+		bellSquares(s, p, x, n);
 	}
 	else {
-		run.template operator()<false>();
+		bellWaves(s, p, x, n);
 	}
-	s.phase[0] = phase[0];
-	s.phase[1] = phase[1];
-	s.svf[0] = bp;
+	if (s.click != 0) {
+		int32_t click = s.click;
+		for (int32_t i = 0; i < n; i++) {
+			x[i] += mul(levelOf(p.pulse, click), white(s.rng)) >> 1;
+			click = fall(click, p.pulseFall);
+		}
+		s.click = click;
+	}
+	runBand(x, n, s.filter[0], p.bp);
 
-	const F4 powers0 = vmulq_n_f32(vld1q_f32(p.slowFall.data()), 1.f / p.slowFall[0]);
-	const F4 powers1 = vmulq_n_f32(vld1q_f32(p.fastFall.data()), 1.f / p.fastFall[0]);
-	float slow = s.env[0] * (1.f - p.fast);
-	float fast = s.env[1] * p.fast;
-	for (int32_t i = 0; i < n; i += 4) {
-		const F4 env = vmlaq_n_f32(vmulq_n_f32(powers0, slow), powers1, fast);
-		slow *= p.slowFall[3];
-		fast *= p.fastFall[3];
-		vst1q_s32(out + i, vcvtq_n_s32_f32(vmulq_f32(vcvtq_n_f32_s32(vld1q_s32(out + i), kBits - 2), env), kBits));
+	Fall slow(s.env[0] * (1.f - p.fast) / p.slowFall[0], p.slowFall);
+	const bool striking = s.env[1] * p.fast > 1e-6f;
+	Fall fast(s.env[1] * p.fast / p.fastFall[0], p.fastFall);
+	for (int32_t i = 0; i < n; i += 8) {
+		F4 a = slow.a;
+		F4 b = slow.b;
+		slow.next();
+		if (striking) {
+			a = vaddq_f32(a, fast.a);
+			b = vaddq_f32(b, fast.b);
+			fast.next();
+		}
+		vst1q_f32(&out[i], vmulq_f32(vcvtq_n_f32_s32(vld1q_s32(&x[i]), kBits - 2), a));
+		vst1q_f32(&out[i + 4], vmulq_f32(vcvtq_n_f32_s32(vld1q_s32(&x[i + 4]), kBits - 2), b));
 	}
 	s.env[0] = fallenBy(s.env[0], p.slowFall, n);
 	s.env[1] = fallenBy(s.env[1], p.fastFall, n);
@@ -1636,17 +1959,57 @@ float renderBell(Voice& v, int32_t* __restrict out, int32_t n, bool chunkStart) 
 }
 
 /// Punch: a soft clipper driven up to three times over at the start, easing back to clean, made up so a full scale peak
-/// stays full scale. It moves in steps of four samples, which its slow ease can't hear, so it costs one divide per
-/// four. In place, at the voice's trim, returning its envelope as of the end.
-float punch(int32_t* buf, int32_t n, float env, float coef4, float trim) {
-	for (int32_t i = 0; i < n; i += 4) {
-		const float drive = 1.f + 2.f * env;
-		F4 x = vcvtq_n_f32_s32(vld1q_s32(buf + i), kBits);
-		x = vmulq_n_f32(softClip4(vmulq_n_f32(x, drive * trim)), 1.f / (softClip(drive) * trim));
-		vst1q_s32(buf + i, vcvtq_n_s32_f32(x, kBits));
-		env *= coef4;
+/// stays full scale. It moves in steps of four samples, which its slow ease can't hear. In place, at the voice's trim,
+/// returning its envelope as of the end.
+float punch(Samples& __restrict buf, int32_t n, float env, float coef4, float trim) {
+	const SoftClip clip;
+	for (int32_t i = 0; i < n; i += 8) {
+		// Its drive over two groups, and one over what that makes of full scale: d (27 + d^2) / (27 + 9 d^2) turned over
+		const float32x2_t envs{env, env * coef4};
+		const float32x2_t drive = vmla_n_f32(vdup_n_f32(1.f), envs, 2.f);
+		const float32x2_t d2 = vmul_f32(drive, drive);
+		const float32x2_t under = vmul_f32(drive, vmla_f32(vdup_n_f32(27.f), d2, vdup_n_f32(1.f)));
+		float32x2_t made = vrecpe_f32(under);
+		made = vmul_f32(made, vrecps_f32(under, made));
+		made = vmul_f32(made, vrecps_f32(under, made));
+		made = vmul_n_f32(vmul_f32(made, vmla_n_f32(vdup_n_f32(27.f), d2, 9.f)), 1.f / trim);
+		const float32x2_t in = vmul_n_f32(drive, trim);
+		F4 a = vmulq_lane_f32(vld1q_f32(&buf[i]), in, 0);
+		F4 b = vmulq_lane_f32(vld1q_f32(&buf[i + 4]), in, 1);
+		clip(a, b);
+		vst1q_f32(&buf[i], vmulq_lane_f32(a, made, 0));
+		vst1q_f32(&buf[i + 4], vmulq_lane_f32(b, made, 1));
+		env *= coef4 * coef4;
 	}
 	return env;
+}
+
+/// Whole numbers to floats, in place
+void toFloats(Samples& x, int32_t n) {
+	for (int32_t i = 0; x.isWhole && i < n; i += 4) {
+		vst1q_f32(&x[i], vcvtq_n_f32_s32(vld1q_s32(&x.whole[i]), kBits));
+	}
+	x.isWhole = false;
+}
+
+/// The level trim, and the drive after the envelopes, so the tail cleans up as it dies away, into q31 (1 = full scale,
+/// where it clips)
+template <bool kDriven, bool kWhole>
+[[gnu::noinline, gnu::hot]] void finish(const Samples& __restrict in, int32_t* __restrict out, int32_t n, float gain) {
+	const SoftClip clip;
+	const float32x2_t g = vdup_n_f32(kWhole ? gain * kPerOne : gain);
+	auto at = [&](int32_t i) __attribute__((always_inline)) {
+		return vmulq_lane_f32(kWhole ? vcvtq_f32_s32(vld1q_s32(&in.whole[i])) : vld1q_f32(&in.part[i]), g, 0);
+	};
+	for (int32_t i = 0; i < n; i += 8) {
+		F4 a = at(i);
+		F4 b = at(i + 4);
+		if constexpr (kDriven) {
+			clip(a, b);
+		}
+		vst1q_s32(out + i, vcvtq_n_s32_f32(a, 31));
+		vst1q_s32(out + i + 4, vcvtq_n_s32_f32(b, 31));
+	}
 }
 
 } // namespace
@@ -1691,8 +2054,39 @@ void Voice::reset() {
 	level_ = 0.f;
 }
 
+/// A voice's filters
+static std::array<FilterStates, 2> filtersOf(const Voice::Prepared& p) {
+	switch (p.kind) {
+	case Kind::SNARE: {
+		// The noise's high pass with its band pass mixed in, and its two one poles: the first's state adds to the second's
+		const auto& f = p.v.snare;
+		FilterStates poles;
+		poles.a = poles.b = static_cast<float>(f.noiseLp.y1) * 0x1p-31f;
+		poles.a *= 1.f - poles.a;
+		poles.c = 0.f;
+		poles.d = -poles.b * poles.b;
+		const float g = std::sqrt(steadyOf(f.noiseHp) * 0.25f / static_cast<float>(f.noiseHp.in));
+		return {FilterStates(f.noiseHp, static_cast<float>(f.noiseBand) * 0x1p-27f / g, 1.f), poles};
+	}
+	case Kind::CLAP:
+		return {FilterStates(p.v.clap.bp, 1.f, 0.f), FilterStates(p.v.clap.tailBp, 1.f, 0.f)};
+	case Kind::RIM:
+		return {FilterStates(p.v.rim.noiseHp, 0.f, 1.f), {}};
+	case Kind::HAT:
+	case Kind::CYMBAL:
+		return {FilterStates(p.v.metal.bp, 1.f, 0.f), FilterStates(p.v.metal.hp, 0.f, 1.f)};
+	case Kind::COWBELL:
+		return {FilterStates(p.v.bell.bp, 1.f, 0.f), {}};
+	default:
+		return {};
+	}
+}
+
 void Voice::prepare(Kind kind, uint32_t phaseIncrement, float sampleRate) {
 	const Knobs& k = settings_.knob;
+	const auto& f = s_.filter;
+	const bool running = prepared_ && kind == p_.kind && (f[0][0] | f[0][1] | f[1][0] | f[1][1]) != 0;
+	const std::array<FilterStates, 2> before = running ? filtersOf(p_) : std::array<FilterStates, 2>{};
 	p_.phaseIncrement = phaseIncrement;
 	p_.sampleRate = sampleRate;
 	p_.kind = kind;
@@ -1743,6 +2137,11 @@ void Voice::prepare(Kind kind, uint32_t phaseIncrement, float sampleRate) {
 	case Kind::NUM_KINDS:
 		break;
 	}
+	if (running) {
+		const std::array<FilterStates, 2> after = filtersOf(p_);
+		carry(s_.filter[0], before[0], after[0]);
+		carry(s_.filter[1], before[1], after[1]);
+	}
 }
 
 void Voice::start(Kind kind, uint32_t phaseIncrement, float sampleRate) {
@@ -1757,6 +2156,9 @@ void Voice::start(Kind kind, uint32_t phaseIncrement, float sampleRate) {
 	s_.punchEnv = 1.f;
 	s_.crushPhase = 0xFFFFFFFFu; // so the crush takes its first sample at once
 	s_.toBurst = 1;
+	if (kind == Kind::HAT || kind == Kind::CYMBAL) {
+		s_.noiseEnv = s_.lowEnv = 1.f;
+	}
 	if (kind == Kind::CLAP) {
 		s_.env[0] = s_.env[1] = 0.f; // The bursts and tail start when they're struck
 	}
@@ -1795,7 +2197,7 @@ void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* 
 	}
 	// The voice runs in groups of four samples counted from the note's start, so its envelopes can step and its
 	// oscillators run four at a time, and sound the same whatever numSamples is
-	alignas(16) std::array<int32_t, kRoom> buf;
+	Samples buf;
 	while (numSamples > 0) {
 		const int32_t offset = static_cast<int32_t>(pos_ % kChunk);
 		const int32_t n = std::min(numSamples, kChunk - offset);
@@ -1805,60 +2207,55 @@ void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* 
 		}
 
 		float level = 0.f;
+		buf.isWhole = false;
 		switch (kind_) {
 		case Kind::KICK:
-			level = renderKick(*this, buf.data(), n, chunkStart);
+			level = renderKick(*this, buf, n, chunkStart);
 			break;
 		case Kind::SNARE:
-			level = renderSnare(*this, buf.data(), n, chunkStart);
+			level = renderSnare(*this, buf, n, chunkStart);
 			break;
 		case Kind::CLAP:
-			level = renderClap(*this, buf.data(), n, chunkStart);
+			level = renderClap(*this, buf, n, chunkStart);
 			break;
 		case Kind::TOM:
-			level = renderTom(*this, buf.data(), n, chunkStart);
+			level = renderTom(*this, buf, n, chunkStart);
 			break;
 		case Kind::RIM:
-			level = renderRim(*this, buf.data(), n, chunkStart);
+			level = renderRim(*this, buf, n, chunkStart);
 			break;
 		case Kind::HAT:
-			level = renderMetal<false>(*this, buf.data(), n, chunkStart);
+			level = renderMetal<false>(*this, buf, n, chunkStart);
 			break;
 		case Kind::CYMBAL:
-			level = renderMetal<true>(*this, buf.data(), n, chunkStart);
+			level = renderMetal<true>(*this, buf, n, chunkStart);
 			break;
 		case Kind::COWBELL:
-			level = renderBell(*this, buf.data(), n, chunkStart);
+			level = renderBell(*this, buf, n, chunkStart);
 			break;
 		default:
-			buf.fill(0);
+			buf.part.fill(0.f);
 			break;
 		}
 
+		const bool punching = p_.punch && s_.punchEnv > 1e-3f;
+		if (p_.crushing || ending_ || punching) {
+			toFloats(buf, n);
+		}
 		if (p_.crushing) {
 			// Held for a number of samples, and its bits cut
-			const float toSteps = p_.crushInvStep * kPerOne;
-			for (int32_t i = 0; i < n; i++) {
-				const uint32_t before = s_.crushPhase;
-				s_.crushPhase += p_.crushInc;
-				if (s_.crushPhase < before) {
-					s_.crushHeld = fixed(roundFast(static_cast<float>(buf[i]) * toSteps) * p_.crushStep, kBits);
-				}
-				buf[i] = s_.crushHeld;
-			}
+			four::crush(buf.part.data(), n, p_.crushInvStep, p_.crushStep, s_.crushPhase, p_.crushInc, s_.crushHeld);
 		}
 		if (ending_) {
 			for (int32_t i = 0; i < n; i++) {
-				buf[i] = (buf[i] / kChunk) * (kChunk - offset - i);
+				buf[i] *= static_cast<float>(kChunk - offset - i) * (1.f / kChunk);
 			}
 		}
 		// Punch eases off to nothing in about a fifth of a second, then costs nothing
-		s_.punchEnv =
-		    (p_.punch && s_.punchEnv > 1e-3f) ? punch(buf.data(), n, s_.punchEnv, p_.punchCoef4, p_.trim) : 0.f;
-		// Level trim, then drive after the envelopes, so the tail cleans up as it dies away
-		static constexpr std::array<float, 4> kStill{1.f, 1.f, 1.f, 1.f};
-		(p_.driven ? whole::output<true, false> : whole::output<false, false>)(buf.data(), out, n, p_.trim * kPerOne,
-		                                                                       kStill, 1.f, p_.driveGain);
+		s_.punchEnv = punching ? punch(buf, n, s_.punchEnv, p_.punchCoef4, p_.trim) : 0.f;
+		(p_.driven ? (buf.isWhole ? finish<true, true> : finish<true, false>)
+		           : (buf.isWhole ? finish<false, true> : finish<false, false>))(
+		    buf, out, n, p_.driven ? p_.trim * p_.driveGain : p_.trim);
 		pos_ += n;
 		out += n;
 		numSamples -= n;

@@ -131,7 +131,6 @@ private:
 	static void oscillate(Wave wave, const uint32_t* phases, const uint32_t* steps, const float* env, float* sub,
 	                      float* body, int32_t n);
 	void drive(float* body, int32_t n) const;
-	void crush(float* body, int32_t n);
 	static void knee(const float* x, int32_t* out, int32_t n);
 
 	Prepared p_;
