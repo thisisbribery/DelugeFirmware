@@ -14,11 +14,19 @@
 
 #include "dsp/drum_synth/brophet.h"
 #include "dsp/drum_synth/dco_parts.h"
+#include "dsp/drum_synth/drum_synth.h"
 #include "dsp/drum_synth/per_sample.h"
+#include "dsp/oscillators/basic_waves.h"
+#include "processing/engines/cpu_variant.h"
 #include "util/fixedpoint.h"
 #include <algorithm>
 #include <arm_neon.h>
 #include <cmath>
+#include <new>
+
+namespace AudioEngine {
+extern int32_t cpuDireness;
+}
 
 namespace deluge::dsp::drum_synth::brophet {
 
@@ -657,6 +665,247 @@ void bentEdges(const Bent& b, const uint8_t* flags) {
 	return static_cast<uint32_t>(static_cast<int32_t>(std::clamp(x, -1.f, 0.99999994f) * 2147483648.f));
 }
 
+constexpr auto kEqWhole = static_cast<int32_t>(kEq * 2147483648.f); ///< 1 = 2^31
+/// Amplitudes the plain way has room for: up to four ramps that come to 5 times it, x 2^32
+constexpr int32_t kLoudest = 400000000;
+
+/// The oscillators' phases to where the line has got to, and an end to it
+inline void endLine(Voice& v) {
+	const int32_t ran = v.plain.ran;
+	v.phaseA += v.incA * static_cast<uint32_t>(ran);
+	v.phaseB += v.incB * static_cast<uint32_t>(ran);
+	v.pitchAge += ran;
+	v.plain.ran = v.plain.until = 0;
+}
+
+/// What the mix's last sample comes to by its ramps alone
+[[gnu::cold]] int32_t plainMix(const Voice& v) {
+	const Plain& p = v.plain;
+	int32_t sum = 0;
+	for (int32_t i = 0; i < 4; i++) {
+		const uint32_t phase = ((i < 2) ? v.phaseA : v.phaseB) + p.from[i] + kHalfCycle;
+		sum += multiply_32x32_rshift32_rounded(p.level[i] * 2, static_cast<int32_t>(phase));
+	}
+	return sum;
+}
+
+/// Back to where every other way of rendering can go on from
+[[gnu::cold, gnu::noinline]] void leavePlain(Voice& v) {
+	endLine(v);
+	if (v.plain.in) {
+		v.last += plainMix(v);
+		v.plain.in = false;
+	}
+}
+
+/// Ready the plain way, if this voice can be played by it now
+[[gnu::cold, gnu::noinline]] bool makePlain(Voice& v) {
+	const Settings& s = v.settings;
+	Plain& p = v.plain;
+	// (steps have to stay under half a cycle)
+	constexpr uint32_t kTop = 0x70000000u;
+	if (!v.still || v.pwA != s.pwA || v.pwB != s.pwB || (v.tailSaw | v.tailPulse) != 0 || v.incA < 4 || v.incA >= kTop
+	    || v.incB >= kTop) {
+		return false;
+	}
+	const bool b = s.mixB != 0 && v.incB != 0;
+	if (b != p.b) [[unlikely]] {
+		leavePlain(v);
+		p.b = b;
+		p.atFor = INT32_MIN;
+	}
+	p.ready = true;
+	p.sync = s.sync && v.incB != 0;
+	p.level = {s.sawA + s.pulseA, -s.pulseA, b ? s.sawB + s.pulseB : 0, b ? -s.pulseB : 0};
+	for (int32_t i = 0; i < 4; i++) {
+		// 2^27 to 2^30, less the EQ's part
+		p.gain[i] = multiply_32x32_rshift32_rounded(p.level[i], static_cast<int32_t>((1.f - kEq) * 2147483648.f)) << 4;
+	}
+	p.from = {kHalfCycle, 0u - s.pwA, kHalfCycle, 0u - s.pwB};
+	// On a straight ramp, taking off kEq of the sample before scales it by 1 - kEq and leaves a DC of kEq steps. The
+	// DC finish() takes off is 1 - kEq steps. So all it does is to make the ramp this much less than a step late.
+	constexpr auto kAhead = static_cast<uint32_t>(kEq / (1.f - kEq) * 4294967296.f);
+	p.aheadA = mulHigh(v.incA, kAhead) + kHalfCycle;
+	p.aheadB = mulHigh(v.incB, kAhead) + kHalfCycle;
+	if (v.recipAFor != v.incA) {
+		v.recipAFor = v.incA;
+		v.recipA = recipFor(v.incA);
+	}
+	return true;
+}
+
+/// Start the line all the ramps add up to, up to the next wrap of any of them (or a little short of it)
+[[gnu::noinline]] void startLine(Voice& v, int32_t amplitude) {
+	Plain& p = v.plain;
+	if (amplitude != p.atFor) {
+		p.atFor = amplitude;
+		for (int32_t i = 0; i < 4; i++) {
+			p.at[i] = multiply_32x32_rshift32_rounded(p.gain[i], amplitude) << 3;
+		}
+	}
+	uint64_t line = 1u << 31, step = 0; // (halves round up)
+	uint32_t until = 1u << 20;
+	auto ramp = [&](int32_t i, uint32_t phase, uint32_t inc, uint32_t recip, uint32_t ahead) {
+		const uint32_t at = phase + p.from[i];
+		line += static_cast<uint64_t>(static_cast<int64_t>(p.at[i]) * static_cast<int32_t>(at + ahead));
+		step += static_cast<uint64_t>(static_cast<int64_t>(p.at[i]) * static_cast<int32_t>(inc));
+		until = std::min(until, mulHigh(~at, recip) >> (30 - __builtin_clz(inc)));
+	};
+	ramp(0, v.phaseA, v.incA, v.recipA, p.aheadA);
+	if (p.level[1] != 0) {
+		ramp(1, v.phaseA, v.incA, v.recipA, p.aheadA);
+	}
+	if (p.level[2] != 0 || p.sync) {
+		ramp(2, v.phaseB, v.incB, v.recipB, p.aheadB);
+		if (p.level[3] != 0) {
+			ramp(3, v.phaseB, v.incB, v.recipB, p.aheadB);
+		}
+	}
+	p.line = line;
+	p.step = step;
+	// (the reciprocals are good to a part in 2^22)
+	until -= std::min<uint32_t>(until, 1 + (until >> 20));
+	p.until = ((v.last | v.tail) == 0) ? static_cast<int32_t>(until) : 0;
+	const auto one = static_cast<int32_t>(step >> 32), four = static_cast<int32_t>((step << 2) >> 32);
+	p.steps = {0, one, one * 2, one * 3, four, four, four, four};
+}
+
+/// The next n samples of it, into the voice buffer
+[[gnu::always_inline]] inline void addLine(Plain& p, int32_t* out, int32_t n) {
+	const int32x4_t four = vld1q_s32(&p.steps[4]);
+	int32x4_t x = vaddq_s32(vdupq_n_s32(static_cast<int32_t>(p.line >> 32)), vld1q_s32(p.steps.data()));
+	int32x4_t y = vaddq_s32(x, four);
+	const int32x4_t eight = vshlq_n_s32(four, 1);
+	p.ran += n;
+	p.line += p.step * static_cast<uint32_t>(n);
+	for (const int32_t* eights = out + (n & ~7); out != eights; out += 8) {
+		const int32x4_t o = vld1q_s32(out), o2 = vld1q_s32(out + 4);
+		vst1q_s32(out, vqaddq_s32(o, x));
+		vst1q_s32(out + 4, vqaddq_s32(o2, y));
+		x = vaddq_s32(x, eight);
+		y = vaddq_s32(y, eight);
+	}
+	if ((n & 4) != 0) {
+		vst1q_s32(out, vqaddq_s32(vld1q_s32(out), x));
+		x = y;
+		out += 4;
+	}
+	for (n &= 3; n > 0; n--, out++) {
+		vst1q_lane_s32(out, vqaddq_s32(vld1q_dup_s32(out), x), 0);
+		x = vextq_s32(x, x, 1);
+	}
+}
+
+/// One ramp (or two of the same pitch), at an amplitude that moves, into the voice buffer. a and b: their first
+/// samples; gains: theirs; amps: the amplitude's first four.
+template <bool kTwo>
+[[gnu::noinline]] void addRamps(int32_t* out, int32_t n, uint32_t inc, uint32_t a, uint32_t b, const int32_t* gains2,
+                                int32x4_t amps, int32_t dAmp) {
+	const uint32x4_t along = vmulq_n_u32(uint32x4_t{0, 1, 2, 3}, inc);
+	int32x4_t x = vreinterpretq_s32_u32(vaddq_u32(vdupq_n_u32(a), along)), y = x;
+	const int32x4_t d = vreinterpretq_s32_u32(vdupq_n_u32(inc * 4)), dAmps = vshlq_n_s32(vdupq_n_s32(dAmp), 2);
+	const int32x2_t gains = vld1_s32(gains2);
+	int32x4_t gx = vshlq_n_s32(vqrdmulhq_lane_s32(amps, gains, 0), 1), gy = gx;
+	const int32x4_t dgx = vshlq_n_s32(vqrdmulhq_lane_s32(dAmps, gains, 0), 1);
+	int32x4_t dgy = dgx;
+	if constexpr (kTwo) {
+		y = vreinterpretq_s32_u32(vaddq_u32(vdupq_n_u32(b), along));
+		gy = vshlq_n_s32(vqrdmulhq_lane_s32(amps, gains, 1), 1);
+		dgy = vshlq_n_s32(vqrdmulhq_lane_s32(dAmps, gains, 1), 1);
+	}
+	auto next = [&]() __attribute__((always_inline)) {
+		int32x4_t sum = vqrdmulhq_s32(x, gx);
+		x = vaddq_s32(x, d);
+		gx = vaddq_s32(gx, dgx);
+		if constexpr (kTwo) {
+			sum = vaddq_s32(sum, vqrdmulhq_s32(y, gy));
+			y = vaddq_s32(y, d);
+			gy = vaddq_s32(gy, dgy);
+		}
+		return sum;
+	};
+	for (; n >= 8; n -= 8, out += 8) {
+		const int32x4_t s = next();
+		const int32x4_t s2 = next();
+		const int32x4_t o = vld1q_s32(out), o2 = vld1q_s32(out + 4);
+		vst1q_s32(out, vqaddq_s32(o, s));
+		vst1q_s32(out + 4, vqaddq_s32(o2, s2));
+	}
+	for (; n > 0; n -= 4, out += 4) {
+		int32x4_t s = next();
+		if (n >= 4) [[likely]] {
+			vst1q_s32(out, vqaddq_s32(vld1q_s32(out), s));
+			continue;
+		}
+		for (int32_t i = 0; i < n; i++) {
+			vst1q_lane_s32(out + i, vqaddq_s32(vld1q_dup_s32(out + i), s), 0);
+			s = vextq_s32(s, s, 1);
+		}
+	}
+}
+
+/// The plain way's buffers where a ramp wraps or the amplitude moves
+[[gnu::noinline]] void plainRamps(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+	const Plain& p = v.plain;
+	const int32x4_t amps = vmlaq_n_s32(vdupq_n_s32(amplitude), int32x4_t{1, 2, 3, 4}, amplitudeIncrement);
+	// Add x (1 = 2^27) to sample k
+	auto put = [out, n, amplitude, amplitudeIncrement](int32_t k, int32_t x) __attribute__((noinline)) {
+		if (k < n) {
+			const int64_t y = static_cast<int64_t>(x) * (amplitude + (k + 1) * amplitudeIncrement);
+			out[k] = add_saturate(out[k], static_cast<int32_t>(y >> 27));
+		}
+	};
+	// What edges add to the mix goes through the EQ here, on the one or two samples after
+	auto eq = [](int32_t x) { return multiply_32x32_rshift32_rounded(x, kEqWhole) << 1; };
+	int32_t last = v.last, tail = v.tail;
+	if ((last | tail) != 0) {
+		put(0, tail - eq(last));
+		put(1, -eq(tail));
+	}
+	last = (n == 1) ? tail : 0;
+	tail = 0;
+	for (int32_t osc = 0; osc < 4; osc += 2) {
+		if (osc != 0 && p.level[osc] == 0) {
+			break;
+		}
+		const uint32_t inc = (osc == 0) ? v.incA : v.incB, phase = (osc == 0) ? v.phaseA : v.phaseB;
+		const uint32_t ahead = (osc == 0) ? p.aheadA : p.aheadB, recip = (osc == 0) ? v.recipA : v.recipB;
+		const uint32_t in = phase + ahead;
+		(p.level[osc + 1] != 0 ? addRamps<true> : addRamps<false>)(out, n, inc, in + p.from[osc], in + p.from[osc + 1],
+		                                                           &p.gain[osc], amps, amplitudeIncrement);
+		// Where stock would play its saw as a plain ramp for the load there is, so does this. It then wraps as late as
+		// its edges are on average: the same level, and nothing to hear where it changes over.
+		if (AudioEngine::cpuDireness > 0 && (cpu_meter::variant & 16) == 0
+		    && deluge::dsp::getTableNumber(inc).first < AudioEngine::cpuDireness + 6) {
+			continue;
+		}
+		const uint32_t late = inc - (ahead - kHalfCycle);
+		for (int32_t i = osc; i < osc + 2; i++) {
+			const int32_t level = p.level[i];
+			if (level == 0) {
+				continue;
+			}
+			const uint32_t before = phase + p.from[i];
+			forEachWrap(before, inc, recip, n, [&](int32_t k, int32_t x) {
+				const int32_t y = kX - x;
+				const int32_t high = -mulX(level, mulX(x, x)); // less 2 x level
+				const int32_t e = high + 2 * level, e2 = mulX(level, mulX(y, y));
+				// The ramp in the voice buffer may still have to wrap
+				const uint32_t now = before + inc * static_cast<uint32_t>(k + 1);
+				put(k, (now < late) ? high : e - eq(2 * level));
+				put(k + 1, e2 - eq(e));
+				put(k + 2, -eq(e2));
+				if (k >= n - 2) {
+					last += (k == n - 1) ? e : e2;
+					tail += (k == n - 1) ? e2 : 0;
+				}
+			});
+		}
+	}
+	v.last = last;
+	v.tail = tail;
+}
+
 } // namespace
 
 Settings settingsFor(WaveA waveA, WaveB waveB, PolyModDest dest, bool sync, bool keysB, float mixA, float mixB,
@@ -710,15 +959,25 @@ void trigger(Voice& v, float analog, uint32_t seed) {
 		(void)random();
 		s = seed;
 	}
-	v.settled = v.started = v.still = false;
+	v.started = v.still = false;
+	v.rawSwitches.fill(0xFF); // nothing's in settings yet
+	v.plain.can = v.plain.ready = v.plain.in = false;
+	v.plain.until = v.plain.ran = 0;
 	v.baseFor = 0;
 	v.recipAFor = 0;
 }
 
-void useSettings(Voice& v, const Settings& s) {
-	v.settings = s;
+/// The controls have moved: settings() works out what to
+template <typename F>
+[[gnu::always_inline]] inline void useSettings(Voice& v, F settings) {
+	if (v.plain.in || v.plain.ran != 0) {
+		leavePlain(v);
+	}
+	new (&v.settings) Settings(settings()); // (straight into place)
+	v.plain.can = v.plain.ready = false;
+	v.plain.atFor = INT32_MIN;
 	v.still = false;
-	v.ratioB = exp2f((s.semitonesB + v.driftB) * (1.f / 12.f));
+	v.ratioB = exp2f((v.settings.semitonesB + v.driftB) * (1.f / 12.f));
 	v.baseFor = 0;
 }
 
@@ -726,6 +985,7 @@ void useSettings(Voice& v, const Settings& s) {
 /// buffer
 [[gnu::always_inline]] inline void usePitch(Voice& v, uint32_t baseIncrement) {
 	v.baseFor = baseIncrement;
+	v.plain.ready = false;
 	const float32x2_t ratios = vld1_lane_f32(&v.ratioB, vld1_dup_f32(&v.ratioA), 1);
 	float32x2_t base = vcvt_f32_u32(vdup_n_u32(baseIncrement));
 	if (!v.settings.keysB) {
@@ -923,28 +1183,21 @@ void useSettings(Voice& v, const Settings& s) {
 	v.pwA = pwTarget;
 }
 
-[[gnu::hot]] void render(Voice& v, uint32_t baseIncrement, float env, int32_t* out, int32_t n, int32_t amplitude,
-                         int32_t amplitudeIncrement) {
-	const Settings& s = v.settings;
-	n = std::min(n, kMaxRampSamples);
-	if (n <= 0) {
-		return;
-	}
-	// Vibrato moves the pitch a hair every buffer: under 0.9 of a cent it waits, for up to a couple of milliseconds
-	v.pitchAge += n;
-	if (baseIncrement != v.baseFor) {
-		const uint32_t by = (baseIncrement > v.baseFor) ? baseIncrement - v.baseFor : v.baseFor - baseIncrement;
-		if (v.pitchAge >= kPitchEvery || by > (v.baseFor >> 11)) {
-			usePitch(v, baseIncrement);
-			v.pitchAge = 0;
-		}
-	}
+/// addEdges(), once for all the places renderAny() needs it
+[[gnu::noinline]] static void addEdgesHere(int32_t* out, int32_t n, const Ramps& r, uint32_t recip, const Gains& g) {
+	addEdges(out, n, r, recip, g);
+}
 
+/// render() for everything the plain way doesn't do
+[[gnu::hot, gnu::noinline]] static void renderAny(Voice& v, int32_t* out, int32_t n,
+                                                  int32_t amplitude, int32_t amplitudeIncrement) {
+	const Settings& s = v.settings;
 	// Poly mod from the envelope: once a buffer
 	uint32_t incA = v.incA;
 	uint32_t pwTarget = s.pwA;
 	float modEnv = 0.f;
 	if (s.pmEnv > 0.f) {
+		const float env = (static_cast<float>(v.env) * (1.f / 4294967296.f)) + 0.5f;
 		modEnv = s.pmEnv * env * v.pmEnvRnd;
 		if (s.pmFreq) {
 			incA =
@@ -1060,9 +1313,9 @@ void useSettings(Voice& v, const Settings& s) {
 				fillFor<true>(mix, n, rampsB, toB, {});
 			}
 			mix[n] = 0;
-			addEdges(mix, n, rampsB, v.recipB, toB);
+			addEdgesHere(mix, n, rampsB, v.recipB, toB);
 		}
-		addEdges(mix, n, rampsA, v.recipA, toA);
+		addEdgesHere(mix, n, rampsA, v.recipA, toA);
 		v.phaseA += incA * static_cast<uint32_t>(n);
 		v.tailSaw = v.tailPulse = 0;
 	}
@@ -1082,7 +1335,7 @@ void useSettings(Voice& v, const Settings& s) {
 			fillFor<false>(sawB, n, rampsB, {kHalf, 0, 0}, {});
 			sawB[0] += v.tailSaw;
 			sawB[n] = 0;
-			addEdges(sawB, n, rampsB, v.recipB, {kHalf, 0, 0});
+			addEdgesHere(sawB, n, rampsB, v.recipB, {kHalf, 0, 0});
 			v.tailSaw = sawB[n];
 		}
 		else {
@@ -1093,7 +1346,7 @@ void useSettings(Voice& v, const Settings& s) {
 			fillFor<false>(pulseB, n, rampsB, gPt, {});
 			pulseB[0] += v.tailPulse;
 			pulseB[n] = 0;
-			addEdges(pulseB, n, rampsB, v.recipB, gPt);
+			addEdgesHere(pulseB, n, rampsB, v.recipB, gPt);
 			v.tailPulse = pulseB[n];
 		}
 		else {
@@ -1201,7 +1454,148 @@ void useSettings(Voice& v, const Settings& s) {
 	if (moving) {
 		v.levels = to;
 		v.still = true;
+		v.plain.can = s.triB == 0 && s.noise == 0 && !(s.pmEnv > 0.f) && !(s.pmB > 0.f);
 	}
+}
+
+/// render() once the controls are in, when there's no line that goes on long enough. True if there is one now.
+[[gnu::hot, gnu::noinline]] static bool renderNow(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n,
+                                                  int32_t amplitude, int32_t amplitudeIncrement) {
+	Plain& p = v.plain;
+	bool holds = p.until != 0 && amplitude == p.atFor && amplitudeIncrement == 0;
+	if (baseIncrement != v.baseFor) {
+		// Vibrato moves the pitch a hair every buffer: under 0.9 of a cent it waits, for up to a couple of milliseconds
+		const uint32_t by = (baseIncrement > v.baseFor) ? baseIncrement - v.baseFor : v.baseFor - baseIncrement;
+		if (v.pitchAge + p.ran + n >= kPitchEvery || by > (v.baseFor >> 11)) {
+			endLine(v);
+			usePitch(v, baseIncrement);
+			v.pitchAge = -n;
+			holds = false;
+		}
+	}
+	if (!holds || p.ran + n > p.until) {
+		// The line's over, or there's none yet
+		endLine(v);
+		const int32_t to = amplitude + amplitudeIncrement * n;
+		const bool fits = (p.ready || makePlain(v)) && std::max(amplitude, to) < kLoudest
+		                  && std::min(amplitude, to) > -kLoudest;
+		if (fits && !p.in) {
+			v.last -= plainMix(v);
+			p.in = true;
+		}
+		if (fits && !holds && amplitudeIncrement == 0) {
+			startLine(v, amplitude);
+		}
+		if (n > p.until) {
+			if (!fits
+			    || (p.sync
+			        && (static_cast<uint64_t>(v.phaseB + kHalfCycle)
+			            + static_cast<uint64_t>(v.incB) * static_cast<uint32_t>(n))
+			               > 0xFFFFFFFFull)) {
+				leavePlain(v);
+				renderAny(v, out, n, amplitude, amplitudeIncrement);
+				v.pitchAge += n;
+				return false;
+			}
+			plainRamps(v, out, n, amplitude, amplitudeIncrement);
+			p.ran = n;
+			endLine(v);
+			if (amplitudeIncrement == 0) {
+				startLine(v, amplitude); // for the next buffer
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
+[[gnu::cold, gnu::noinline]] static void controlsMoved(Voice& v, const std::array<uint8_t, kPatchBytes>& patch,
+                                                       const DrumControls& controls) {
+	const int32_t* knob = controls.values.data();
+	__builtin_memcpy(&v.rawSwitches[0], &patch[Patch::BROPHET_WAVE_A], 4);
+	__builtin_memcpy(&v.rawSwitches[4], &patch[Patch::BROPHET_WAVE_A + 4], 2);
+	v.rawControls = {knob[0], knob[1], knob[2], knob[3], knob[5], knob[6], knob[7], knob[8], knob[10]};
+	useSettings(v, [&]() { return brophetSettings(patch, controls); });
+}
+
+/// Whether BROPHET's nine knobs are the ones that were used last. Every voice asks for every buffer, so on the Deluge
+/// they load in pairs, and each compare waits for nothing but the one before.
+[[gnu::always_inline]] inline bool sameKnobs(const int32_t* knob, const int32_t* was) {
+	using S = DrumControls;
+	static_assert(S::BROPHET_PW_A == 0 && S::BROPHET_PW_B == 1 && S::BROPHET_FREQ_B == 2 && S::BROPHET_FINE_B == 3
+	              && S::BROPHET_PM_ENV == 5 && S::BROPHET_PM_OSC_B == 6 && S::BROPHET_MIX_A == 7 && S::BROPHET_MIX_B == 8
+	              && S::BROPHET_NOISE == 10);
+#if defined(__arm__) && !defined(__thumb__)
+	uint64_t x, y;
+	bool same;
+	asm("ldrd %Q0, %R0, [%3]\n\t"
+	    "ldrd %Q1, %R1, [%4]\n\t"
+	    "cmp %Q0, %Q1\n\t"
+	    "cmpeq %R0, %R1\n\t"
+	    "ldrd %Q0, %R0, [%3, #8]\n\t"
+	    "ldrd %Q1, %R1, [%4, #8]\n\t"
+	    "cmpeq %Q0, %Q1\n\t"
+	    "cmpeq %R0, %R1\n\t"
+	    "ldrd %Q0, %R0, [%3, #20]\n\t"
+	    "ldrd %Q1, %R1, [%4, #16]\n\t"
+	    "cmpeq %Q0, %Q1\n\t"
+	    "cmpeq %R0, %R1\n\t"
+	    "ldrd %Q0, %R0, [%3, #28]\n\t"
+	    "ldrd %Q1, %R1, [%4, #24]\n\t"
+	    "cmpeq %Q0, %Q1\n\t"
+	    "cmpeq %R0, %R1\n\t"
+	    "ldr %Q0, [%3, #40]\n\t"
+	    "ldr %Q1, [%4, #32]\n\t"
+	    "cmpeq %Q0, %Q1"
+	    : "=&r"(x), "=&r"(y), "=@cceq"(same)
+	    : "r"(knob), "r"(was), "m"(*reinterpret_cast<const int32_t(*)[11]>(knob)),
+	      "m"(*reinterpret_cast<const int32_t(*)[9]>(was)));
+	return same;
+#else
+	return std::equal(knob, knob + 4, was) && std::equal(knob + 5, knob + 9, was + 4) && knob[10] == was[8];
+#endif
+}
+
+[[gnu::hot]] void render(Voice& v, const std::array<uint8_t, kPatchBytes>& patch, const DrumControls& controls,
+                         int32_t* out, int32_t n, uint32_t baseIncrement, int32_t amplitude,
+                         int32_t amplitudeIncrement) {
+	static_assert(kPatchBytes == Patch::NUM_PARAMS);
+	static_assert(Patch::BROPHET_PM_DEST - Patch::BROPHET_WAVE_A + 1 == sizeof(v.rawSwitches));
+	// The controls are converted when they move, which most buffers they don't
+	auto word = [](const uint8_t* at) {
+		uint32_t x;
+		__builtin_memcpy(&x, at, 4);
+		return x;
+	};
+	const uint8_t* switches = &patch[Patch::BROPHET_WAVE_A];
+	const uint32_t switched =
+	    (word(switches) ^ word(&v.rawSwitches[0])) | (word(switches + 2) ^ word(&v.rawSwitches[2]));
+	if (switched != 0 || !sameKnobs(controls.values.data(), v.rawControls.data())) [[unlikely]] {
+		controlsMoved(v, patch, controls);
+	}
+	Plain& p = v.plain;
+	if (n <= 0 || n > kMaxRampSamples) [[unlikely]] {
+		return;
+	}
+	if (!p.can) {
+		// Noise, a triangle, poly mod or a knob on the move. Vibrato waits as in renderNow().
+		v.pitchAge += n;
+		if (baseIncrement != v.baseFor) {
+			const uint32_t by = (baseIncrement > v.baseFor) ? baseIncrement - v.baseFor : v.baseFor - baseIncrement;
+			if (v.pitchAge >= kPitchEvery || by > (v.baseFor >> 11)) {
+				usePitch(v, baseIncrement);
+				v.pitchAge = 0;
+			}
+		}
+		return renderAny(v, out, n, amplitude, amplitudeIncrement);
+	}
+	// Most buffers of a held note are more of a line
+	const bool line = p.ran + n <= p.until && baseIncrement == v.baseFor && amplitude == p.atFor
+	                  && amplitudeIncrement == 0;
+	if (!line && !renderNow(v, baseIncrement, out, n, amplitude, amplitudeIncrement)) {
+		return;
+	}
+	addLine(p, out, n);
 }
 
 } // namespace deluge::dsp::drum_synth::brophet

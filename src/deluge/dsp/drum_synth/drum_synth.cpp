@@ -2139,48 +2139,28 @@ DrumControls brophetControlsFor() {
 	return c;
 }
 
-void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
-                          int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-                          int32_t amplitudeIncrement) {
+void Voice::startBrophet(const DrumControls& controls) {
 	if (!brophetReady_) {
 		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = bruno106Ready_ = broogReady_ = brash101Ready_ = false;
 		xiaEngine_ = Engine::DRUM;
 		xia_.brophet = brophet::Voice{};
 		brophetReady_ = true;
-		pendingTrigger_ = true;
 	}
-	if (pendingTrigger_) {
-		pendingTrigger_ = false;
-		// Each note its own drift and phases
-		static uint32_t seed = 0x2545F491;
-		seed += 0x9E3779B9;
-		brophet::trigger(xia_.brophet, ringsKnob(controls, DrumControls::BROPHET_ANALOG), seed);
+	pendingTrigger_ = false;
+	// Each note its own drift and phases
+	static uint32_t seed = 0x2545F491;
+	seed += 0x9E3779B9;
+	brophet::trigger(xia_.brophet, ringsKnob(controls, DrumControls::BROPHET_ANALOG), seed);
+}
+
+void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
+                          int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
+                          int32_t amplitudeIncrement) {
+	if (!brophetReady_ || pendingTrigger_) [[unlikely]] {
+		startBrophet(controls);
 	}
-	// The controls are converted when they move, which most buffers they don't
-	brophet::Voice& v = xia_.brophet;
-	{
-		using S = DrumControls;
-		static constexpr std::array<uint8_t, 9> kSlots = {S::BROPHET_PW_A,   S::BROPHET_PW_B,   S::BROPHET_FREQ_B,
-		                                                  S::BROPHET_FINE_B, S::BROPHET_PM_ENV, S::BROPHET_PM_OSC_B,
-		                                                  S::BROPHET_MIX_A,  S::BROPHET_MIX_B,  S::BROPHET_NOISE};
-		const uint32_t switches = p[Patch::BROPHET_WAVE_A] | (p[Patch::BROPHET_WAVE_B] << 4)
-		                          | (p[Patch::BROPHET_PM_DEST] << 8) | ((p[Patch::BROPHET_SYNC] != 0) << 12)
-		                          | ((p[Patch::BROPHET_LOW_B] != 0) << 13) | ((p[Patch::BROPHET_FIXED_B] != 0) << 14);
-		uint32_t moved = switches ^ v.rawSwitches;
-		for (size_t i = 0; i < kSlots.size(); i++) {
-			moved |= static_cast<uint32_t>(controls.values[kSlots[i]] ^ v.rawControls[i]);
-		}
-		if (moved != 0 || !v.settled) {
-			v.settled = true;
-			v.rawSwitches = switches;
-			for (size_t i = 0; i < kSlots.size(); i++) {
-				v.rawControls[i] = controls.values[kSlots[i]];
-			}
-			brophet::useSettings(v, brophetSettings(p, controls));
-		}
-	}
-	const float env = (static_cast<float>(polyModEnvelope_) * (1.f / 4294967296.f)) + 0.5f;
-	brophet::render(v, basePhaseIncrement, env, buffer, numSamples, amplitude, amplitudeIncrement);
+	xia_.brophet.env = polyModEnvelope_;
+	brophet::render(xia_.brophet, p, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
 }
 
 } // namespace deluge::dsp::drum_synth
