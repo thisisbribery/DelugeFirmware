@@ -450,42 +450,36 @@ bool Voice::spin(float* __restrict out, float env, float coef, bool sweeping) {
 
 float Voice::finish(const float* __restrict body, const float* __restrict sub, int32_t* __restrict out, int32_t n,
                     float gain) {
-	const float r = p_.dcCoef;
-	const float r2 = r * r;
-	const F4 c{r, r2, r2 * r, r2 * r2};
-	const F4 zero = vdupq_n_f32(0.f);
-	// As four::runPole1, its low pass by the gain and taken off
-	const F4 h0 = vmulq_n_f32(vextq_f32(vdupq_n_f32(1.f), c, 3), (1.f - r) * gain);
-	const F4 h1 = vextq_f32(zero, h0, 3);
-	const F4 h2 = vextq_f32(zero, h0, 2);
-	const F4 h3 = vextq_f32(zero, h0, 1);
+	// The DC blocker's low pass moves so slowly that over eight samples it goes in a straight line, to where the eight
+	// of them take it: on = 1 - r^8, less of it and more of their average
+	const float r2 = p_.dcCoef * p_.dcCoef;
+	const float r4 = r2 * r2;
+	const float on = 1.f - r4 * r4;
 	const float32x2_t gains{gain, p_.sub * p_.outGain};
-	float32x2_t s = vdup_n_f32(dcLow_ * gain);
-	F4 peak = zero;
+	const float32x2_t moves{on * (1.f / 8.f), on};
+	const F4 firsts = four::held(F4{-0.125f, -0.25f, -0.375f, -0.5f});
+	const F4 lasts = four::held(F4{-0.625f, -0.75f, -0.875f, -1.f});
+	float32x2_t low = vdup_n_f32(dcLow_ * gain);
+	F4 peak = vdupq_n_f32(0.f);
 	for (int32_t i = 0; i < n; i += 8) {
-		const F4 in1 = vld1q_f32(body + i);
-		const F4 in2 = vld1q_f32(body + i + 4);
-		const F4 x1 = vmulq_lane_f32(in1, gains, 0);
-		const F4 x2 = vmulq_lane_f32(in2, gains, 0);
-		F4 y1 = vmlsq_lane_f32(x1, h0, vget_low_f32(in1), 0);
-		F4 y2 = vmlsq_lane_f32(x2, h0, vget_low_f32(in2), 0);
-		y1 = vmlsq_lane_f32(y1, h1, vget_low_f32(in1), 1);
-		y2 = vmlsq_lane_f32(y2, h1, vget_low_f32(in2), 1);
-		y1 = vmlsq_lane_f32(y1, h2, vget_high_f32(in1), 0);
-		y2 = vmlsq_lane_f32(y2, h2, vget_high_f32(in2), 0);
-		y1 = vmlsq_lane_f32(y1, h3, vget_high_f32(in1), 1);
-		y2 = vmlsq_lane_f32(y2, h3, vget_high_f32(in2), 1);
-		y1 = vmlsq_lane_f32(y1, c, s, 1);
-		s = vsub_f32(vget_high_f32(x1), vget_high_f32(y1));
-		y2 = vmlsq_lane_f32(y2, c, s, 1);
-		s = vsub_f32(vget_high_f32(x2), vget_high_f32(y2));
-		y1 = vmlaq_lane_f32(y1, vld1q_f32(sub + i), gains, 1);
-		y2 = vmlaq_lane_f32(y2, vld1q_f32(sub + i + 4), gains, 1);
-		peak = vmaxq_f32(peak, vmaxq_f32(vabsq_f32(y1), vabsq_f32(y2)));
-		vst1q_s32(out + i, vcvtq_n_s32_f32(y1, 31));
-		vst1q_s32(out + i + 4, vcvtq_n_s32_f32(y2, 31));
+		F4 a = vmulq_lane_f32(vld1q_f32(body + i), gains, 0);
+		F4 b = vmulq_lane_f32(vld1q_f32(body + i + 4), gains, 0);
+		const F4 pairs = vaddq_f32(a, b);
+		float32x2_t sum = vpadd_f32(vget_low_f32(pairs), vget_high_f32(pairs));
+		sum = vpadd_f32(sum, sum);
+		const float32x2_t move = vmls_lane_f32(vmul_lane_f32(sum, moves, 0), low, moves, 1);
+		const F4 was = vdupq_lane_f32(low, 0);
+		a = vsubq_f32(vmlaq_lane_f32(a, vld1q_f32(sub + i), gains, 1), was);
+		b = vsubq_f32(vmlaq_lane_f32(b, vld1q_f32(sub + i + 4), gains, 1), was);
+		a = vmlaq_lane_f32(a, firsts, move, 0);
+		b = vmlaq_lane_f32(b, lasts, move, 0);
+		low = vadd_f32(low, move);
+		peak = vmaxq_f32(peak, vabsq_f32(a));
+		peak = vmaxq_f32(peak, vabsq_f32(b));
+		vst1q_s32(out + i, vcvtq_n_s32_f32(a, 31));
+		vst1q_s32(out + i + 4, vcvtq_n_s32_f32(b, 31));
 	}
-	dcLow_ = vget_lane_f32(s, 1) / gain;
+	dcLow_ = vget_lane_f32(low, 0) / gain;
 	const float32x2_t two = vpmax_f32(vget_low_f32(peak), vget_high_f32(peak));
 	return vget_lane_f32(vpmax_f32(two, two), 0);
 }
