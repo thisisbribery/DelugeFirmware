@@ -837,6 +837,7 @@ void settleMetal(Voice& v) {
 	// Their filters: a high pass, a ringing band on top, and Contour's one-pole low pass closing from wide open, so the
 	// top dies first
 	alignas(16) std::array<float, kChunk + 4> x; // with the two before in front
+	alignas(16) std::array<float, kChunk + 4> high;
 	std::copy_n(m.in, 2, &x[2]);
 	for (int32_t i = 0; i < n; i += 8) {
 		const auto [lo, hi] = floats(vld1q_s16(out + i));
@@ -856,14 +857,27 @@ void settleMetal(Voice& v) {
 	const float32x4_t lp2 = vextq_f32(none, lp0, 2);
 	const float32x4_t lp3 = vextq_f32(none, lp0, 1);
 	float32x4_t lp = vdupq_n_f32(m.lp);
-	Filter hp(p.hp, m.hp);
-	Filter ring(p.ring, m.ring);
+	// Each in a loop of its own, so all of it stays in registers
+	{
+		Filter hp(p.hp, m.hp);
+		vst1q_f32(&high[0], hp.y);
+		for (int32_t i = 0; i < n; i += 4) {
+			const float32x4_t x1 = vld1q_f32(&x[3 + i]);
+			const float32x4_t in = vaddq_f32(vld1q_f32(&x[4 + i]), vld1q_f32(&x[2 + i]));
+			vst1q_f32(&high[4 + i], hp.next(vsubq_f32(in, vaddq_f32(x1, x1))));
+		}
+		hp.keep(m.hp);
+	}
+	{
+		Filter ring(p.ring, m.ring);
+		for (int32_t i = 0; i < n; i += 4) {
+			const float32x4_t y = vld1q_f32(&high[4 + i]);
+			vst1q_f32(&x[4 + i], vaddq_f32(y, ring.next(vsubq_f32(y, vld1q_f32(&high[2 + i])))));
+		}
+		ring.keep(m.ring);
+	}
 	for (int32_t i = 0; i < n; i += 4) {
-		const float32x4_t x0 = vld1q_f32(&x[4 + i]);
-		const float32x4_t x1 = vld1q_f32(&x[3 + i]);
-		const float32x4_t before = hp.y;
-		const float32x4_t high = hp.next(vsubq_f32(vaddq_f32(x0, vld1q_f32(&x[2 + i])), vaddq_f32(x1, x1)));
-		const float32x4_t y = vaddq_f32(high, ring.next(vsubq_f32(high, vextq_f32(before, high, 2))));
+		const float32x4_t y = vld1q_f32(&x[4 + i]);
 		float32x4_t to = vmulq_lane_f32(lp0, vget_low_f32(y), 0);
 		to = vmlaq_lane_f32(to, lp1, vget_low_f32(y), 1);
 		to = vmlaq_lane_f32(to, lp2, vget_high_f32(y), 0);
@@ -871,8 +885,6 @@ void settleMetal(Voice& v) {
 		lp = vmlaq_lane_f32(to, lpFrom, vget_high_f32(lp), 1);
 		vst1_s16(out + i, vqmovn_s32(vcvtq_n_s32_f32(lp, 15)));
 	}
-	hp.keep(m.hp);
-	ring.keep(m.ring);
 	m.lp = vgetq_lane_f32(lp, 3);
 }
 
@@ -1548,7 +1560,8 @@ CYC_SMALL void prepareClap(Voice& v, const Ctx& c) {
 
 	// The claps, until the last has died away
 	int32_t tailFrom = 0;
-	if (d.burstIndex < kClapBursts || d.burstEnv > 1e-5f) {
+	const bool clapping = d.burstIndex < kClapBursts || d.burstEnv > 1e-5f;
+	if (clapping) {
 		float burst = d.burstEnv;
 		for (int32_t i = 0; i < n; i++) {
 			if (d.burstIndex < kClapBursts && --d.samplesToBurst <= 0) {
@@ -1565,9 +1578,6 @@ CYC_SMALL void prepareClap(Voice& v, const Ctx& c) {
 			const float32x4_t y = vmlaq_n_f32(vld1q_f32(&low[i]), vld1q_f32(&high[i]), p.burstBright);
 			vst1q_f32(&mix[i], vmulq_f32(y, vld1q_f32(&mix[i])));
 		}
-	}
-	else {
-		mix.fill(0.f);
 	}
 
 	if (d.burstIndex == kClapBursts) {
@@ -1586,12 +1596,17 @@ CYC_SMALL void prepareClap(Voice& v, const Ctx& c) {
 		for (int32_t i = 0; i < n; i += 4) {
 			const float32x4_t bright = vmlaq_n_f32(vld1q_f32(&low[i]), vld1q_f32(&high[i]), dark);
 			const float32x4_t y = vaddq_f32(bright, body.next(vsubq_f32(bright, vextq_f32(before, bright, 2))));
-			vst1q_f32(&mix[i], vmlaq_f32(vld1q_f32(&mix[i]), y, level));
+			float32x4_t made = vmulq_f32(y, level);
+			if (clapping) {
+				made = vaddq_f32(made, vld1q_f32(&mix[i]));
+			}
+			vst1_s16(out + i, vqmovn_s32(vcvtq_n_s32_f32(made, 15)));
 			level = vaddq_f32(level, step);
 			before = bright;
 		}
 		body.keep(d.body);
 		vst1_f32(d.bright, vget_high_f32(before));
+		return;
 	}
 	for (int32_t i = 0; i < n; i += 4) {
 		vst1_s16(out + i, vqmovn_s32(vcvtq_n_s32_f32(vld1q_f32(&mix[i]), 15)));
