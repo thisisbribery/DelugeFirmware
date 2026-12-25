@@ -21,6 +21,19 @@ using I4 = int32x4_t;
 
 // The loops here work on whole groups of eight, going past n to the end of the last: give buffers room.
 
+/// Whether two lots of settings are the same, bit for bit, by words: comparing floats waits on each of them
+[[gnu::always_inline]] inline bool sameWords(const void* a, const void* b, int32_t words) {
+	using Word [[gnu::may_alias]] = uint32_t;
+	const Word* x = static_cast<const Word*>(a);
+	const Word* y = static_cast<const Word*>(b);
+	uint32_t differ = 0;
+	for (; words > 0; words -= 2) {
+		differ |= x[words - 1] ^ y[words - 1];
+		differ |= (words > 1) ? x[words - 2] ^ y[words - 2] : 0;
+	}
+	return differ == 0;
+}
+
 // Second order filters ------------------------------------------------------------------------------------------------
 // Any of them is two states s and, for each sample, y = C s + D x and s = A s + B x. Four samples of that written out
 // in full are one step: y[0..3] from the states before and the inputs, the states four on from the same. The states

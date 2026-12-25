@@ -259,7 +259,8 @@ void Voice::prepare(const Settings& s) {
 }
 
 void Voice::render(const Settings& s, uint32_t phaseIncrement, int32_t* out, int32_t numSamples) {
-	if (!prepared_ || !(s == preparedFor_)) {
+	static_assert(sizeof(Settings) == 4 + 14 * sizeof(float)); // No gaps in it
+	if (!prepared_ || !four::sameWords(&s, &preparedFor_, sizeof(Settings) / 4)) {
 		prepare(s);
 	}
 	if (pendingTrigger_) {

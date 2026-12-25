@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 
 namespace deluge::dsp::drum_synth::ultrakik {
 
@@ -445,7 +446,9 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 		std::fill(out, out + numSamples, 0);
 		return;
 	}
-	if (!(p_.settings == s) || p_.sampleRate != sr) {
+	constexpr int32_t kKnobs = offsetof(Settings, wave) / 4;
+	if (!four::sameWords(&p_.settings, &s, kKnobs) || p_.settings.wave != s.wave || p_.settings.driveType != s.driveType
+	    || p_.settings.clickType != s.clickType || p_.sampleRate != sr) {
 		prepare(s, phaseIncrement, sr);
 	}
 	else if (p_.phaseIncrement != phaseIncrement) {
