@@ -271,7 +271,7 @@ private:
 	}
 
 	Settings settings_;
-	uint32_t pos_; ///< Samples since the note started
+	int32_t at_; ///< Samples into its chunk
 	float level_;
 	Kind kind_;
 	bool ending_;

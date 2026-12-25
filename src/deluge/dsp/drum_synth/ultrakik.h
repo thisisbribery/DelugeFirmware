@@ -138,7 +138,7 @@ private:
 	uint32_t crushPhase_;
 	uint32_t rng_;      ///< Grit's noise
 	uint32_t clickRng_; ///< The click's, so the passes draw the same noise however a chunk is split
-	uint32_t pos_;      ///< Samples since the note started
+	int32_t at_;        ///< Samples into its chunk
 	float pitchEnv_;
 	float punchEnv_;
 	float bendPos_;  ///< Through the bend, 0 to 1

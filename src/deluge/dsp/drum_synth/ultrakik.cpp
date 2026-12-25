@@ -111,7 +111,7 @@ void Voice::start(const Settings& settings, uint32_t phaseIncrement, float sampl
 		rng_ = 0x2545F491u;
 		clickRng_ = 0x9E3779B9u;
 	}
-	pos_ = 0;
+	at_ = 0;
 	pitchEnv_ = 1.f;
 	punchEnv_ = 1.f;
 	bendPos_ = 0.f;
@@ -339,12 +339,16 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 	}
 	const Prepared& p = p_;
 
+	// A chunk starts with each call, so a block is one chunk and not the end of one and the start of the next, unless a
+	// bend or the fade at the end is part way through its own
+	if (!ending_ && bendStep_ == 0.f && (p.bendSemis == 0.f || bendPos_ >= 1.f)) {
+		at_ = 0;
+	}
 	while (numSamples > 0) {
-		const int32_t offset = static_cast<int32_t>(pos_ % kChunk);
+		const int32_t offset = at_;
 		const int32_t n = std::min(numSamples, kChunk - offset);
 		const bool driven = p.settings.drive > 0.f;
-		// What changes as the hit goes on is looked at once a chunk, the chunks counted from the start of the note, so
-		// a hit sounds the same whatever size the host's buffers are
+		// What changes as the hit goes on is looked at once a chunk
 		if (offset == 0) {
 			if (level_ < kEndLevel) {
 				ending_ = true;
@@ -561,7 +565,7 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 				out[i] = static_cast<int32_t>(static_cast<float>(out[i]) * f);
 			}
 		}
-		pos_ += n;
+		at_ = (at_ + n) % kChunk;
 		out += n;
 		numSamples -= n;
 
@@ -571,7 +575,7 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 		if (!ending_) {
 			level_ = level;
 		}
-		else if (pos_ % kChunk == 0) {
+		else if (at_ == 0) {
 			std::fill(out, out + numSamples, 0);
 			finished_ = true;
 			level_ = 0.f;

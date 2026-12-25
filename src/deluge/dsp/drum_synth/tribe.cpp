@@ -2183,7 +2183,7 @@ void Voice::start(Kind kind, uint32_t phaseIncrement, float sampleRate) {
 	else if (kind == Kind::SNARE) {
 		s_.toBurst = p_.v.snare.noiseHold;
 	}
-	pos_ = 0;
+	at_ = 0;
 	level_ = 1.f;
 	ending_ = false;
 	finished_ = false;
@@ -2207,10 +2207,15 @@ void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* 
 		prepare(kind, phaseIncrement, sampleRate);
 	}
 	// The voice runs in groups of four samples counted from the note's start, so its envelopes can step and its
-	// oscillators run four at a time, and sound the same whatever numSamples is
+	// oscillators run four at a time. A chunk starts with each call, so a block is one chunk and not the end of one and
+	// the start of the next, unless a bend or the fade at the end is part way through its own. The snare's stick draws
+	// on its snappy's noise for a whole number of chunks from the start, so each hit has the same noise.
+	if (!ending_ && s_.bendStep == 0 && (kind_ != Kind::SNARE || s_.click == 0)) {
+		at_ = 0;
+	}
 	Samples buf;
 	while (numSamples > 0) {
-		const int32_t offset = static_cast<int32_t>(pos_ % kChunk);
+		const int32_t offset = at_;
 		const int32_t n = std::min(numSamples, kChunk - offset);
 		const bool chunkStart = offset == 0;
 		if (chunkStart && level_ < kEndLevel) {
@@ -2267,14 +2272,14 @@ void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* 
 		(p_.driven ? (buf.isWhole ? finish<true, true> : finish<true, false>)
 		           : (buf.isWhole ? finish<false, true> : finish<false, false>))(
 		    buf, out, n, p_.driven ? p_.trim * p_.driveGain : p_.trim);
-		pos_ += n;
+		at_ = (at_ + n) % kChunk;
 		out += n;
 		numSamples -= n;
 
 		if (!ending_) {
 			level_ = level;
 		}
-		else if (pos_ % kChunk != 0) {
+		else if (at_ != 0) {
 			level_ = level * static_cast<float>(kChunk - offset - n) * (1.f / kChunk);
 		}
 		else {
