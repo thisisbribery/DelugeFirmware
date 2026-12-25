@@ -2243,7 +2243,7 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 			if (voiceToReuse != nullptr) [[unlikely]] {
 				// The osc phases and stuff will remain
 				for (int32_t e = 0; e < kNumEnvelopes; e++) {
-					envelopePositions[e] = (*voiceToReuse)->envelopes[e].lastValue;
+					envelopePositions[e] = (*voiceToReuse)->envelopes[e].settle();
 				}
 			}
 			else {
@@ -3214,7 +3214,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		    && (paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ)
 		        || (hpfFreq != std::numeric_limits<q31_t>::min()) || (hpfMorph > std::numeric_limits<q31_t>::min()));
 		const int32_t cpuKind = cpuMeterKind(*this);
-		deluge::dsp::drum_synth::soundRender.startSound(); // The first voice to need it reads it again
+		deluge::dsp::drum_synth::soundRender.ready = false; // The first voice to need it reads it again
 		for (auto it = voices_.begin(); it != voices_.end();) {
 			ActiveVoice& voice = *it;
 
