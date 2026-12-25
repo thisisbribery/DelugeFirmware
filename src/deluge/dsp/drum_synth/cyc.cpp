@@ -50,8 +50,7 @@ inline float softClip(float x) {
 	return x * (27.f + x * x) / (27.f + 9.f * x * x);
 }
 
-/// Samples per chunk. Which layers still sound is looked at once a chunk, the chunks counted from the start of the
-/// note, so it sounds the same at any host block size.
+/// The most samples made at a time. Which layers still sound is looked at before each run.
 constexpr int32_t kChunk = 64;
 #if !defined(__ARM_NEON)
 #error "The Cyc engines need NEON"
@@ -1938,32 +1937,29 @@ CYC_SMALL void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate,
 	alignas(16) std::array<int16_t, kChunk + 8> buf;            // the half rate's last step may be 8 more than wanted
 	alignas(16) std::array<int16_t, 8 + kChunk / 2 + 8> halves; // with room for the last few in front
 	while (numSamples > 0) {
-		// Chunks count from the start of the note, so a host block can start or end part way through one
-		const int32_t offset = static_cast<int32_t>(common_.pos % kChunk);
+		// Below -60 dB the voice fades out, then it's done
+		if (common_.level < kEndLevel && common_.fading == 0) {
+			common_.fading = kChunk;
+		}
+		const int32_t fading = common_.fading;
 		const bool holding = common_.ampHold != 0;
-		int32_t n = std::min(numSamples, kChunk - offset);
+		int32_t n = std::min(numSamples, (fading != 0) ? fading : kChunk);
 		if (holding) {
 			n = static_cast<int32_t>(std::min(common_.ampHold, static_cast<uint32_t>(n)));
 			common_.ampHold -= n;
 		}
-		if (offset == 0) {
-			// Below -60 dB the voice fades out over the next chunk, then it's done
-			if (common_.level < kEndLevel) {
-				common_.ending = true;
-			}
-			const bool half = settle(*this, kind) && p_.half;
-			if (half && !common_.halved && common_.pos != 0) {
-				// What rise() needs of the past, and from there on two samples of the half rate ahead
-				turnBy(*this, -12);
-				render(*this, kind, &halves[8], 16, true);
-				std::copy_n(&halves[13], 3, common_.past.begin());
-				common_.pastDriven = false;
-			}
-			else if (!half && common_.halved) {
-				turnBy(*this, -4);
-			}
-			common_.halved = half;
+		const bool half = settle(*this, kind) && p_.half;
+		if (half && !common_.halved && common_.started) {
+			// What rise() needs of the past, and from there on two samples of the half rate ahead
+			turnBy(*this, -12);
+			render(*this, kind, &halves[8], 16, true);
+			std::copy_n(&halves[13], 3, common_.past.begin());
+			common_.pastDriven = false;
 		}
+		else if (!half && common_.halved) {
+			turnBy(*this, -4);
+		}
+		common_.halved = half;
 
 		// The amp envelope, which waits out any hold, then falls from where the hold left it. Vtg Snr has it in
 		// already.
@@ -2011,9 +2007,9 @@ CYC_SMALL void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate,
 			punch(buf.data(), n, common_.punchEnv, to, trimFor(kind));
 			common_.punchEnv = to;
 		}
-		if (common_.ending) {
+		if (fading != 0) {
 			for (int32_t i = 0; i < n; i++) {
-				buf[i] = static_cast<int16_t>((buf[i] * (kChunk - offset - i)) / kChunk);
+				buf[i] = static_cast<int16_t>((buf[i] * (fading - i)) / kChunk);
 			}
 		}
 
@@ -2024,16 +2020,17 @@ CYC_SMALL void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate,
 			common_.amp *= (n == kChunk) ? p_.ampCoef64 : power(p_.ampCoef, n);
 		}
 		const float amp = common_.amp;
-		common_.pos += n;
+		common_.started = true;
 		out += n;
 		numSamples -= n;
 
 		const float level = (kind == Kind::VSNR) ? vsnrLevel(*this) : amp;
-		if (!common_.ending) {
+		common_.fading = std::max(fading - n, int32_t{0});
+		if (fading == 0) {
 			common_.level = level;
 		}
-		else if (common_.pos % kChunk != 0) {
-			common_.level = level * static_cast<float>(kChunk - offset - n) * (1.f / kChunk);
+		else if (common_.fading != 0) {
+			common_.level = level * static_cast<float>(common_.fading) * (1.f / kChunk);
 		}
 		else {
 			std::fill(out, out + numSamples, 0);

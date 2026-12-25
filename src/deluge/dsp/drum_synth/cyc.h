@@ -93,8 +93,8 @@ public:
 		float level;                 ///< What level() reports, as of the end of the last render
 		uint32_t rng;                ///< Noise generator state
 		uint32_t ampHold;            ///< Samples before the amp decay starts
-		uint32_t pos;                ///< Samples since the note started. Work is done in chunks of 64 counted from here
-		bool ending;                 ///< Fading out over the current chunk, then finished
+		int32_t fading;              ///< Samples left of the fade out at its end, 0 before that
+		bool started;                ///< Some of the note has been made
 		bool halved;                 ///< Going at half the sample rate
 		bool pastDriven;             ///< The drive is in those already
 		std::array<int16_t, 3> past; ///< The last samples at that rate
