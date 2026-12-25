@@ -224,8 +224,7 @@ void Voice::prepare(const Settings& s) {
 	}
 	useEq_ = std::abs(eqDb) > 0.5f;
 	if (useEq_) {
-		four::remakePole2(eq_, ez_,
-		                  [&](four::Pole2& f) { peakFor(f, std::min(paramToHz(s.eqFreq), maxHz), eqDb); });
+		four::remakePole2(eq_, ez_, [&](four::Pole2& f) { peakFor(f, std::min(paramToHz(s.eqFreq), maxHz), eqDb); });
 	}
 
 	// Distortion: gentle below a drive of 1, a folding clipper above
@@ -341,7 +340,7 @@ void Voice::phases(uint32_t* __restrict out, float* __restrict noise, float base
 			rand_ = Noise::fill<1>(mod.data(), n, rand_);
 		}
 		modState_ = runPole1<false>(modAlpha_, modState_, mod.data(), n);
-	bent:
+bent:
 		if (scale == 0.f) {
 			break;
 		}
@@ -510,7 +509,8 @@ void Voice::noiseBursts(float* __restrict out, int32_t n) {
 		if (ringPeriod_ > 0.f) {
 			// A cosine through each burst period: a burst at each end
 			auto turn = [](float cycles) {
-				return static_cast<uint32_t>((cycles - static_cast<float>(static_cast<int32_t>(cycles))) * 4294967040.f);
+				return static_cast<uint32_t>((cycles - static_cast<float>(static_cast<int32_t>(cycles)))
+				                             * 4294967040.f);
 			};
 			const four::Sine sine;
 			const uint32_t step = turn(kInvSampleRate * invRingPeriod_);

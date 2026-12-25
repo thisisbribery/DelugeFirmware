@@ -86,8 +86,8 @@ public:
 	/// Start a note on the next render
 	void trigger() { pendingTrigger_ = true; }
 
-	/// Render numSamples, a whole number of eights, into out, replacing what is there, q31, peaking a little under full scale at the defaults.
-	/// phaseIncrement is the note's pitch, 2^32 = one cycle per sample.
+	/// Render numSamples, a whole number of eights, into out, replacing what is there, q31, peaking a little under full
+	/// scale at the defaults. phaseIncrement is the note's pitch, 2^32 = one cycle per sample.
 	void render(const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples);
 
 	[[nodiscard]] bool finished() const { return finished_; }

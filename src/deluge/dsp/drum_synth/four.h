@@ -49,8 +49,8 @@ struct Pole2 {
 	const F4 q1 = vmlaq_f32(vmulq_f32(q0, F4{a[0], a[3], a[0], a[3]}), vrev64q_f32(q0), F4{a[2], a[1], a[1], a[2]});
 	const F4 q2 = vmlsq_lane_f32(vmulq_lane_f32(q1, on, 0), q0, on, 1);
 	const F4 q3 = vmlsq_lane_f32(vmulq_lane_f32(q2, on, 0), q1, on, 1);
-	const float32x4x2_t c = vuzpq_f32(vcombine_f32(vget_low_f32(q0), vget_low_f32(q1)),
-	                                  vcombine_f32(vget_low_f32(q2), vget_low_f32(q3)));
+	const float32x4x2_t c =
+	    vuzpq_f32(vcombine_f32(vget_low_f32(q0), vget_low_f32(q1)), vcombine_f32(vget_low_f32(q2), vget_low_f32(q3)));
 	vst1q_f32(p.c1.data(), c.val[0]);
 	vst1q_f32(p.c2.data(), c.val[1]);
 	vst1q_f32(p.b.data(), vcombine_f32(vget_high_f32(q3), vget_high_f32(q2)));
@@ -179,7 +179,7 @@ template <bool kHigh>
 /// state = state a + c, and four steps of it at once
 template <uint32_t kA, uint32_t kC>
 struct Lcg {
-	static constexpr std::array<uint32_t, 4> kMul{kA, kA * kA, kA * kA * kA, kA * kA * kA * kA};
+	static constexpr std::array<uint32_t, 4> kMul{kA, kA* kA, kA* kA* kA, kA* kA* kA* kA};
 	static constexpr std::array<uint32_t, 4> kAdd{kC, kC * (1 + kA), kC * (1 + kA + kA * kA),
 	                                              kC * (1 + kA + kA * kA + kA * kA * kA)};
 	/// Eight steps on

@@ -107,27 +107,27 @@ public:
 	/// are q31, the ones multiplied in four at a time are floats.
 	struct State {
 		std::array<uint32_t, 6> phase;
-		int32_t pitchFast;            ///< Pitch envelopes, q31
+		int32_t pitchFast; ///< Pitch envelopes, q31
 		union {
 			int32_t pitchSlow;
 			float noiseEnv; ///< Metal
 		};
-		float env[4];                 ///< Each voice's amplitude envelopes
-		int32_t click;                ///< Transient envelopes, q31
+		float env[4];  ///< Each voice's amplitude envelopes
+		int32_t click; ///< Transient envelopes, q31
 		union {
 			int32_t clickNoise;
 			float lowEnv; ///< Cymbal: the low band's
 		};
-		int32_t lp[2];                 ///< One-pole filter states
-		int32_t low, dc;               ///< and the cymbal's low band's and DC blocker's
+		int32_t lp[2];                                ///< One-pole filter states
+		int32_t low, dc;                              ///< and the cymbal's low band's and DC blocker's
 		std::array<std::array<int32_t, 2>, 2> filter; ///< What's to come of two filters' last inputs and outputs, q24
-		int32_t held;     ///< The metal's held sample, q28
-		float bend;       ///< How far through the tom's bend, 0 to 1
-		int32_t bendMul;  ///< The bend's pitch multiplier now, q29
-		int32_t bendStep; ///< and its step every four samples of this chunk
-		int32_t burst;    ///< Clap: bursts so far. Kick: the sub's count.
-		int32_t toBurst;  ///< Clap: samples to the next burst. Kick, snare: what's left of a hold.
-		int32_t hold;     ///< Samples left before the main decay starts
+		int32_t held;                                 ///< The metal's held sample, q28
+		float bend;                                   ///< How far through the tom's bend, 0 to 1
+		int32_t bendMul;                              ///< The bend's pitch multiplier now, q29
+		int32_t bendStep;                             ///< and its step every four samples of this chunk
+		int32_t burst;                                ///< Clap: bursts so far. Kick: the sub's count.
+		int32_t toBurst; ///< Clap: samples to the next burst. Kick, snare: what's left of a hold.
+		int32_t hold;    ///< Samples left before the main decay starts
 		uint32_t rng;
 		uint32_t jitter; ///< The clap's spacing noise, kept apart so each hit is the same. Metal: the grit's phase.
 		float punchEnv;

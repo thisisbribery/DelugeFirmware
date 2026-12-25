@@ -74,13 +74,21 @@ inline float fastLog2(float x) {
 	                                        * (-0.324287262f
 	                                           + t * (0.1922947482f + t * (-0.0783470272f + t * 0.0152479581f))))));
 }
-/// a^b for a > 0. This and the ones below that use it are only for prepare(), dozens of times: copies of them were 20
-/// KB of fast RAM.
-[[gnu::noinline]] float fastPow(float a, float b) {
-	return fastExp2(b * fastLog2(a));
+/// 2^x and a^b for a > 0. These and the ones below that use them are only for prepare(), dozens of times: copies of
+/// them were 20 KB of fast RAM. Most knobs of most sounds sit at their middle, which is a power of nothing.
+[[gnu::noinline]] float pow2(float x) {
+	return (x == 0.f) ? 1.f : fastExp2(x);
+}
+[[gnu::noinline]] float powOf(float a, float b) {
+	return (b == 0.f) ? 1.f : fastExp2(b * fastLog2(a));
+}
+/// a^b, a's log worked out ahead where it's a constant
+[[gnu::always_inline]] inline float fastPow(float a, float b) {
+	const float log = fastLog2(a);
+	return __builtin_constant_p(log) ? pow2(b * log) : powOf(a, b);
 }
 inline float fastExp(float x) {
-	return fastExp2(x * 1.44269504f);
+	return pow2(x * 1.44269504f);
 }
 /// sin(x) for x from 0 to pi/2
 inline float fastSin(float x) {
@@ -108,11 +116,11 @@ inline float amount(float knob, float top) {
 	return (v <= 64.f) ? v / 64.f : 1.f + (v - 64.f) / 63.f * (top - 1.f);
 }
 /// A time or frequency knob: range^-1 at 0, 1 at 64, range at 127
-[[gnu::noinline]] float around(float knob, float range) {
+[[gnu::always_inline]] inline float around(float knob, float range) {
 	return fastPow(range, centred(knob));
 }
 /// Morph a time or frequency (in log) and a level (in line)
-[[gnu::noinline]] float geo(float a, float b, float m) {
+[[gnu::always_inline]] inline float geo(float a, float b, float m) {
 	return a * fastPow(b / a, m);
 }
 inline float mix(float a, float b, float m) {
@@ -124,11 +132,11 @@ inline float mix(float a, float b, float m) {
 	return (t60 <= 0.f) ? 0.f : fastExp(-6.907755f / (t60 * sr));
 }
 /// Per sample multiplier with a time constant (falls to 1/e) of tau seconds
-inline float tauFor(float tau, float sr) {
+[[gnu::noinline]] float tauFor(float tau, float sr) {
 	return (tau <= 0.f) ? 0.f : fastExp(-1.f / (tau * sr));
 }
 /// One-pole low pass coefficient
-inline float onePole(float hz, float sr) {
+[[gnu::noinline]] float onePole(float hz, float sr) {
 	return 1.f - fastExp(-6.2831853f * std::min(hz, 0.45f * sr) / sr);
 }
 
@@ -153,13 +161,13 @@ using Direct = Voice::Direct;
 
 /// The band or high pass of a state variable filter, as a biquad: y = in (x - x two before) or in (x - 2 x before + x
 /// two before), and y1 and y2 of its last two outputs. The band's peak is its Q.
-inline Direct filterFor(float hz, float q, float sr, bool band) {
+[[gnu::noinline]] Direct filterFor(float hz, float q, float sr, bool band) {
 	const float g = fastTan(3.14159265f * std::clamp(hz, 10.f, 0.45f * sr) / sr);
 	const float over = 1.f / (1.f + g * (g + 1.f / q));
 	const int32_t y2 = fixed((g * (1.f / q - g) - 1.f) * over, 30);
 	// At a low pitch y1's last bits are everything: there it's worked out from what the two leave of a steady input
-	const int32_t y1 = (g > 0.5f) ? fixed(2.f * (1.f - g * g) * over, 30)
-	                              : ((1 << 30) - fixed(4.f * g * g * over, 30)) - y2;
+	const int32_t y1 =
+	    (g > 0.5f) ? fixed(2.f * (1.f - g * g) * over, 30) : ((1 << 30) - fixed(4.f * g * g * over, 30)) - y2;
 	return {fixed(band ? g * over : over, 30), y1, y2};
 }
 inline Direct bandPass(float hz, float q, float sr) {
@@ -178,7 +186,7 @@ inline float steadyOf(const Direct& f) {
 struct FilterStates {
 	float a = 1.f, b = 0.f, c = 0.f, d = 1.f;
 	FilterStates() = default;
-	FilterStates(const Direct& f, float band, float high) {
+	[[gnu::noinline]] FilterStates(const Direct& f, float band, float high) {
 		const float a1 = (1.f + (static_cast<float>(f.y1) - static_cast<float>(f.y2)) * 0x1p-30f) * 0.25f;
 		const float a3 = steadyOf(f) * 0x1p-32f;
 		const float a2 = std::sqrt(a1 * std::max(a3, 1e-9f));
@@ -192,7 +200,7 @@ struct FilterStates {
 	}
 };
 /// Carries a filter on from its old settings to its new ones as the state variable filter would
-void carry(std::array<int32_t, 2>& state, const FilterStates& from, const FilterStates& to) {
+[[gnu::noinline]] void carry(std::array<int32_t, 2>& state, const FilterStates& from, const FilterStates& to) {
 	const float det = from.a * from.d - from.b * from.c;
 	if ((state[0] | state[1]) == 0 || det == 0.f) {
 		return;
@@ -205,7 +213,7 @@ void carry(std::array<int32_t, 2>& state, const FilterStates& from, const Filter
 }
 
 /// Soft clip with unity slope at zero, reaching +-1 at +-3 and flat beyond (the Cyc engines' drive curve)
-inline float softClip(float x) {
+[[gnu::noinline]] float softClip(float x) {
 	x = std::clamp(x, -3.f, 3.f);
 	return x * (27.f + x * x) / (27.f + 9.f * x * x);
 }
@@ -492,7 +500,8 @@ void prepareSnare(Voice& v, const Knobs& k, float m, float sr) {
 	p.noiseHp = highPass(geo(a.hp, b.hp, m) * noiseTone, 0.7f + 40.f * res * res * res, sr * 0.5f);
 	{
 		// Its band pass mixed in with the resonance: g times the high pass's gain
-		const float g = fastTan(3.14159265f * std::clamp(geo(a.hp, b.hp, m) * noiseTone, 10.f, 0.225f * sr) / (sr * 0.5f));
+		const float g =
+		    fastTan(3.14159265f * std::clamp(geo(a.hp, b.hp, m) * noiseTone, 10.f, 0.225f * sr) / (sr * 0.5f));
 		p.noiseBand = fixed(1.5f * res * g, 27);
 		// Two one poles: both machines fall away above 8 kHz
 		const float k = onePole(geo(a.lp, b.lp, m) * noiseTone, sr * 0.5f);
@@ -571,15 +580,17 @@ void prepareRim(Voice& v, const Knobs& k, float m, float sr) {
 	const bool hold = k[DECAY] >= kHoldKnob;
 	const float sweep = centred(k[SWEEP]);
 	const float d = (sweep > 0.f) ? 2.f * sweep * sweep : 0.f;
+#pragma GCC unroll 3
 	for (int32_t i = 0; i < 3; i++) {
-		float hz = geo(kRim808.hz[i], kRim909.hz[i], m);
-		float amp = mix(kRim808.amp[i], kRim909.amp[i], m);
-		float t60 = geo(kRim808.t60[i], kRim909.t60[i], m);
-		hz = geo(hz, kClave.hz[i], clave);
-		amp = mix(amp, kClave.amp[i], clave);
-		t60 = geo(t60, kClave.t60[i], clave);
 		// SPREAD moves the modes apart or together around the strongest
-		hz = kRim808.hz[1] * fastPow(hz / kRim808.hz[1], spread);
+		const float middle = kRim808.hz[1];
+		const float up = mix(mix(fastLog2(kRim808.hz[i] / middle), fastLog2(kRim909.hz[i] / middle), m),
+		                     fastLog2(kClave.hz[i] / middle), clave);
+		const float hz = middle * pow2(up * spread);
+		float amp = mix(kRim808.amp[i], kRim909.amp[i], m);
+		amp = mix(amp, kClave.amp[i], clave);
+		const float t60 =
+		    pow2(mix(mix(fastLog2(kRim808.t60[i]), fastLog2(kRim909.t60[i]), m), fastLog2(kClave.t60[i]), clave));
 		const uint32_t inc = incFor(hz * pitch, sr);
 		p.halfInc[i] = inc >> 1;
 		p.d[i] = depth(static_cast<float>(inc), d);
@@ -768,15 +779,13 @@ template <bool kHigh = false>
 		*lp = low;
 	}
 }
-/// A high pass in place, and if it's kSwing the swing VCA before it: a gain for each half, q30. It reads two samples past
-/// the end.
+/// A high pass in place, and if it's kSwing the swing VCA before it: a gain for each half, q30. It reads two samples
+/// past the end.
 template <bool kSwing = false>
 [[gnu::noinline, gnu::hot]] void runHigh(int32_t* __restrict x, int32_t n, std::array<int32_t, 2>& state, Direct c,
                                          int32_t pos = 0, int32_t neg = 0) {
 	auto [s1, s2] = state;
-	auto from = [&](int32_t a) __attribute__((always_inline)) {
-		return kSwing ? mul(a, (a > 0) ? pos : neg) << 2 : a;
-	};
+	auto from = [&](int32_t a) __attribute__((always_inline)) { return kSwing ? mul(a, (a > 0) ? pos : neg) << 2 : a; };
 	int32_t in = mul(c.in, from(x[0]));
 	int32_t next = from(x[1]);
 	for (const int32_t* end = x + n; x < end; x++) {
@@ -1163,9 +1172,9 @@ void addWhole(Samples& __restrict out, const std::array<int32_t, kRoom>& __restr
 				pitch = fall(pitch, p.pc);
 			}
 		}
-		s.env[j] = (j == 0 ? oscillate<true> : oscillate<false>)(
-		    out.part, n, s.phase[j], incAt(p.halfInc[j]), sweeping ? &incs : nullptr, p.wave, s.env[j],
-		    (j == 0) ? 1.f : p.a2, (j == 0) ? p.fall1 : p.fall2);
+		s.env[j] = (j == 0 ? oscillate<true> : oscillate<false>)(out.part, n, s.phase[j], incAt(p.halfInc[j]),
+		                                                         sweeping ? &incs : nullptr, p.wave, s.env[j],
+		                                                         (j == 0) ? 1.f : p.a2, (j == 0) ? p.fall1 : p.fall2);
 	}
 	s.pitchFast = pitch;
 
@@ -1427,7 +1436,8 @@ void addWhole(Samples& __restrict out, const std::array<int32_t, kRoom>& __restr
 				incs[g] = over(incs[g]);
 			}
 		}
-		s.env[2] = oscillate<false>(out.part, n, s.phase[1], over(rest), moves, kSine, s.env[2], p.overtone, p.overtoneFall);
+		s.env[2] =
+		    oscillate<false>(out.part, n, s.phase[1], over(rest), moves, kSine, s.env[2], p.overtone, p.overtoneFall);
 	}
 
 	if (noisy || clicking) {
@@ -1540,8 +1550,7 @@ struct Square {
 	int32_t low; ///< -1 in its lower half
 	/// On to its next flip. A sample past the end will do for any there.
 	[[gnu::always_inline]] void next(int32_t n) {
-		const int32_t whole =
-		    static_cast<int32_t>((static_cast<uint64_t>(0x80000000u - at) * per) >> 52);
+		const int32_t whole = static_cast<int32_t>((static_cast<uint64_t>(0x80000000u - at) * per) >> 52);
 		k += whole;
 		if (k >= n) {
 			k = n + 1;
@@ -1832,8 +1841,8 @@ template <bool kCymbal>
 	                 static_cast<float>(levelOf(p.pulse, s.click)) * kPerOne * sourceTrim * 0.25f});
 }
 
-/// The cowbell's two band limited squares, halved, q24: softened by the square of how near the closest edge is, within a
-/// sample either side. By their flips again.
+/// The cowbell's two band limited squares, halved, q24: softened by the square of how near the closest edge is, within
+/// a sample either side. By their flips again.
 [[gnu::noinline, gnu::hot]] void bellSquares(Voice::State& s, const Voice::BellP& p, int32_t* __restrict out,
                                              int32_t n) {
 	const std::array<uint32_t, 4> incs{p.inc[0], p.inc[1], p.inc[0], p.inc[1]};
@@ -1964,7 +1973,8 @@ template <bool kCymbal>
 float punch(Samples& __restrict buf, int32_t n, float env, float coef4, float trim) {
 	const SoftClip clip;
 	for (int32_t i = 0; i < n; i += 8) {
-		// Its drive over two groups, and one over what that makes of full scale: d (27 + d^2) / (27 + 9 d^2) turned over
+		// Its drive over two groups, and one over what that makes of full scale: d (27 + d^2) / (27 + 9 d^2) turned
+		// over
 		const float32x2_t envs{env, env * coef4};
 		const float32x2_t drive = vmla_n_f32(vdup_n_f32(1.f), envs, 2.f);
 		const float32x2_t d2 = vmul_f32(drive, drive);
@@ -2055,10 +2065,11 @@ void Voice::reset() {
 }
 
 /// A voice's filters
-static std::array<FilterStates, 2> filtersOf(const Voice::Prepared& p) {
+[[gnu::noinline]] static std::array<FilterStates, 2> filtersOf(const Voice::Prepared& p) {
 	switch (p.kind) {
 	case Kind::SNARE: {
-		// The noise's high pass with its band pass mixed in, and its two one poles: the first's state adds to the second's
+		// The noise's high pass with its band pass mixed in, and its two one poles: the first's state adds to the
+		// second's
 		const auto& f = p.v.snare;
 		FilterStates poles;
 		poles.a = poles.b = static_cast<float>(f.noiseLp.y1) * 0x1p-31f;
