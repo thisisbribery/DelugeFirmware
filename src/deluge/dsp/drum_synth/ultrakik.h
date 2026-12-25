@@ -107,6 +107,12 @@ private:
 		float depth;     ///< Pitch envelope: the start's ratio over the note, minus 1
 		float pitchCoef; ///< Per sample pitch envelope multiplier
 		float punchDepth, punchCoef;
+		/// Of the sweep, the punch and one times the other: what's gone by after each of eight samples, and how much
+		/// lower the next eight are
+		struct Fallen {
+			float sums[3][8];
+			float eight[4];
+		} fallen;
 		uint32_t startPhase;
 		float bendSemis;    ///< The bend's full depth, semitones
 		float bendPerChunk; ///< How far through the bend a chunk moves, 0 to 1

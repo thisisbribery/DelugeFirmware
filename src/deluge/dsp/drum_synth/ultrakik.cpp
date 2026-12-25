@@ -69,26 +69,6 @@ template <typename F>
 	}
 }
 
-/// Eight samples of a falling envelope at a time, added up: how much of it has gone by after each
-struct FallSum {
-	F4 a, b, eight;
-	float32x2_t c8;
-	/// The envelope now, what it falls by a sample
-	FallSum(float env, float coef) {
-		const float c2 = coef * coef;
-		const float c4 = c2 * c2;
-		const float two = 1.f + coef;
-		const float four = two * (1.f + c2);
-		a = vmulq_n_f32(F4{1.f, two, two + c2, four}, env);
-		b = vmlaq_n_f32(vdupq_n_f32(env * four), a, c4);
-		eight = vdupq_n_f32(env * four * (1.f + c4));
-		c8 = vdup_n_f32(c4 * c4);
-	}
-	[[gnu::always_inline]] void next() {
-		a = vmlaq_lane_f32(eight, a, c8, 0);
-		b = vmlaq_lane_f32(eight, b, c8, 0);
-	}
-};
 /// coef^n, n a whole number of eights
 inline float fallenBy(float coef, int32_t n) {
 	const float c2 = coef * coef;
@@ -193,6 +173,17 @@ void Voice::prepare(const Settings& s, uint32_t phaseIncrement, float sr) {
 	// Punch: the first few ms jump far above the sweep, the hit of the beater rather than a sweep you hear
 	p.punchDepth = exp2f(4.f * s.punch) - 1.f;
 	p.punchCoef = timeConstant(0.0012f + 0.0025f * s.punch, sr);
+	const float falls[3] = {p.pitchCoef, p.punchCoef, p.pitchCoef * p.punchCoef};
+	for (int32_t k = 0; k < 3; k++) {
+		float now = 1.f;
+		float sum = 0.f;
+		for (float& gone : p.fallen.sums[k]) {
+			sum += now;
+			now *= falls[k];
+			gone = sum;
+		}
+		p.fallen.eight[k] = now;
+	}
 	p.startPhase = static_cast<uint32_t>(s.snap * 1073741824.f);
 
 	// Bend: up to 24 semitones either way, over 40 ms to 4 s
@@ -527,40 +518,44 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 		const float note = p.baseInc * bendMul_;
 		const float sweepTop = 1.f + p.depth * pitchEnv_;
 		const float punchTop = p.punchDepth * punchEnv_;
-		if (sweeping && bendStep == 0.f && wave != Wave::SAW && note * sweepTop * (1.f + punchTop) < p.maxInc) {
-			// Swept down onto a note that's still: each envelope's sum so far is a sum of powers. In 32nds of a cycle,
-			// as a chunk goes through up to 29 cycles.
-			constexpr float kPer = 1.f / 32.f;
+		if (sweeping && bendStep == 0.f && note * sweepTop * (1.f + punchTop) < p.maxInc) {
+			// Swept down onto a note that's still: how far each envelope takes the phase over eight samples is the
+			// same curve every time, lower each time. In eighths of a cycle, as eight samples go through up to four.
 			static constexpr uint32x4_t kLanes{1, 2, 3, 4};
-			const U4 rest = vmulq_n_u32(kLanes, restInc);
-			U4 atA = vaddq_u32(vdupq_n_u32(phase_), rest);
-			U4 atB = vaddq_u32(atA, vdupq_n_u32(4 * restInc));
-			const U4 on = vdupq_n_u32(8 * restInc);
-			FallSum sweep(note * p.depth * pitchEnv_ * kPer, p.pitchCoef);
-			auto run = [&](auto more) __attribute__((always_inline)) {
-				for (int32_t i = 0; i < n; i += 8) {
-					F4 a = sweep.a;
-					F4 b = sweep.b;
-					sweep.next();
-					more(a, b);
-					vst1q_u32(&phases[i], vaddq_u32(atA, vshlq_n_u32(vcvtq_u32_f32(a), 5)));
-					vst1q_u32(&phases[i + 4], vaddq_u32(atB, vshlq_n_u32(vcvtq_u32_f32(b), 5)));
-					atA = vaddq_u32(atA, on);
-					atB = vaddq_u32(atB, on);
-				}
-			};
-			if (punchTop > 1e-5f) {
-				FallSum punch(note * punchTop * kPer, p.punchCoef);
-				FallSum both(note * punchTop * p.depth * pitchEnv_ * kPer, p.punchCoef * p.pitchCoef);
-				run([&](F4& a, F4& b) __attribute__((always_inline)) {
-					a = vaddq_f32(a, vaddq_f32(punch.a, both.a));
-					b = vaddq_f32(b, vaddq_f32(punch.b, both.b));
-					punch.next();
-					both.next();
-				});
+			const U4 restA = vmulq_n_u32(kLanes, restInc);
+			const U4 restB = vaddq_u32(restA, vdupq_n_u32(4 * restInc));
+			const Prepared::Fallen& f = p.fallen;
+			const F4 a0 = vld1q_f32(&f.sums[0][0]);
+			const F4 b0 = vld1q_f32(&f.sums[0][4]);
+			const F4 a1 = vld1q_f32(&f.sums[1][0]);
+			const F4 b1 = vld1q_f32(&f.sums[1][4]);
+			const F4 a2 = vld1q_f32(&f.sums[2][0]);
+			const F4 b2 = vld1q_f32(&f.sums[2][4]);
+			const F4 eight = vld1q_f32(f.eight);
+			const float per = note * (1.f / 8.f);
+			const float swept = p.depth * pitchEnv_;
+			F4 top{per * swept, per * punchTop, per * swept * punchTop, 0.f};
+			U4 at = vdupq_n_u32(phase_);
+			for (int32_t i = 0; i < n; i += 8) {
+				F4 a = vmulq_lane_f32(a0, vget_low_f32(top), 0);
+				F4 b = vmulq_lane_f32(b0, vget_low_f32(top), 0);
+				a = vmlaq_lane_f32(a, a1, vget_low_f32(top), 1);
+				b = vmlaq_lane_f32(b, b1, vget_low_f32(top), 1);
+				a = vmlaq_lane_f32(a, a2, vget_high_f32(top), 0);
+				b = vmlaq_lane_f32(b, b2, vget_high_f32(top), 0);
+				top = vmulq_f32(top, eight);
+				vst1q_u32(&phases[i], vaddq_u32(vaddq_u32(at, restA), vshlq_n_u32(vcvtq_u32_f32(a), 3)));
+				at = vaddq_u32(vaddq_u32(at, restB), vshlq_n_u32(vcvtq_u32_f32(b), 3));
+				vst1q_u32(&phases[i + 4], at);
+				at = vdupq_lane_u32(vget_high_u32(at), 1);
 			}
-			else {
-				run([](F4&, F4&) __attribute__((always_inline)) {});
+			if (wave == Wave::SAW) {
+				U4 was = vdupq_n_u32(phase_);
+				for (int32_t i = 0; i < n; i += 4) {
+					const U4 now = vld1q_u32(&phases[i]);
+					vst1q_u32(&steps[i], vsubq_u32(now, vextq_u32(was, now, 3)));
+					was = now;
+				}
 			}
 			phase_ = phases[n - 1];
 			pitchEnv_ *= fallenBy(p.pitchCoef, n);
