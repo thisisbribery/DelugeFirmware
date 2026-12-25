@@ -696,8 +696,6 @@ void storeControlsInPatch(const DrumControls& controls, Patch& patch);
 /// differ in what patch cables bring to a control
 struct SoundRender {
 	bool ready = false; ///< Sound::render() takes this back before each round of its voices
-	/// BROPHET's poly mod envelope isn't heard: its knob is down with no cable on it, and nothing else uses envelope 2
-	bool polyModEnvelopeIdle = false;
 	uint8_t numCabled = 0;
 	uint32_t cabledSlots = 0; ///< The control slots with a patch cable, a bit each
 	/// For each source, a number that stands for its patch and these controls, as they are now: a voice that last
@@ -708,8 +706,6 @@ struct SoundRender {
 		uint8_t slot, firstCable, endCable;
 	};
 	std::array<Cabled, DrumControls::NUM_SLOTS> cabled{};
-
-	void startSound() { ready = polyModEnvelopeIdle = false; }
 };
 /// The sound being rendered's: only one is at a time
 inline SoundRender soundRender;

@@ -389,7 +389,6 @@ bool Voice::noteOn(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBefo
 	for (int32_t e = 0; e < kNumEnvelopes; e++) {
 		sourceValues[util::to_underlying(PatchSource::ENVELOPE_0) + e] = envelopes[e].noteOn(e, &sound, this);
 	}
-	polyModEnvelopeOwes = 0;
 
 	if (resetEnvelopes) {
 		for (int32_t s = 0; s < kNumSources; s++) {
@@ -997,13 +996,7 @@ inline bool putMadeAhead(const VoiceUnisonPartSource& part, const deluge::dsp::d
 			unisonParts[0].sources[0].drumVoice->fetch();
 		}
 		if (deluge::dsp::drum_synth::isBrophet(patch.engine())) {
-			if (deluge::dsp::drum_synth::soundRender.polyModEnvelopeIdle
-			    && polyModEnvelopeOwes + numSamples <= SSI_TX_BUFFER_NUM_SAMPLES) {
-				polyModEnvelopeOwes += numSamples;
-			}
-			else {
-				renderPolyModEnvelope(*paramManager, numSamples);
-			}
+			renderPolyModEnvelope(*paramManager, numSamples);
 		}
 	}
 
@@ -2462,7 +2455,6 @@ namespace {
 [[gnu::noinline]] void readSoundRender(deluge::dsp::drum_synth::SoundRender& now,
                                        ParamManagerForTimeline& paramManager) {
 	now.ready = true;
-	now.polyModEnvelopeIdle = false;
 	now.generation.fill(0);
 	now.controls = deluge::dsp::drum_synth::readDrumControls(*paramManager.getPatchedParamSet());
 	now.numCabled = 0;
@@ -2617,34 +2609,19 @@ deluge::dsp::drum_synth::DrumControls withCables(const deluge::dsp::drum_synth::
 	return PlainDrumSynth::DONE;
 }
 
-/// BROPHET's poly mod reads envelope 2 whether or not anything is patched to it, so it's kept going here if nothing is.
-/// With POLY MOD's envelope knob down nobody hears it: then it moves on every hundred samples or so, only so that it's
-/// where it should be when the knob comes up.
-[[gnu::noinline]] void Voice::renderPolyModEnvelope(ParamManagerForTimeline& paramManager, int32_t numSamples) {
-	namespace ds = deluge::dsp::drum_synth;
-	if ((paramManager.getPatchCableSet()->sourcesPatchedToAnything[GLOBALITY_LOCAL]
-	     & (1u << util::to_underlying(PatchSource::ENVELOPE_1)))
-	    != 0) {
-		polyModEnvelopeOwes = 0;
-		return; // It's rendered like any other
-	}
-	ds::SoundRender& now = ds::soundRender;
-	if (!now.ready) {
-		readSoundRender(now, paramManager);
-	}
-	constexpr int32_t kSlot = ds::DrumControls::BROPHET_PM_ENV;
-	now.polyModEnvelopeIdle =
-	    now.controls.values[kSlot] <= ds::DrumControls::fromValue(0) && (now.cabledSlots & (1u << kSlot)) == 0;
-	const int32_t samples = polyModEnvelopeOwes + numSamples;
-	if (now.polyModEnvelopeIdle && samples <= SSI_TX_BUFFER_NUM_SAMPLES) {
-		polyModEnvelopeOwes = static_cast<uint8_t>(samples);
+/// BROPHET's poly mod reads envelope 2 whether or not anything is patched to it, so if nothing is, it's rendered here.
+/// Mostly it's holding, with nothing to do
+[[gnu::noinline]] void Voice::renderPolyModEnvelope(ParamManager& paramManager, int32_t numSamples) {
+	constexpr uint32_t kBit = 1u << util::to_underlying(PatchSource::ENVELOPE_1);
+	const uint32_t sustain = paramFinalValues[params::LOCAL_ENV_1_SUSTAIN];
+	int32_t& value = sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)];
+	if ((paramManager.getPatchCableSet()->sourcesPatchedToAnything[GLOBALITY_LOCAL] & kBit) != 0
+	    || envelopes[1].isHolding(value, sustain)) {
 		return;
 	}
-	polyModEnvelopeOwes = 0;
-	sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)] =
-	    envelopes[1].render(samples, paramFinalValues[params::LOCAL_ENV_1_ATTACK],
-	                        paramFinalValues[params::LOCAL_ENV_1_DECAY], paramFinalValues[params::LOCAL_ENV_1_SUSTAIN],
-	                        paramFinalValues[params::LOCAL_ENV_1_RELEASE], decayTableSmall8, false);
+	value = envelopes[1].render(numSamples, paramFinalValues[params::LOCAL_ENV_1_ATTACK],
+	                            paramFinalValues[params::LOCAL_ENV_1_DECAY], sustain,
+	                            paramFinalValues[params::LOCAL_ENV_1_RELEASE], decayTableSmall8);
 }
 
 [[gnu::always_inline]] inline void Voice::playBribersaw(const Source& source, int32_t s, VoiceUnisonPartSource& part,
