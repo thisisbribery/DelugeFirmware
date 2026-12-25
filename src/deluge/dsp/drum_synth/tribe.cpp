@@ -756,8 +756,8 @@ using Floats = std::array<float, kRoom>;
 /// the transposed direct form II: one step waits on the one before for one multiply. Each input's own is done a step
 /// early, so that it never waits its turn: it reads one sample past the end.
 template <bool kHigh = false>
-[[gnu::noinline, gnu::hot]] void runBand(int32_t* __restrict x, int32_t n, std::array<int32_t, 2>& state, Direct c,
-                                         int32_t coef = 0, int32_t* __restrict lp = nullptr) {
+[[gnu::noinline, gnu::hot]] void runBand(int32_t* x, int32_t n, std::array<int32_t, 2>& state, Direct c,
+                                         int32_t coef = 0, int32_t* __restrict lp = nullptr, int32_t* out = nullptr) {
 	auto [s1, s2] = state;
 	int32_t low = kHigh ? *lp : 0;
 	int32_t in = mul(c.in, *x);
@@ -768,7 +768,7 @@ template <bool kHigh = false>
 		in = mul(c.in, x[1]);
 		if constexpr (kHigh) {
 			low = onePoleOn(low, coef, y);
-			*x = y - low;
+			*out++ = y - low;
 		}
 		else {
 			*x = y;
@@ -1680,16 +1680,30 @@ template <bool kCymbal>
 		// The steps added up. The 909's samples hold theirs at 32 kHz (and are 6 bits, below).
 		int32_t now = 0;
 		if (gritty) {
-			uint32_t phase = s.jitter;
-			int32_t hold = s.held;
-			for (int32_t i = 0; i < n; i++) {
-				now += metal[i];
-				hold = __builtin_add_overflow(phase, p.gritInc, &phase) ? now : hold;
-				metal[i] = now;
-				held[i] = (hold - (hold >> 5) + (1 << 22)) >> 23; // 31 steps either way
+			// Mixed in here, some of the source as it is with some of what the sample holds, in 31 steps either way
+			const int32_t dry = fixed(1.f - p.grit, 31);
+			const int32_t step = fixed(p.grit * (1.f / 31.f), 28);
+			auto run = [&](auto mix) __attribute__((always_inline)) {
+				uint32_t phase = s.jitter;
+				int32_t hold = s.held;
+				int32_t mixed = 0; // Put away the next time round, one along: storing a product at once waits for it
+				for (int32_t i = 0; i < n; i++) {
+					now += metal[i];
+					hold = __builtin_add_overflow(phase, p.gritInc, &phase) ? now : hold;
+					metal[i] = mixed;
+					mixed = mix(now, (hold - (hold >> 5) + (1 << 22)) >> 23);
+				}
+				metal[n] = mixed;
+				s.jitter = phase;
+				s.held = hold;
+			};
+			if (dry == 0) {
+				run([&](int32_t, int32_t steps) __attribute__((always_inline)) { return steps * step; });
 			}
-			s.jitter = phase;
-			s.held = hold;
+			else {
+				run([&](int32_t now, int32_t steps)
+				        __attribute__((always_inline)) { return (mul(now, dry) << 1) + steps * step; });
+			}
 		}
 		else if (sounding) {
 			for (int32_t i = 0; i < n; i += 4) {
@@ -1702,6 +1716,7 @@ template <bool kCymbal>
 		}
 	}
 
+	const int32_t* const source = &metal[gritty ? 1 : 0];
 	std::array<int32_t, kRoom> dark;
 	const uint32_t seed = s.rng;
 	if (noisy || clicking) {
@@ -1720,20 +1735,13 @@ template <bool kCymbal>
 		const F4 none = four::held(vdupq_n_f32(0.f));
 		const F4 gate = four::held(vdupq_n_f32(p.gate));
 		const float32x2_t level{p.high * p.gateNorm, p.gateNorm};
-		const float32x2_t grit{p.grit * (1.f / 31.f), 1.f - p.grit};
-		auto rough = [&](F4 x, const int32_t* from) __attribute__((always_inline)) {
-			return vmlaq_lane_f32(vmulq_lane_f32(x, grit, 1), vcvtq_f32_s32(vld1q_s32(from)), grit, 0);
-		};
+		const bool noisy = four::kept(s.noiseEnv != 0.f);
 		for (int32_t i = 0; i < n; i += 8) {
 			const F4 a = vmaxq_f32(vsubq_f32(e.a, gate), none);
 			const F4 b = vmaxq_f32(vsubq_f32(e.b, gate), none);
 			e.next();
-			F4 xa = vcvtq_n_f32_s32(vld1q_s32(&metal[i]), 28);
-			F4 xb = vcvtq_n_f32_s32(vld1q_s32(&metal[i + 4]), 28);
-			if (gritty) {
-				xa = rough(xa, &held[i]);
-				xb = rough(xb, &held[i + 4]);
-			}
+			F4 xa = vcvtq_n_f32_s32(vld1q_s32(source + i), 28);
+			F4 xb = vcvtq_n_f32_s32(vld1q_s32(source + i + 4), 28);
 			if (kCymbal || clicking) {
 				vst1q_f32(&amps[i], vmulq_lane_f32(a, level, kCymbal ? 0 : 1));
 				vst1q_f32(&amps[i + 4], vmulq_lane_f32(b, level, kCymbal ? 0 : 1));
@@ -1785,8 +1793,7 @@ template <bool kCymbal>
 		std::array<int32_t, kRoom> low;
 		if (ringing) {
 			// The low band, then its own high pass
-			low = out.whole;
-			runBand<true>(low.data(), n, s.filter[0], p.bp, p.lowHp, &s.low);
+			runBand<true>(x, n, s.filter[0], p.bp, p.lowHp, &s.low, low.data());
 		}
 		if (open) {
 			runHigh(x, n, s.filter[1], p.hp);

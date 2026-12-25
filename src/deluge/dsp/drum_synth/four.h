@@ -274,6 +274,13 @@ template <typename T>
 	return x;
 }
 
+/// Keeps a flag that came from a float as a whole number: the compiler compares the float again every time otherwise
+[[gnu::always_inline]] inline bool kept(bool x) {
+	int32_t whole = x;
+	asm("" : "+r"(whole));
+	return whole != 0;
+}
+
 // These two hold their constants: make one before the loop.
 
 /// sin(2 pi phase / 2^32), to -124 dB

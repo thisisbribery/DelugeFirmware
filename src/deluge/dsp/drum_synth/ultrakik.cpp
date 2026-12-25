@@ -173,6 +173,7 @@ void Voice::start(const Settings& settings, uint32_t phaseIncrement, float sampl
 	ending_ = false;
 	finished_ = false;
 	started_ = true;
+	kneed_ = false;
 }
 
 void Voice::prepare(const Settings& s, uint32_t phaseIncrement, float sr) {
@@ -423,18 +424,22 @@ float Voice::finish(const float* __restrict body, const float* __restrict sub, i
 	return vget_lane_f32(vpmax_f32(two, two), 0);
 }
 
-void Voice::knee(const float* __restrict body, const float* __restrict sub, float32x2_t gains, int32_t* __restrict out,
-                 int32_t n) {
+float Voice::knee(const float* __restrict body, const float* __restrict sub, float32x2_t gains, int32_t* __restrict out,
+                  int32_t n) {
 	const F4 top = vdupq_n_f32(kLevel);
 	const F4 one = vdupq_n_f32(1.f);
+	F4 peak = vdupq_n_f32(0.f);
 	for (int32_t i = 0; i < n; i += 4) {
 		const F4 y = vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(body + i), gains, 0), vld1q_f32(sub + i), gains, 1);
 		const F4 a = vabsq_f32(y);
+		peak = vmaxq_f32(peak, a);
 		// k + (1 - k) z / (1 + z) is 1 - (1 - k) / (1 + z)
 		const F4 z = vmlaq_n_f32(one, vsubq_f32(a, top), 1.f / (1.f - kLevel));
 		const F4 eased = vbslq_f32(vcgtq_f32(a, top), vmlsq_n_f32(one, four::over(z), 1.f - kLevel), a);
 		vst1q_s32(out + i, vcvtq_n_s32_f32(vbslq_f32(vdupq_n_u32(1u << 31), y, eased), 31));
 	}
+	const float32x2_t two = vpmax_f32(vget_low_f32(peak), vget_high_f32(peak));
+	return vget_lane_f32(vpmax_f32(two, two), 0);
 }
 
 void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t* out, int32_t numSamples) {
@@ -703,10 +708,11 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 		// knee above -1 dB towards full scale to catch the click and grit on top of a full body
 		const float bodyGain = p.bodyMix * p.outGain / p.dcCoef;
 		const float dcWas = dcLow_;
-		if (finish(body.data(), sub.data(), out, n, bodyGain) > kLevel) {
-			// Again from the start, and through the knee
+		if (kneed_ || finish(body.data(), sub.data(), out, n, bodyGain) > kLevel) {
+			// Again from the start, and through the knee. If the last chunk needed it this one likely does, and what's
+			// under the knee goes through it as it is
 			dcLow_ = four::runPole1<true>(1.f - p.dcCoef, dcWas, body.data(), n);
-			knee(body.data(), sub.data(), float32x2_t{bodyGain, p.sub * p.outGain}, out, n);
+			kneed_ = knee(body.data(), sub.data(), float32x2_t{bodyGain, p.sub * p.outGain}, out, n) > kLevel;
 		}
 		const float amp = amp_;
 

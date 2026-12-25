@@ -134,7 +134,8 @@ private:
 	void fold(float* body, int32_t n, float top) const;
 	void drive(float* body, int32_t n) const;
 	float finish(const float* body, const float* sub, int32_t* out, int32_t n, float gain);
-	static void knee(const float* body, const float* sub, float32x2_t gains, int32_t* out, int32_t n);
+	/// Returns the peak there was
+	static float knee(const float* body, const float* sub, float32x2_t gains, int32_t* out, int32_t n);
 
 	Prepared p_;
 	uint32_t phase_;
@@ -159,6 +160,7 @@ private:
 	float level_;
 	bool ending_;
 	bool sweeping_, clicking_, gritty_; ///< As of the start of this chunk
+	bool kneed_ = false;                ///< The last chunk went past the knee
 	bool started_;
 	bool pendingTrigger_;
 	bool finished_;
