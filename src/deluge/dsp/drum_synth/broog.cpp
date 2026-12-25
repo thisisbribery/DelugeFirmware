@@ -23,6 +23,7 @@
 #include <arm_neon.h>
 #include <bit>
 #include <cmath>
+#include <numeric>
 #include <type_traits>
 
 namespace deluge::dsp::drum_synth::broog {
@@ -315,7 +316,7 @@ void fillLine(int32_t* wave, int32_t n, Line line) {
 
 /// Adds n samples to out at an amplitude: a line, or a wave plus that line
 template <bool kWave>
-void emit(int32_t* out, int32_t n, const int32_t* wave, Line line, int32_t amplitude, int32_t amplitudeIncrement) {
+[[gnu::always_inline]] inline void emitHere(int32_t* out, int32_t n, const int32_t* wave, Line line, int32_t amplitude, int32_t amplitudeIncrement) {
 	const int32x4_t lanes = {0, 1, 2, 3};
 	int32x4_t x = vmlaq_n_s32(vdupq_n_s32(line.at), lanes, line.step);
 	int32x4_t a = vmlaq_n_s32(vdupq_n_s32(amplitude + amplitudeIncrement), lanes, amplitudeIncrement);
@@ -352,17 +353,25 @@ void emit(int32_t* out, int32_t n, const int32_t* wave, Line line, int32_t ampli
 	}
 }
 
+template <bool kWave>
+[[gnu::noinline]] void emit(int32_t* out, int32_t n, const int32_t* wave, Line line, int32_t amplitude,
+                            int32_t amplitudeIncrement) {
+	emitHere<kWave>(out, n, wave, line, amplitude, amplitudeIncrement);
+}
+
 constexpr int32_t kChunk = 64;
+constexpr int32_t kBeyond = 8; ///< Room past a chunk: an oscillator's edges are looked for two samples on, in fours
 struct alignas(16) Scratch {
-	int32_t wave[kChunk + 4];
-	int32_t osc3Before[4]; ///< (its last: the sample before osc3's first)
+	int32_t wave[kChunk + kBeyond + 4]; ///< (a synced oscillator plays into it a sample late)
+	int32_t osc3Before[4];              ///< (its last: the sample before osc3's first)
 	int32_t osc3[kChunk + 4];
 	float noise[kChunk + 4]; ///< The noise the modulation reads
-	uint32_t inc1[kChunk + 4], inc2[kChunk + 4], phase[kChunk + 4];
+	uint32_t inc1[kChunk + kBeyond], inc2[kChunk + kBeyond], phase[kChunk + kBeyond];
 };
 
-/// Adds the noise: white in its band, or pink in its. The modulation takes pink (white selected) or red (pink).
-void addNoise(Voice& v, Scratch& sc, int32_t n, bool modulating) {
+/// The noise over a line: white in its band, or pink in its. The modulation takes pink (white selected) or red (pink).
+/// Back comes what the noise comes to over the buffer.
+int64_t fillNoise(Voice& v, Scratch& sc, int32_t n, bool modulating, Line line) {
 	const bool pink = v.switches.pink != 0;
 	alignas(16) int32_t noise[kChunk + 4];
 	int64_t area = 0;
@@ -449,12 +458,18 @@ void addNoise(Voice& v, Scratch& sc, int32_t n, bool modulating) {
 	const int32x4_t lanes = {1, 2, 3, 4};
 	int32x4_t low = vmlaq_n_s32(vdupq_n_s32(from), lanes, dLow);
 	int32x4_t gain = vmlaq_n_s32(vdupq_n_s32(v.gain[3]), lanes, dGain);
+	int32x4_t x = vmlaq_n_s32(vdupq_n_s32(line.at), int32x4_t{0, 1, 2, 3}, line.step);
+	const int32x4_t dLow4 = vdupq_n_s32(dLow * 4), dGain4 = vdupq_n_s32(dGain * 4), dx = vdupq_n_s32(line.step * 4);
 	for (int32_t i = 0; i < n; i += 4) {
-		const int32x4_t x = vsubq_s32(vld1q_s32(noise + i), low);
-		vst1q_s32(sc.wave + i, vaddq_s32(vld1q_s32(sc.wave + i), vshlq_n_s32(vqrdmulhq_s32(x, gain), 1)));
-		low = vaddq_s32(low, vdupq_n_s32(dLow * 4));
-		gain = vaddq_s32(gain, vdupq_n_s32(dGain * 4));
+		const int32x4_t y = vshlq_n_s32(vqrdmulhq_s32(vsubq_s32(vld1q_s32(noise + i), low), gain), 1);
+		vst1q_s32(sc.wave + i, vaddq_s32(x, y));
+		x = vaddq_s32(x, dx);
+		low = vaddq_s32(low, dLow4);
+		gain = vaddq_s32(gain, dGain4);
 	}
+	// (its mean and its low's, through the gain half way: only the 13 Hz coupling hears it)
+	const int32_t left = mean - from - ((v.noiseLow - from) >> 1);
+	return (static_cast<int64_t>(left) * ((v.gain[3] >> 1) + (v.target[3] >> 1)) >> 30) * n;
 }
 
 /// The band-limiting of a step at sample k (0 to n + 1), f past it, onto the samples there are. One yet to come (from
@@ -520,128 +535,207 @@ struct Bent {
 		addBlampOpen(b.wave, b.n, k, f, bend);
 	}
 }
-template <int32_t kEdges>
-[[gnu::always_inline]] inline void bentCheck(const Bent& b, int32_t k, uint32_t phase, uint32_t inc, uint32_t at1,
-                                             uint32_t at2) {
-	if (phase < inc) [[unlikely]] {
-		bentEdge(b, k, 0, phase, inc);
-	}
-	if (kEdges > 1 && phase - at1 < inc) [[unlikely]] {
-		bentEdge(b, k, 1, phase - at1, inc);
-	}
-	if (kEdges > 2 && phase - at2 < inc) [[unlikely]] {
-		bentEdge(b, k, 2, phase - at2, inc);
-	}
+
+/// An oscillator with an increment for every sample, over a run
+struct Bending {
+	const Shape* shape;
+	int32_t* wave;
+	const uint32_t* incs; ///< (with room for a few after)
+	uint32_t* phases;     ///< Its phases, once run
+	uint32_t phase;       ///< Before the first
+	int32_t n;
+	int32_t gain;
+	Line line; ///< What it goes over, if it's the first in the wave
+	/// Which samples have an edge just before them: a word for each of a four's places, a bit a four, the last four's
+	/// the lowest
+	alignas(16) uint32_t marks[4];
+	[[nodiscard]] bool marked() const { return (marks[0] | marks[1] | marks[2] | marks[3]) != 0; }
+};
+/// The fours to look through for n samples and the two after, which an edge reaches back from
+[[gnu::always_inline]] inline int32_t foursFor(int32_t n) {
+	return (n + 5) >> 2;
 }
-/// The phases for n samples, and the edges. Back comes the last phase. Two samples past the end, at the last one's
-/// pitch, are for the edges that reach back.
-template <int32_t kEdges>
-[[gnu::noinline]] uint32_t bentPhases(const Bent& b, uint32_t* phases, uint32_t phase, const uint32_t* incs) {
-	const uint32_t at1 = b.shape.edge[1].at, at2 = b.shape.edge[2].at;
-	const int32_t n = b.n;
-	uint32_t inc = 0;
-	for (int32_t i = 0; i < n; i++) {
-		inc = incs[i];
-		phase += inc;
-		phases[i] = phase;
-		bentCheck<kEdges>(b, i, phase, inc, at1, at2);
-	}
-	bentCheck<kEdges>(b, n, phase + inc, inc, at1, at2);
-	bentCheck<kEdges>(b, n + 1, phase + inc * 2, inc, at1, at2);
-	return phase;
-}
-/// The same, started again wherever another oscillator (its increments and phase given) starts its cycle
-template <int32_t kEdges>
-[[gnu::noinline]] uint32_t syncedPhases(const Bent& b, uint32_t* phases, uint32_t phase, const uint32_t* incs,
-                                        const uint32_t* leads, uint32_t leadPhase) {
-	const uint32_t at1 = b.shape.edge[1].at, at2 = b.shape.edge[2].at;
-	const int32_t n = b.n;
-	uint32_t last = phase, inc = 0, lead = 0;
-	for (int32_t i = 0; i < n + 2; i++) {
-		if (i < n) [[likely]] {
-			inc = incs[i];
-			lead = leads[i];
-		}
-		phase += inc;
-		leadPhase += lead;
-		if (leadPhase >= lead) [[likely]] {
-			bentCheck<kEdges>(b, i, phase, inc, at1, at2);
-		}
-		else if (i <= n) {
-			// Part way through a sample, the step band-limited over the samples either side
-			const float after = static_cast<float>(leadPhase) / static_cast<float>(lead);
-			const auto fresh = static_cast<uint32_t>(after * static_cast<float>(inc));
-			int32_t slope;
-			const int32_t step = valueAt(b.shape, 0, slope) - valueAt(b.shape, phase - fresh, slope);
-			const float half = static_cast<float>(scale(step, b.gain)) * 0.5f;
-			phase = fresh;
-			if (i < n) {
-				b.wave[i] -= static_cast<int32_t>(half * (1.f - after) * (1.f - after));
-			}
-			if (i > 0) {
-				b.wave[i - 1] += static_cast<int32_t>(half * after * after);
-			}
-		}
-		if (i < n) [[likely]] {
-			phases[i] = phase;
-			last = phase;
-		}
-	}
-	return last;
+/// The last increment, over the samples after
+[[gnu::always_inline]] inline void holdLast(uint32_t* incs, int32_t n) {
+	const uint32x4_t last = vld1q_dup_u32(incs + n - 1);
+	vst1q_u32(incs + n, last);
+	vst1q_u32(incs + n + 1, last);
 }
 
-/// Oscillators 1 and 2 with an increment for every sample, oscillator 2 synced to 1's increments and phase if given
-void addModulated(Scratch& sc, int32_t* wave, int32_t n, const Shape& shape, uint32_t& phase, const uint32_t* incs,
-                  uint32_t base, int32_t from, int32_t to, int32_t (&spill)[2], const uint32_t* leads,
-                  uint32_t leadPhase) {
-	wave[0] += spill[0];
-	wave[1] += spill[1];
-	spill[0] = spill[1] = 0;
-	const Bent b{shape, wave, n, to, spill, base - base / 4, base / 2};
-	const int32_t edges = shape.edges;
-	auto phases = [&](auto edgesHere) {
-		constexpr int32_t kEdges = decltype(edgesHere)::value;
-		phase = (leads == nullptr) ? bentPhases<kEdges>(b, sc.phase, phase, incs)
-		                           : syncedPhases<kEdges>(b, sc.phase, phase, incs, leads, leadPhase);
-	};
-	(edges == 1)   ? phases(std::integral_constant<int32_t, 1>{})
-	: (edges == 2) ? phases(std::integral_constant<int32_t, 2>{})
-	               : phases(std::integral_constant<int32_t, 3>{});
-
-	// The lines, with the gain in them, and its ramp if it has one after
+/// Runs it, four at a time: its phases, where its edges are, and (unless kEdges is 0) its lines over a wave, or over a
+/// line if it's the first there
+template <int32_t kEdges, bool kFirst>
+[[gnu::noinline]] void bentRun(Bending& r) {
+	const Shape& shape = *r.shape;
+	int32_t* wave = r.wave;
+	const uint32_t* incs = r.incs;
+	uint32_t* phases = r.phases;
+	const int32_t gain = r.gain;
+	const uint32x4_t none = vdupq_n_u32(0);
+	uint32x4_t last = vdupq_n_u32(r.phase), found = none;
+	const uint32x4_t from1 = vdupq_n_u32(shape.edge[1].at), from2 = vdupq_n_u32(shape.edge[2].at);
+	// The lines, with the gain in them (the slopes run to 32: a quarter of them, the sum brought back up)
+	auto quarter = [&](int32_t x) { return vdupq_n_s32(multiply_32x32_rshift32_rounded(x, gain) << 2); };
 	auto along = [](uint32x4_t p) __attribute__((always_inline)) { return vreinterpretq_s32_u32(vshrq_n_u32(p, 1)); };
-	auto lines = [&](int32_t gain, auto last) __attribute__((always_inline)) {
-		// (the slopes run to 32: a quarter of them, the sum brought back up)
-		auto quarter = [&](int32_t x) { return vdupq_n_s32(multiply_32x32_rshift32_rounded(x, gain) << 2); };
-		const int32x4_t start = quarter(shape.edge[0].at0), slope = quarter(shape.edge[0].slope);
-		const uint32x4_t from1 = vdupq_n_u32(shape.edge[1].at), from2 = vdupq_n_u32(shape.edge[2].at);
-		const int32x4_t jump1 = quarter(shape.edge[1].jump);
-		const int32x4_t bend1 = quarter(shape.edge[1].bend), bend2 = quarter(shape.edge[2].bend);
-		for (int32_t i = 0; i < n; i += 4) {
-			const uint32x4_t p = vld1q_u32(sc.phase + i);
-			int32x4_t x = vaddq_s32(start, vqrdmulhq_s32(along(p), slope));
-			if (edges == 2) {
-				x = vaddq_s32(x, vandq_s32(jump1, vreinterpretq_s32_u32(vcgeq_u32(p, from1))));
+	const int32x4_t start = quarter(shape.edge[0].at0), slope = quarter(shape.edge[0].slope);
+	const int32x4_t jump1 = quarter(shape.edge[1].jump);
+	const int32x4_t bend1 = quarter(shape.edge[1].bend), bend2 = quarter(shape.edge[2].bend);
+	int32x4_t under = vmlaq_n_s32(vdupq_n_s32(r.line.at), int32x4_t{0, 1, 2, 3}, r.line.step);
+	const int32x4_t dUnder = vdupq_n_s32(r.line.step * 4);
+	for (int32_t fours = foursFor(r.n); fours > 0; fours--) {
+		const uint32x4_t inc = vld1q_u32(incs);
+		incs += 4;
+		uint32x4_t p = vaddq_u32(inc, vextq_u32(none, inc, 3));
+		p = vaddq_u32(p, vextq_u32(none, p, 2));
+		p = vaddq_u32(p, last);
+		last = vdupq_lane_u32(vget_high_u32(p), 1);
+		vst1q_u32(phases, p);
+		phases += 4;
+		uint32x4_t edge = vcltq_u32(p, inc);
+		if constexpr (kEdges > 1) {
+			edge = vorrq_u32(edge, vcltq_u32(vsubq_u32(p, from1), inc));
+		}
+		if constexpr (kEdges > 2) {
+			edge = vorrq_u32(edge, vcltq_u32(vsubq_u32(p, from2), inc));
+		}
+		found = vsliq_n_u32(edge, found, 1);
+		if constexpr (kEdges > 0) {
+			int32x4_t x = start;
+			if constexpr (kEdges == 2) {
+				x = vaddq_s32(x, vandq_s32(jump1, vreinterpretq_s32_u32(vcgeq_u32(p, from1)))); // (level between)
 			}
-			else if (edges == 3) {
+			else {
+				x = vaddq_s32(x, vqrdmulhq_s32(along(p), slope));
+			}
+			if constexpr (kEdges == 3) {
 				x = vaddq_s32(x, vqrdmulhq_s32(along(vqsubq_u32(p, from1)), bend1));
 				x = vaddq_s32(x, vqrdmulhq_s32(along(vqsubq_u32(p, from2)), bend2));
 			}
-			vst1q_s32(wave + i, vaddq_s32(vld1q_s32(wave + i), last(vshlq_n_s32(x, 2))));
+			x = vshlq_n_s32(x, 2);
+			vst1q_s32(wave, vaddq_s32(x, kFirst ? under : vld1q_s32(wave)));
+			if constexpr (kFirst) {
+				under = vaddq_s32(under, dUnder);
+			}
+			wave += 4;
 		}
+	}
+	vst1q_u32(r.marks, found);
+}
+
+/// Oscillator 2 synced: started again wherever oscillator 1 (its increments, and its phase before the first) starts its
+/// cycle. The jumps go in its increments, their steps in its wave, and a bit in again for each sample it starts again at.
+void startAgain(const Bent& b, uint32_t* incs, uint32_t phase, const uint32_t* leads, uint32_t leadPhase,
+                uint32_t* again) {
+	for (int32_t i = 0; i <= b.n; i++) {
+		const uint32_t inc = incs[i], lead = leads[i];
+		phase += inc;
+		leadPhase += lead;
+		if (leadPhase >= lead) [[likely]] {
+			continue;
+		}
+		// Part way through a sample, the step band-limited over the samples either side
+		const float after = static_cast<float>(leadPhase) / static_cast<float>(lead);
+		const auto fresh = static_cast<uint32_t>(after * static_cast<float>(inc));
+		int32_t slope;
+		const int32_t step = valueAt(b.shape, 0, slope) - valueAt(b.shape, phase - fresh, slope);
+		const float half = static_cast<float>(scale(step, b.gain)) * 0.5f;
+		incs[i] += fresh - phase;
+		phase = fresh;
+		again[i >> 5] |= 1u << (i & 31);
+		if (i < b.n) {
+			b.wave[i] -= static_cast<int32_t>(half * (1.f - after) * (1.f - after));
+		}
+		if (i > 0) {
+			b.wave[i - 1] += static_cast<int32_t>(half * after * after);
+		}
+	}
+}
+
+/// Oscillator i (0 or 1) with an increment for every sample (and room after), base being its own; oscillator 2 synced
+/// to 1's increments and phase if given. The first over a line, if there is one: else added.
+void addModulated(Voice& v, Scratch& sc, int32_t i, int32_t* wave, int32_t n, uint32_t base, const Line* first,
+                  uint32_t* leads = nullptr, uint32_t leadPhase = 0) {
+	uint32_t* const incs = (i == 0) ? sc.inc1 : sc.inc2;
+	holdLast(incs, n);
+	const Shape& shape = shapeFor(v.switches.wave[i], false);
+	const int32_t from = v.gain[i], to = v.target[i];
+	v.gain[i] = to;
+	int32_t(&spill)[2] = v.spill[i];
+	const int32_t fresh[2] = {spill[0], spill[1]};
+	spill[0] = spill[1] = 0;
+	const Bent b{shape, wave, n, to, spill, base - base / 4, base / 2};
+	uint32_t again[3]{};
+	Bending run;
+	run.shape = &shape;
+	run.n = n;
+	run.phases = sc.phase;
+	if (leads != nullptr) {
+		// Where 1 starts, if it does
+		holdLast(leads, n);
+		run.phase = leadPhase;
+		run.incs = leads;
+		bentRun<0, false>(run);
+		if (run.marked()) {
+			startAgain(b, incs, v.osc[i].phase, leads, leadPhase, again);
+		}
+	}
+	run.phase = v.osc[i].phase;
+	run.incs = incs;
+	run.wave = wave;
+	run.gain = to;
+	bool over = first != nullptr;
+	if (over) {
+		run.line = *first;
+	}
+	alignas(16) int32_t apart[kChunk + kBeyond];
+	if (from != to) [[unlikely]] {
+		// Its gain moves: on its own first, whole
+		run.wave = apart;
+		run.gain = static_cast<int32_t>(kOne);
+		run.line = {0, 0};
+		over = true;
+	}
+	static constexpr decltype(&bentRun<1, true>) kRuns[2][3] = {
+	    {&bentRun<1, false>, &bentRun<2, false>, &bentRun<3, false>},
+	    {&bentRun<1, true>, &bentRun<2, true>, &bentRun<3, true>},
 	};
-	if (from == to) [[likely]] {
-		lines(to, [](int32x4_t x) __attribute__((always_inline)) { return x; });
+	kRuns[over][shape.edges - 1](run);
+	v.osc[i].phase = sc.phase[n - 1];
+	if (from != to) [[unlikely]] {
+		if (first != nullptr) {
+			fillLine(wave, n, *first);
+		}
+		const int32_t dg = rampStep(from, to, n);
+		int32x4_t g = vmlaq_n_s32(vdupq_n_s32(from), int32x4_t{1, 2, 3, 4}, dg);
+		for (int32_t k = 0; k < n; k += 4) {
+			const int32x4_t x = vshlq_n_s32(vqrdmulhq_s32(vld1q_s32(apart + k), g), 3);
+			vst1q_s32(wave + k, vaddq_s32(vld1q_s32(wave + k), x));
+			g = vaddq_s32(g, vdupq_n_s32(dg * 4));
+		}
+	}
+	wave[0] += fresh[0];
+	wave[1] += fresh[1];
+	if (!run.marked()) [[likely]] {
 		return;
 	}
-	const int32_t dg = rampStep(from, to, n);
-	int32x4_t g = vmlaq_n_s32(vdupq_n_s32(from), int32x4_t{1, 2, 3, 4}, dg);
-	const int32x4_t dG = vdupq_n_s32(dg * 4);
-	lines(static_cast<int32_t>(kOne), [&](int32x4_t x) __attribute__((always_inline)) {
-		x = vshlq_n_s32(vqrdmulhq_s32(x, g), 3);
-		g = vaddq_s32(g, dG);
-		return x;
-	});
+	const int32_t top = foursFor(n) - 1;
+	for (int32_t lane = 0; lane < 4; lane++) {
+		for (uint32_t left = run.marks[lane]; left != 0;) {
+			const int32_t bit = 31 - __builtin_clz(left);
+			left ^= 1u << bit;
+			const int32_t k = (top - bit) * 4 + lane;
+			if (k > n + 1 || ((again[k >> 5] >> (k & 31)) & 1) != 0) {
+				continue;
+			}
+			const uint32_t at = sc.phase[k], inc = incs[k];
+			for (int32_t e = 0; e < shape.edges; e++) {
+				const uint32_t since = at - shape.edge[e].at;
+				if (since < inc) {
+					bentEdge(b, k, e, since, inc);
+				}
+			}
+		}
+	}
 }
 
 /// voice.rs's VOLUME_TRACK: the knob's wiper as a fraction of its track
@@ -794,17 +888,28 @@ void configure(Voice& v, const int32_t* raw, const uint8_t* switches) {
 	if (changed(NOISE)) {
 		v.target[3] = (sw.mixOff & 8) != 0 ? 0 : static_cast<int32_t>(noiseChannel(knob(NOISE), sw.pink != 0) * kOne);
 	}
-	if (changed(MOD_MIX)) {
-		v.mix = knob(MOD_MIX);
+	if (changed(MOD_MIX) || changed(MOD_AMOUNT) || changed(FM)) {
+		// What oscillator 3 and the noise do: a law for its waveform, and the wheel
+		const Shape& shape3 = shapeFor(sw.wave[2], true);
+		const float perPeak = 1.f / shape3.peak;
+		const float depth = wheelDepth(knob(MOD_AMOUNT)), mix = knob(MOD_MIX), fm = knob(FM);
+		const float rms = (sw.pink != 0) ? 1.f / kRedRms : 1.f / kPinkRms;
+		auto reach = [&](float perSemitone, float noise) {
+			const float osc3 = depth * (1.f - mix) * perSemitone;
+			return Voice::Reach{osc3 * kModCentre[shape3.mod], osc3 * kModSwing[shape3.mod] * perPeak,
+			                    depth * mix * noise * rms};
+		};
+		v.pitch = reach(1.f / 12.f, kNoiseSemisRms / 12.f);
+		v.cutoff = reach(kFilterPerSemitone, kNoiseOctavesRms);
+		v.fm = fm * 2.f * perPeak;
+		uint8_t mods = above0(fm) ? Voice::FM_ON : 0;
+		if (above0(depth)) {
+			mods |= ((sw.oscMod != 0) ? Voice::OSC_MOD : 0) | ((sw.filterMod != 0) ? Voice::FILTER_MOD : 0);
+			mods |= (mods & (Voice::OSC_MOD | Voice::FILTER_MOD)) != 0 && above0(mix) ? Voice::NOISE_MODS : 0;
+		}
+		v.mods = mods | ((sw.sync != 0) ? Voice::SYNC_ON : 0);
 	}
-	if (changed(MOD_AMOUNT)) {
-		v.depth = wheelDepth(knob(MOD_AMOUNT));
-	}
-	if (changed(FM)) {
-		v.fm = knob(FM);
-	}
-	v.plain =
-	    v.target[3] == 0 && !(above0(v.depth) && (sw.oscMod | sw.filterMod) != 0) && !above0(v.fm) && sw.sync == 0;
+	v.plain = v.target[3] == 0 && v.mods == 0;
 	std::copy_n(raw, NUM_KNOBS, v.raw.data());
 	v.set = true;
 }
@@ -862,210 +967,221 @@ namespace {
 	emit<true>(out, n, wave, couple(v, line.area, n), amplitude, amplitudeIncrement);
 }
 
-/// 2^x four at a time
+/// 2^x four at a time, |x| < 60, from the nearest whole octave (within 0.004 cents)
 [[gnu::always_inline]] inline float32x4_t exp2Four(float32x4_t x) {
-	const int32x4_t i = vsubq_s32(vcvtq_s32_f32(vaddq_f32(x, vdupq_n_f32(64.f))), vdupq_n_s32(64));
-	const float32x4_t f = vsubq_f32(x, vcvtq_f32_s32(i));
-	float32x4_t p = vmlaq_f32(vdupq_n_f32(0.05550411f), f, vdupq_n_f32(0.009618129f));
-	p = vmlaq_f32(vdupq_n_f32(0.2402265f), f, p);
-	p = vmlaq_f32(vdupq_n_f32(0.69314718f), f, p);
+	const float32x4_t nearest = vdupq_n_f32(12582912.f); // 1.5 x 2^23
+	float32x4_t whole = vaddq_f32(x, nearest);
+	asm("" : "+w"(whole)); // (-ffast-math would fold the add and the subtract away)
+	const int32x4_t octave = vshlq_n_s32(vreinterpretq_s32_f32(whole), 23);
+	whole = vsubq_f32(whole, nearest);
+	asm("" : "+w"(whole));
+	const float32x4_t f = vsubq_f32(x, whole);
+	float32x4_t p = vmlaq_f32(vdupq_n_f32(0.0559178603f), f, vdupq_n_f32(0.0095701014f));
+	p = vmlaq_f32(vdupq_n_f32(0.240247448f), f, p);
+	p = vmlaq_f32(vdupq_n_f32(0.693121815f), f, p);
 	p = vmlaq_f32(vdupq_n_f32(1.f), f, p);
-	return vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), vshlq_n_s32(i, 23)));
+	return vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), octave));
 }
 
-/// Up to kChunk samples with the noise, the modulation, sync and 3 > 1 FM (a Bribe mod)
-[[gnu::noinline]] void renderChunk(Voice& v, const uint32_t* baseInc, int32_t* out, int32_t n, int32_t amplitude,
-                                   int32_t amplitudeIncrement, float* octaves) {
-	const Switches& sw = v.switches;
-	const bool modulating = above0(v.depth) && (sw.oscMod != 0 || octaves != nullptr);
-	const bool fmOn = above0(v.fm);
-	const bool modNoise = modulating && above0(v.mix);
-	const bool noiseHeard = (v.gain[3] | v.target[3]) != 0;
-	const bool synced = sw.sync != 0 && (v.gain[1] | v.target[1]) != 0;
-	const Shape& shape3 = shapeFor(sw.wave[2], true);
-	const float invPeak = 1.f / shape3.peak;
-	const float swing = kModSwing[shape3.mod] * invPeak, centre = kModCentre[shape3.mod];
-	const float depth = modulating ? v.depth : 0.f, mix = v.mix;
-	const float fmIndex = v.fm * 2.f * invPeak;
-	const bool slow = baseInc[2] < kSlowIncrement && !modNoise;
-	uint32_t inc[3] = {baseInc[0], baseInc[1], baseInc[2]};
+/// The modulation as octaves, four at a time: from oscillator 3's sample before each one, and the noise
+template <bool kNoise>
+[[gnu::always_inline]] inline auto octavesOf(const Voice::Reach& reach, const Scratch& sc) {
+	const float32x4_t rest = vdupq_n_f32(reach.rest);
+	const float32x2_t shares = vld1_f32(&reach.osc3);
+	static_assert(offsetof(Voice::Reach, noise) == offsetof(Voice::Reach, osc3) + 4);
+	return [rest, shares, &sc](int32_t i) __attribute__((always_inline)) {
+		float32x4_t x = vmlaq_lane_f32(rest, vcvtq_n_f32_s32(vld1q_s32(sc.osc3 + i - 1), 28), shares, 0);
+		if constexpr (kNoise) {
+			x = vmlaq_lane_f32(x, vld1q_f32(sc.noise + i), shares, 1);
+		}
+		return x;
+	};
+}
+/// FILTER MOD's octaves for the ladder
+template <bool kNoise>
+void sweepOctaves(const Voice& v, const Scratch& sc, float* octaves, int32_t n) {
+	const auto at = octavesOf<kNoise>(v.cutoff, sc);
+	for (int32_t i = 0; i < n; i += 4) {
+		vst1q_f32(octaves + i, at(i));
+	}
+}
+/// OSC MOD's increments: oscillator 1's (with 3 > 1 FM, if any) and, if it's heard, oscillator 2's
+template <bool kNoise>
+void bendOctaves(const Voice& v, Scratch& sc, const uint32_t* inc, bool both, int32_t n) {
+	const auto at = octavesOf<kNoise>(v.pitch, sc);
+	const float32x4_t top = vdupq_n_f32(static_cast<float>(kMaxIncrement));
+	const float32x2_t base = vcvt_f32_u32(vld1_u32(inc));
+	const bool fmOn = (v.mods & Voice::FM_ON) != 0;
+	const float fm = v.fm;
+	for (int32_t i = 0; i < n; i += 4) {
+		float32x4_t r = exp2Four(at(i));
+		if (both) {
+			vst1q_u32(sc.inc2 + i, vcvtq_u32_f32(vminq_f32(vmulq_lane_f32(r, base, 1), top)));
+		}
+		if (fmOn) {
+			const float32x4_t last3 = vcvtq_n_f32_s32(vld1q_s32(sc.osc3 + i - 1), 28);
+			r = vmulq_f32(r, vmaxq_f32(vmlaq_n_f32(vdupq_n_f32(1.f), last3, fm), vdupq_n_f32(0.f)));
+		}
+		const uint32x4_t inc1 = vcvtq_u32_f32(vminq_f32(vmulq_lane_f32(r, base, 0), top));
+		vst1q_u32(sc.inc1 + i, vaddq_u32(inc1, vdupq_n_u32(1)));
+	}
+}
 
-	if (slow && (modulating || fmOn)) {
+/// Oscillator 3's own samples, the modulation's source
+[[gnu::always_inline]] inline void fillOsc3(Voice& v, Scratch& sc, uint32_t phase, uint32_t inc, int32_t n) {
+	const Run r{&shapeFor(v.switches.wave[2], true), phase, inc, static_cast<int32_t>(kOne),
+	            static_cast<int32_t>(kOne)};
+	int32_t slope;
+	Line line{valueAt(*r.shape, phase + inc, slope), 0};
+	line.step = multiply_32x32_rshift32_rounded(slope, static_cast<int32_t>(inc));
+	fillLine(sc.osc3, n, line);
+	if (hasEdges(r, n)) {
+		addEdges(sc.osc3, n, r, line.area);
+	}
+	sc.osc3Before[3] = v.osc3;
+	v.osc3 = sc.osc3[n - 1];
+}
+
+/// Up to kChunk samples with the noise, the modulation, sync and 3 > 1 FM (a Bribe mod). mods: what is on here.
+[[gnu::noinline]] void renderChunk(Voice& v, const uint32_t* baseInc, int32_t* out, int32_t n, int32_t amplitude,
+                                   int32_t amplitudeIncrement, float* octaves, uint32_t mods) {
+	using M = Voice;
+	const Switches& sw = v.switches;
+	const bool noiseHeard = (v.gain[3] | v.target[3]) != 0;
+	const bool synced = (mods & M::SYNC_ON) != 0 && (v.gain[1] | v.target[1]) != 0;
+	const uint32_t* inc = baseInc;
+	uint32_t held[3];
+	mods &= M::OSC_MOD | M::FILTER_MOD | M::FM_ON | M::NOISE_MODS;
+	if (mods != 0 && baseInc[2] < kSlowIncrement && (mods & M::NOISE_MODS) == 0) {
 		// Oscillator 3 as it is in the middle of these samples holds for them all
 		int32_t slope;
-		const float last3 =
-		    static_cast<float>(valueAt(shape3, v.osc[2].phase + inc[2] * static_cast<uint32_t>(n >> 1), slope))
-		    * (1.f / kOne);
-		const float m = (1.f - mix) * (last3 * swing + centre);
-		const float r = (sw.oscMod != 0) ? fastExp2(depth * m * (1.f / 12.f)) : 1.f;
+		const float last3 = static_cast<float>(valueAt(
+		                        shapeFor(sw.wave[2], true),
+		                        v.osc[2].phase + baseInc[2] * static_cast<uint32_t>(n >> 1), slope))
+		                    * (1.f / kOne);
+		const float r = (mods & M::OSC_MOD) != 0 ? fastExp2(v.pitch.rest + last3 * v.pitch.osc3) : 1.f;
 		auto bent = [](uint32_t base, float by) {
 			const float f = static_cast<float>(base) * by;
 			return static_cast<uint32_t>(vget_lane_f32(
 			    vmin_f32(vmax_f32(vdup_n_f32(f), vdup_n_f32(kMinIncrement)), vdup_n_f32(kMaxIncrement)), 0));
 		};
-		inc[0] = bent(inc[0], r * (1.f + fmIndex * last3));
-		inc[1] = bent(inc[1], r);
+		held[0] = bent(baseInc[0], r * (1.f + v.fm * last3));
+		held[1] = bent(baseInc[1], r);
+		held[2] = baseInc[2];
+		inc = held;
 		if (octaves != nullptr) {
-			*octaves = depth * m * kFilterPerSemitone;
+			*octaves = v.cutoff.rest + last3 * v.cutoff.osc3;
 		}
+		mods = 0;
 	}
-	const bool everySample = !slow && (modulating || fmOn);
-	if (!everySample && !noiseHeard && !synced) {
+	if (mods == 0 && !noiseHeard && !synced) {
 		renderPlain(v, inc, out, n, amplitude, amplitudeIncrement);
 		return;
 	}
 
 	Scratch sc;
 	Line line{0, 0};
-	auto runOf = [&](int32_t i, int32_t from, int32_t to) {
-		return Run{&shapeFor(sw.wave[i], i == 2), v.osc[i].phase, inc[i], from, to};
-	};
-	const bool hear3 = (v.gain[2] | v.target[2]) != 0;
+	const uint32_t phase1 = v.osc[0].phase;
+	if (mods != 0) {
+		fillOsc3(v, sc, v.osc[2].phase, inc[2], n);
+	}
+	// The oscillators that keep to their pitch, as in renderPlain(), and a bit each for those heard that don't
+	uint32_t own = ((mods & (M::OSC_MOD | M::FM_ON)) != 0 ? 1 : 0) | ((mods & M::OSC_MOD) != 0 || synced ? 2 : 0);
 	Run edgy[3];
 	int32_t numEdgy = 0;
-	auto plain = [&](int32_t i) {
-		const Run r = runOf(i, v.gain[i], v.target[i]);
-		addLine(line, r, n);
-		if (hasEdges(r, n)) {
-			edgy[numEdgy++] = r;
+	for (int32_t i = 0; i < 3; i++) {
+		auto& o = v.osc[i];
+		if ((v.gain[i] | v.target[i]) == 0) {
+			own &= ~(1u << i);
 		}
-	};
-	if (everySample) {
-		// Oscillator 3's own samples, the modulation's source
-		const Run r = runOf(2, static_cast<int32_t>(kOne), static_cast<int32_t>(kOne));
-		Line own{0, 0};
-		addLine(own, r, n);
-		fillLine(sc.osc3, n, own);
-		if (hasEdges(r, n)) {
-			addEdges(sc.osc3, n, r, own.area);
+		else if (((own >> i) & 1) != 0) {
+			continue; // (its phase moves on with its increments)
 		}
-		sc.osc3Before[3] = v.osc3;
-		v.osc3 = sc.osc3[n - 1];
+		else {
+			const Run r{&shapeFor(sw.wave[i], i == 2), o.phase, inc[i], v.gain[i], v.target[i]};
+			addLine(line, r, n);
+			if (hasEdges(r, n)) {
+				edgy[numEdgy++] = r;
+			}
+			v.gain[i] = v.target[i];
+		}
+		o.phase += inc[i] * static_cast<uint32_t>(n);
 	}
-	else if (hear3) {
-		plain(2);
+
+	const Line* first = &line; // (what the first into the wave lays down with it)
+	const bool modNoise = (mods & M::NOISE_MODS) != 0;
+	if (noiseHeard || modNoise) {
+		line.area += fillNoise(v, sc, n, modNoise, line);
+		v.gain[3] = v.target[3];
+		first = nullptr;
 	}
-	const bool bent1 = everySample && (sw.oscMod != 0 || fmOn);
-	const bool bent2 = everySample && sw.oscMod != 0;
-	const bool hear1 = (v.gain[0] | v.target[0]) != 0, hear2 = (v.gain[1] | v.target[1]) != 0;
-	if (hear1 && !bent1) {
-		plain(0);
+	// Through the wheel: the filter's cutoff (handed to the ladder), and the oscillators' pitch
+	if ((mods & M::FILTER_MOD) != 0) {
+		modNoise ? sweepOctaves<true>(v, sc, octaves, n) : sweepOctaves<false>(v, sc, octaves, n);
 	}
-	if (hear2 && !bent2 && !synced) {
-		plain(1);
+	if ((mods & M::OSC_MOD) != 0) {
+		modNoise ? bendOctaves<true>(v, sc, inc, (own & 2) != 0, n) : bendOctaves<false>(v, sc, inc, (own & 2) != 0, n);
 	}
-	fillLine(sc.wave, n, line);
+	else if ((mods & M::FM_ON) != 0) {
+		// 3 > 1 FM alone: oscillator 1's increment, and that times oscillator 3's sample before each one
+		const int32x4_t base = vdupq_n_s32(static_cast<int32_t>(inc[0]));
+		const auto share = static_cast<int32_t>(static_cast<float>(inc[0]) * (v.fm * 0.5f));
+		const int32x4_t top = vdupq_n_s32(static_cast<int32_t>(kMaxIncrement)), least = vdupq_n_s32(1);
+		for (int32_t i = 0; i < n; i += 4) {
+			const int32x4_t last3 = vshlq_n_s32(vld1q_s32(sc.osc3 + i - 1), 2);
+			const int32x4_t x = vqaddq_s32(base, vqshlq_n_s32(vqrdmulhq_n_s32(last3, share), 2));
+			vst1q_u32(sc.inc1 + i, vreinterpretq_u32_s32(vmaxq_s32(vminq_s32(x, top), least)));
+		}
+	}
+	if ((own & 1) != 0) {
+		addModulated(v, sc, 0, sc.wave, n, inc[0], first);
+		first = nullptr;
+	}
+	if (synced) {
+		if ((mods & (M::OSC_MOD | M::FM_ON)) == 0) {
+			std::fill_n(sc.inc1, n, inc[0]);
+		}
+		else if ((own & 1) == 0) {
+			// (silent, oscillator 1 still leads)
+			v.osc[0].phase = std::accumulate(sc.inc1, sc.inc1 + n, phase1);
+		}
+		if ((mods & M::OSC_MOD) == 0) {
+			std::fill_n(sc.inc2, n, inc[1]);
+		}
+		if (first != nullptr) {
+			fillLine(sc.wave, n, line);
+			first = nullptr;
+		}
+		// It plays a sample late, as it always has: its colour beside oscillator 1 hangs on it
+		sc.wave[0] += v.late;
+		sc.wave[n] = 0;
+		addModulated(v, sc, 1, sc.wave + 1, n, inc[1], nullptr, sc.inc1, phase1);
+		v.late = sc.wave[n];
+	}
+	else if ((own & 2) != 0) {
+		addModulated(v, sc, 1, sc.wave, n, inc[1], first);
+		first = nullptr;
+	}
+	if (first != nullptr) {
+		fillLine(sc.wave, n, line);
+	}
 	for (int32_t i = 0; i < numEdgy; i++) {
 		addEdges(sc.wave, n, edgy[i], line.area);
 	}
-	if (everySample && hear3) {
-		const int32_t dg = rampStep(v.gain[2], v.target[2], n);
-		int32x4_t g = vmlaq_n_s32(vdupq_n_s32(v.gain[2]), int32x4_t{1, 2, 3, 4}, dg);
-		for (int32_t i = 0; i < n; i += 4) {
-			const int32x4_t x = vshlq_n_s32(vqrdmulhq_s32(vld1q_s32(sc.osc3 + i), g), 3);
-			vst1q_s32(sc.wave + i, vaddq_s32(vld1q_s32(sc.wave + i), x));
-			g = vaddq_s32(g, vdupq_n_s32(dg * 4));
-		}
-	}
-	if (noiseHeard || modNoise) {
-		addNoise(v, sc, n, modNoise);
-	}
 
-	if (everySample && !modulating) {
-		// 3 > 1 FM alone: oscillator 1's increment, and that times oscillator 3's sample before each one
-		const int32x4_t base = vdupq_n_s32(static_cast<int32_t>(inc[0]));
-		const auto share = static_cast<int32_t>(static_cast<float>(inc[0]) * (fmIndex * 0.5f));
-		for (int32_t i = 0; i < n; i += 4) {
-			const int32x4_t last3 = vshlq_n_s32(vld1q_s32(sc.osc3 + i - 1), 2);
-			int32x4_t x = vqaddq_s32(base, vqshlq_n_s32(vqrdmulhq_n_s32(last3, share), 2));
-			x = vmaxq_s32(vminq_s32(x, vdupq_n_s32(static_cast<int32_t>(kMaxIncrement))), vdupq_n_s32(1));
-			vst1q_u32(sc.inc1 + i, vreinterpretq_u32_s32(x));
+	if (own != 0) {
+		// What it all comes to, for the coupling
+		int64x2_t area = vdupq_n_s64(0);
+		int32_t i = 0;
+		for (; i + 4 <= n; i += 4) {
+			area = vpadalq_s32(area, vld1q_s32(sc.wave + i));
+		}
+		line.area = vgetq_lane_s64(area, 0) + vgetq_lane_s64(area, 1);
+		for (; i < n; i++) {
+			line.area += sc.wave[i];
 		}
 	}
-	else if (everySample) {
-		// The modulation, from oscillator 3's sample before each one (its swing to -1..1) and the noise, through the
-		// wheel: the oscillators' pitch and the filter's cutoff (handed to the ladder), and 3 > 1 FM
-		const float scaled = 1.f / kOne;
-		const float wetNoise = modNoise ? mix * kNoiseSemisRms / ((sw.pink != 0) ? kRedRms : kPinkRms) : 0.f;
-		const float noiseOctaves = modNoise ? mix * kNoiseOctavesRms / ((sw.pink != 0) ? kRedRms : kPinkRms) : 0.f;
-		const float32x4_t top = vdupq_n_f32(static_cast<float>(kMaxIncrement)), one = vdupq_n_f32(1.f);
-		const float toSemis = (1.f - mix) * swing * scaled, restSemis = (1.f - mix) * centre;
-		for (int32_t i = 0; i < n; i += 4) {
-			const float32x4_t last3 = vcvtq_f32_s32(vld1q_s32(sc.osc3 + i - 1));
-			const float32x4_t semis = vmlaq_n_f32(vdupq_n_f32(restSemis), last3, toSemis);
-			const float32x4_t noise = modNoise ? vld1q_f32(sc.noise + i) : vdupq_n_f32(0.f);
-			if (bent1) {
-				float32x4_t r = one;
-				if (sw.oscMod != 0) {
-					r = exp2Four(vmulq_n_f32(vmlaq_n_f32(semis, noise, wetNoise), depth * (1.f / 12.f)));
-				}
-				const float32x4_t f2 = vmulq_n_f32(r, static_cast<float>(inc[1]));
-				vst1q_u32(sc.inc2 + i, vcvtq_u32_f32(vminq_f32(f2, top)));
-				if (fmOn) {
-					r = vmulq_f32(r, vmaxq_f32(vmlaq_n_f32(one, last3, fmIndex * scaled), vdupq_n_f32(0.f)));
-				}
-				const float32x4_t f1 = vmulq_n_f32(r, static_cast<float>(inc[0]));
-				vst1q_u32(sc.inc1 + i, vaddq_u32(vcvtq_u32_f32(vminq_f32(f1, top)), vdupq_n_u32(1)));
-			}
-			if (octaves != nullptr) {
-				vst1q_f32(octaves + i,
-				          vmulq_n_f32(vmlaq_n_f32(vmulq_n_f32(semis, kFilterPerSemitone), noise, noiseOctaves), depth));
-			}
-		}
-	}
-	if (synced) {
-		if (!bent1) {
-			std::fill_n(sc.inc1, n, inc[0]);
-		}
-		if (!bent2) {
-			std::fill_n(sc.inc2, n, inc[1]);
-		}
-	}
-	const uint32_t phase1 = v.osc[0].phase;
-	if (!bent1) {
-		v.osc[0].phase += inc[0] * static_cast<uint32_t>(n);
-	}
-	else if (hear1) {
-		addModulated(sc, sc.wave, n, shapeFor(sw.wave[0], false), v.osc[0].phase, sc.inc1, inc[0], v.gain[0],
-		             v.target[0], v.spill[0], nullptr, 0);
-	}
-	else {
-		for (int32_t i = 0; i < n; i++) {
-			v.osc[0].phase += sc.inc1[i];
-		}
-	}
-	if (hear2 && (bent2 || synced)) {
-		// Synced, it plays a sample late, as it always has: its colour beside oscillator 1 hangs on it
-		int32_t* const own = synced ? sc.osc3 : sc.wave;
-		if (synced) {
-			std::fill_n(own, n + 4, 0);
-		}
-		addModulated(sc, own, n, shapeFor(sw.wave[1], false), v.osc[1].phase, sc.inc2, inc[1], v.gain[1], v.target[1],
-		             v.spill[1], synced ? sc.inc1 : nullptr, phase1);
-		if (synced) {
-			sc.osc3Before[3] = v.late;
-			v.late = own[n - 1];
-			for (int32_t i = 0; i < n; i += 4) {
-				vst1q_s32(sc.wave + i, vaddq_s32(vld1q_s32(sc.wave + i), vld1q_s32(own + i - 1)));
-			}
-		}
-	}
-	else {
-		v.osc[1].phase += inc[1] * static_cast<uint32_t>(n);
-	}
-	v.osc[2].phase += inc[2] * static_cast<uint32_t>(n);
-	v.gain = v.target;
-
-	int64x2_t area = vdupq_n_s64(0);
-	int32_t i = 0;
-	for (; i + 4 <= n; i += 4) {
-		area = vpadalq_s32(area, vld1q_s32(sc.wave + i));
-	}
-	int64_t whole = vgetq_lane_s64(area, 0) + vgetq_lane_s64(area, 1);
-	for (; i < n; i++) {
-		whole += sc.wave[i];
-	}
-	emit<true>(out, n, sc.wave, couple(v, whole, n), amplitude, amplitudeIncrement);
+	emitHere<true>(out, n, sc.wave, couple(v, line.area, n), amplitude, amplitudeIncrement);
 }
 
 } // namespace
@@ -1094,13 +1210,19 @@ void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t a
 		}
 	}
 	float* octaves = nullptr;
-	if (filterFm != nullptr && v.switches.filterMod != 0 && above0(v.depth) && filterFm->numSamples == 0
-	    && n <= FilterFm::kMaxSamples) {
-		octaves = filterFm->octaves.data();
-		filterFm->numSamples = n;
+	uint32_t mods = v.mods;
+	if ((mods & Voice::FILTER_MOD) != 0) {
+		if (filterFm != nullptr && filterFm->numSamples == 0 && n <= FilterFm::kMaxSamples) {
+			octaves = filterFm->octaves.data();
+			filterFm->numSamples = n;
+		}
+		else {
+			mods &= ~static_cast<uint32_t>(Voice::FILTER_MOD);
+			mods &= (mods & Voice::OSC_MOD) != 0 ? ~0u : ~static_cast<uint32_t>(Voice::NOISE_MODS);
+		}
 	}
 	const bool slow = !plain && inc[2] < kSlowIncrement;
-	const bool held = slow && !above0(v.mix);
+	const bool held = slow && (mods & Voice::NOISE_MODS) == 0;
 	if (octaves != nullptr) {
 		filterFm->held = held;
 	}
@@ -1112,7 +1234,7 @@ void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t a
 		}
 		else {
 			renderChunk(v, inc, out + done, m, amplitude, amplitudeIncrement,
-			            (octaves == nullptr || held) ? octaves : octaves + done);
+			            (octaves == nullptr || held) ? octaves : octaves + done, mods);
 		}
 		amplitude += amplitudeIncrement * m;
 		done += m;

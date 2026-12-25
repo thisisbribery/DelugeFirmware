@@ -73,7 +73,7 @@ private:
 	/// The ladder in place, from the pair's input to the last stage
 	/// before: the last buffer's coefficients, if they've moved
 	void run(q31_t* sample, int32_t n, State& state, const Coefs* before) const;
-	void runFm(q31_t* sample, int32_t n, State& state, const float* octaves) const;
+	void runSwept(q31_t* const* at, int32_t channels, int32_t n, const float* octaves);
 	/// The voice FEEDBACK round the ladder, a loop for each channel (up to 128 samples)
 	template <int32_t kChannels>
 	void feedback(q31_t* sample, int32_t n, int32_t stride, FeedbackChannel* const* fb, q31_t gain);
@@ -100,6 +100,7 @@ private:
 	bool primed_ : 1 = false;   ///< now_ has been used
 	bool jump_ : 1 = false;     ///< The cutoff has moved a long way at once
 	bool dirty_ : 1 = false;    ///< now_ is yet to be worked out
+	bool wide_ : 1 = false;     ///< FILTER MOD last took the corner past a quarter of the sample rate
 };
 
 } // namespace deluge::dsp::filter

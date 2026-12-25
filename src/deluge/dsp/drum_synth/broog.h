@@ -67,10 +67,15 @@ struct Voice {
 	bool set;   ///< The settings have been worked out
 	bool plain; ///< No noise, modulation or sync: just the oscillators
 	bool started;
+	uint8_t mods; ///< Unless it's plain, what is on (a bit each: OSC_MOD on)
+	enum Mods : uint8_t { OSC_MOD = 1, FILTER_MOD = 2, FM_ON = 4, NOISE_MODS = 8, SYNC_ON = 16 };
 	std::array<int32_t, 4> target; ///< The mixer: the oscillators and the noise, 1 = 2^28
-	float mix;                     ///< MODULATION MIX, 0 = oscillator 3, 1 = noise
-	float depth;                   ///< The wheel's depth, 0 to 1, after its law
-	float fm;                      ///< Bribe mod: oscillator 3 frequency modulating oscillator 1 (linear), 0 to 1
+	/// The modulation through the wheel, as octaves: its rest, and its shares of oscillator 3 and of the noise
+	struct Reach {
+		float rest, osc3, noise;
+	};
+	Reach pitch, cutoff;
+	float fm; ///< Bribe mod: oscillator 3 frequency modulating oscillator 1 (linear), a share of its pitch
 
 	std::array<int32_t, 4> gain; ///< Where the last buffer left the mixer
 	int32_t wander;              ///< How far slop's wander steps

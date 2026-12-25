@@ -615,27 +615,118 @@ private:
 	}
 };
 
-/// The ladder a sample at a time inside the voice FEEDBACK loop, on a set of coefficients a sample (with the last
-/// buffer's last in front), the state as ladder()'s
+/// What a sample needs with its own cutoff (FILTER MOD). Here the stages run first and what the pair is fed back is
+/// summed from their integrators after, as T = s3 + g (s2 + g (s1 + g s0)): four numbers to work out a sample, where
+/// Coefs' shares would take six and three times the arithmetic.
+struct Swept {
+	q31_t g;     ///< A stage's gain, 1 = 2^32 (FROM_STATE) or 2^31 (EITHER)
+	q31_t back;  ///< T's share of the pair's input (taken off), 1 = 2^27
+	q31_t ahead; ///< and the pair's last output's, 1 = 2^27
+	q31_t step;  ///< The Newton step, 1 = 2^30
+};
+/// One sample's stages for the pair's last output, then the pair for the next one. Back comes the last stage's output.
+template <Pole kPole>
+[[gnu::always_inline]] inline q31_t sweptPass(State& at, q31_t in, const Swept& c, q31_t bias, const uint32_t* table) {
+	auto& [s, u] = at;
+	q31_t y = stage<kPole>(u, s[0], c.g);
+	y = stage<kPole>(y, s[1], c.g);
+	y = stage<kPole>(y, s[2], c.g);
+	y = stage<kPole>(y, s[3], c.g);
+	q31_t t;
+	if constexpr (kPole == Pole::FROM_STATE) {
+		t = multiply_accumulate_32x32_rshift32_rounded(s[1], s[0], c.g);
+		t = multiply_accumulate_32x32_rshift32_rounded(s[2], t, c.g);
+		t = multiply_accumulate_32x32_rshift32_rounded(s[3], t, c.g);
+		t = multiply_32x32_rshift32_rounded(t, c.back);
+	}
+	else {
+		// (at half scale: with the cutoff this high it can pass the integrators' room)
+		t = (s[1] >> 1) + multiply_32x32_rshift32_rounded(s[0], c.g);
+		t = (s[2] >> 1) + (multiply_32x32_rshift32_rounded(t, c.g) << 1);
+		t = (s[3] >> 1) + (multiply_32x32_rshift32_rounded(t, c.g) << 1);
+		t = multiply_32x32_rshift32_rounded(t, c.back) << 1;
+	}
+	const q31_t arg = bias - multiply_32x32_rshift32_rounded(u, c.ahead) - t;
+	const q31_t to = pairOf(add_saturate(arg, in), table);
+	u = multiply_accumulate_32x32_rshift32_rounded(u, to - (u << 2), c.step);
+	return y;
+}
+/// n samples (at least 1) in place, as ladder(): each pass on the coefficients of the sample before, from coefs[-1]
+template <Pole kPole>
+[[gnu::noinline]] void ladderSwept(q31_t* sample, int32_t n, State& state, q31_t bias, const Swept* coefs) {
+	const uint32_t* const table = kPair.data() + kPairPieces / 2;
+#if defined(__arm__)
+	if constexpr (kPole == Pole::FROM_STATE) {
+		const q31_t* const end = --sample + n;
+		const Swept* c = coefs - 1;
+		q31_t s0 = state.s[0], s1 = state.s[1], s2 = state.s[2], s3 = state.s[3], u = state.u;
+		q31_t a, x, y, t, g;
+		asm volatile("1:\n"
+		             "ldr %[g], [%[c]], #16\n"
+		             "sub %[y], %[u], %[s0]\n"
+		             "ldr %[x], [%[c], #-8]\n"
+		             "smmlar %[y], %[y], %[g], %[s0]\n"
+		             "ldr %[a], %[bias]\n"
+		             "rsb %[s0], %[s0], %[y], lsl #1\n"
+		             "sub %[y], %[y], %[s1]\n"
+		             "smmlsr %[a], %[u], %[x], %[a]\n"
+		             "smmlar %[y], %[y], %[g], %[s1]\n"
+		             "ldr %[x], [%[p], #4]\n"
+		             "rsb %[s1], %[s1], %[y], lsl #1\n"
+		             "sub %[y], %[y], %[s2]\n"
+		             "smmlar %[t], %[s0], %[g], %[s1]\n"
+		             "smmlar %[y], %[y], %[g], %[s2]\n"
+		             "rsb %[s2], %[s2], %[y], lsl #1\n"
+		             "sub %[y], %[y], %[s3]\n"
+		             "smmlar %[t], %[t], %[g], %[s2]\n"
+		             "smmlar %[y], %[y], %[g], %[s3]\n"
+		             "rsb %[s3], %[s3], %[y], lsl #1\n"
+		             "str %[y], [%[p]], #4\n"
+		             "smmlar %[t], %[t], %[g], %[s3]\n"
+		             "ldr %[y], [%[c], #-12]\n"
+		             "ldr %[g], [%[c], #-4]\n"
+		             "smmlsr %[a], %[t], %[y], %[a]\n"
+		             "ldr %[y], %[end]\n"
+		             "qadd %[a], %[a], %[x]\n"
+		             "cmp %[p], %[y]\n"
+		             "ssat %[a], #26, %[a]\n"
+		             "asr %[t], %[a], #18\n"
+		             "lsl %[a], %[a], #14\n"
+		             "ldr %[t], [%[table], %[t], lsl #2]\n"
+		             "add %[a], %[a], #0x80000000\n"
+		             "smlawb %[a], %[a], %[t], %[t]\n"
+		             "sub %[a], %[a], %[u], lsl #2\n"
+		             "smmlar %[u], %[a], %[g], %[u]\n"
+		             "bne 1b\n"
+		             : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3), [u] "+r"(u), [p] "+r"(sample),
+		               [c] "+r"(c), [a] "=&r"(a), [x] "=&r"(x), [y] "=&r"(y), [t] "=&r"(t), [g] "=&r"(g)
+		             : [bias] "m"(bias), [table] "r"(table), [end] "m"(end)
+		             : "cc", "memory");
+		*sample = peek<kPole>(u, s0, s1, s2, s3, c->g);
+		state = {{s0, s1, s2, s3}, u};
+		return;
+	}
+#endif
+	State at = state;
+	for (int32_t i = 0; i < n; i++) {
+		const q31_t in = sample[i];
+		sample[i - 1] = sweptPass<kPole>(at, in, coefs[i - 1], bias, table);
+	}
+	sample[n - 1] = peek<kPole>(at.u, at.s[0], at.s[1], at.s[2], at.s[3], coefs[n - 1].g);
+	state = at;
+}
+/// The same inside the voice FEEDBACK loop, coefs[-1] being the last buffer's last
 void ladderFeedbackEach(q31_t* sample, int32_t n, int32_t stride, State& state, FeedbackChannel& fb, q31_t gain,
-                        uint32_t inOut, q31_t offset, q31_t bias, const Packed* coefs) {
+                        uint32_t inOut, q31_t offset, q31_t bias, const Swept* coefs) {
 	constexpr Pole kPole = Pole::EITHER;
 	const uint32_t* const table = kPair.data() + kPairPieces / 2;
-	q31_t s0 = state.s[0], s1 = state.s[1], s2 = state.s[2], s3 = state.s[3], u = state.u;
 	for (int32_t i = 0; i < n; i++) {
-		const Packed& c = *coefs++;
-		const q31_t arg = solve(u, s0, s1, s2, s3, c.c01, c.c23, c.qStep, bias);
-		q31_t y = stage<kPole>(u, s0, c.g);
-		y = stage<kPole>(y, s1, c.g);
-		y = stage<kPole>(y, s2, c.g);
-		(void)stage<kPole>(y, s3, c.g);
 		const q31_t in = mulLow(fb.in(*sample, gain), inOut);
-		u = drive(u, arg, add_saturate(in, in), c.qStep, table);
-		y = peek<kPole>(u, s0, s1, s2, s3, coefs->g);
+		(void)sweptPass<kPole>(state, add_saturate(in, in), coefs[i - 1], bias, table);
+		const q31_t y = peek<kPole>(state.u, state.s[0], state.s[1], state.s[2], state.s[3], coefs[i].g);
 		*sample = fb.out(lshiftAndSaturate<2>(addMulHigh(offset, y, inOut)));
 		sample += stride;
 	}
-	state = {{s0, s1, s2, s3}, u};
 }
 
 /// The same on one set for the buffer
@@ -669,50 +760,90 @@ Coefs between(const Coefs& a, const Coefs& b, int32_t j, int32_t shift) {
 	return std::max<int32_t>(lshiftAndSaturate<5>(frequency), 14916);
 }
 
-/// 2^x for FILTER MOD, four at a time, |x| < 16
-[[gnu::always_inline]] inline float32x4_t exp2Four(float32x4_t x) {
-	const int32x4_t i = vsubq_s32(vcvtq_s32_f32(vaddq_f32(x, vdupq_n_f32(32.f))), vdupq_n_s32(32));
-	const float32x4_t f = vsubq_f32(x, vcvtq_f32_s32(i));
-	float32x4_t p = vmlaq_f32(vdupq_n_f32(0.05550411f), f, vdupq_n_f32(0.009618129f));
-	p = vmlaq_f32(vdupq_n_f32(0.2402265f), f, p);
-	p = vmlaq_f32(vdupq_n_f32(kLn2), f, p);
-	p = vmlaq_f32(vdupq_n_f32(1.f), f, p);
-	return vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), vshlq_n_s32(i, 23)));
-}
-
-/// The coefficients for a corner a sample, FILTER MOD's octaves off the one given, with the loop gain: BroogFilter's
-/// corner() four at a time (both have room for a whole four at the end)
-void coefsEach(Packed* coefs, int32_t count, const float* octaves, float corner, float loop) {
-	const float32x4_t one = vdupq_n_f32(1.f);
-	for (int32_t i = 0; i < count; i += 4) {
-		float32x4_t w = vmulq_n_f32(exp2Four(vld1q_f32(octaves + i)), corner);
-		w = vminq_f32(w, vdupq_n_f32(kTopCorner));
-		const float32x4_t w2 = vmulq_f32(w, w);
-		const float32x4_t num = vmulq_f32(w, vsubq_f32(vdupq_n_f32(15.f), w2));
-		const float32x4_t den = vaddq_f32(vmlsq_f32(vdupq_n_f32(15.f), w2, vdupq_n_f32(6.f)), num);
-		const float32x4_t num2 = vmulq_f32(num, num), den2 = vmulq_f32(den, den);
-		const float32x4_t den4 = vmulq_f32(den2, den2);
-		const float32x4_t e = vmlaq_n_f32(den4, vmulq_f32(num2, num2), loop);
-		const float32x4_t whole = vmulq_f32(den, e);
-		float32x4_t round = vrecpeq_f32(whole);
-		round = vmulq_f32(round, vrecpsq_f32(whole, round));
-		const float32x4_t g = vmulq_f32(vmulq_f32(num, e), round);
-		// As corner()
-		const float32x4_t h = vsubq_f32(one, g);
-		const float32x4_t kh = vmulq_n_f32(h, -loop * kShare);
-		const float32x4_t khg = vmulq_f32(kh, g), khg2 = vmulq_f32(khg, g);
-		const float32x4_t khg3 = vmulq_f32(khg2, g),
-		                  kg4 = vmulq_f32(vmulq_n_f32(vmulq_f32(g, g), -loop * kShare), vmulq_f32(g, g));
-		auto whole32 = [](float32x4_t x) { return vaddq_s32(vcvtq_s32_f32(x), vdupq_n_s32(0x8000)); };
-		auto share = [&](float32x4_t x, float by) { return whole32(vsubq_f32(vmulq_f32(x, vmulq_n_f32(h, by)), x)); };
-		const int32x4_t c0 = share(khg3, 8.f), c1 = share(khg2, 6.f), c2 = share(khg, 4.f), c3 = share(kh, 2.f);
-		const int32x4_t q = whole32(vmlaq_f32(kg4, kg4, vmulq_n_f32(h, 8.f)));
-		const int32x4_t step = whole32(vmulq_n_f32(vmulq_f32(vmulq_f32(den4, den), round), 1073709056.f));
-		// Two to a word: the second's top half over the first's
-		const int32x4x4_t packed = {vsriq_n_s32(c1, c0, 16), vsriq_n_s32(c3, c2, 16), vsriq_n_s32(step, q, 16),
-		                            vcvtq_n_s32_f32(g, 31)};
-		vst4q_s32(reinterpret_cast<int32_t*>(coefs + i), packed);
+/// Eight floats, worked side by side: each half's sums wait less when the other's go in between
+struct Eight {
+	float32x4_t a, b;
+	[[gnu::always_inline]] static Eight load(const float* from) { return {vld1q_f32(from), vld1q_f32(from + 4)}; }
+	[[gnu::always_inline]] Eight operator+(float32x4_t x) const { return {vaddq_f32(a, x), vaddq_f32(b, x)}; }
+	[[gnu::always_inline]] Eight operator-(float32x4_t x) const { return {vsubq_f32(a, x), vsubq_f32(b, x)}; }
+	[[gnu::always_inline]] Eight operator-(Eight x) const { return {vsubq_f32(a, x.a), vsubq_f32(b, x.b)}; }
+	[[gnu::always_inline]] Eight operator*(Eight x) const { return {vmulq_f32(a, x.a), vmulq_f32(b, x.b)}; }
+	template <int32_t kLane>
+	[[gnu::always_inline]] Eight times(float32x2_t x) const {
+		return {vmulq_lane_f32(a, x, kLane), vmulq_lane_f32(b, x, kLane)};
 	}
+	/// this + x * y
+	[[gnu::always_inline]] Eight plus(Eight x, Eight y) const { return {vmlaq_f32(a, x.a, y.a), vmlaq_f32(b, x.b, y.b)}; }
+	/// 1 over it
+	[[gnu::always_inline]] Eight over() const {
+		const Eight r{vrecpeq_f32(a), vrecpeq_f32(b)};
+		return r * Eight{vrecpsq_f32(a, r.a), vrecpsq_f32(b, r.b)};
+	}
+	/// Keep the compiler from folding sums made to round
+	[[gnu::always_inline]] void hold() { asm("" : "+w"(a), "+w"(b)); }
+};
+
+constexpr int32_t kSweep = 64; ///< The longest run sweep() takes
+/// The coefficients for a corner a sample, FILTER MOD's octaves off the one given, with the loop gain: BroogFilter's
+/// corner(), eight at a time (octaves and to have room for a whole eight at the end), a stage's gain with 1 = 2^31 or,
+/// if not wide, 2^32. Back comes whether any was a half or more, which only wide takes.
+[[gnu::noinline]] bool sweep(Swept* to, int32_t count, const float* octaves, float corner, float loop, bool wide) {
+	alignas(16) float gains[kSweep];
+	float32x4_t most = vdupq_n_f32(0.f);
+	{
+		// 2^x from the nearest whole octave (0.13 cents), the corner in it
+		float32x4_t nearest = vdupq_n_f32(12582912.f); // 1.5 x 2^23
+		float32x4_t fifteen = vdupq_n_f32(15.f), top = vdupq_n_f32(kTopCorner);
+		float32x2_t with = {6.f, 0.05517165f * corner};
+		asm("" : "+w"(nearest), "+w"(fifteen), "+w"(top), "+w"(with)); // (in registers, not made again every pass)
+		const float32x4_t p0 = vdupq_n_f32(0.99992807f * corner), p1 = vdupq_n_f32(0.69326099f * corner);
+		const float32x4_t p2 = vdupq_n_f32(0.24261126f * corner);
+		for (int32_t i = 0; i < count; i += 8) {
+			const Eight x = Eight::load(octaves + i);
+			Eight whole = x + nearest;
+			whole.hold();
+			const int32x4_t upA = vshlq_n_s32(vreinterpretq_s32_f32(whole.a), 23);
+			const int32x4_t upB = vshlq_n_s32(vreinterpretq_s32_f32(whole.b), 23);
+			whole = whole - nearest;
+			whole.hold();
+			const Eight f = x - whole;
+			Eight p{vmlaq_lane_f32(p2, f.a, with, 1), vmlaq_lane_f32(p2, f.b, with, 1)};
+			p = Eight{p1, p1}.plus(p, f);
+			p = Eight{p0, p0}.plus(p, f);
+			const Eight w{
+			    vminq_f32(vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p.a), upA)), top),
+			    vminq_f32(vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p.b), upB)), top),
+			};
+			// g = G / (1 + G), G being tan's Pade form
+			const Eight w2 = w * w;
+			const Eight num = w * Eight{vsubq_f32(fifteen, w2.a), vsubq_f32(fifteen, w2.b)};
+			Eight den = num + fifteen;
+			den = {vmlsq_lane_f32(den.a, w2.a, with, 0), vmlsq_lane_f32(den.b, w2.b, with, 0)};
+			const Eight g = num * den.over();
+			vst1q_f32(gains + i, g.a);
+			vst1q_f32(gains + i + 4, g.b);
+			most = vmaxq_f32(vmaxq_f32(most, g.a), g.b);
+		}
+	}
+	float32x4_t one = vdupq_n_f32(1.f);
+	float32x2_t with = {loop, wide ? 0.5f : 1.f};
+	asm("" : "+w"(one), "+w"(with));
+	for (int32_t i = 0; i < count; i += 8) {
+		const Eight g = Eight::load(gains + i);
+		const Eight kh = Eight{vsubq_f32(one, g.a), vsubq_f32(one, g.b)}.times<0>(with);
+		const Eight g2 = g * g;
+		const Eight kg4 = (g2 * g2).times<0>(with);
+		const Eight step = (kg4 + one).over(); // 1 / (1 + k g^4)
+		const Eight own = g.times<1>(with);
+		auto four = [&](float32x4_t g, float32x4_t kh, float32x4_t kg4, float32x4_t step, q31_t* at) {
+			vst4q_s32(at, (int32x4x4_t{vcvtq_n_s32_f32(g, 32), vcvtq_n_s32_f32(kh, 27), vcvtq_n_s32_f32(kg4, 27),
+			                           vcvtq_n_s32_f32(step, 30)}));
+		};
+		four(own.a, kh.a, kg4.a, step.a, &to[i].g);
+		four(own.b, kh.b, kg4.b, step.b, &to[i + 4].g);
+	}
+	const float32x2_t any = vmax_f32(vget_low_f32(most), vget_high_f32(most));
+	return vget_lane_s32(vreinterpret_s32_f32(vpmax_f32(any, any)), 0) >= std::bit_cast<int32_t>(0.5f);
 }
 } // namespace
 
@@ -911,19 +1042,25 @@ void BroogFilter::run(q31_t* sample, int32_t n, State& state, const Coefs* befor
 	}
 }
 
-// FILTER MOD at audio rate: each sample its own corner. The coefficients come first, then the ladder.
-void BroogFilter::runFm(q31_t* sample, int32_t n, State& state, const float* octaves) const {
-	constexpr int32_t kChunk = 64;
-	alignas(16) Packed room[kChunk + 1];
-	Packed* const coefs = room + 1;
-	while (n > 0) {
-		const int32_t count = std::min(n, kChunk);
-		coefsEach(coefs, count, octaves, ladderCorner(), k_);
+// FILTER MOD at audio rate: each sample its own corner. The coefficients come first, the same for both channels.
+void BroogFilter::runSwept(q31_t* const* at, int32_t channels, int32_t n, const float* octaves) {
+	alignas(16) Swept room[kSweep + 1];
+	Swept* const coefs = room + 1;
+	const float corner = ladderCorner();
+	for (int32_t done = 0; done < n; done += kSweep) {
+		const int32_t count = std::min(n - done, kSweep);
+		const bool wide = sweep(coefs, count, octaves + done, corner, k_, wide_);
+		if (wide && !wide_) {
+			(void)sweep(coefs, count, octaves + done, corner, k_, true);
+		}
+		const bool each = wide_ || wide;
+		wide_ = wide;
 		coefs[-1] = coefs[0];
-		ladder<Pole::EITHER>(sample, count, state, now_.bias, [&](int32_t i) -> const Packed& { return coefs[i]; });
-		sample += count;
-		octaves += count;
-		n -= count;
+		for (int32_t c = 0; c < channels; c++) {
+			State& state = (c == 0) ? l : r;
+			each ? ladderSwept<Pole::EITHER>(at[c] + done, count, state, now_.bias, coefs)
+			     : ladderSwept<Pole::FROM_STATE>(at[c] + done, count, state, now_.bias, coefs);
+		}
 	}
 }
 
@@ -943,7 +1080,13 @@ void BroogFilter::filter(q31_t* sample, int32_t n) {
 			State& state = (c == 0) ? l : r;
 			q31_t* const at = work[c].at;
 			at[0] = add_saturate(at[0], (c == 0) ? kick : -kick);
-			(octaves == nullptr) ? run(at, count, state, moving ? &before : nullptr) : runFm(at, count, state, octaves);
+			if (octaves == nullptr) [[likely]] {
+				run(at, count, state, moving ? &before : nullptr);
+			}
+		}
+		if (octaves != nullptr) {
+			q31_t* const at[2] = {work[0].at, work[kChannels - 1].at};
+			runSwept(at, kChannels, count, octaves);
 		}
 		levels.give<kChannels>(sample, work, count);
 		sample += count * kChannels;
@@ -970,9 +1113,12 @@ void BroogFilter::feedback(q31_t* sample, int32_t n, int32_t stride, FeedbackCha
 		r.u -= kick;
 	}
 	if (octaves != nullptr) {
-		alignas(16) Packed coefs[kLongest + 5];
-		coefsEach(coefs + 1, n, octaves, ladderCorner(), k_);
-		coefs[0] = coefs[1];
+		alignas(16) Swept room[kLongest + 1];
+		Swept* const coefs = room + 1;
+		for (int32_t i = 0; i < n; i += kSweep) {
+			(void)sweep(coefs + i, std::min(n - i, kSweep), octaves + i, ladderCorner(), k_, true);
+		}
+		coefs[-1] = coefs[0];
 		for (int32_t c = 0; c < kChannels; c++) {
 			ladderFeedbackEach(sample + c, n, stride, (c == 0) ? l : r, *fb[c], gain, pair(in_, out_), outOffset(),
 			                   now_.bias, coefs);
