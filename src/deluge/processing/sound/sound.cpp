@@ -16,6 +16,7 @@
  */
 
 #include "processing/sound/sound.h"
+#include "dsp/block_ops.h"
 #include "definitions_cxx.hpp"
 #include "dsp/dx/engine.h"
 #include "dsp/oscillators/chip.h"
@@ -3174,6 +3175,11 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	std::span sound_mono{sound_memory, output.size()};
 	std::span sound_stereo{(StereoSample*)sound_memory, output.size()};
 
+	// With nothing on that touches the samples between here and the output, they go there straight from mono
+	bool straightFromMono = false;
+	int32_t sidePan[2];
+	bool doPanning = false;
+
 	if (anyVoicesActive) {
 
 		// Very often, we'll just apply panning here at the Sound level rather than the Voice level
@@ -3239,10 +3245,15 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		// We know that nothing's patched to pan, so can read it in this very basic way.
 		int32_t pan = paramManager->getPatchedParamSet()->getValue(params::LOCAL_PAN) >> 1;
 		int32_t amplitudeL, amplitudeR;
-		bool doPanning = AudioEngine::renderInStereo && shouldDoPanning(pan, &amplitudeL, &amplitudeR);
+		doPanning = AudioEngine::renderInStereo && shouldDoPanning(pan, &amplitudeL, &amplitudeR);
+		sidePan[0] = amplitudeL;
+		sidePan[1] = amplitudeR;
+		straightFromMono = !voice_rendered_in_stereo && !(doPanning && reverbSendAmount != 0)
+		                   && mayGoStraightFromMono(paramManager, delayWorkingState.doDelay, recorder != nullptr);
 
 		// If just rendered in mono, double that up to stereo now
-		if (!voice_rendered_in_stereo) {
+		if (straightFromMono) {}
+		else if (!voice_rendered_in_stereo) {
 			if (doPanning) {
 				// right to left because of in-place mono to stereo expansion
 				std::transform(sound_mono.rbegin(), sound_mono.rend(), sound_stereo.rbegin(), [=](q31_t sample) {
@@ -3253,8 +3264,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 				});
 			}
 			else {
-				// right to left because of in-place mono to stereo expansion
-				std::transform(sound_mono.rbegin(), sound_mono.rend(), sound_stereo.rbegin(), StereoSample::fromMono);
+				deluge::dsp::block_ops::spreadMono(sound_stereo.data(), static_cast<int32_t>(sound_mono.size()));
 			}
 		}
 
@@ -3346,7 +3356,14 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		}
 	}
 
-	processReverbSendAndVolume(sound_stereo, reverbBuffer, postFXVolume, postReverbVolume, reverbSendAmount, 0, true);
+	if (straightFromMono) {
+		addMonoWithVolume(sound_mono, output, reverbBuffer, postFXVolume, postReverbVolume, reverbSendAmount,
+		                  doPanning ? sidePan : nullptr);
+	}
+	else {
+		processReverbSendAndVolume(sound_stereo, reverbBuffer, postFXVolume, postReverbVolume, reverbSendAmount, 0,
+		                           true);
+	}
 
 	q31_t compThreshold = paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_COMPRESSOR_THRESHOLD);
 	compressor.setThreshold(compThreshold);
@@ -3369,7 +3386,9 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	}
 
 	// add the sound to the output, i.e. output = output + sound
-	std::ranges::transform(output, sound_stereo, output.begin(), std::plus{});
+	if (!straightFromMono) {
+		deluge::dsp::block_ops::add(sound_stereo.data(), output.data(), static_cast<int32_t>(output.size()));
+	}
 
 	postReverbVolumeLastTime = postReverbVolume;
 
@@ -3386,6 +3405,23 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	}
 
 	doParamLPF(output.size(), modelStackWithSoundFlags);
+}
+
+/// Whether everything render() does to its samples after the voices, but for the volume, reverb send and pan, is off
+bool Sound::mayGoStraightFromMono(ParamManager* paramManager, bool delayOn, bool recording) {
+	namespace ds = deluge::dsp::drum_synth;
+	if (delayOn || recording || modFXType_ != ModFXType::NONE || isSRREnabled(paramManager)
+	    || isBitcrushingEnabled(paramManager) || hasBassAdjusted(paramManager) || hasTrebleAdjusted(paramManager)
+	    || stutterer.isStuttering(this)
+	    || paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_COMPRESSOR_THRESHOLD) > 0) {
+		return false;
+	}
+	if (sources[0].oscType != OscType::DRUM_SYNTH) {
+		return true;
+	}
+	// These have a ceiling, and BRUNO106 its HPF
+	const ds::Engine engine = sources[0].drumPatch().engine();
+	return !(ds::isBruno106(engine) || ds::isBrash101(engine) || ds::isBrophet(engine) || ds::isBroog(engine));
 }
 
 // This is virtual, and gets extended by drums!

@@ -17,6 +17,7 @@
 
 #include "model/voice/voice.h"
 #include "arm_neon_shim.h"
+#include "dsp/block_ops.h"
 #include "definitions_cxx.hpp"
 #include "dsp/dx/engine.h"
 #include "dsp/filter/filter_set.h"
@@ -2052,8 +2053,13 @@ skipUnisonPart: {}
 			int32_t* __restrict__ outputSample = soundBuffer;
 			int32_t overallOscAmplitudeNow = overallOscAmplitudeLastTime;
 
-			do {
-				int32_t output = *oscBufferPos;
+			if (synthMode != SynthMode::FM && !soundRenderingInStereo) {
+				deluge::dsp::block_ops::addAtRamp(oscBuffer, soundBuffer, numSamples, overallOscAmplitudeNow,
+				                                  overallOscillatorAmplitudeIncrement);
+				oscBufferPos = oscBufferEnd;
+			}
+			while (oscBufferPos != oscBufferEnd) {
+				int32_t output = *oscBufferPos++;
 
 				if (synthMode != SynthMode::FM) {
 					overallOscAmplitudeNow += overallOscillatorAmplitudeIncrement;
@@ -2073,7 +2079,7 @@ skipUnisonPart: {}
 					*outputSample += output;
 					outputSample++;
 				}
-			} while (++oscBufferPos != oscBufferEnd);
+			}
 		}
 
 		// Saturation with the new curves: apply the amplitude in place, saturate the block, then mix out

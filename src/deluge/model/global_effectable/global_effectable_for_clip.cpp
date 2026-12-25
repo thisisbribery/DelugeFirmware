@@ -16,6 +16,7 @@
  */
 
 #include "model/global_effectable/global_effectable_for_clip.h"
+#include "dsp/block_ops.h"
 #include "definitions.h"
 #include "definitions_cxx.hpp"
 #include "dsp/granular/GranularProcessor.h"
@@ -196,7 +197,7 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	}
 
 	// Add the global effectable data to the output
-	std::ranges::transform(global_effectable_audio, output, output.begin(), std::plus{});
+	deluge::dsp::block_ops::add(global_effectable_audio.data(), output.data(), static_cast<int32_t>(output.size()));
 
 	postReverbVolumeLastTime = postReverbVolume;
 
