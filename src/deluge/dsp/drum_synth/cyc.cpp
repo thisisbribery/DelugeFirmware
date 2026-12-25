@@ -738,20 +738,28 @@ CYC_SMALL void prepareMetal(Voice& v, const Ctx& c) {
 	const float base = c.hz * 5.03f;
 	const float pitchFall = decayFor(0.02f + 0.06f * sweep, c.sr);
 	p.pitchKeep = keepFor(pitchFall);
+	float left = 1.f; // of it after eight samples, and their sum
+	float sum = 0.f;
+	for (int32_t i = 0; i < 8; i++) {
+		sum += left;
+		left *= pitchFall;
+	}
+	const float lineFall = (1.f - left) * 0.125f;
+	p.lineFall = fixed(lineFall, 31);
+	p.lineFrom = fixed(std::min(sum * 0.125f + 3.5f * lineFall, 0.999999f), 31);
 	const float beyond = 0.9f * sweep * sweep;
-	const Sweep unit = sweepFor(c.sr * 0.125f, beyond, c.sr, pitchFall, c.sr); // an eighth of a cycle a sample
 	p.sweepBy = {};
 	for (size_t i = 0; i < 6; i++) {
 		const float ratio = kMetalRatioLo[i] + color * (kMetalRatioHi[i] - kMetalRatioLo[i]);
 		const float hz = std::min(base * ratio, 0.49f * c.sr);
 		v.p_.inc[i] = static_cast<uint32_t>(hz * c.incPerHz);
-		p.sweepBy[i] = fixed(static_cast<float>(unit.by8) * (hz / c.sr * 8.f), 0);
+		p.sweepBy[i] = fixed(hz * c.incPerHz * beyond, 0); // of an envelope in q31
 	}
 	v.p_.half = false;
 	p.swept = beyond > 0.f;
 	const float index = 0.25f + 1.1f * shape * shape;
-	p.index = fixed16(index * 0.25f, 16);
-	p.halfIndex = fixed16(index * 0.125f, 16);
+	p.index = fixed(index, 29);
+	p.halfIndex = fixed(index * 0.5f, 29);
 	p.brightKeep = keepFor((contour < 0.01f) ? 1.f : decayFor(0.03f / (contour * contour * 0.99f + 0.01f), c.sr));
 	p.hp = poles(std::clamp(base * 1.5f, 300.f, 6000.f), 0.6f, false, kLevel, c.sr);
 	p.ring = poles(std::clamp(base * 2.5f, 500.f, 12000.f), 4.f, true, 0.35f, c.sr); // the cymbal's ringing band
@@ -763,64 +771,68 @@ CYC_SMALL void prepareMetal(Voice& v, const Ctx& c) {
 }
 
 /// The three pairs. Each pair's modulator is also rocked by the pair before it.
-[[gnu::noinline]] void metalLoop(Voice& v, int16_t* __restrict out, int32_t n, bool swept) {
+/// Six phases at every sample, three modulators and then their three carriers, rounded for the sine table
+[[gnu::noinline]] void metalPhases(Voice& v, uint32_t* __restrict out, int32_t n, bool swept) {
 	auto& m = v.s_.metal;
 	const auto& p = v.p_.e.metal;
-	std::array<uint32_t, 8> start{};
-	std::array<int16x8_t, 6> spread;
-	for (size_t k = 0; k < 6; k++) {
-		const Turn turn(v.phase_[k], v.p_.inc[k], false);
-		start[k] = turn.at;
-		spread[k] = turn.spread;
-	}
-	// All six phases side by side, and how far the sweep takes each beyond its own in a step
-	uint32x4x2_t at{vld1q_u32(&start[0]), vld1q_u32(&start[4])};
-	const uint32x4x2_t step{vshlq_n_u32(vld1q_u32(&v.p_.inc[0]), 3), vshlq_n_u32(vld1q_u32(&v.p_.inc[4]), 3)};
+	const uint32x4_t round = vdupq_n_u32(1u << (31 - sine_q31::kBits));
+	const uint32x4x2_t rest{vld1q_u32(&v.p_.inc[0]), vld1q_u32(&v.p_.inc[4])};
 	const int32x4x2_t sweepBy{vld1q_s32(&p.sweepBy[0]), vld1q_s32(&p.sweepBy[4])};
-	uint32x4x2_t gone{vdupq_n_u32(0), vdupq_n_u32(0)};
-	std::array<int16x8_t, 6> beyond{};
-	const int16x8_t shape = sweepShape(p.pitchKeep, false);
-	auto rocked = [](int16x8_t phase, int16x8_t by, int16_t depth) __attribute__((always_inline)) {
-		return roughSine8(vaddq_s16(phase, vshlq_n_s16(times(by, depth), 2)));
-	};
-	int16x8_t x0 = vld1q_s16(m.last[0]);
-	int16x8_t x1 = vld1q_s16(m.last[1]);
-	int16x8_t x2 = vld1q_s16(m.last[2]);
+	uint32x4x2_t at{vaddq_u32(vld1q_u32(&v.phase_[0]), round), vaddq_u32(vld1q_u32(&v.phase_[4]), round)};
+	uint32x4x2_t step = rest;
+	uint32x4x2_t slower{vdupq_n_u32(0), vdupq_n_u32(0)};
 	for (int32_t i = 0; i < n; i += 8) {
-		const int16x4_t lo = vreinterpret_s16_u16(vshrn_n_u32(at.val[0], 16));
-		const int16x4_t hi = vreinterpret_s16_u16(vshrn_n_u32(at.val[1], 16));
 		if (swept) {
-			const int32x4_t a = vqdmulhq_n_s32(sweepBy.val[0], m.pitchEnv);
-			const int32x4_t b = vqdmulhq_n_s32(sweepBy.val[1], m.pitchEnv);
-			const int16x4_t a16 = vshrn_n_s32(a, 16);
-			const int16x4_t b16 = vshrn_n_s32(b, 16);
-			beyond = {
-			    vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 0), 2), vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 1), 2),
-			    vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 2), 2), vshlq_n_s16(vqrdmulhq_lane_s16(shape, a16, 3), 2),
-			    vshlq_n_s16(vqrdmulhq_lane_s16(shape, b16, 0), 2), vshlq_n_s16(vqrdmulhq_lane_s16(shape, b16, 1), 2)};
-			const uint32x4x2_t on{vreinterpretq_u32_s32(vshlq_n_s32(a, 2)), vreinterpretq_u32_s32(vshlq_n_s32(b, 2))};
-			gone = {vaddq_u32(gone.val[0], on.val[0]), vaddq_u32(gone.val[1], on.val[1])};
-			at = {vaddq_u32(at.val[0], on.val[0]), vaddq_u32(at.val[1], on.val[1])};
+			// The sweep's part of a step, in a straight line through these eight that comes to what its curve does
+			const int32_t from = kept(m.pitchEnv, p.lineFrom);
+			const int32_t fall = kept(m.pitchEnv, p.lineFall);
+			for (size_t k = 0; k < 2; k++) {
+				step.val[k] = vaddq_u32(rest.val[k], vreinterpretq_u32_s32(vqdmulhq_n_s32(sweepBy.val[k], from)));
+				slower.val[k] = vreinterpretq_u32_s32(vqdmulhq_n_s32(sweepBy.val[k], fall));
+			}
 			m.pitchEnv = kept(m.pitchEnv, p.pitchKeep.by8);
 		}
-		at = {vaddq_u32(at.val[0], step.val[0]), vaddq_u32(at.val[1], step.val[1])};
-		const std::array<int16x8_t, 6> turn{vdupq_lane_s16(lo, 0), vdupq_lane_s16(lo, 1), vdupq_lane_s16(lo, 2),
-		                                    vdupq_lane_s16(lo, 3), vdupq_lane_s16(hi, 0), vdupq_lane_s16(hi, 1)};
-		auto next = [&](size_t k)
-		                __attribute__((always_inline)) { return vaddq_s16(vaddq_s16(turn[k], spread[k]), beyond[k]); };
-		// Each as it was a sample ago, but for the first, whose is eight ago
-		const int16x8_t first = rocked(next(0), rocked(next(1), x2, p.halfIndex), p.index);
-		const int16x8_t second = rocked(next(2), rocked(next(3), vextq_s16(x0, first, 7), p.halfIndex), p.index);
-		x2 = rocked(next(4), rocked(next(5), vextq_s16(x1, second, 7), p.halfIndex), p.index);
-		x0 = first;
-		x1 = second;
-		vst1q_s16(out + i, vhaddq_s16(vhaddq_s16(x0, x1), vshrq_n_s16(x2, 1)));
+		for (size_t k = 0; k < 8; k++, out += 6) {
+			at.val[0] = vaddq_u32(at.val[0], step.val[0]);
+			at.val[1] = vaddq_u32(at.val[1], step.val[1]);
+			step.val[0] = vsubq_u32(step.val[0], slower.val[0]);
+			step.val[1] = vsubq_u32(step.val[1], slower.val[1]);
+			vst1q_u32(out, at.val[0]);
+			vst1_u32(out + 4, vget_low_u32(at.val[1]));
+		}
 	}
-	vst1q_u32(&v.phase_[0], vaddq_u32(vld1q_u32(&v.phase_[0]), gone.val[0]));
-	vst1q_u32(&v.phase_[4], vaddq_u32(vld1q_u32(&v.phase_[4]), gone.val[1]));
-	vst1q_s16(m.last[0], x0);
-	vst1q_s16(m.last[1], x1);
-	vst1q_s16(m.last[2], x2);
+	// (The resting increments are added elsewhere)
+	const uint32_t whole = static_cast<uint32_t>(n);
+	vst1q_u32(&v.phase_[0], vsubq_u32(vmlsq_n_u32(at.val[0], rest.val[0], whole), round));
+	vst1q_u32(&v.phase_[4], vsubq_u32(vmlsq_n_u32(at.val[1], rest.val[1], whole), round));
+}
+
+/// The three pairs, each modulator rocked by the sample the pair before has just made. With the depth they have, a link
+/// any later moves the partials about, so it's one sample at a time: a look-up each is quicker at that than working
+/// the sines out.
+[[gnu::noinline, gnu::hot]] void metalLoop(Voice& v, int16_t* __restrict out, int32_t n) {
+	auto& m = v.s_.metal;
+	const int32_t index = v.p_.e.metal.index;
+	const int32_t halfIndex = v.p_.e.metal.halfIndex;
+	std::array<uint32_t, kChunk * 6 + 2> phases;
+	metalPhases(v, phases.data(), n, v.p_.e.metal.swept && m.pitchEnv != 0);
+	auto sine = [](uint32_t phase, int32_t by, int32_t depth) __attribute__((always_inline)) {
+		return sine_q31::kTable[(phase + (static_cast<uint32_t>(mul(by, depth)) << 4)) >> (32 - sine_q31::kBits)];
+	};
+	int32_t x0 = m.last[0];
+	int32_t x1 = m.last[1];
+	int32_t x2 = m.last[2];
+	const uint32_t* at = phases.data();
+	for (const int16_t* end = out + n; out != end; at += 6) {
+		const int32_t a = sine(at[1], x2, halfIndex);
+		const int32_t b = sine(at[3], x0, halfIndex);
+		const int32_t d = sine(at[5], x1, halfIndex);
+		x0 = sine(at[0], a, index);
+		x1 = sine(at[2], b, index);
+		x2 = sine(at[4], d, index);
+		*out++ = static_cast<int16_t>(((x0 >> 2) + (x1 >> 2) + (x2 >> 2)) >> 16);
+	}
+	m.last = {x0, x1, x2};
 }
 
 void settleMetal(Voice& v) {
@@ -832,7 +844,7 @@ void settleMetal(Voice& v) {
 [[gnu::noinline]] void renderMetal(Voice& v, int16_t* __restrict out, int32_t n) {
 	auto& m = v.s_.metal;
 	const auto& p = v.p_.e.metal;
-	metalLoop(v, out, n, p.swept && m.pitchEnv != 0);
+	metalLoop(v, out, n);
 
 	// Their filters: a high pass, a ringing band on top, and Contour's one-pole low pass closing from wide open, so the
 	// top dies first

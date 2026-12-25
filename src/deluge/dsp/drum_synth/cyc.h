@@ -125,7 +125,7 @@ public:
 		int16_t attack;
 	};
 	struct MetalState {
-		int16_t last[3][8]; ///< Each pair's last eight samples
+		std::array<int32_t, 3> last; ///< Each pair's last sample
 		int32_t pitchEnv, brightEnv;
 		float in[2], lp;
 		Poles::State hp, ring;
@@ -186,7 +186,8 @@ public:
 		std::array<int32_t, 8> sweepBy; ///< (Six, and room for a whole vector)
 		Keep pitchKeep, brightKeep;
 		float cutLo, cutBy;
-		int16_t index, halfIndex; ///< Phase modulation depths, a quarter of them
+		int32_t index, halfIndex;   ///< Phase modulation depths, in q29 cycles
+		int32_t lineFrom, lineFall; ///< The sweep through eight samples, of its envelope at the first
 		bool swept;
 		Poles hp, ring;
 	};
