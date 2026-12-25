@@ -244,8 +244,8 @@ inline void rise(const int16_t* __restrict x, int16_t* __restrict out, int32_t n
 }
 
 constexpr float kHoldKnob = 0.995f;
-/// An engine whose highest partials that matter are under this is made at half the sample rate: none, for now
-constexpr float kHalfRateHz = 0.f;
+/// An engine whose highest partials that matter are under this is made at half the sample rate
+constexpr float kHalfRateHz = 8000.f;
 
 /// A voice ends once its level is below -60 dB, fading out over a chunk so it doesn't click
 constexpr float kEndLevel = 1e-3f;
