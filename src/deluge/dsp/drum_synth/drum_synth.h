@@ -721,6 +721,57 @@ public:
 	/// Not for the synth engines: see renderSynth().
 	void render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
 	            uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	/// Where a kit engine's samples go: added at a gain (q31, for q31 samples) to a mono buffer, or to both sides of a
+	/// stereo one. The ith sample's gain is gain + i * step + i * i * curve, i from 1: two levels' straight lines
+	/// multiplied
+	struct Mix {
+		int32_t* out;
+		bool stereo;
+		int32_t gain;
+		int32_t step = 0;
+		int32_t curve = 0;
+
+		/// A source's level times a sound's volume (q27), for gainAt(). It has to fit()
+		[[nodiscard]] static bool fits(int32_t level, int32_t volume) {
+			return (static_cast<int64_t>(level) * volume) >> 32 < (1 << 23);
+		}
+		[[nodiscard]] static int32_t together(int32_t level, int32_t volume) {
+			return static_cast<int32_t>((static_cast<int64_t>(level) * volume) >> 24);
+		}
+		/// The gain they come to with the voice's overall amplitude: always under 2^28, which leaves room for
+		/// madeShift_
+		[[nodiscard]] static int32_t gainAt(int32_t levels, int32_t overall) {
+			return static_cast<int32_t>((static_cast<int64_t>(levels) * overall) >> 34);
+		}
+		/// From one gain to another over so many samples
+		void go(int32_t levelsFrom, int32_t overallFrom, int32_t levelsTo, int32_t overallTo, int32_t numSamples) {
+			gain = gainAt(levelsFrom, overallFrom);
+			const int32_t change = gainAt(levelsTo, overallTo) - gain;
+			const float perSample = 1.f / static_cast<float>(numSamples);
+			float toStep = static_cast<float>(change) * perSample;
+			if (levelsFrom != levelsTo && overallFrom != overallTo) {
+				// The curve's whole numbers are coarse in a long render, so it's the step that gets the gain to its end
+				const float both = (static_cast<float>(levelsTo) - static_cast<float>(levelsFrom))
+				                   * static_cast<float>(overallTo - overallFrom);
+				const float bend = both * (0x1p-34f * perSample * perSample);
+				curve = static_cast<int32_t>(bend + ((bend < 0.f) ? -0.5f : 0.5f));
+				toStep -= static_cast<float>(curve * numSamples);
+			}
+			step = static_cast<int32_t>(toStep);
+		}
+	};
+	/// Whether this is a kit engine going on with its note on the same engine: what mix() and mixOn() are for
+	[[nodiscard]] bool isGoing(const Patch& patch) const {
+		return static_cast<Engine>(patch.bytes()[Patch::ENGINE]) == settings_.engine && settingsValid_
+		       && !pendingTrigger_ && !isSynthEngine(settings_.engine) && !isRings(settings_.engine);
+	}
+	[[nodiscard]] bool hasMade(int32_t numSamples) const { return madeLeft() >= numSamples; }
+	/// The next samples of those made (hasMade())
+	void mix(Mix& to, int32_t numSamples);
+	/// The same when there aren't enough: makes more, as render() does
+	void mixOn(const Patch& patch, const DrumControls& controls, uint32_t basePhaseIncrement, Mix& to,
+	           int32_t numSamples);
+
 	/// render() for the engines that are synths (isSynthEngine()). controls is now.controls itself, or this voice's own
 	/// if cables move any of them. source says which of now.generation goes with the patch.
 	void renderSynth(const Patch& patch, SoundRender& now, int32_t source, const DrumControls& controls,
@@ -733,7 +784,8 @@ public:
 	                               int32_t amplitudeIncrement) {
 		const auto engine = static_cast<Engine>(patch.bytes()[Patch::ENGINE]);
 		if (madeLeft() >= numSamples && engine == settings_.engine && !pendingTrigger_) {
-			handOut<true>(buffer, numSamples, amplitude, amplitudeIncrement);
+			Mix to{.out = buffer, .stereo = false, .gain = amplitude, .step = amplitudeIncrement};
+			mix(to, numSamples);
 			return true;
 		}
 		return ringsPlays_ && isRings(engine)
@@ -745,7 +797,9 @@ public:
 	                            int32_t amplitudeIncrement) {
 		const auto engine = static_cast<Engine>(patch.bytes()[Patch::ENGINE]);
 		if (madeLeft() >= numSamples && engine == settings_.engine && !pendingTrigger_) {
-			handOut<false>(buffer, numSamples, amplitude, amplitudeIncrement);
+			Mix to{.out = buffer, .stereo = false, .gain = amplitude, .step = amplitudeIncrement};
+			__builtin_memset(buffer, 0, numSamples * sizeof(int32_t));
+			mix(to, numSamples);
 			return true;
 		}
 		return ringsPlays_ && isRings(engine)
@@ -821,10 +875,6 @@ private:
 	void makeBlock(const DrumControls& controls, int32_t numSamples, uint32_t basePhaseIncrement, bool moving);
 	/// How much of the block is still to be handed out
 	[[nodiscard]] int32_t madeLeft() const { return kBlock - madeFrom_; }
-	/// The next n samples made, at the amplitude, which steps by amplitudeIncrement before each: added to out, or put
-	/// there
-	template <bool kAdd>
-	void handOut(int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderRings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                 int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	/// BROPHET's state if another engine had its place, and a new note
