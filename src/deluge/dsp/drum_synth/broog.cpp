@@ -192,6 +192,10 @@ using namespace deluge::dsp::fast;
 [[gnu::always_inline]] inline int32_t scale(int32_t a, int32_t b) {
 	return multiply_32x32_rshift32_rounded(a, b) << 4;
 }
+/// The same to the last bit, for what's added up a sample at a time
+[[gnu::always_inline]] inline int32_t scaleFine(int32_t a, int32_t b) {
+	return static_cast<int32_t>((static_cast<int64_t>(a) * b) >> 28);
+}
 /// One step of the generator
 [[gnu::always_inline]] inline uint32_t nextRandom(uint32_t& seed) {
 	seed = seed * 196314165u + 907633515u;
@@ -203,8 +207,15 @@ struct Run {
 	const Shape* shape;
 	uint32_t phase; ///< Before the buffer's first sample
 	uint32_t inc;
-	int32_t from, to; ///< Its gain
+	int32_t from, to;         ///< Its gain
+	uint8_t* rough = nullptr; ///< Voice::rough and its bit in there. None: its steps are always smooth.
+	uint8_t bit = 0;
 };
+/// Oscillator i's
+[[gnu::always_inline]] inline Run runFor(Voice& v, int32_t i, uint32_t inc) {
+	return {&shapeFor(v.switches.wave[i], i == 2), v.osc[i].phase, inc, v.gain[i], v.target[i], &v.rough,
+	        static_cast<uint8_t>(1u << i)};
+}
 /// A straight line across a buffer. Its whole numbers wrap round, and so do the steps that bring it back.
 struct Line {
 	int32_t at, step;
@@ -280,35 +291,128 @@ struct Blamp {
 	return {multiply_32x32_rshift32(cube(f), sixth) << 2, multiply_32x32_rshift32(cube((1 << 30) - f), sixth) << 2};
 }
 
+// Whole fours, to the end of the last (as stock's oscillators do), on the integer side: at a buffer's 16 or so samples
+// that beats NEON and moving everything over to it. By hand, as the compiler won't load four at once.
+/// Adds a line to out
+[[gnu::always_inline]] inline void addStraight(int32_t* out, int32_t n, int32_t y, int32_t step) {
+#if defined(__arm__)
+	asm volatile("1:	ldm	%[out], {r4-r7}\n"
+	    "	add	r4, r4, %[y]\n	add	%[y], %[y], %[step]\n"
+	    "	add	r5, r5, %[y]\n	add	%[y], %[y], %[step]\n"
+	    "	add	r6, r6, %[y]\n	add	%[y], %[y], %[step]\n"
+	    "	add	r7, r7, %[y]\n	add	%[y], %[y], %[step]\n"
+	    "	subs	%[n], %[n], #4\n"
+	    "	stm	%[out]!, {r4-r7}\n"
+	    "	bgt	1b\n"
+	    : [out] "+r"(out), [n] "+r"(n), [y] "+r"(y)
+	    : [step] "r"(step)
+	    : "r4", "r5", "r6", "r7", "cc", "memory");
+#else
+	for (int32_t i = 0; i < ((n + 3) & ~3); i++) {
+		out[i] = static_cast<int32_t>(static_cast<uint32_t>(out[i]) + static_cast<uint32_t>(y));
+		y = static_cast<int32_t>(static_cast<uint32_t>(y) + static_cast<uint32_t>(step));
+	}
+#endif
+}
+/// Adds a line to exactly n samples
+[[gnu::noinline]] void addStraightTo(int32_t* out, int32_t n, int32_t y, int32_t step) {
+	for (; (n & 3) != 0; n--) {
+		*out++ += y;
+		y += step;
+	}
+	if (n != 0) {
+		addStraight(out, n, y, step);
+	}
+}
+/// Adds a ramp that wraps, times its level (which moves too, if kMoving), less a line
+template <bool kMoving>
+[[gnu::always_inline]] inline void addRamp(int32_t* out, int32_t n, int32_t x, int32_t inc, int32_t level,
+                                           int32_t levelStep, int32_t under, int32_t underStep) {
+#if defined(__arm__)
+#define BROOG_RAMP(R, MOVE)                                                                                            \
+	"	smmlar	" R ", %[x], %[level], " R "\n	add	%[x], %[x], %[inc]\n" MOVE "	sub	" R ", " R                              \
+	", %[under]\n	add	%[under], %[under], %[underStep]\n"
+#define BROOG_RAMPS(MOVE)                                                                                              \
+	"1:	ldm	%[out], {r4-r7}\n" BROOG_RAMP("r4", MOVE) BROOG_RAMP("r5", MOVE) BROOG_RAMP("r6", MOVE)                    \
+	    BROOG_RAMP("r7", MOVE) "	subs	%[n], %[n], #4\n	stm	%[out]!, {r4-r7}\n	bgt	1b\n"
+	if constexpr (kMoving) {
+		asm volatile(BROOG_RAMPS("	add	%[level], %[level], %[levelStep]\n")
+		    : [out] "+r"(out), [n] "+r"(n), [x] "+r"(x), [level] "+r"(level), [under] "+r"(under)
+		    : [inc] "r"(inc), [underStep] "r"(underStep), [levelStep] "r"(levelStep)
+		    : "r4", "r5", "r6", "r7", "cc", "memory");
+	}
+	else {
+		asm volatile(BROOG_RAMPS("")
+		    : [out] "+r"(out), [n] "+r"(n), [x] "+r"(x), [under] "+r"(under)
+		    : [inc] "r"(inc), [underStep] "r"(underStep), [level] "r"(level)
+		    : "r4", "r5", "r6", "r7", "cc", "memory");
+	}
+#undef BROOG_RAMPS
+#undef BROOG_RAMP
+#else
+	for (int32_t i = 0; i < ((n + 3) & ~3); i++) {
+		const int32_t y = multiply_32x32_rshift32_rounded(x, level) - under;
+		out[i] = static_cast<int32_t>(static_cast<uint32_t>(out[i]) + static_cast<uint32_t>(y));
+		x = static_cast<int32_t>(static_cast<uint32_t>(x) + static_cast<uint32_t>(inc));
+		level += levelStep;
+		under += underStep;
+	}
+#endif
+}
+
 /// Whether an oscillator plays its steps as they are: where stock's would be its raw ramp with the CPU this short, and
 /// only while it is short. (Test bit 16: never.)
 [[gnu::always_inline]] inline bool roughFor(uint32_t inc) {
 	const int32_t direness = ::AudioEngine::cpuDireness;
 	return direness > 0 && (cpu_meter::variant & 16) == 0 && getTableNumber(inc).first < direness + 6;
 }
+/// Whether it does so for steps this buffer began, and for one the last buffer began (from sample 1 back), which it ends
+/// as it was. flags: Voice::rough.
+struct Rough {
+	uint8_t was = 0, now = 0;
+	Rough() = default;
+	[[gnu::always_inline]] Rough(uint8_t& flags, uint8_t bit, uint32_t inc)
+	    : was(flags & bit), now(roughFor(inc) ? bit : 0) {
+		flags = (flags ^ was) | now;
+	}
+	[[nodiscard]] [[gnu::always_inline]] bool at(int32_t k) const { return ((k <= 1) ? was : now) != 0; }
+};
 
-/// Works an oscillator's edges into a wave that has its line as at the first sample, and into the wave's area
-void addEdges(int32_t* wave, int32_t n, const Run& r, int64_t& area) {
+/// Works an oscillator's edges into a wave that has its line as at the first sample, and into the wave's area. kOut: the
+/// wave is a buffer at an amplitude, which is still.
+template <bool kOut = false>
+[[gnu::noinline]] void addEdges(int32_t* wave, int32_t n, const Run& r, int64_t& area, int32_t amplitude = 0) {
 	const uint32_t shift = __builtin_clz(r.inc);
 	const uint32_t recip = static_cast<uint32_t>(4611686018427387904.f / static_cast<float>(r.inc << shift));
 	const uint32_t before = r.phase - r.inc;
+	const Rough rough = (r.rough != nullptr) ? Rough{*r.rough, r.bit, r.inc} : Rough{};
+	auto level = [&](int32_t x) __attribute__((always_inline)) { return kOut ? scaleFine(x, amplitude) : x; };
 	for (int32_t i = 0; i < r.shape->edges; i++) {
 		const Shape::Edge& e = r.shape->edge[i];
 		const int32_t jump = scale(e.jump, r.to);
 		const int32_t bend = multiply_32x32_rshift32_rounded(scale(e.bend, r.to), static_cast<int32_t>(r.inc));
+		const int32_t jumpHere = level(jump), bendHere = level(bend);
 		dco::forEachWrap(before - e.at, r.inc, recip, shift, n, [&](int32_t k, int32_t f) {
 			if (k > 0 && k < n) {
 				const int32_t at = jump + (multiply_32x32_rshift32(bend, f) << 2);
-				addTail(wave, k, n, at, bend);
+				if constexpr (kOut) {
+					addStraightTo(wave + k, n - k, level(at), bendHere);
+				}
+				else {
+					addTail(wave, k, n, at, bend);
+				}
 				if (r.inc < kNoArea) [[likely]] {
 					area += areaOf(at, bend, n - k);
 				}
 			}
+			if (rough.at(k)) [[unlikely]] {
+				return;
+			}
 			if (jump != 0) {
-				dco::addStep(wave, n, k, f, jump >> 1);
+				dco::addStep(wave, n, k, f, jumpHere >> 1);
 			}
 			if (bend != 0) {
-				const Blamp b = blampOf(f, bend);
+				const Blamp b = blampOf(f, bendHere);
 				if (k >= 0 && k < n) {
 					wave[k] += b.after;
 				}
@@ -610,6 +714,7 @@ struct Bent {
 	int32_t gain;
 	int32_t (&spill)[2];
 	uint32_t low, high; ///< (near enough its own pitch: from low, high wide)
+	Rough rough;
 };
 /// Edge e, that far before sample k at that increment
 [[gnu::noinline]] void bentEdge(const Bent& b, int32_t k, int32_t e, uint32_t since, uint32_t inc) {
@@ -757,7 +862,7 @@ void startAgain(const Bent& b, uint32_t* incs, uint32_t phase, const uint32_t* l
 			const int32_t bit = 31 - __builtin_clz(left);
 			left ^= 1u << bit;
 			const int32_t k = (top - bit) * 4 + lane;
-			if (k > run.n + 1 || (again != nullptr && ((again[k >> 5] >> (k & 31)) & 1) != 0)) {
+			if (k > run.n + 1 || b.rough.at(k) || (again != nullptr && ((again[k >> 5] >> (k & 31)) & 1) != 0)) {
 				continue;
 			}
 			const uint32_t at = run.phases[k], inc = run.incs[k >> run.every];
@@ -817,7 +922,9 @@ template <bool kFours = false>
 	int32_t(&spill)[2] = v.spill[i];
 	const int32_t fresh0 = spill[0], fresh1 = spill[1];
 	spill[0] = spill[1] = 0;
-	auto edges = [&]() __attribute__((always_inline)) { return Bent{shape, wave, n, to, spill, base - base / 4, base / 2}; };
+	auto edges = [&](Rough rough = {}) __attribute__((always_inline)) {
+		return Bent{shape, wave, n, to, spill, base - base / 4, base / 2, rough};
+	};
 	Bending run;
 	run.shape = &shape;
 	run.n = n;
@@ -855,7 +962,7 @@ template <bool kFours = false>
 	wave[0] += fresh0;
 	wave[1] += fresh1;
 	if (marked != 0) {
-		bentEdges(run, edges(), some ? again : nullptr);
+		bentEdges(run, edges(Rough{v.rough, static_cast<uint8_t>(1u << i), base}), some ? again : nullptr);
 	}
 }
 
@@ -1075,7 +1182,7 @@ namespace {
 	for (int32_t i = 0; i < 3; i++) {
 		auto& o = v.osc[i];
 		if ((v.gain[i] | v.target[i]) != 0) {
-			const Run r{&shapeFor(v.switches.wave[i], i == 2), o.phase, inc[i], v.gain[i], v.target[i]};
+			const Run r = runFor(v, i, inc[i]);
 			addLine(line, r, n);
 			if (hasEdges(r, n)) {
 				runs[edgy++] = r;
@@ -1433,7 +1540,7 @@ template <bool kCoarse>
 	auto steady = [&](int32_t i) __attribute__((always_inline)) {
 		auto& o = v.osc[i];
 		if ((v.gain[i] | v.target[i]) != 0) [[unlikely]] {
-			const Run r{&shapeFor(v.switches.wave[i], i == 2), o.phase, inc[i], v.gain[i], v.target[i]};
+			const Run r = runFor(v, i, inc[i]);
 			addLine(line, r, n);
 			if (hasEdges(r, n)) {
 				edgy[numEdgy++] = r;
@@ -1521,7 +1628,7 @@ template <bool kCoarse>
 			for (int32_t i = 0; i < 3; i += 2) {
 				auto& o = v.osc[i];
 				if ((v.gain[i] | v.target[i]) != 0) {
-					const Run r{&shapeFor(sw.wave[i], i == 2), o.phase, inc[i], v.gain[i], v.target[i]};
+					const Run r = runFor(v, i, inc[i]);
 					addLine(line, r, n);
 					if (hasEdges(r, n)) {
 						runs[numEdgy++] = r;
@@ -1559,7 +1666,7 @@ template <bool kCoarse>
 	Run edgy[3];
 	int32_t numEdgy = 0;
 	auto steady = [&](int32_t i) {
-		const Run r{&shapeFor(sw.wave[i], i == 2), v.osc[i].phase, inc[i], v.gain[i], v.target[i]};
+		const Run r = runFor(v, i, inc[i]);
 		addLine(line, r, n);
 		if (hasEdges(r, n)) {
 			edgy[numEdgy++] = r;
@@ -1666,7 +1773,7 @@ template <bool kCoarse>
 	for (int32_t i = 0; i < 3; i++) {
 		auto& o = v.osc[i];
 		if ((v.gain[i] | v.target[i]) != 0) {
-			const Run r{&shapeFor(v.switches.wave[i], i == 2), o.phase, inc[i], v.gain[i], v.target[i]};
+			const Run r = runFor(v, i, inc[i]);
 			addLine(line, r, n);
 			if (hasEdges(r, n)) {
 				runs[edgy++] = r;
@@ -1747,7 +1854,7 @@ template <bool kCoarse>
 	}
 }
 
-/// Everything but a held sawtooth
+/// Everything but held oscillators
 [[gnu::noinline]] void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t amplitude,
                               int32_t amplitudeIncrement) {
 	if (v.plain && v.gain[3] == 0) [[likely]] {
@@ -1763,16 +1870,46 @@ template <bool kCoarse>
 			out += m;
 			n -= m;
 		} while (n > 0);
-		if (v.solo != Voice::kNone && inc[v.solo] < kNoArea) {
-			// From here on it's held
+		// From here on they're held
+		v.holding = true;
+		if (v.solo != Voice::kNone) {
 			const int32_t level = std::min(v.target[v.solo], static_cast<int32_t>(kOne) - 1) << 3;
 			v.held = {keyFor(v, v.solo, baseIncrement), inc[v.solo], 0,
 			          (shapeFor(v.switches.wave[v.solo], v.solo == 2).edge[0].slope < 0) ? -level : level};
-			v.holding = true;
 		}
 		return;
 	}
 	renderRest(v, baseIncrement, out, n, amplitude, amplitudeIncrement, &filterFm);
+}
+
+/// Held oscillators, any of the waveforms, at a still amplitude: straight into the buffer
+[[gnu::noinline]] void renderStill(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t amplitude) {
+	uint32_t inc[3];
+	for (int32_t i = 0; i < 3; i++) {
+		inc[i] = (v.target[i] == 0) ? 0 : incrementFor(v.osc[i], keyFor(v, i, baseIncrement));
+	}
+	for (;;) {
+		const int32_t m = std::min(kChunk, n);
+		Line line{0, 0};
+		for (int32_t i = 0; i < 3; i++) {
+			if (inc[i] == 0) {
+				continue;
+			}
+			const Run r = runFor(v, i, inc[i]);
+			addLine(line, r, m);
+			if (hasEdges(r, m)) {
+				addEdges<true>(out, m, r, line.area, amplitude);
+			}
+			v.osc[i].phase += inc[i] * static_cast<uint32_t>(m);
+		}
+		const Line low = couple(v, line.area, m);
+		addStraight(out, m, scale(line.at + low.at, amplitude), scaleFine(line.step + low.step, amplitude));
+		n -= m;
+		if (n <= 0) [[likely]] {
+			return;
+		}
+		out += m;
+	}
 }
 
 /// A held sawtooth's steps: band-limits them in out, and counts the samples after each
@@ -1784,79 +1921,17 @@ template <bool kCoarse>
 	if (h.recip == 0) {
 		h.recip = static_cast<uint32_t>(4611686018427387904.f / static_cast<float>(h.inc << shift));
 	}
-	const uint32_t was = v.rough;
-	const uint32_t rough = roughFor(h.inc) ? 1u << v.solo : 0;
-	v.rough = rough;
+	const Rough rough{v.rough, static_cast<uint8_t>(1u << v.solo), h.inc};
 	int32_t after = 0;
 	dco::forEachWrap(before, h.inc, h.recip, shift, n, [&](int32_t k, int32_t f) {
 		if (k > 0 && k < n) {
 			after += n - k;
 		}
-		// (one the last buffer began, it ends)
-		if (((k <= 1) ? was : rough) == 0) {
+		if (!rough.at(k)) {
 			dco::addStep(out, n, k, f, -(level + levelStep * k));
 		}
 	});
 	return after;
-}
-
-// Whole fours, to the end of the last (as stock's oscillators do), on the integer side: at a buffer's 16 or so samples
-// that beats NEON and moving everything over to it. By hand, as the compiler won't load four at once.
-/// Adds a line to out
-[[gnu::always_inline]] inline void addStraight(int32_t* out, int32_t n, int32_t y, int32_t step) {
-#if defined(__arm__)
-	asm volatile("1:	ldm	%[out], {r4-r7}\n"
-	    "	add	r4, r4, %[y]\n	add	%[y], %[y], %[step]\n"
-	    "	add	r5, r5, %[y]\n	add	%[y], %[y], %[step]\n"
-	    "	add	r6, r6, %[y]\n	add	%[y], %[y], %[step]\n"
-	    "	add	r7, r7, %[y]\n	add	%[y], %[y], %[step]\n"
-	    "	subs	%[n], %[n], #4\n"
-	    "	stm	%[out]!, {r4-r7}\n"
-	    "	bgt	1b\n"
-	    : [out] "+r"(out), [n] "+r"(n), [y] "+r"(y)
-	    : [step] "r"(step)
-	    : "r4", "r5", "r6", "r7", "cc", "memory");
-#else
-	for (int32_t i = 0; i < ((n + 3) & ~3); i++) {
-		out[i] = static_cast<int32_t>(static_cast<uint32_t>(out[i]) + static_cast<uint32_t>(y));
-		y = static_cast<int32_t>(static_cast<uint32_t>(y) + static_cast<uint32_t>(step));
-	}
-#endif
-}
-/// Adds a ramp that wraps, times its level (which moves too, if kMoving), less a line
-template <bool kMoving>
-[[gnu::always_inline]] inline void addRamp(int32_t* out, int32_t n, int32_t x, int32_t inc, int32_t level,
-                                           int32_t levelStep, int32_t under, int32_t underStep) {
-#if defined(__arm__)
-#define BROOG_RAMP(R, MOVE)                                                                                            \
-	"	smmlar	" R ", %[x], %[level], " R "\n	add	%[x], %[x], %[inc]\n" MOVE "	sub	" R ", " R                              \
-	", %[under]\n	add	%[under], %[under], %[underStep]\n"
-#define BROOG_RAMPS(MOVE)                                                                                              \
-	"1:	ldm	%[out], {r4-r7}\n" BROOG_RAMP("r4", MOVE) BROOG_RAMP("r5", MOVE) BROOG_RAMP("r6", MOVE)                    \
-	    BROOG_RAMP("r7", MOVE) "	subs	%[n], %[n], #4\n	stm	%[out]!, {r4-r7}\n	bgt	1b\n"
-	if constexpr (kMoving) {
-		asm volatile(BROOG_RAMPS("	add	%[level], %[level], %[levelStep]\n")
-		    : [out] "+r"(out), [n] "+r"(n), [x] "+r"(x), [level] "+r"(level), [under] "+r"(under)
-		    : [inc] "r"(inc), [underStep] "r"(underStep), [levelStep] "r"(levelStep)
-		    : "r4", "r5", "r6", "r7", "cc", "memory");
-	}
-	else {
-		asm volatile(BROOG_RAMPS("")
-		    : [out] "+r"(out), [n] "+r"(n), [x] "+r"(x), [under] "+r"(under)
-		    : [inc] "r"(inc), [underStep] "r"(underStep), [level] "r"(level)
-		    : "r4", "r5", "r6", "r7", "cc", "memory");
-	}
-#undef BROOG_RAMPS
-#undef BROOG_RAMP
-#else
-	for (int32_t i = 0; i < ((n + 3) & ~3); i++) {
-		const int32_t y = multiply_32x32_rshift32_rounded(x, level) - under;
-		out[i] = static_cast<int32_t>(static_cast<uint32_t>(out[i]) + static_cast<uint32_t>(y));
-		x = static_cast<int32_t>(static_cast<uint32_t>(x) + static_cast<uint32_t>(inc));
-		level += levelStep;
-		under += underStep;
-	}
-#endif
 }
 
 /// A held sawtooth: up to kChunk samples. The ramp's own phase is the wave, times its level, and the coupling is a line
@@ -1909,20 +1984,24 @@ template <bool kMoving>
 	}
 }
 
-/// Whether anything a held sawtooth hears has moved. The switches a word a buffer: Voice::updateSettings() may be three
-/// buffers late with those as it is.
-[[gnu::always_inline]] inline bool stillHeld(Voice& v, const uint8_t* switches, const int32_t* raw) {
+/// Whether anything held oscillators hear has moved
+[[gnu::always_inline]] inline bool stillHeld(const Voice& v, const uint8_t* switches, const int32_t* raw) {
 	const int32_t* const was = v.raw.data();
-	const int32_t tuned = (v.solo == 0) ? static_cast<int32_t>(FM) : v.solo - 1;
-	static_assert(OSC2_FREQ == 0 && OSC3_FREQ == 1);
-	const auto moved = (raw[MIX1] ^ was[MIX1]) | (raw[MIX2] ^ was[MIX2]) | (raw[MIX3] ^ was[MIX3])
-	                   | (raw[NOISE] ^ was[NOISE]) | (raw[MOD_AMOUNT] ^ was[MOD_AMOUNT]) | (raw[FM] ^ was[FM])
-	                   | (raw[tuned] ^ was[tuned]);
-	const uint32_t at = std::min<uint32_t>((v.looked++ & 3u) * 4, sizeof(Switches) - 4);
-	uint32_t now, then;
-	__builtin_memcpy(&now, switches + at, 4);
-	__builtin_memcpy(&then, reinterpret_cast<const uint8_t*>(&v.switches) + at, 4);
-	return (static_cast<uint32_t>(moved) | (now ^ then)) == 0;
+	auto moved = (raw[MIX1] ^ was[MIX1]) | (raw[MIX2] ^ was[MIX2]) | (raw[MIX3] ^ was[MIX3]) | (raw[NOISE] ^ was[NOISE])
+	             | (raw[MOD_AMOUNT] ^ was[MOD_AMOUNT]) | (raw[FM] ^ was[FM]);
+	if (v.solo != 0) {
+		moved |= (raw[OSC2_FREQ] ^ was[OSC2_FREQ]) | (raw[OSC3_FREQ] ^ was[OSC3_FREQ]);
+	}
+	auto word = [](const void* from, int32_t at) __attribute__((always_inline)) {
+		int32_t x;
+		__builtin_memcpy(&x, static_cast<const uint8_t*>(from) + at, 4);
+		return x;
+	};
+	static_assert(sizeof(Switches) == 13);
+	const void* const set = &v.switches;
+	moved |= (word(switches, 0) ^ word(set, 0)) | (word(switches, 4) ^ word(set, 4)) | (word(switches, 8) ^ word(set, 8))
+	         | (switches[12] ^ v.switches.mixOff);
+	return moved == 0;
 }
 
 /// The slow wander, an oscillator a buffer in turn: each its own, back towards its key over a couple of seconds
@@ -1932,7 +2011,7 @@ template <bool kMoving>
 	o.drift += (multiply_32x32_rshift32(static_cast<int32_t>(nextRandom(v.seed)), v.wander) << 1) - (o.drift >> 8);
 }
 
-/// play(), but for a held sawtooth
+/// play(), but for held oscillators
 [[gnu::noinline]] void playAny(Voice& v, const uint8_t* switches, const int32_t* raw, int32_t* out, int32_t n,
                                uint32_t baseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
 	configure(v, raw, switches);
@@ -1957,21 +2036,28 @@ void play(Voice& v, const uint8_t* switches, const int32_t* raw, int32_t* out, i
 		playAny(v, switches, raw, out, n, baseIncrement, amplitude, amplitudeIncrement);
 		return;
 	}
-	const uint32_t base = keyFor(v, v.solo, baseIncrement);
-	uint32_t was = v.held.base;
+	uint32_t drifted = Voice::kNone;
 	if (v.wander != 0) {
 		wander(v);
-		was = (v.turn == v.solo) ? ~base : was;
+		drifted = v.turn;
 	}
-	if (base != was) {
+	// (far over any level a note has, the other way keeps it within bounds)
+	const uint32_t loudest = static_cast<uint32_t>(amplitude | (amplitude + amplitudeIncrement * n)) >> 29;
+	if (v.solo == Voice::kNone) {
+		if ((static_cast<uint32_t>(amplitudeIncrement) | loudest) == 0) [[likely]] {
+			renderStill(v, baseIncrement, out, n, amplitude);
+			return;
+		}
+		render(v, baseIncrement, out, n, amplitude, amplitudeIncrement);
+		return;
+	}
+	const uint32_t base = keyFor(v, v.solo, baseIncrement);
+	if (base != v.held.base || drifted == v.solo) {
 		v.held.base = base;
 		v.held.inc = incrementFor(v.osc[v.solo], base);
 		v.held.recip = 0;
 	}
-	// (far over any level a note has, the other way keeps it within bounds)
-	if (v.held.inc >= kNoArea
-	    || static_cast<uint32_t>(amplitude | (amplitude + amplitudeIncrement * n)) >= (1u << 29)) [[unlikely]] {
-		v.holding = false;
+	if (loudest != 0 || v.held.inc >= kNoArea) [[unlikely]] {
 		render(v, baseIncrement, out, n, amplitude, amplitudeIncrement);
 		return;
 	}

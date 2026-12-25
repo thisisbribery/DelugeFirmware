@@ -69,10 +69,8 @@ struct Voice {
 	bool set;   ///< The settings have been worked out
 	bool plain; ///< No noise, modulation or sync: just the oscillators
 	bool started;
-	/// A plain voice of one sawtooth, once its gain is where it's going, is all the short path plays (see play())
-	bool holding;   ///< It's one, and these are worked out
-	uint8_t solo;   ///< Which oscillator plays alone, a sawtooth, or kNone
-	uint8_t looked; ///< Which of the switches to look at next
+	bool holding;   ///< It's plain and the mixer's where it's going: play()'s short ways
+	uint8_t solo;   ///< Which oscillator plays alone, a sawtooth (held has its settings), or kNone
 	uint8_t rough;  ///< A bit for each oscillator playing its steps as they are, as stock's do when the CPU runs out
 	struct Held {
 		uint32_t base;  ///< The pitch inc is for
