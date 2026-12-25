@@ -139,6 +139,7 @@ public:
 	};
 	struct ChordState {
 		int32_t sweepEnv;
+		std::array<int32_t, 4> last; ///< Each voice's last sample, for the feedback
 	};
 	struct VsnrState {
 		int32_t pitchEnv, modEnv;
@@ -208,6 +209,8 @@ public:
 			uint32_t ahead; ///< Phase, of that oscillator
 		} voice[4];
 		int32_t voices;
+		int32_t halfFrom; ///< The half rate will do once the sweep's envelope is under this
+		int32_t fed;      ///< The feedback when there's enough to do it exactly, q29 cycles, or 0
 		int16_t odd, fb;
 	};
 	struct VsnrCoefs {
