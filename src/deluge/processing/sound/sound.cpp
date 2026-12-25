@@ -4049,6 +4049,55 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 	constexpr float kOutputGain = 4194304.f;
 
 	PatchedParamSet* patchedParams = paramManager->getPatchedParamSet();
+	EngineFxState* engineFx = engineFx_.get();
+
+	// The knobs mostly stay still, and with every one of them where it was the engine has nothing to pick up. The last
+	// ones' switches go in a word. Scenes: a lock on the pitch setting (which is how a scene holds tuning) moves the
+	// 303's pitch by as much. The pitch setting's own value does nothing on a 303, as ever.
+	const int32_t sceneShift = deluge::scenes::scenes.shiftOn(&patchedParams->params[params::LOCAL_PITCH_ADJUST]);
+	const std::array<int32_t, deluge::dsp::tb303::Open303::kNumRawControls> raw{
+	    patchedParams->getValue(params::LOCAL_LPF_FREQ),
+	    patchedParams->getValue(params::LOCAL_LPF_RESONANCE),
+	    patchedParams->getValue(kTb303EnvModParam),
+	    patchedParams->getValue(kTb303DecayParam),
+	    patchedParams->getValue(kTb303AccentParam),
+	    patchedParams->getValue(kTb303WaveformParam),
+	    patchedParams->getValue(kTb303SlideParam),
+	    patchedParams->getValue(kTb303DriveParam),
+	    patchedParams->getValue(kTb303AmpDecayParam),
+	    patchedParams->getValue(kTb303AccentDecayParam),
+	    patchedParams->getValue(kTb303SoftAttackParam),
+	    patchedParams->getValue(kTb303TrackingParam),
+	    patchedParams->getValue(kTb303FilterFmParam),
+	    sceneShift,
+	    transpose,
+	    cents,
+	    static_cast<int32_t>(tb303FilterMode) | static_cast<int32_t>(tb303Muffler) << 4
+	        | static_cast<int32_t>(tb303Sweep) << 8 | static_cast<int32_t>(tb303AccentSweep) << 12
+	        | static_cast<int32_t>(tb303HiReso) << 13 | static_cast<int32_t>(tb303FishRange) << 14
+	        | static_cast<int32_t>(tb303Oversampling) << 16};
+	if (tb303_->moved(raw)) [[unlikely]] {
+		updateTb303Controls(patchedParams, sceneShift);
+	}
+	tb303_->render(buffer, kOutputGain);
+
+	// The sound's saturation, at the same point and level the voices get it
+	EngineFxState* fx = saturation.drive ? engineFx : nullptr;
+	if (fx != nullptr) {
+		if (saturation.type != deluge::dsp::SaturationType::CLASSIC) {
+			getSaturator(deluge::dsp::Saturator::kVoiceUnit).process(buffer.data(), buffer.size(), fx->tb303Saturation);
+		}
+		else {
+			int32_t shiftAmount = getShiftAmountForSaturation();
+			for (q31_t& sample : buffer) {
+				saturate(&sample, &fx->tb303ClassicSaturation, shiftAmount);
+			}
+		}
+	}
+}
+
+/// The 303's knobs and switches, as its engine takes them
+void Sound::updateTb303Controls(PatchedParamSet* patchedParams, int32_t sceneShift) {
 	deluge::dsp::tb303::Controls controls;
 
 	// The knobs with libm in their mapping, worked out again only when their values move: a still knob gives the same
@@ -4125,26 +4174,8 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 	controls.fishRange = tb303FishRange;
 	controls.oversampling = tb303Oversampling;
 	tb303_->setControls(controls);
-	// Scenes: a lock on the pitch setting (which is how a scene holds tuning) moves the 303's pitch by as much. The
-	// pitch setting's own value does nothing on a 303, as ever
-	const float scenePitch = (float)deluge::scenes::scenes.shiftOn(&patchedParams->params[params::LOCAL_PITCH_ADJUST])
-	                         * (12.f / 536870912.f);
+	const float scenePitch = (float)sceneShift * (12.f / 536870912.f);
 	tb303_->setPitchOffset((float)transpose + (float)cents * 0.01f + scenePitch);
-	tb303_->render(buffer, kOutputGain);
-
-	// The sound's saturation, at the same point and level the voices get it
-	EngineFxState* fx = saturation.drive ? engineFx : nullptr;
-	if (fx != nullptr) {
-		if (saturation.type != deluge::dsp::SaturationType::CLASSIC) {
-			getSaturator(deluge::dsp::Saturator::kVoiceUnit).process(buffer.data(), buffer.size(), fx->tb303Saturation);
-		}
-		else {
-			int32_t shiftAmount = getShiftAmountForSaturation();
-			for (q31_t& sample : buffer) {
-				saturate(&sample, &fx->tb303ClassicSaturation, shiftAmount);
-			}
-		}
-	}
 }
 
 void Sound::setModulatorTranspose(int32_t m, int32_t value, ModelStackWithSoundFlags* modelStack) {
