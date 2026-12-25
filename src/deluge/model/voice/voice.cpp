@@ -2610,18 +2610,30 @@ deluge::dsp::drum_synth::DrumControls withCables(const deluge::dsp::drum_synth::
 }
 
 /// BROPHET's poly mod reads envelope 2 whether or not anything is patched to it, so if nothing is, it's rendered here.
-/// Mostly it's holding, with nothing to do
-[[gnu::noinline]] void Voice::renderPolyModEnvelope(ParamManager& paramManager, int32_t numSamples) {
-	constexpr uint32_t kBit = 1u << util::to_underlying(PatchSource::ENVELOPE_1);
-	const uint32_t sustain = paramFinalValues[params::LOCAL_ENV_1_SUSTAIN];
+/// While POLY MOD's envelope knob is down nobody hears it, so its decay leaves the curve. Once it holds there's nothing
+/// to do
+[[gnu::noinline]] void Voice::renderPolyModEnvelope(ParamManagerForTimeline& paramManager, int32_t numSamples) {
+	namespace ds = deluge::dsp::drum_synth;
+	Envelope& envelope = envelopes[1];
 	int32_t& value = sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)];
-	if ((paramManager.getPatchCableSet()->sourcesPatchedToAnything[GLOBALITY_LOCAL] & kBit) != 0
-	    || envelopes[1].isHolding(value, sustain)) {
+	constexpr uint32_t kBit = 1u << util::to_underlying(PatchSource::ENVELOPE_1);
+	if ((paramManager.getPatchCableSet()->sourcesPatchedToAnything[GLOBALITY_LOCAL] & kBit) != 0) {
+		return; // It's rendered like any other
+	}
+	ds::SoundRender& now = ds::soundRender;
+	if (!now.ready) {
+		readSoundRender(now, paramManager);
+	}
+	constexpr int32_t kSlot = ds::DrumControls::BROPHET_PM_ENV;
+	const bool heard =
+	    now.controls.values[kSlot] > ds::DrumControls::fromValue(0) || (now.cabledSlots & (1u << kSlot)) != 0;
+	const uint32_t decay = paramFinalValues[params::LOCAL_ENV_1_DECAY];
+	const uint32_t sustain = paramFinalValues[params::LOCAL_ENV_1_SUSTAIN];
+	if ((!heard && envelope.decayUnheard(numSamples, decay, sustain)) || envelope.isHolding(value, sustain)) {
 		return;
 	}
-	value = envelopes[1].render(numSamples, paramFinalValues[params::LOCAL_ENV_1_ATTACK],
-	                            paramFinalValues[params::LOCAL_ENV_1_DECAY], sustain,
-	                            paramFinalValues[params::LOCAL_ENV_1_RELEASE], decayTableSmall8);
+	value = envelope.render(numSamples, paramFinalValues[params::LOCAL_ENV_1_ATTACK], decay, sustain,
+	                        paramFinalValues[params::LOCAL_ENV_1_RELEASE], decayTableSmall8);
 }
 
 [[gnu::always_inline]] inline void Voice::playBribersaw(const Source& source, int32_t s, VoiceUnisonPartSource& part,

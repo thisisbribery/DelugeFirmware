@@ -162,7 +162,7 @@ private:
 	enum class PlainDrumSynth : uint8_t { NO, DONE, OVER /**< Done, and its part has finished */ };
 	PlainDrumSynth playPlainDrumSynth(ParamManagerForTimeline& paramManager, int32_t* buffer, int32_t numSamples,
 	                                  int32_t overallPitchAdjust, int32_t amplitude, int32_t amplitudeIncrement);
-	void renderPolyModEnvelope(ParamManager& paramManager, int32_t numSamples);
+	void renderPolyModEnvelope(ParamManagerForTimeline& paramManager, int32_t numSamples);
 	void playSynthEngine(ParamManagerForTimeline& paramManager, int32_t s, const deluge::dsp::drum_synth::Patch& patch,
 	                     deluge::dsp::drum_synth::Voice& drumVoice, int32_t* buffer, int32_t numSamples,
 	                     uint32_t phaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);

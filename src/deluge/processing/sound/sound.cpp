@@ -2243,7 +2243,7 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 			if (voiceToReuse != nullptr) [[unlikely]] {
 				// The osc phases and stuff will remain
 				for (int32_t e = 0; e < kNumEnvelopes; e++) {
-					envelopePositions[e] = (*voiceToReuse)->envelopes[e].lastValue;
+					envelopePositions[e] = (*voiceToReuse)->envelopes[e].settle();
 				}
 			}
 			else {

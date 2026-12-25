@@ -49,10 +49,15 @@ public:
 		if (state == EnvelopeStage::OFF) {
 			return value == INT32_MIN;
 		}
-		return state == EnvelopeStage::SUSTAIN && sustain != 0 && !ignoredNoteOff
+		return state == EnvelopeStage::SUSTAIN && sustain != 0 && !ignoredNoteOff && !owesCurve
 		       && sustain - static_cast<uint32_t>(smoothedSustain) < 512u && lastValue == smoothedSustain
 		       && static_cast<uint32_t>(value) == (static_cast<uint32_t>(lastValue) - 1073741824u) << 1;
 	}
+	/// For a decay nobody is listening to: all render() does but looking up the curve, left for settle() to do if the
+	/// value is wanted after all. False, and nothing done, in any other stage
+	bool decayUnheard(uint32_t numSamples, uint32_t decay, uint32_t sustain);
+	/// Do what decayUnheard() left. Returns lastValue
+	int32_t settle();
 	void unconditionalRelease(EnvelopeStage typeOfRelease = EnvelopeStage::RELEASE,
 	                          uint32_t newFastReleaseIncrement = SOFT_CULL_INCREMENT);
 	void unconditionalOff();
@@ -62,4 +67,6 @@ public:
 private:
 	void setState(EnvelopeStage newState);
 	int32_t smoothedSustain{0};
+	uint32_t curvePos{0};  ///< Where lastValue is still to be looked up, if
+	bool owesCurve{false}; ///< it is
 };
