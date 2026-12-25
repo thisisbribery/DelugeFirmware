@@ -227,19 +227,21 @@ struct Noise {
 	[[nodiscard]] uint32_t state() const { return vgetq_lane_u32(s, 0); }
 };
 
-/// n samples from n / 2 of them, x, which has the three before in front of it. Every other sample is one of them, the
-/// ones between a cubic through four. It comes out two behind.
+/// Twice the rate: every other sample is one of x's, two back, and the ones between are a cubic through four
+[[gnu::always_inline]] inline int16x8x2_t risen(int16x8_t before, int16x8_t x) {
+	const int16x8_t at = vextq_s16(before, x, 6);
+	const int16x8_t inner = vrhaddq_s16(at, vextq_s16(before, x, 7));
+	const int16x8_t outer = vrhaddq_s16(vextq_s16(before, x, 5), x);
+	return {at, vqaddq_s16(inner, vshrq_n_s16(vqsubq_s16(inner, outer), 3))};
+}
+/// n samples from n / 2 of them, x, which has the three before in front of it
 inline void rise(const int16_t* __restrict x, int16_t* __restrict out, int32_t n) {
 	int16x8_t before = vld1q_s16(x - 8);
 	for (int32_t i = 0; i < n; i += 16) {
-		const int16x8_t d = vld1q_s16(x + (i >> 1));
-		const int16x8_t b = vextq_s16(before, d, 6);
-		const int16x8_t inner = vrhaddq_s16(b, vextq_s16(before, d, 7));
-		const int16x8_t outer = vrhaddq_s16(vextq_s16(before, d, 5), d);
-		const int16x8_t between = vqaddq_s16(inner, vshrq_n_s16(vqsubq_s16(inner, outer), 3));
-		const int16x8x2_t both{b, between};
+		const int16x8_t now = vld1q_s16(x + (i >> 1));
+		const int16x8x2_t both = risen(before, now);
 		vst2q_s16(out + i, both);
-		before = d;
+		before = now;
 	}
 }
 
@@ -1650,6 +1652,36 @@ template <bool kDriven>
 	}
 }
 
+/// The same with the drive, from the half rate: n samples from n / 2, which it leaves driven, and the three before
+/// those, driven too. The curve works on half as many samples, and rise() comes after it.
+[[gnu::noinline, gnu::hot]] void outputRising(int16_t* __restrict x, int32_t* __restrict out, int32_t n, float gain,
+                                              const Keep& keep) {
+	gain *= 2.f / 3.f;
+	int32_t up = 0;
+	for (; gain >= 0.9999f; up++) {
+		gain *= 0.5f;
+	}
+	Fade env(fixed(gain, 31), keep, true, 32767);
+	const int16x8_t up16 = vdupq_n_s16(static_cast<int16_t>(up));
+	const int16x8_t none = vdupq_n_s16(0);
+	int16x8_t before = vld1q_s16(x - 8);
+	for (int32_t i = 0; i < n; i += 16, x += 8, out += 16) {
+		const int16x8_t a = vqshlq_s16(times(vld1q_s16(x), env.next()), up16);
+		const int16x8_t y = vqshlq_n_s16(times(a, clipGain8(times(a, a))), 2);
+		vst1q_s16(x, y);
+		const int16x8x2_t both = risen(before, y);
+		before = y;
+		if (n - i == 8) {
+			const int16x4x4_t eight{vget_low_s16(none), vget_low_s16(both.val[0]), vget_low_s16(none),
+			                        vget_low_s16(both.val[1])};
+			vst4_s16(reinterpret_cast<int16_t*>(out), eight);
+			break;
+		}
+		const int16x8x4_t sixteen{none, both.val[0], none, both.val[1]}; // The top halves of q31
+		vst4q_s16(reinterpret_cast<int16_t*>(out), sixteen);
+	}
+}
+
 /// At the start of a chunk: what has died away is let go of. Returns whether the engine can go at the half rate, if its
 /// settings let it.
 bool settle(Voice& v, Kind kind) {
@@ -1818,6 +1850,9 @@ CYC_SMALL void Voice::prepare(Kind kind, const Settings& settings, uint32_t phas
 		p_.punchCoef = decayFor(0.18f, sampleRate);
 		p_.punchCoef64 = power(p_.punchCoef, kChunk);
 	}
+	// (Hard driven and high up, what the curve adds would fold back)
+	p_.halfDrive = !settings.punch && kind != Kind::SNR && kind != Kind::VSNR
+	               && static_cast<float>(phaseIncrement) * kPhaseToCycles * sampleRate * p_.driveGain < 4000.f;
 	if (sameEngine) {
 		return;
 	}
@@ -1891,7 +1926,6 @@ CYC_SMALL void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate,
 		gatherChord(*this);
 	}
 
-	const float trim = p_.driveGain;
 	alignas(16) std::array<int16_t, kChunk + 8> buf;            // the half rate's last step may be 8 more than wanted
 	alignas(16) std::array<int16_t, 8 + kChunk / 2 + 8> halves; // with room for the last few in front
 	while (numSamples > 0) {
@@ -1914,6 +1948,7 @@ CYC_SMALL void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate,
 				turnBy(*this, -12);
 				render(*this, kind, &halves[8], 16, true);
 				std::copy_n(&halves[13], 3, common_.past.begin());
+				common_.pastDriven = false;
 			}
 			else if (!half && common_.halved) {
 				turnBy(*this, -4);
@@ -1921,10 +1956,34 @@ CYC_SMALL void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate,
 			common_.halved = half;
 		}
 
+		// The amp envelope, which waits out any hold, then falls from where the hold left it. Vtg Snr has it in
+		// already.
+		static constexpr Keep kStill{kOne, kOne, kOne};
+		const bool inAlready = kind == Kind::VSNR && !p_.punch;
+		const float gain = (inAlready ? 1.f : common_.amp) * p_.driveGain;
+		const Keep& keep = (holding || inAlready) ? kStill : p_.ampKeep;
+		// Under -20 dB the drive's curve is a straight line, to -60 dB. Vtg Snr's snares are over its envelope.
+		const bool driven = p_.drive > 0.f && (kind == Kind::VSNR || gain >= 0.1f);
+
+		// The drive at the half rate too, when nothing at the full rate goes in after the oscillators
+		const bool drivenHalf = driven && common_.halved && p_.halfDrive;
+		if (drivenHalf != common_.pastDriven) {
+			const float by = drivenHalf ? 2.f * gain : 0.5f / std::max(gain, 1e-6f);
+			for (int16_t& x : common_.past) {
+				x = static_cast<int16_t>(std::clamp(static_cast<float>(x) * by, -32767.f, 32767.f));
+			}
+			common_.pastDriven = drivenHalf;
+		}
+
 		if (common_.halved) {
 			std::copy_n(common_.past.begin(), 3, &halves[5]);
 			render(*this, kind, &halves[8], n, true);
-			rise(&halves[8], buf.data(), n);
+			if (drivenHalf) {
+				outputRising(&halves[8], out, n, gain, keep);
+			}
+			else {
+				rise(&halves[8], buf.data(), n);
+			}
 			std::copy_n(&halves[5 + (n >> 1)], 3, common_.past.begin());
 		}
 		else {
@@ -1949,14 +2008,9 @@ CYC_SMALL void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate,
 			}
 		}
 
-		// The amp envelope, which waits out any hold, then falls from where the hold left it. Vtg Snr has it in
-		// already.
-		static constexpr Keep kStill{kOne, kOne, kOne};
-		const bool inAlready = kind == Kind::VSNR && !p_.punch;
-		const float gain = (inAlready ? 1.f : common_.amp) * trim;
-		// Under -30 dB the drive's curve is a straight line, to -70 dB. Vtg Snr's snares are over its envelope.
-		const bool driven = p_.drive > 0.f && (kind == Kind::VSNR || gain >= 0.03f);
-		(driven ? output<true> : output<false>)(buf.data(), out, n, gain, (holding || inAlready) ? kStill : p_.ampKeep);
+		if (!drivenHalf) {
+			(driven ? output<true> : output<false>)(buf.data(), out, n, gain, keep);
+		}
 		if (!holding) {
 			common_.amp *= (n == kChunk) ? p_.ampCoef64 : power(p_.ampCoef, n);
 		}

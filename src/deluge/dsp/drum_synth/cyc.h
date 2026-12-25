@@ -96,6 +96,7 @@ public:
 		uint32_t pos;                ///< Samples since the note started. Work is done in chunks of 64 counted from here
 		bool ending;                 ///< Fading out over the current chunk, then finished
 		bool halved;                 ///< Going at half the sample rate
+		bool pastDriven;             ///< The drive is in those already
 		std::array<int16_t, 3> past; ///< The last samples at that rate
 	};
 	/// What an envelope is multiplied by over 8, 16 and 64 samples, q31
@@ -230,6 +231,7 @@ public:
 		bool punch;
 		// For every engine
 		bool half;                   ///< Nothing much above 8 kHz: the oscillators can go at half the sample rate
+		bool halfDrive;              ///< And the drive with them
 		std::array<uint32_t, 8> inc; ///< The oscillators' phase increments
 		float ampCoef, ampCoef64, driveGain, punchCoef, punchCoef64; ///< ...64 over that many samples
 		Keep ampKeep;
