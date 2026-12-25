@@ -1265,6 +1265,104 @@ void spread(uint32_t* to, const uint32_t* from, int32_t n) {
 	}
 }
 
+/// Oscillator 2 synced to oscillator 1, both at one pitch through the buffer and its gain still: n samples of its own
+/// into wave, which has nothing else in it. Straight lines, as any oscillator there, with a step wherever 1 starts
+/// again.
+[[gnu::noinline]] void addSynced(Voice& v, const uint32_t* inc, uint32_t lead, int32_t* wave, int32_t n) {
+	const Shape& shape = shapeFor(v.switches.wave[1], false);
+	const uint32_t inc2 = inc[1];
+	const int32_t gain = v.gain[1];
+	auto recipOf = [](uint32_t x, uint32_t shift) {
+		return static_cast<uint32_t>(4611686018427387904.f / static_cast<float>(x << shift));
+	};
+	int32_t(&spill)[2] = v.spill[1];
+	const int32_t fresh0 = spill[0], fresh1 = spill[1];
+	spill[0] = spill[1] = 0;
+	const uint32_t shift1 = __builtin_clz(inc[0]), shift2 = __builtin_clz(inc2);
+	const uint32_t recip1 = recipOf(inc[0], shift1), recip2 = recipOf(inc2, shift2);
+	int32_t slope;
+	uint32_t phase = v.osc[1].phase; // its phase at sample from
+	int32_t from = -1;
+	uint32_t end = phase + inc2 * static_cast<uint32_t>(n);
+	int32_t at = scale(valueAt(shape, phase, slope), gain);
+	int32_t step = multiply_32x32_rshift32_rounded(scale(slope, gain), static_cast<int32_t>(inc2));
+	fillLine(wave, n, {at + step, step});
+	// Its edges from there up to (not in) sample to, each bending what's left of the wave
+	auto edgesTo = [&](int32_t to) __attribute__((always_inline)) {
+		const int32_t count = to - from - 1;
+		if (count <= 0) {
+			return;
+		}
+		for (int32_t e = 0; e < shape.edges; e++) {
+			const Shape::Edge& edge = shape.edge[e];
+			const int32_t jump = scale(edge.jump, gain);
+			const int32_t bend = multiply_32x32_rshift32_rounded(scale(edge.bend, gain), static_cast<int32_t>(inc2));
+			for (uint32_t since = phase - edge.at, k = from;;) {
+				// (since: how far past the edge sample k is)
+				const uint32_t room = ~since;
+				const auto left = static_cast<uint32_t>(to - 1 - static_cast<int32_t>(k));
+				if (static_cast<uint64_t>(inc2) * left <= room) {
+					break;
+				}
+				uint32_t steps = dco::mulHigh(room, recip2) >> (30 - shift2);
+				int64_t over = static_cast<int64_t>(room) - static_cast<int64_t>(static_cast<uint64_t>(inc2) * steps);
+				for (; over < 0; over += inc2) {
+					steps--;
+				}
+				for (; over >= inc2; over -= inc2) {
+					steps++;
+				}
+				k += steps + 1;
+				since = inc2 - 1 - static_cast<uint32_t>(over);
+				const auto f = static_cast<int32_t>(
+				    std::min<uint32_t>(dco::mulHigh(since << shift2, recip2), (1u << 30) - 1));
+				const auto i = static_cast<int32_t>(k);
+				if (i < n) {
+					addTail(wave, i, n, jump + (multiply_32x32_rshift32(bend, f) << 2), bend);
+				}
+				if (jump != 0) {
+					addStepOpen(wave, spill, n, i, f, jump >> 1, false);
+				}
+				if (bend != 0) {
+					addBlampOpen(wave, n, i, f, bend);
+				}
+			}
+		}
+	};
+	dco::forEachWrap(lead - inc[0], inc[0], recip1, shift1, n, [&](int32_t k, int32_t f) {
+		if (k < 0 || k > n) {
+			return; // (the last buffer had it, or the next will)
+		}
+		edgesTo(k);
+		// Part way through a sample, the step band-limited over the samples either side
+		const uint32_t old = phase + inc2 * static_cast<uint32_t>(k - 1 - from);
+		int32_t oldSlope;
+		const int32_t before = valueAt(shape, old, oldSlope); // (at the sample before, and from there on)
+		const auto fresh = dco::mulHigh(static_cast<uint32_t>(f) << 2, inc2);
+		const int32_t restart = valueAt(shape, 0, slope);
+		const uint32_t gone = inc2 - fresh; // how far past the sample before 1 starts again
+		const int32_t height = scale(restart - valueAt(shape, old + gone, slope), gain);
+		const int32_t now = scale(valueAt(shape, fresh, slope), gain);
+		const int32_t nowStep = multiply_32x32_rshift32_rounded(scale(slope, gain), static_cast<int32_t>(inc2));
+		const int32_t oldStep = multiply_32x32_rshift32_rounded(scale(oldSlope, gain), static_cast<int32_t>(inc2));
+		if (k < n) {
+			addTail(wave, k, n, now - (scale(before, gain) + oldStep), nowStep - oldStep);
+			const int32_t g = (1 << 30) - f;
+			wave[k] -= multiply_32x32_rshift32(multiply_32x32_rshift32(g, g) << 2, height >> 1) << 2;
+		}
+		if (k > 0) {
+			wave[k - 1] += multiply_32x32_rshift32(multiply_32x32_rshift32(f, f) << 2, height >> 1) << 2;
+		}
+		end = (k < n) ? fresh + inc2 * static_cast<uint32_t>(n - 1 - k) : old;
+		phase = fresh;
+		from = k;
+	});
+	edgesTo(n + 2);
+	v.osc[1].phase = end;
+	wave[0] += fresh0;
+	wave[1] += fresh1;
+}
+
 /// Oscillator 2, synced, was left alone by oscillator 1: its last sample and what its edges have yet to add, as if it
 /// had been run a sample at a time
 [[gnu::noinline]] void rejoin(Voice& v, uint32_t inc) {
@@ -1390,6 +1488,35 @@ template <bool kCoarse>
 			v.along = false;
 			rejoin(v, inc[1]);
 		}
+		if (mods == 0 && !noiseHeard && v.gain[1] == v.target[1]) {
+			// 1 starts again, at one pitch: lines and edges still
+			alignas(16) int32_t wave[kChunk + 8];
+			Line line{0, 0};
+			Run runs[2];
+			int32_t numEdgy = 0;
+			wave[0] = v.late;
+			addSynced(v, inc, v.osc[0].phase, wave + 1, n);
+			v.late = wave[n];
+			for (int32_t i = 0; i < 3; i += 2) {
+				auto& o = v.osc[i];
+				if ((v.gain[i] | v.target[i]) != 0) {
+					const Run r{&shapeFor(sw.wave[i], i == 2), o.phase, inc[i], v.gain[i], v.target[i]};
+					addLine(line, r, n);
+					if (hasEdges(r, n)) {
+						runs[numEdgy++] = r;
+					}
+					v.gain[i] = v.target[i];
+				}
+				o.phase += inc[i] * static_cast<uint32_t>(n);
+			}
+			line.area += sumOf(wave, n);
+			for (int32_t i = 0; i < numEdgy; i++) {
+				addEdges(wave, n, runs[i], line.area);
+			}
+			const Line low = couple(v, line.area, n);
+			emit<true>(out, n, wave, {line.at + low.at, line.step + low.step}, amplitude, amplitudeIncrement);
+			return;
+		}
 	}
 	if (mods == 0 && !noiseHeard && !synced) {
 		renderPlain(v, inc, out, n, amplitude, amplitudeIncrement);
@@ -1508,30 +1635,17 @@ template <bool kCoarse>
 	emit<true>(out, n, sc.wave, couple(v, line.area, n), amplitude, amplitudeIncrement);
 }
 
-} // namespace
+/// The key's pitch, or A4's for an oscillator 3 that doesn't follow the keys
+[[gnu::always_inline]] inline uint32_t keyFor(const Voice& v, int32_t i, uint32_t baseIncrement) {
+	return (i == 2 && v.switches.osc3Keys == 0) ? kA4Increment : baseIncrement;
+}
 
-void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement,
-            FilterFm* filterFm) {
-	if (n <= 0) {
-		return;
-	}
-	if (!v.started) {
-		v.gain = v.target;
-		v.started = true;
-	}
-	// The slow wander, an oscillator a buffer in turn: each its own, back towards its key over a couple of seconds
-	if (v.wander != 0) {
-		v.turn = (v.turn >= 2) ? 0 : v.turn + 1;
-		auto& o = v.osc[v.turn];
-		o.drift += (multiply_32x32_rshift32(static_cast<int32_t>(nextRandom(v.seed)), v.wander) << 1) - (o.drift >> 8);
-	}
-	const bool plain = v.plain && v.gain[3] == 0;
-	uint32_t inc[3]{};
+/// render(), with any noise, modulation or sync
+[[gnu::noinline]] void renderRest(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t amplitude,
+                                  int32_t amplitudeIncrement, FilterFm* filterFm) {
+	uint32_t inc[3];
 	for (int32_t i = 0; i < 3; i++) {
-		// (a silent oscillator that nothing listens to can stand still)
-		if (!plain || (v.gain[i] | v.target[i]) != 0) {
-			inc[i] = incrementFor(v.osc[i], (i == 2 && v.switches.osc3Keys == 0) ? kA4Increment : baseIncrement);
-		}
+		inc[i] = incrementFor(v.osc[i], keyFor(v, i, baseIncrement));
 	}
 	float* octaves = nullptr;
 	uint32_t mods = v.mods;
@@ -1545,7 +1659,7 @@ void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t a
 			mods &= (mods & Voice::OSC_MOD) != 0 ? ~0u : ~static_cast<uint32_t>(Voice::NOISE_MODS);
 		}
 	}
-	const bool slow = !plain && inc[2] < kSlowIncrement;
+	const bool slow = inc[2] < kSlowIncrement;
 	const bool held = slow && (mods & Voice::NOISE_MODS) == 0;
 	const bool coarse = (cpu_meter::variant & cpu_meter::kCoarseMod) != 0;
 	mods |= coarse ? static_cast<uint32_t>(Voice::COARSE) : 0u;
@@ -1569,16 +1683,46 @@ void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t a
 	const int32_t longest = (slow && n > kSlowRun + kSlowRun / 2) ? kSlowRun : kChunk;
 	for (int32_t done = 0; done < n;) {
 		const int32_t m = std::min(longest, n - done);
-		if (plain) {
-			renderPlain(v, inc, out + done, m, amplitude, amplitudeIncrement);
-		}
-		else {
-			renderChunk(v, inc, out + done, m, amplitude, amplitudeIncrement,
-			            (octaves == nullptr || held) ? octaves : octaves + (coarse ? done >> 2 : done), mods);
-		}
+		renderChunk(v, inc, out + done, m, amplitude, amplitudeIncrement,
+		            (octaves == nullptr || held) ? octaves : octaves + (coarse ? done >> 2 : done), mods);
 		amplitude += amplitudeIncrement * m;
 		done += m;
 	}
+}
+
+} // namespace
+
+void render(Voice& v, uint32_t baseIncrement, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement,
+            FilterFm* filterFm) {
+	if (n <= 0) {
+		return;
+	}
+	if (!v.started) {
+		v.gain = v.target;
+		v.started = true;
+	}
+	// The slow wander, an oscillator a buffer in turn: each its own, back towards its key over a couple of seconds
+	if (v.wander != 0) {
+		v.turn = (v.turn >= 2) ? 0 : v.turn + 1;
+		auto& o = v.osc[v.turn];
+		o.drift += (multiply_32x32_rshift32(static_cast<int32_t>(nextRandom(v.seed)), v.wander) << 1) - (o.drift >> 8);
+	}
+	if (v.plain && v.gain[3] == 0) [[likely]] {
+		uint32_t inc[3];
+		for (int32_t i = 0; i < 3; i++) {
+			// (a silent oscillator that nothing listens to can stand still)
+			inc[i] = ((v.gain[i] | v.target[i]) == 0) ? 0 : incrementFor(v.osc[i], keyFor(v, i, baseIncrement));
+		}
+		do {
+			const int32_t m = std::min(kChunk, n);
+			renderPlain(v, inc, out, m, amplitude, amplitudeIncrement);
+			amplitude += amplitudeIncrement * m;
+			out += m;
+			n -= m;
+		} while (n > 0);
+		return;
+	}
+	renderRest(v, baseIncrement, out, n, amplitude, amplitudeIncrement, filterFm);
 }
 
 } // namespace deluge::dsp::drum_synth::broog
