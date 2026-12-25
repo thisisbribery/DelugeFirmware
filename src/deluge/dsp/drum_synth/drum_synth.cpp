@@ -2367,8 +2367,17 @@ void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 	}
 	static_assert(DrumControls::BROOG_OSC2_FREQ == broog::OSC2_FREQ && DrumControls::BROOG_FM == broog::FM);
 	static_assert(Patch::BROOG_MIX_OFF - Patch::BROOG_WAVE1 + 1 == sizeof(broog::Switches));
-	broog::play(xia_.broog, p.data() + Patch::BROOG_WAVE1, controls.values.data(), buffer, numSamples,
-	            basePhaseIncrement, amplitude, amplitudeIncrement);
+	if (numSamples <= 0) {
+		return;
+	}
+	auto& voice = xia_.broog;
+	const uint8_t* const switches = p.data() + Patch::BROOG_WAVE1;
+	const int32_t* const raw = controls.values.data();
+	if (voice.holding) [[likely]] {
+		broog::playHeld(voice, switches, raw, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
+		return;
+	}
+	broog::play(voice, switches, raw, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
 }
 
 } // namespace deluge::dsp::drum_synth
