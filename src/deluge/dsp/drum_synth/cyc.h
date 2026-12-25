@@ -220,7 +220,8 @@ public:
 		int32_t spacing, holdSamples;
 		float burstFall, burstLevel, burstBright, tailLevel;
 		Keep bodyKeep, tailKeep;
-		Poles bp, bp2, body;
+		Poles bp, bp2, body; ///< At half the rate if halved
+		bool halved;
 	};
 	struct Prepared {
 		// What these were made from

@@ -1480,6 +1480,8 @@ float vsnrLevel(const Voice& v) {
 // - Body Envelope: how fast the tail darkens
 
 constexpr int32_t kClapBursts = 3;
+/// A clap's envelope below this is over: -75 dB, under a tail that has only just begun
+constexpr float kClapOver = 2e-4f;
 
 CYC_SMALL void startClap(Voice& v, const Ctx& c) {
 	auto& d = v.s_.clap;
@@ -1490,33 +1492,62 @@ CYC_SMALL void startClap(Voice& v, const Ctx& c) {
 	v.common_.ampHold = (static_cast<uint32_t>(spacing * kClapBursts * c.sr) + 4) & ~7u; // in eights, as we work
 }
 
+/// The filters, for the rate they go at
+CYC_SMALL void tuneClap(Voice& v) {
+	auto& p = v.p_.e.clap;
+	const float sr = v.p_.sampleRate * (p.halved ? 0.5f : 1.f);
+	const float noise = p.halved ? 0.70711f : 1.f; // half as many samples of noise put twice the power in a band
+	const float pitch = static_cast<float>(v.p_.phaseIncrement) * kPhaseToCycles * v.p_.sampleRate
+	                    / 261.63f; // the note moves the filters, C4 = as measured
+	const float bodyChar = v.p_.macro[0];
+	p.bp = poles(1000.f * pitch, 1.1f, true, noise, sr);
+	p.bp2 = poles(2400.f * pitch, 1.5f, true, noise, sr);
+	p.body = poles(900.f * pitch, 1.f + 9.f * bodyChar, true, 1.f / (1.f + 4.f * bodyChar), sr); // it peaks at its Q
+}
+
 CYC_SMALL void prepareClap(Voice& v, const Ctx& c) {
 	auto& p = v.p_.e.clap;
 	const float bodyChar = c.st.macro[0];
 	const float balance = c.st.macro[1];
 	const float crunch = c.st.macro[2];
 	const float bodyEnvKnob = c.st.macro[3];
-	const float pitch = c.hz / 261.63f; // the note moves the filters, C4 = as measured
 	constexpr float kTrim = trimFor(Kind::CLAP) * 0.5f;
 
-	v.p_.half = false;
+	p.halved = v.common_.halved;
 	p.spacing = static_cast<int32_t>((0.006f + 0.018f * crunch) * c.sr);
 	p.burstFall = decayFor(0.022f, c.sr);
-	p.bp = poles(1000.f * pitch, 1.1f, true, 1.f, c.sr);
-	p.bp2 = poles(2400.f * pitch, 1.5f, true, 1.f, c.sr);
-	p.body = poles(900.f * pitch, 1.f + 9.f * bodyChar, true, 1.f / (1.f + 4.f * bodyChar), c.sr); // it peaks at its Q
 	p.bodyKeep = keepFor(decayFor(0.05f + 1.5f * (1.f - bodyEnvKnob) * (1.f - bodyEnvKnob), c.sr));
 	p.burstLevel = 0.4f * (0.8f + 0.4f * balance) * kTrim;
-	p.tailLevel = 0.4f * (1.f - balance * balance) * kTrim;
+	p.tailLevel = 0.416f * (1.f - balance * balance) * kTrim;
 	p.burstBright = 0.3f + 1.5f * bodyChar * bodyChar;
 	p.tailKeep = keepFor(decayFor(0.2f, c.sr));             // the tail's first drop, before the amp decay takes over
 	const float grit = std::max(crunch - 0.4f, 0.f) * 1.6f; // sample-and-hold roughness
 	p.holdSamples = 1 + static_cast<int32_t>(grit * 6.f);
+	// Its tail, once the claps are over, if there's no grit in it and its bands are low enough
+	v.p_.half = p.holdSamples == 1 && c.hz < 440.f;
+	tuneClap(v);
 }
 
-[[gnu::noinline]] void renderClap(Voice& v, int16_t* __restrict out, int32_t n) {
+/// Whether the claps are over
+bool settleClap(Voice& v) {
+	return v.s_.clap.burstIndex == kClapBursts && v.s_.clap.burstEnv < kClapOver;
+}
+
+/// Goes to half the rate, or back to all of it
+CYC_SMALL void rateClap(Voice& v, bool half) {
+	auto& d = v.s_.clap;
+	v.p_.e.clap.halved = half;
+	tuneClap(v);
+	const float by = half ? 2.f : 0.5f; // how far they go in a sample
+	slow(d.bp1, by);
+	slow(d.bp2, by);
+	slow(d.body, by);
+}
+
+[[gnu::noinline]] void renderClap(Voice& v, int16_t* __restrict out, int32_t whole, bool half) {
 	auto& d = v.s_.clap;
 	const auto& p = v.p_.e.clap;
+	const int32_t n = half ? whole >> 1 : whole;
 	constexpr float kQ31 = 4.6566129e-10f;
 	alignas(16) std::array<float, kChunk + 4> x; // with the two before in front
 	alignas(16) std::array<float, kChunk> low;
@@ -1560,7 +1591,7 @@ CYC_SMALL void prepareClap(Voice& v, const Ctx& c) {
 
 	// The claps, until the last has died away
 	int32_t tailFrom = 0;
-	const bool clapping = d.burstIndex < kClapBursts || d.burstEnv > 1e-5f;
+	const bool clapping = d.burstIndex < kClapBursts || d.burstEnv >= kClapOver;
 	if (clapping) {
 		float burst = d.burstEnv;
 		for (int32_t i = 0; i < n; i++) {
@@ -1585,8 +1616,8 @@ CYC_SMALL void prepareClap(Voice& v, const Ctx& c) {
 		auto levelFor = [&p](int32_t env) { return (0.2f + 0.8f * kQ31 * static_cast<float>(env)) * p.tailLevel; };
 		const float dark = 0.5f * kQ31 * static_cast<float>(d.bodyEnv); // band 2 in it, less and less
 		const float from = levelFor(d.tailEnv);
-		d.tailEnv = after(d.tailEnv, p.tailKeep, n);
-		d.bodyEnv = after(d.bodyEnv, p.bodyKeep, n);
+		d.tailEnv = after(d.tailEnv, p.tailKeep, whole);
+		d.bodyEnv = after(d.bodyEnv, p.bodyKeep, whole);
 		const float32x4_t step = vdupq_n_f32((levelFor(d.tailEnv) - from) * 4.f / static_cast<float>(n));
 		float32x4_t level = vdupq_n_f32(from);
 		std::fill_n(low.begin(), tailFrom, 0.f);
@@ -1729,6 +1760,8 @@ bool settle(Voice& v, Kind kind) {
 	case Kind::VSNR:
 		settleVsnr(v);
 		return true;
+	case Kind::CLAP:
+		return settleClap(v);
 	default:
 		return true;
 	}
@@ -1759,7 +1792,7 @@ void render(Voice& v, Kind kind, int16_t* out, int32_t n, bool half) {
 		renderVsnr(v, out, n, half);
 		break;
 	case Kind::CLAP:
-		renderClap(v, out, n);
+		renderClap(v, out, n, half);
 		break;
 	case Kind::NUM_KINDS:
 		break;
@@ -1964,7 +1997,12 @@ CYC_SMALL void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate,
 			common_.ampHold -= n;
 		}
 		const bool half = settle(*this, kind) && p_.half;
-		if (half && !common_.halved && common_.started) {
+		if (kind == Kind::CLAP) {
+			if (half != p_.e.clap.halved) {
+				rateClap(*this, half);
+			}
+		}
+		else if (half && !common_.halved && common_.started) {
 			// What rise() needs of the past, and from there on two samples of the half rate ahead
 			turnBy(*this, -12);
 			render(*this, kind, &halves[8], 16, true);
@@ -2008,6 +2046,10 @@ CYC_SMALL void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate,
 		}
 		else {
 			render(*this, kind, buf.data(), n, false);
+			if (kind == Kind::CLAP) {
+				common_.past = {buf[n - 5], buf[n - 3], buf[n - 1]}; // should it go at the half rate next
+				common_.pastDriven = false;
+			}
 		}
 		if (kind == Kind::SNR) {
 			finishSnr(*this, buf.data(), n);
