@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <arm_neon.h>
 #include <array>
 #include <cstdint>
 
@@ -86,8 +87,8 @@ public:
 	/// Start a note on the next render
 	void trigger() { pendingTrigger_ = true; }
 
-	/// Render numSamples into out, replacing what is there, q31, peaking a little under full scale at the defaults.
-	/// phaseIncrement is the note's pitch, 2^32 = one cycle per sample.
+	/// Render numSamples, a whole number of eights, into out, replacing what is there, q31, peaking a little under full
+	/// scale at the defaults. phaseIncrement is the note's pitch, 2^32 = one cycle per sample.
 	void render(const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples);
 
 	[[nodiscard]] bool finished() const { return finished_; }
@@ -106,6 +107,12 @@ private:
 		float depth;     ///< Pitch envelope: the start's ratio over the note, minus 1
 		float pitchCoef; ///< Per sample pitch envelope multiplier
 		float punchDepth, punchCoef;
+		/// Of the sweep, the punch and one times the other: what's gone by after each of eight samples, and how much
+		/// lower the next eight are
+		struct Fallen {
+			float sums[3][8];
+			float eight[4];
+		} fallen;
 		uint32_t startPhase;
 		float bendSemis;    ///< The bend's full depth, semitones
 		float bendPerChunk; ///< How far through the bend a chunk moves, 0 to 1
@@ -128,13 +135,20 @@ private:
 
 	void start(const Settings& settings, uint32_t phaseIncrement, float sampleRate);
 	void prepare(const Settings& settings, uint32_t phaseIncrement, float sampleRate);
+	static void oscillate(Wave wave, const uint32_t* phases, const uint32_t* steps, const float* env, float* sub,
+	                      float* body, int32_t n);
+	void fold(float* body, int32_t n, float top) const;
+	void drive(float* body, int32_t n) const;
+	float finish(const float* body, const float* sub, int32_t* out, int32_t n, float gain);
+	/// Returns the peak there was
+	static float knee(const float* body, const float* sub, float32x2_t gains, int32_t* out, int32_t n);
 
 	Prepared p_;
 	uint32_t phase_;
 	uint32_t crushPhase_;
 	uint32_t rng_;      ///< Grit's noise
 	uint32_t clickRng_; ///< The click's, so the passes draw the same noise however a chunk is split
-	uint32_t pos_;      ///< Samples since the note started
+	int32_t at_;        ///< Samples into its chunk
 	float pitchEnv_;
 	float punchEnv_;
 	float bendPos_;  ///< Through the bend, 0 to 1
@@ -145,13 +159,14 @@ private:
 	float clickEnv_;
 	float zapEnv_;
 	uint32_t zapPhase_;
-	float clickLpState_, clickHpState_;
-	float gritLp_;
-	float dcIn_, dcOut_;
+	int32_t clickLpState_, clickHpState_; ///< q29
+	int32_t gritLp_;
+	float dcLow_; ///< What the DC blocker takes away
 	float crushHeld_;
 	float level_;
 	bool ending_;
 	bool sweeping_, clicking_, gritty_; ///< As of the start of this chunk
+	bool kneed_ = false;                ///< The last chunk went past the knee
 	bool started_;
 	bool pendingTrigger_;
 	bool finished_;
