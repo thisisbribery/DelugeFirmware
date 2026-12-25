@@ -106,12 +106,12 @@ inline float fastTan(float x) {
 }
 
 /// The knob's distance from its centre (64), -1 at 0, 0 at 64, 1 at 127
-inline float centred(float knob) {
+[[gnu::noinline]] float centred(float knob) {
 	const float v = knob * 127.f;
 	return (v < 64.f) ? (v - 64.f) / 64.f : (v - 64.f) / 63.f;
 }
 /// A level knob: 0 at 0, 1 at 64, `top` at 127
-inline float amount(float knob, float top) {
+[[gnu::noinline]] float amount(float knob, float top) {
 	const float v = knob * 127.f;
 	return (v <= 64.f) ? v / 64.f : 1.f + (v - 64.f) / 63.f * (top - 1.f);
 }
@@ -140,7 +140,7 @@ inline float mix(float a, float b, float m) {
 	return 1.f - fastExp(-6.2831853f * std::min(hz, 0.45f * sr) / sr);
 }
 
-inline uint32_t incFor(float hz, float sr) {
+[[gnu::noinline]] uint32_t incFor(float hz, float sr) {
 	return static_cast<uint32_t>(std::clamp(hz, 0.f, 0.45f * sr) * (4294967296.f / sr));
 }
 
@@ -228,15 +228,15 @@ struct FilterStates {
 inline float mainT60(float machine, float knob) {
 	return (knob >= kHoldKnob) ? 1000.f : machine * around(knob, 6.f);
 }
-inline float mainCoef(float machine, float knob, float sr, float range = 6.f) {
+[[gnu::noinline]] float mainCoef(float machine, float knob, float sr, float range = 6.f) {
 	return (knob >= kHoldKnob) ? 1.f : decayFor(machine * around(knob, range), sr);
 }
 /// A coefficient's powers, one to four samples of it
-inline Voice::Fall4 fall4(float c) {
+[[gnu::noinline]] Voice::Fall4 fall4(float c) {
 	return {c, c * c, c * c * c, c * c * c * c};
 }
 /// A pitch envelope's depth as half a phase increment at its top
-inline int32_t depth(float inc, float d) {
+[[gnu::noinline]] int32_t depth(float inc, float d) {
 	return static_cast<int32_t>(std::min(inc * d, 2147483520.f));
 }
 /// The hats' decay runs further, from the 808's closed hat (about 8) through its open one (64) and past

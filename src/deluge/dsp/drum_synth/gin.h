@@ -102,7 +102,7 @@ private:
 	void prepare(const Settings& s);
 	void start();
 	void renderChunk(float baseStep, int32_t* out, int32_t n);
-	void phases(uint32_t* out, float* noise, float baseStep, int32_t n);
+	void phases(uint32_t* out, float* noise, float baseStep, int32_t n, uint32_t turn);
 	void envelope(float* out, int32_t n, float& env, bool& synced, float attack, float decay, float attackCoef,
 	              float decayCoef) const;
 	void noiseBursts(float* out, int32_t n);

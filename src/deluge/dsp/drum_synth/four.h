@@ -271,6 +271,12 @@ struct Sine {
 	[[gnu::always_inline]] Sine()
 	    : quarter(held(vdupq_n_u32(0x40000000u))), one(held(vdupq_n_f32(1.f))), k0(held(vdupq_n_f32(1.57079101f))),
 	      k2(held(vdupq_n_f32(0.0794343434f))), k13(held(float32x2_t{-0.645892849f, -0.00433309448f})) {}
+	/// round() by a gain
+	[[gnu::always_inline]] explicit Sine(float gain) : Sine() {
+		k0 = held(vmulq_n_f32(k0, gain));
+		k2 = held(vmulq_n_f32(k2, gain));
+		k13 = held(vmul_n_f32(k13, gain));
+	}
 	/// 1 a quarter of the way in, -1 at three quarters
 	[[gnu::always_inline]] F4 triangle(U4 phase) const {
 		const I4 p = vqabsq_s32(vreinterpretq_s32_u32(vaddq_u32(phase, quarter)));
