@@ -792,12 +792,21 @@ constexpr int32_t kSweep = 64; ///< The longest run sweep() takes
 	float32x4_t most = vdupq_n_f32(0.f);
 	{
 		// 2^x from the nearest whole octave (0.13 cents), the corner in it
-		float32x4_t nearest = vdupq_n_f32(12582912.f); // 1.5 x 2^23
-		float32x4_t fifteen = vdupq_n_f32(15.f), top = vdupq_n_f32(kTopCorner);
-		float32x2_t with = {6.f, 0.05517165f * corner};
-		asm("" : "+w"(nearest), "+w"(fifteen), "+w"(top), "+w"(with)); // (in registers, not made again every pass)
-		const float32x4_t p0 = vdupq_n_f32(0.99992807f * corner), p1 = vdupq_n_f32(0.69326099f * corner);
-		const float32x4_t p2 = vdupq_n_f32(0.24261126f * corner);
+		alignas(16) static constexpr float kNumbers[6][4] = {
+		    {12582912.f, 12582912.f, 12582912.f, 12582912.f}, // 1.5 x 2^23
+		    {15.f, 15.f, 15.f, 15.f},
+		    {kTopCorner, kTopCorner, kTopCorner, kTopCorner},
+		    {0.99992807f, 0.99992807f, 0.99992807f, 0.99992807f},
+		    {0.69326099f, 0.69326099f, 0.69326099f, 0.69326099f},
+		    {0.24261126f, 0.24261126f, 0.24261126f, 0.24261126f},
+		};
+		const float* from = kNumbers[0];
+		asm("" : "+r"(from)); // (loaded, not made again every pass)
+		const float32x4_t nearest = vld1q_f32(from), fifteen = vld1q_f32(from + 4), top = vld1q_f32(from + 8);
+		const float32x4_t p0 = vmulq_n_f32(vld1q_f32(from + 12), corner);
+		const float32x4_t p1 = vmulq_n_f32(vld1q_f32(from + 16), corner);
+		const float32x4_t p2 = vmulq_n_f32(vld1q_f32(from + 20), corner);
+		const float32x2_t with = {6.f, 0.05517165f * corner};
 		for (int32_t i = 0; i < count; i += 8) {
 			const Eight x = Eight::load(octaves + i);
 			Eight whole = x + nearest;

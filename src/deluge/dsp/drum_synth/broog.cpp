@@ -314,9 +314,10 @@ void fillLine(int32_t* wave, int32_t n, Line line) {
 	}
 }
 
-/// Adds n samples to out at an amplitude: a line, or a wave plus that line
+/// Adds n samples to out at an amplitude: a line, or a wave plus that line.
 template <bool kWave>
-[[gnu::always_inline]] inline void emitHere(int32_t* out, int32_t n, const int32_t* wave, Line line, int32_t amplitude, int32_t amplitudeIncrement) {
+[[gnu::always_inline]] inline void emitHere(int32_t* out, int32_t n, const int32_t* wave, Line line, int32_t amplitude,
+                                            int32_t amplitudeIncrement) {
 	const int32x4_t lanes = {0, 1, 2, 3};
 	int32x4_t x = vmlaq_n_s32(vdupq_n_s32(line.at), lanes, line.step);
 	int32x4_t a = vmlaq_n_s32(vdupq_n_s32(amplitude + amplitudeIncrement), lanes, amplitudeIncrement);
@@ -426,6 +427,9 @@ int64_t fillNoise(Voice& v, Scratch& sc, int32_t n, bool modulating, Line line) 
 		constexpr uint32_t kA4 = kA2 * kA2, kC4 = kA2 * kC2 + kC2; // four steps of the generator at once
 		constexpr float kB = 1.f - kWhiteLp;
 		constexpr auto tap = [](float x) { return static_cast<int16_t>(x * kWhiteLp * kWhiteScale * 16384.f + 0.5f); };
+		static constexpr int32_t kTaps[4] = {tap(1.f) << 16, tap(kB) << 16, tap(kB * kB) << 16,
+		                                     tap(kB * kB * kB / (1.f - kB)) << 16};
+		const int32x4_t taps = vld1q_s32(kTaps);
 		const uint32x4_t mul = vdupq_n_u32(kA4), add = vdupq_n_u32(kC4);
 		uint32x4_t seeds = vld1q_u32(v.white);
 		int32x4_t last = vld1q_s32(v.tail);
@@ -433,13 +437,10 @@ int64_t fillNoise(Voice& v, Scratch& sc, int32_t n, bool modulating, Line line) 
 		for (int32_t i = 0; i < n; i += 4) {
 			const int32x4_t w = vreinterpretq_s32_u32(seeds);
 			seeds = vmlaq_u32(add, seeds, mul);
-			auto times = [](int32x4_t x, int16_t by) __attribute__((always_inline)) {
-				return vqdmulhq_n_s32(x, static_cast<int32_t>(by) << 16);
-			};
-			int32x4_t x = times(w, tap(1.f));
-			x = vaddq_s32(x, times(vextq_s32(last, w, 3), tap(kB)));
-			x = vaddq_s32(x, times(vextq_s32(last, w, 2), tap(kB * kB)));
-			x = vaddq_s32(x, times(vextq_s32(last, w, 1), tap(kB * kB * kB / (1.f - kB))));
+			int32x4_t x = vqdmulhq_lane_s32(w, vget_low_s32(taps), 0);
+			x = vaddq_s32(x, vqdmulhq_lane_s32(vextq_s32(last, w, 3), vget_low_s32(taps), 1));
+			x = vaddq_s32(x, vqdmulhq_lane_s32(vextq_s32(last, w, 2), vget_high_s32(taps), 0));
+			x = vaddq_s32(x, vqdmulhq_lane_s32(vextq_s32(last, w, 1), vget_high_s32(taps), 1));
 			vst1q_s32(noise + i, x);
 			sum = vpadalq_s32(sum, x);
 			last = w;
@@ -651,90 +652,102 @@ void startAgain(const Bent& b, uint32_t* incs, uint32_t phase, const uint32_t* l
 	}
 }
 
+/// Its edges, once it has run, but for the samples in again (a bit each, or null)
+[[gnu::noinline]] void bentEdges(const Bending& run, const Bent& b, const uint32_t* again) {
+	const int32_t top = foursFor(run.n) - 1;
+	for (int32_t lane = 0; lane < 4; lane++) {
+		for (uint32_t left = run.marks[lane]; left != 0;) {
+			const int32_t bit = 31 - __builtin_clz(left);
+			left ^= 1u << bit;
+			const int32_t k = (top - bit) * 4 + lane;
+			if (k > run.n + 1 || (again != nullptr && ((again[k >> 5] >> (k & 31)) & 1) != 0)) {
+				continue;
+			}
+			const uint32_t at = run.phases[k], inc = run.incs[k];
+			for (int32_t e = 0; e < run.shape->edges; e++) {
+				const uint32_t since = at - run.shape->edge[e].at;
+				if (since < inc) {
+					bentEdge(b, k, e, since, inc);
+				}
+			}
+		}
+	}
+}
+constexpr decltype(&bentRun<1, true>) kRuns[2][3] = {
+    {&bentRun<1, false>, &bentRun<2, false>, &bentRun<3, false>},
+    {&bentRun<1, true>, &bentRun<2, true>, &bentRun<3, true>},
+};
+/// Runs it with its gain moving: on its own first, whole
+[[gnu::noinline]] void rampRun(Bending& run, bool first, int32_t from, int32_t to) {
+	alignas(16) int32_t apart[kChunk + kBeyond];
+	int32_t* const wave = run.wave;
+	const int32_t n = run.n;
+	if (first) {
+		fillLine(wave, n, run.line);
+	}
+	run.wave = apart;
+	run.gain = static_cast<int32_t>(kOne);
+	run.line = {0, 0};
+	kRuns[1][run.shape->edges - 1](run);
+	const int32_t dg = rampStep(from, to, n);
+	int32x4_t g = vmlaq_n_s32(vdupq_n_s32(from), int32x4_t{1, 2, 3, 4}, dg);
+	for (int32_t k = 0; k < n; k += 4) {
+		const int32x4_t x = vshlq_n_s32(vqrdmulhq_s32(vld1q_s32(apart + k), g), 3);
+		vst1q_s32(wave + k, vaddq_s32(vld1q_s32(wave + k), x));
+		g = vaddq_s32(g, vdupq_n_s32(dg * 4));
+	}
+}
+
 /// Oscillator i (0 or 1) with an increment for every sample (and room after), base being its own; oscillator 2 synced
 /// to 1's increments and phase if given. The first over a line, if there is one: else added.
-void addModulated(Voice& v, Scratch& sc, int32_t i, int32_t* wave, int32_t n, uint32_t base, const Line* first,
-                  uint32_t* leads = nullptr, uint32_t leadPhase = 0) {
+[[gnu::always_inline]] inline void addModulated(Voice& v, Scratch& sc, int32_t i, int32_t* wave, int32_t n,
+                                                uint32_t base, const Line* first, uint32_t* leads = nullptr,
+                                                uint32_t leadPhase = 0) {
 	uint32_t* const incs = (i == 0) ? sc.inc1 : sc.inc2;
 	holdLast(incs, n);
 	const Shape& shape = shapeFor(v.switches.wave[i], false);
 	const int32_t from = v.gain[i], to = v.target[i];
-	v.gain[i] = to;
 	int32_t(&spill)[2] = v.spill[i];
-	const int32_t fresh[2] = {spill[0], spill[1]};
+	const int32_t fresh0 = spill[0], fresh1 = spill[1];
 	spill[0] = spill[1] = 0;
-	const Bent b{shape, wave, n, to, spill, base - base / 4, base / 2};
-	uint32_t again[3]{};
+	auto edges = [&]() __attribute__((always_inline)) { return Bent{shape, wave, n, to, spill, base - base / 4, base / 2}; };
 	Bending run;
 	run.shape = &shape;
 	run.n = n;
 	run.phases = sc.phase;
+	uint32_t again[3];
+	bool some = false;
 	if (leads != nullptr) {
 		// Where 1 starts, if it does
 		holdLast(leads, n);
 		run.phase = leadPhase;
 		run.incs = leads;
 		bentRun<0, false>(run);
-		if (run.marked()) {
-			startAgain(b, incs, v.osc[i].phase, leads, leadPhase, again);
+		some = run.marked();
+		if (some) {
+			again[0] = again[1] = again[2] = 0;
+			startAgain(edges(), incs, v.osc[i].phase, leads, leadPhase, again);
 		}
 	}
 	run.phase = v.osc[i].phase;
 	run.incs = incs;
 	run.wave = wave;
 	run.gain = to;
-	bool over = first != nullptr;
-	if (over) {
+	if (first != nullptr) {
 		run.line = *first;
 	}
-	alignas(16) int32_t apart[kChunk + kBeyond];
-	if (from != to) [[unlikely]] {
-		// Its gain moves: on its own first, whole
-		run.wave = apart;
-		run.gain = static_cast<int32_t>(kOne);
-		run.line = {0, 0};
-		over = true;
+	if (from == to) [[likely]] {
+		kRuns[first != nullptr][shape.edges - 1](run);
 	}
-	static constexpr decltype(&bentRun<1, true>) kRuns[2][3] = {
-	    {&bentRun<1, false>, &bentRun<2, false>, &bentRun<3, false>},
-	    {&bentRun<1, true>, &bentRun<2, true>, &bentRun<3, true>},
-	};
-	kRuns[over][shape.edges - 1](run);
+	else {
+		v.gain[i] = to;
+		rampRun(run, first != nullptr, from, to);
+	}
 	v.osc[i].phase = sc.phase[n - 1];
-	if (from != to) [[unlikely]] {
-		if (first != nullptr) {
-			fillLine(wave, n, *first);
-		}
-		const int32_t dg = rampStep(from, to, n);
-		int32x4_t g = vmlaq_n_s32(vdupq_n_s32(from), int32x4_t{1, 2, 3, 4}, dg);
-		for (int32_t k = 0; k < n; k += 4) {
-			const int32x4_t x = vshlq_n_s32(vqrdmulhq_s32(vld1q_s32(apart + k), g), 3);
-			vst1q_s32(wave + k, vaddq_s32(vld1q_s32(wave + k), x));
-			g = vaddq_s32(g, vdupq_n_s32(dg * 4));
-		}
-	}
-	wave[0] += fresh[0];
-	wave[1] += fresh[1];
-	if (!run.marked()) [[likely]] {
-		return;
-	}
-	const int32_t top = foursFor(n) - 1;
-	for (int32_t lane = 0; lane < 4; lane++) {
-		for (uint32_t left = run.marks[lane]; left != 0;) {
-			const int32_t bit = 31 - __builtin_clz(left);
-			left ^= 1u << bit;
-			const int32_t k = (top - bit) * 4 + lane;
-			if (k > n + 1 || ((again[k >> 5] >> (k & 31)) & 1) != 0) {
-				continue;
-			}
-			const uint32_t at = sc.phase[k], inc = incs[k];
-			for (int32_t e = 0; e < shape.edges; e++) {
-				const uint32_t since = at - shape.edge[e].at;
-				if (since < inc) {
-					bentEdge(b, k, e, since, inc);
-				}
-			}
-		}
+	wave[0] += fresh0;
+	wave[1] += fresh1;
+	if (run.marked()) {
+		bentEdges(run, edges(), some ? again : nullptr);
 	}
 }
 
@@ -1089,23 +1102,26 @@ void bendOctaves(const Voice& v, Scratch& sc, const uint32_t* inc, bool both, in
 	uint32_t own = ((mods & (M::OSC_MOD | M::FM_ON)) != 0 ? 1 : 0) | ((mods & M::OSC_MOD) != 0 || synced ? 2 : 0);
 	Run edgy[3];
 	int32_t numEdgy = 0;
+	auto steady = [&](int32_t i) {
+		const Run r{&shapeFor(sw.wave[i], i == 2), v.osc[i].phase, inc[i], v.gain[i], v.target[i]};
+		addLine(line, r, n);
+		if (hasEdges(r, n)) {
+			edgy[numEdgy++] = r;
+		}
+		v.gain[i] = v.target[i];
+	};
 	for (int32_t i = 0; i < 3; i++) {
-		auto& o = v.osc[i];
-		if ((v.gain[i] | v.target[i]) == 0) {
+		const bool silent = (v.gain[i] | v.target[i]) == 0;
+		if (silent) {
 			own &= ~(1u << i);
 		}
-		else if (((own >> i) & 1) != 0) {
+		if (((own >> i) & 1) != 0) {
 			continue; // (its phase moves on with its increments)
 		}
-		else {
-			const Run r{&shapeFor(sw.wave[i], i == 2), o.phase, inc[i], v.gain[i], v.target[i]};
-			addLine(line, r, n);
-			if (hasEdges(r, n)) {
-				edgy[numEdgy++] = r;
-			}
-			v.gain[i] = v.target[i];
+		if (!silent) {
+			steady(i);
 		}
-		o.phase += inc[i] * static_cast<uint32_t>(n);
+		v.osc[i].phase += inc[i] * static_cast<uint32_t>(n);
 	}
 
 	const Line* first = &line; // (what the first into the wave lays down with it)
@@ -1170,18 +1186,18 @@ void bendOctaves(const Voice& v, Scratch& sc, const uint32_t* inc, bool both, in
 	}
 
 	if (own != 0) {
-		// What it all comes to, for the coupling
+		// What it all comes to, for the coupling: the last four by its samples there are
+		static constexpr int32_t kThere[8] = {-1, -1, -1, -1, 0, 0, 0, 0};
 		int64x2_t area = vdupq_n_s64(0);
-		int32_t i = 0;
-		for (; i + 4 <= n; i += 4) {
-			area = vpadalq_s32(area, vld1q_s32(sc.wave + i));
+		const int32_t* wave = sc.wave;
+		const int32_t* const last = sc.wave + ((n - 1) & ~3);
+		for (; wave != last; wave += 4) {
+			area = vpadalq_s32(area, vld1q_s32(wave));
 		}
-		line.area = vgetq_lane_s64(area, 0) + vgetq_lane_s64(area, 1);
-		for (; i < n; i++) {
-			line.area += sc.wave[i];
-		}
+		area = vpadalq_s32(area, vandq_s32(vld1q_s32(wave), vld1q_s32(kThere + ((-n) & 3))));
+		line.area = vget_lane_s64(vadd_s64(vget_low_s64(area), vget_high_s64(area)), 0);
 	}
-	emitHere<true>(out, n, sc.wave, couple(v, line.area, n), amplitude, amplitudeIncrement);
+	emit<true>(out, n, sc.wave, couple(v, line.area, n), amplitude, amplitudeIncrement);
 }
 
 } // namespace
