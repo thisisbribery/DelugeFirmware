@@ -50,6 +50,7 @@
 #include "storage/wave_table/wave_table.h"
 
 #include "dsp/oscillators/basic_waves.h"
+#include "dsp/filter/light_ladders.h"
 #include "dsp/oscillators/bribersaw.h"
 #include "dsp/oscillators/chip.h"
 #include "dsp/oscillators/oscillator.h"

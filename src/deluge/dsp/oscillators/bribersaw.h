@@ -57,7 +57,7 @@ public:
 		int32_t density;         ///< 1 to 9 saws
 		int32_t width;           ///< 0 to 50
 		int32_t subLevel;        ///< 0 (off) to 50
-		bool subSquare;          ///< The sub is a square (else a saw)
+		int32_t subSquare;       ///< 1: the sub is a square (else a saw)
 	};
 
 	/// Start a note: every saw at retriggerPhase, or (0xFFFFFFFF) each at its own random phase. cheap (the CPU is dire
@@ -84,8 +84,8 @@ public:
 
 	/// A note's render is coming up: have what a held one reads brought into the cache meanwhile
 	void fetch() const {
-		__builtin_prefetch(heldWrap_);
-		__builtin_prefetch(heldPeriod_);
+		__builtin_prefetch(heldLine_);
+		__builtin_prefetch(next_);
 	}
 
 private:
@@ -96,45 +96,59 @@ private:
 	static constexpr int32_t kSub = 9;
 
 	struct Pass;
+	struct Ramps;
 	void prepare(const Settings& settings);
 	void rest(uint32_t increment, float* pitch, float* inverse);
-	void syncAll(Pass& pass) const;
+	void syncAll(Ramps& r);
+	template <bool kSides>
+	void hold(const Settings& settings, int32_t shape);
+	void letGo();
+	void settle(const Settings& settings, bool stereo);
 	/// Render up to 64 samples of the line, less its amplitude: pass.steps then holds what each adds to the one before
 	template <bool kSides>
-	void draw(Pass& pass, const Settings& settings);
-	void hold(uint32_t increment, const Settings& settings, bool stereo);
-	void letGo();
+	void draw(Pass& pass);
 	template <bool kSides>
-	void drawHeld(Pass& pass);
+	void drawSynced(Pass& pass, uint32_t now, uint32_t end);
 	template <bool kSides, typename Out>
 	void passes(int32_t numSamples, const Settings& settings, Out&& out);
 
-	uint32_t phase_[kLanes]; ///< Signed ramps
-	float pitch_[kCentre];   ///< Each side saw's increment over the centre's, 0 for one DENSITY leaves out
-	float inverse_[kCentre]; ///< and one over it (or a lot)
-
-	// What the above and these were worked out for: kept while DETUNE, DENSITY, SHIFT and WIDTH stay the same
-	int32_t cacheWaveIndex_ = 0;
+	// What a render of a note that holds reads comes first, close together
+	int32_t cacheWaveIndex_ = 0; ///< What the pitches, ratio and gains below were worked out for
 	int32_t cacheShift_ = 0;
 	int32_t shiftAge_ = 0; ///< Samples since
-	float ratio_ = 1.f;
-	float inverseRatio_ = 1.f;
-	int32_t weight_ = 0;   ///< 1 / sqrt(saws), 1 = 2^30
-	int32_t near_ = 0;     ///< That times the gain of the group on a side's own side
-	int32_t far_ = 0;      ///< and of the other one
 	int8_t cacheSaws_ = 0; ///< 0 = nothing kept
 	int8_t cacheWidth_ = -1;
-	// While the pitch and the settings hold (see hold())
-	uint32_t lastPitch_ = 0;        ///< The last render's
-	uint32_t heldPitch_ = 0;        ///< 0 = they don't
-	int32_t heldSamples_ = 0;       ///< How far they've gone since phase_
-	uint32_t heldWrap_[kSub + 2];   ///< When each saw next wraps, the sub, and the other step of a square sub
-	uint32_t heldPeriod_[kSub + 2]; ///< and how often
+	bool cheap_ = false; ///< This note started with the CPU dire: 3 saws at most
+	// What is held (see hold())
+	bool heldStereo_ = false, heldSync_ = false;
+	uint32_t heldPitch_ = 0;
+	int32_t heldShape_ = 0;
+	int32_t heldSamples_ = 0; ///< How far it has gone since phase_
+	int32_t heldFor_ = 0;     ///< and may go: 0 = nothing is held
+	Settings seen_{};         ///< The settings it started with
 	uint32_t heldLine_[2];
 	int32_t heldRise_[2];
-	int32_t heldSub_ = 0;
-	bool heldSquare_ = false, heldStereo_ = false;
-	bool cheap_ = false; ///< This note started with the CPU dire: 3 saws at most
+	int32_t heldGains_[4]; ///< The two groups' (on the left: the right has them swapped), the centre's and the sub's
+	int32_t heldShaped_[3]; ///< Those of the partners SHAPE takes away
+	// (from phase_, in samples)
+	uint32_t next_[2 * kLanes]; ///< When each saw, and then each one's partner half a cycle on, steps next
+	uint32_t period_[kLanes];   ///< and how often
+
+	uint32_t phase_[kLanes];     ///< Signed ramps
+	uint32_t increment_[kLanes]; ///< and what they go up by while held
+
+	// With SHIFT: when the saws' masters restart them, their own next wraps, and how many they've had since
+	uint32_t restart_[2 * kLanes], wrap_[2 * kLanes];
+	int8_t wraps_[2 * kLanes];
+	uint32_t slavePeriod_[kLanes], slaveIncrement_[kLanes], ratios_[kLanes];
+
+	float pitch_[kCentre];   ///< Each side saw's increment over the centre's, 0 for one DENSITY leaves out
+	float inverse_[kCentre]; ///< and one over it (or a lot)
+	float ratio_ = 1.f;
+	float inverseRatio_ = 1.f;
+	int32_t weight_ = 0; ///< 1 / sqrt(saws), 1 = 2^30
+	int32_t near_ = 0;   ///< That times the gain of the group on a side's own side
+	int32_t far_ = 0;    ///< and of the other one
 };
 
 } // namespace deluge::dsp

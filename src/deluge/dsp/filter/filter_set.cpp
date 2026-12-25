@@ -17,6 +17,7 @@
 
 #include "dsp/filter/filter_set.h"
 #include "definitions_cxx.hpp"
+#include "dsp/filter/light_ladders.h"
 #include "model/global_effectable/output_stage_gain.h"
 #include "processing/engines/audio_engine.h"
 
@@ -242,6 +243,15 @@ q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate ster
 		    startSample, endSample, feedbackL_, feedbackR_, feedback, [](q31_t x) { return x; },
 		    [](q31_t x) { return x; });
 		return;
+	}
+
+	if (lightStereo && feedback == 0 && LPFOn && lpfMode_ == FilterMode::TRANSISTOR_24DB
+	    && (!HPFOn || (hpfMode_ == FilterMode::HPLADDER && routing_ == FilterRoute::HIGH_TO_LOW))) {
+		HpLadderFilter* const high = HPFOn ? &hpfilter.ladder : nullptr;
+		if (LightLadders::fits(lpfilter.ladder, high)) {
+			LightLadders::render(lpfilter.ladder, high, startSample, endSample);
+			return;
+		}
 	}
 
 	switch (routing_) {

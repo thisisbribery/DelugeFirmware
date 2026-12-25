@@ -27,6 +27,7 @@ set_source_files_properties(
   ${CMAKE_CURRENT_LIST_DIR}/drum_synth/broog.cpp
   ${CMAKE_CURRENT_LIST_DIR}/filter/broog.cpp
   ${CMAKE_CURRENT_LIST_DIR}/filter/chip_filter.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/filter/light_ladders.cpp
   ${CMAKE_CURRENT_LIST_DIR}/oscillators/bribersaw.cpp
   ${CMAKE_CURRENT_LIST_DIR}/oscillators/chip.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON

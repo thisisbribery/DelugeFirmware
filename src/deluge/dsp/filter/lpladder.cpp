@@ -499,85 +499,6 @@ LADDER_IN_ORDER void LpLadderFilter::stereoLoop(q31_t* startSample, q31_t* endSa
 	r.lpfLPF1.memory = r1, r.lpfLPF2.memory = r2, r.lpfLPF3.memory = r3, r.lpfLPF4.memory = r4;
 }
 
-/// stereoLoop<Slope::FULL>(), lighter (see lightStereo)
-template <LpLadderFilter::Input kInput, bool kLow>
-LADDER_IN_ORDER void LpLadderFilter::lightLoop(q31_t* sample, q31_t* endSample, q31_t move) {
-	q31_t l1 = l.lpfLPF1.memory, l2 = l.lpfLPF2.memory, l3 = l.lpfLPF3.memory, l4 = l.lpfLPF4.memory;
-	q31_t r1 = r.lpfLPF1.memory, r2 = r.lpfLPF2.memory, r3 = r.lpfLPF3.memory, r4 = r.lpfLPF4.memory;
-	// The resonance and what the input is divided by go into the four feedbacks here, not into their sum every sample
-	const q31_t all = multiply_32x32_rshift32(processedResonance, divideByTotalMoveabilityAndProcessedResonance);
-	const auto back = [all](q31_t feedback) { return minus(0, up<3>(multiply_32x32_rshift32(feedback, all))); };
-	const uint32_t backs12 = two(back(lpf1Feedback), back(lpf2Feedback));
-	const uint32_t backs34 = two(back(lpf3Feedback), back(divideBy1PlusTannedFrequency));
-	const uint32_t moves = two(divideByTotalMoveabilityAndProcessedResonance >> 2, kLow ? up<3>(move) : move);
-	do {
-		q31_t xL = timesLow(l1, backs12);
-		q31_t xR = timesLow(r1, backs12);
-		xL = plusTimesHigh(xL, l2, backs12);
-		xR = plusTimesHigh(xR, r2, backs12);
-		const q31_t inL = sample[0], inR = sample[1];
-		xL = plusTimesLow(xL, l3, backs34);
-		xR = plusTimesLow(xR, r3, backs34);
-		xL = plusTimesHigh(xL, l4, backs34);
-		xR = plusTimesHigh(xR, r4, backs34);
-		xL = plusTimesLow(xL, inL, moves);
-		xR = plusTimesLow(xR, inR, moves);
-		if constexpr (kInput == Input::CLEAN) {
-			xL = minus(up<4>(xL), l1);
-			xR = minus(up<4>(xR), r1);
-		}
-		else {
-			xL = up<4>(xL);
-			xR = up<4>(xR);
-			if constexpr (kInput == Input::MORPHED) {
-				xL = plus(xL, up<1>(multiply_32x32_rshift32(inL, morph)));
-				xR = plus(xR, up<1>(multiply_32x32_rshift32(inR, morph)));
-			}
-			tanHBoth<2>(xL, xR);
-			xL = minus(xL, l1);
-			xR = minus(xR, r1);
-		}
-		lightPoleBoth<kLow>(xL, xR, l1, r1, moves);
-		xL = minus(xL, l2);
-		xR = minus(xR, r2);
-		lightPoleBoth<kLow>(xL, xR, l2, r2, moves);
-		xL = minus(xL, l3);
-		xR = minus(xR, r3);
-		lightPoleBoth<kLow>(xL, xR, l3, r3, moves);
-		xL = minus(xL, l4);
-		xR = minus(xR, r4);
-		lightPoleBoth<kLow>(xL, xR, l4, r4, moves);
-		sample[0] = up<1>(xL);
-		sample[1] = up<1>(xR);
-		sample += 2;
-	} while (sample < endSample);
-	l.lpfLPF1.memory = l1, l.lpfLPF2.memory = l2, l.lpfLPF3.memory = l3, l.lpfLPF4.memory = l4;
-	r.lpfLPF1.memory = r1, r.lpfLPF2.memory = r2, r.lpfLPF3.memory = r3, r.lpfLPF4.memory = r4;
-}
-
-/// False if this mode has none
-[[gnu::always_inline]] inline bool LpLadderFilter::lightStereoLoops(q31_t* startSample, q31_t* endSample) {
-	if (lpfMode != FilterMode::TRANSISTOR_24DB) {
-		return false;
-	}
-	const q31_t wander = wanderOn(l.noiseLastValue, (endSample - startSample) >> 1);
-	const q31_t move = multiply_accumulate_32x32_rshift32(moveability, moveability, wander);
-	const bool low = move < kLowMove;
-	if (morph <= 0 && processedResonance <= 510000000) { // (scaleInput()'s own question)
-		low ? lightLoop<Input::CLEAN, true>(startSample, endSample, move)
-		    : lightLoop<Input::CLEAN, false>(startSample, endSample, move);
-	}
-	else if (morph == 0) {
-		low ? lightLoop<Input::SATURATED, true>(startSample, endSample, move)
-		    : lightLoop<Input::SATURATED, false>(startSample, endSample, move);
-	}
-	else {
-		low ? lightLoop<Input::MORPHED, true>(startSample, endSample, move)
-		    : lightLoop<Input::MORPHED, false>(startSample, endSample, move);
-	}
-	return true;
-}
-
 template <LpLadderFilter::Slope kSlope>
 [[gnu::always_inline]] inline void LpLadderFilter::stereoBySettings(q31_t* startSample, q31_t* endSample) {
 	// What scaleInput() asks each time
@@ -595,9 +516,6 @@ template <LpLadderFilter::Slope kSlope>
 }
 
 [[gnu::hot]] void LpLadderFilter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
-	if (lightStereo && lightStereoLoops(startSample, endSample)) {
-		return;
-	}
 	if ((cpu_meter::variant & cpu_meter::kStereoInTurn) != 0) [[unlikely]] { // TEST BINS ONLY
 		doFilterStereoInTurn(startSample, endSample);
 	}
