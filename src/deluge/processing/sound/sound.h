@@ -517,6 +517,7 @@ private:
 
 	std::unique_ptr<deluge::dsp::tb303::Open303> tb303_;
 	void renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> buffer);
+	void updateTb303Controls(PatchedParamSet* patchedParams, int32_t sceneShift);
 
 	/// @brief Acquire a voice for use by a note
 	/// Internally this will either acquire a new voice or steal an existing one

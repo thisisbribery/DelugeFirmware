@@ -18,17 +18,22 @@
  */
 #include "dsp/tb303/open303.h"
 #include "definitions.h"
+#include "util/fixedpoint.h"
 #include <algorithm>
+#include <arm_neon.h>
 #include <bit>
 #include <cmath>
 #include <complex>
 
-// The render loops (three filters at two rates, plain or not): don't let the compiler copy each one again for every
-// on/off switch inside it. The switches are steady through a buffer, so their branches cost next to nothing, while the
-// copies would push the rest of the audio code out of the instruction cache. And no SLP vectorising: on the A9 it packs
-// scalar state (a biquad's, the filter coefficients a call returns) through the stack into NEON registers, and a 64 bit
-// load of two 32 bit stores just made waits for them to reach the cache. Pushed and popped, as this file is built
-// inside a unity file with others after it.
+// How the render is laid out for the Cortex-A9. The ladder is a chain in which every sum waits for the last, twice a
+// sample, and a float sum keeps the next one waiting for 4 to 9 cycles. So everything on that chain is a whole number,
+// which waits 1 to 5. What comes after it (drive, decimator, highpasses, level) only ever looks back at itself, so it
+// goes through NEON four samples at a time, each filter written as what its state and its four inputs add to its four
+// outputs. The two halves meet in memory, never in a register: moving one across mid-loop stalls the A9.
+//
+// Don't let the compiler copy each loop again for every on/off switch inside it. The switches are steady through a
+// buffer, so their branches cost next to nothing, while the copies push other audio code out of the instruction cache.
+// Pushed and popped, as this file is built inside a unity file with others after it.
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC push_options
 #pragma GCC optimize("no-unswitch-loops", "no-tree-slp-vectorize")
@@ -40,6 +45,47 @@ namespace {
 constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr float kPiF = 3.14159265358979f;
 
+/// a x b / 2^32
+[[gnu::always_inline]] inline int32_t mul(int32_t a, int32_t b) {
+	return multiply_32x32_rshift32_rounded(a, b);
+}
+/// sum + a x b / 2^32
+[[gnu::always_inline]] inline int32_t mla(int32_t sum, int32_t a, int32_t b) {
+	return multiply_accumulate_32x32_rshift32_rounded(sum, a, b);
+}
+/// sum + a x b, of their low 16 bits
+[[gnu::always_inline]] inline int32_t mla16(int32_t sum, int32_t a, int32_t b) {
+#if defined(__arm__)
+	asm("smlabb %0, %1, %2, %0" : "+r"(sum) : "r"(a), "r"(b));
+	return sum;
+#else
+	return sum + (int32_t)(int16_t)a * (int32_t)(int16_t)b;
+#endif
+}
+/// sum + a x b's low 16 bits / 2^16
+[[gnu::always_inline]] inline int32_t mlaWide(int32_t sum, int32_t a, int32_t b) {
+#if defined(__arm__)
+	asm("smlawb %0, %1, %2, %0" : "+r"(sum) : "r"(a), "r"(b));
+	return sum;
+#else
+	return sum + (int32_t)(((int64_t)a * (int16_t)b) >> 16);
+#endif
+}
+/// Held to a signed number of this many bits
+template <int32_t bits>
+[[gnu::always_inline]] inline int32_t saturate(int32_t x) {
+#if defined(__arm__)
+	asm("ssat %0, %1, %0" : "+r"(x) : "I"(bits));
+	return x;
+#else
+	return std::clamp(x, -(1 << (bits - 1)), (1 << (bits - 1)) - 1);
+#endif
+}
+/// x with this many bits below the point
+int32_t fixed(double x, int32_t bits) {
+	return (int32_t)std::clamp(std::round(std::ldexp(x, bits)), -2147483648., 2147483647.);
+}
+
 /// Open303's LeakyIntegrator coefficient for a time constant in ms
 float leakyCoeff(float tauMs, float sampleRate) {
 	return (tauMs > 0.f) ? std::exp(-1.f / (sampleRate * 0.001f * tauMs)) : 0.f;
@@ -50,51 +96,293 @@ float envelopeCoeff(float timeMs, float sampleRate) {
 	return (timeMs > 0.f) ? 1.f - std::exp(-1.f / (sampleRate * 0.001f * timeMs)) : 1.f;
 }
 
-/// 2 to the x, to within 2e-7: the whole part straight into the exponent, and a polynomial for the fraction
-[[gnu::always_inline]] inline float fastExp2(float x) {
-	x = clampTo(x, -126.f, 126.f);
-	// Round down: truncating x + 128, never negative, does it without a compare (a near-zero negative x can land on 0
-	// rather than -1, leaving a fraction just below 0, where the polynomial is still right)
-	int32_t whole = (int32_t)(x + 128.f) - 128;
-	float f = x - (float)whole;
-	float p = 1.8775767e-3f;
-	p = p * f + 8.9893406e-3f;
-	p = p * f + 5.5826318e-2f;
-	p = p * f + 2.4015361e-1f;
-	p = p * f + 6.9315308e-1f;
-	p = p * f + 9.9999994e-1f;
-	return p * std::bit_cast<float>((whole + 127) << 23);
+// Tables. Each entry of a curve is a point and the way to the next one in a word, so reading between them is one load
+// and one multiply: the point in the top half, 1.0 being kCurveOne, and the step in the bottom.
+constexpr int32_t kCurveOne = 16000;
+constexpr double kCurveUnit = kCurveOne * 32768.; ///< What readCurve() gives for 1.0
+
+/// 15 bits of the way (0 to 32767) from a point to the next
+[[gnu::always_inline]] inline int32_t readCurve(int32_t entry, int32_t way) {
+	return mla16(entry >> 1, entry, way);
+}
+int32_t curveEntry(double here, double next, int32_t one = kCurveOne) {
+	const auto step = (int32_t)std::lround((next - here) * one);
+	// The step's bits sit under the point's, so they count towards it
+	const auto point = (int32_t)std::lround(here * one - (double)(step & 0xFFFF) / 65536.);
+	return (int32_t)(((uint32_t)point << 16) | (uint32_t)(step & 0xFFFF));
 }
 
-/// Linear interpolation into a wavetable
-[[gnu::always_inline]] inline float readTable(const float* table, int32_t index, float frac) {
-	return table[index] + frac * (table[index + 1] - table[index]);
+/// The soft clip the 303's clippers share: tanh-like, x (27 + x^2) / (27 + 9 x^2), flat at +-1 from +-3
+double softClip(double x) {
+	x = std::clamp(x, -3., 3.);
+	return x * (27. + x * x) / (27. + 9. * x * x);
 }
-} // namespace
+/// It as a curve, for the limiters, from -4 to 4: each entry as a wave's, but with 1.0 as 2^14
+constexpr int32_t kClipMagnitude = 8;
+std::array<int32_t, 1 << kClipMagnitude> clipCurve;
+/// x has this many bits below the point, and what comes out 9 more
+template <int32_t bits>
+[[gnu::always_inline]] inline int32_t limiter(const int32_t* middle, int32_t x) {
+	constexpr int32_t kWay = bits - (kClipMagnitude - 3); // From one entry to the next
+	x = saturate<bits + 3>(x);
+	const int32_t entry = middle[x >> kWay];
+	return mla16(entry >> (16 - kWay), entry, x & ((1 << kWay) - 1));
+}
 
-// Wavetables
+constexpr int32_t kShaperBits = 19;                     ///< Below the point, in drive and the muffler
+constexpr int32_t kShaperBias = (1 << kShaperBits) / 5; ///< The offset in drive's clipper
+
+/// The ladders' coefficients by cutoff, evenly in octaves of the rate they run at, from kLowestPitch
+struct Coefficients {
+	int32_t b; ///< The poles', in 32 bits (31 on LP18)
+	int32_t k; ///< The feedback at full resonance, in 25 bits (27 on LP18)
+};
+constexpr double kLowestPitch = -11.25;
+constexpr int32_t kPitchesPerOctave = 64;
+constexpr int32_t kNumPitches = 562;
+PLACE_SDRAM_BSS Coefficients coefficients[2][kNumPitches]; // The CLASSIC and DIRT ladder's, and LP18's
+
+[[gnu::always_inline]] inline Coefficients coefficientsAt(const Coefficients* table, int32_t pitch) {
+	const Coefficients* at = table + (pitch >> 15);
+	const int32_t way = pitch & 32767;
+	return {mlaWide(at[0].b, (at[1].b - at[0].b) << 1, way), mlaWide(at[0].k, (at[1].k - at[0].k) << 1, way)};
+}
+
+PLACE_SDRAM_TEXT void buildCoefficients() {
+	for (int32_t i = 0; i < kNumPitches; i++) {
+		const double rate = std::exp2(kLowestPitch + (double)i / kPitchesPerOctave); // Cutoff over sample rate
+		// Ala mystran and kunn, from the KVR thread
+		const double fx = rate * 0.70710678;
+		const double b0 = (0.00045522346 + 6.1922189 * fx) / (1. + 12.358354 * fx + 4.4156345 * (fx * fx));
+		const double k =
+		    fx * (fx * (fx * (fx * (fx * (fx + 7198.6997) - 5837.7917) - 476.47308) + 614.95611) + 213.87126)
+		    + 16.998792;
+		coefficients[0][i] = {fixed(b0, 32), fixed(k, 25)};
+
+		// 12th order polynomial for the one-pole coefficient, and 8th order for the resonance scale
+		const double wc = 2. * kPi * rate;
+		const double wc2 = wc * wc;
+		double tmp = wc2 * -1.341281325101042e-02 + 8.168739417977708e-02 * wc + -2.365036766021623e-01;
+		tmp = wc2 * tmp + 4.439739664918068e-01 * wc + -6.297350825423579e-01;
+		tmp = wc2 * tmp + 7.529691648678890e-01 * wc + -8.249882473764324e-01;
+		tmp = wc2 * tmp + 8.736418933533319e-01 * wc + -9.164580250284832e-01;
+		tmp = wc2 * tmp + 9.583192455599817e-01 * wc + -9.999994950291231e-01;
+		const double a1 = wc2 * tmp + 9.999999927726119e-01 * wc + -9.999999999857464e-01;
+		tmp = wc2 * -4.554677015609929e-05 + -2.022131730719448e-05 * wc + 2.784706718370008e-03;
+		tmp = wc2 * tmp + 2.079921151733780e-03 * wc + -8.333236384240325e-02;
+		tmp = wc2 * tmp + -1.666668203490468e-01 * wc + 1.000000012124230e+00;
+		tmp = wc2 * tmp + 3.999999999650040e+00 * wc + 4.000000000000113e+00;
+		coefficients[1][i] = {fixed(1. + a1, 31), fixed(tmp, 27)};
+	}
+}
+
+/// The ladders' whole numbers. y: the poles' bits below the point. feedback: the feedback's, and the input's. hotShift:
+/// how far the feedback goes up on its way into the high resonance's limiter. most: what y
+/// can start from, and mostLast, y4. shapeUp and shapeUpAfter: how far the output goes up on its way into Shaper,
+/// before the level goes on and after. outputGain: the bits of the gain that goes by k, with filter FM.
+template <FilterMode mode>
+struct LadderScale;
+template <>
+struct LadderScale<FilterMode::CLASSIC> {
+	static constexpr int32_t y = 24, feedback = 19, hotShift = 6;
+	static constexpr double input = 1., unit = 1., output = 2., hotLimit = 0.1, most = 15., mostLast = 15.;
+	static constexpr int32_t shapeUp = 3, shapeUpAfter = 4, outputGain = 28;
+};
+template <>
+struct LadderScale<FilterMode::LP18> {
+	static constexpr int32_t y = 27, feedback = 23, hotShift = 6;
+	static constexpr double input = 0.125, unit = 1., output = 8., hotLimit = 0.008, most = 3., mostLast = 3.;
+	static constexpr int32_t shapeUp = 2, shapeUpAfter = 2, outputGain = 30;
+};
+template <>
+struct LadderScale<FilterMode::DIRT> { // In its clipper's units: 1.5, where that goes flat, is 1
+	static constexpr int32_t y = 27, feedback = 22, hotShift = 4;
+	static constexpr double input = 0.5, unit = 1.5, output = 4., hotLimit = 0.05, most = 3.9, mostLast = 1.9;
+	static constexpr int32_t shapeUp = 3, shapeUpAfter = 2, outputGain = 28;
+};
+/// f(LadderScale<mode>{}) for this mode
+template <typename F>
+[[gnu::always_inline]] inline void withScale(FilterMode mode, F f) {
+	switch (mode) {
+	case FilterMode::CLASSIC:
+		f(LadderScale<FilterMode::CLASSIC>{});
+		break;
+	case FilterMode::LP18:
+		f(LadderScale<FilterMode::LP18>{});
+		break;
+	case FilterMode::DIRT:
+		f(LadderScale<FilterMode::DIRT>{});
+		break;
+	}
+}
+
+// DIRT's cubic soft clip, flat at +-1 from +-1.5, with a little offset for even harmonics (the offset's DC is taken
+// back out, so silence stays silent)
+constexpr double kDirtBias = 0.2;
+constexpr int32_t kDirtBiasOut = 0x1972C8E; // kBias - 4 / 27 kBias^3, with 27 bits below the point
+
+// The filters after the ladder never change, so what four samples of them do is worked out once. Each is a set of
+// columns: what 1.0 in a state or an input adds to the four outputs, and to the states after them.
+struct OutputFilters { ///< Allpass, highpass and notch
+	std::array<std::array<float, 4>, 4> stateToOut, inToOut, stateToState, inToState;
+	std::array<float, 4> stateToOut1; ///< And the same for one sample
+	float inToOut1;
+	std::array<std::array<float, 4>, 4> stateToState1;
+	std::array<float, 4> inToState1;
+};
+struct Declicker { ///< On the VCA's level
+	std::array<std::array<float, 4>, 2> stateToOut;
+	std::array<std::array<float, 4>, 4> inToOut;
+	std::array<std::array<float, 2>, 2> stateToState;
+	std::array<std::array<float, 2>, 4> inToState;
+	float b0, b1, b2, a1, a2;
+	/// And the same for one sample
+	void one(float in, float& s1, float& s2) const {
+		const float out = b0 * in + s1;
+		s1 = b1 * in + a1 * out + s2;
+		s2 = b2 * in + a2 * out;
+	}
+};
+std::array<OutputFilters, 2> outputFilters; // As a 303, and with FISH bass
+Declicker declicker;
+
+/// The columns, by trying each state and input
+template <size_t numStates, typename Step>
+void findColumns(Step step, auto& stateToOut, auto& inToOut, auto& stateToState, auto& inToState) {
+	for (size_t c = 0; c < numStates + 4; c++) {
+		std::array<double, numStates> state{};
+		if (c < numStates) {
+			state[c] = 1.;
+		}
+		for (size_t i = 0; i < 4; i++) {
+			const auto out = (float)step(state, (c == numStates + i) ? 1. : 0.);
+			(c < numStates ? stateToOut[c % numStates] : inToOut[(c - numStates) % 4])[i] = out;
+		}
+		for (size_t s = 0; s < numStates; s++) {
+			(c < numStates ? stateToState[c % numStates] : inToState[(c - numStates) % 4])[s] = (float)state[s];
+		}
+	}
+}
+
+/// A biquad's sample
+struct BiquadCoeffs {
+	double b0, b1, b2, a1, a2;
+	double operator()(double in, double& s1, double& s2) const {
+		const double out = b0 * in + s1;
+		s1 = b1 * in + a1 * out + s2;
+		s2 = b2 * in + a2 * out;
+		return out;
+	}
+};
+
+PLACE_SDRAM_TEXT void buildFilters() {
+	constexpr double rate = Open303::kSampleRate;
+	const double t = std::tan(kPi * 14.008 / rate);
+	const double allpass = (t - 1.) / (t + 1.);
+	// The notch
+	double w = 2. * kPi * 7.5164 / rate;
+	double alpha = std::sin(w) * std::sinh(0.5 * std::log(2.) * 4.7 * w / std::sin(w));
+	double scale = 1. / (1. + alpha);
+	const BiquadCoeffs notch{scale, -2. * std::cos(w) * scale, scale, 2. * std::cos(w) * scale, (alpha - 1.) * scale};
+	for (int32_t fish = 0; fish < 2; fish++) {
+		// The Devil Fish's bass: 32 Hz down 1 dB rather than 5. Open303's input and output highpasses, lowered.
+		const double pole = std::exp(-2. * kPi * (fish ? 12. : 24.167) / rate);
+		auto step = [&](std::array<double, 4>& s, double in) {
+			double x = allpass * in + s[0];
+			s[0] = in - allpass * x;
+			const double y = 0.5 * (1. + pole) * x + s[1];
+			s[1] = -0.5 * (1. + pole) * x + pole * y;
+			return notch(y, s[2], s[3]);
+		};
+		OutputFilters& f = outputFilters[fish];
+		findColumns<4>(step, f.stateToOut, f.inToOut, f.stateToState, f.inToState);
+		for (int32_t c = 0; c < 5; c++) {
+			std::array<double, 4> s{};
+			if (c < 4) {
+				s[c] = 1.;
+			}
+			(c < 4 ? f.stateToOut1[c & 3] : f.inToOut1) = (float)step(s, (c == 4) ? 1. : 0.);
+			for (int32_t i = 0; i < 4; i++) {
+				(c < 4 ? f.stateToState1[c & 3] : f.inToState1)[i] = (float)s[i];
+			}
+		}
+	}
+	// The declicker: a 200 Hz lowpass
+	w = 2. * kPi * 200. / rate;
+	alpha = std::sin(w) / (2. * 0.70710678);
+	scale = 1. / (1. + alpha);
+	const double b1 = (1. - std::cos(w)) * scale;
+	const BiquadCoeffs lowpass{0.5 * b1, b1, 0.5 * b1, 2. * std::cos(w) * scale, (alpha - 1.) * scale};
+	findColumns<2>([&](std::array<double, 2>& s, double in) { return lowpass(in, s[0], s[1]); }, declicker.stateToOut,
+	               declicker.inToOut, declicker.stateToState, declicker.inToState);
+	declicker.b0 = (float)lowpass.b0;
+	declicker.b1 = (float)lowpass.b1;
+	declicker.b2 = (float)lowpass.b2;
+	declicker.a1 = (float)lowpass.a1;
+	declicker.a2 = (float)lowpass.a2;
+	for (int32_t i = 0; i < (1 << kClipMagnitude); i++) {
+		const double x = (i - (1 << (kClipMagnitude - 1))) / 32.;
+		clipCurve[i] = curveEntry(softClip(x), softClip(x + 1. / 32.), 1 << 14);
+	}
+}
+
+// The 2x decimator: a polyphase IIR halfband, two chains of four allpasses, one per oversampled phase (Laurent de
+// Soras' hiir design): flat to 18 kHz, -3 dB at 22.05 kHz, 103 dB down from 26.1 kHz. Here as the sum it comes to: for
+// each phase, a share of its input and four one-pole filters side by side, which don't wait for each other as the chain
+// does.
+struct Decimator {
+	std::array<float, 2> direct; ///< The earlier sample's share of the output, and the later's
+	std::array<float, 8> pole;   ///< The earlier's four, and the later's
+	std::array<float, 8> inToPole;
+};
+constexpr Decimator makeDecimator() {
+	// hiir's compute_coefs_spec_order_tbw(8, (26100 - 18000) / 2 / 88200): the earlier sample's, the later's
+	constexpr double coefs[2][4] = {
+	    {0.14025808959464806, 0.43826926324487847, 0.71885551178769624, 0.94476504906938996},
+	    {0.037626514021033682, 0.28292026604941256, 0.58653433161680857, 0.83581470660382784}};
+	Decimator d{};
+	for (int32_t p = 0; p < 2; p++) {
+		double direct = 0.5;
+		for (int32_t i = 0; i < 4; i++) {
+			const double c = coefs[p][i];
+			direct *= c;
+			double residue = c - 1. / c;
+			for (int32_t j = 0; j < 4; j++) {
+				if (j != i) {
+					residue *= (coefs[p][j] - 1. / c) / (1. - coefs[p][j] / c);
+				}
+			}
+			d.pole[p * 4 + i] = (float)-c;
+			d.inToPole[p * 4 + i] = (float)(-0.5 * residue * c);
+		}
+		d.direct[p] = (float)direct;
+	}
+	return d;
+}
+constexpr Decimator kDecimator = makeDecimator();
 
 /// The FAST / SLOW accent sweep's charge and discharge coefficients, leakyCoeff() of fixed times, worked out once with
 /// the wavetables rather than in every render
-namespace {
 struct SweepCoeffs {
 	float upFast, downFast, upSlow, downSlow;
+	float normal;                      ///< NORMAL's: Open303's leaky integrator
+	std::array<float, 4> normalPowers; ///< and its next four samples
 };
 SweepCoeffs sweepCoeffs{};
 } // namespace
 
+// Wavetables
+
 namespace wavetables {
 namespace {
-constexpr int32_t kStride = kLength + 4; // 4 extra samples so interpolation never wraps
-
-PLACE_SDRAM_BSS float tables[2][kNumTables][kStride];
+PLACE_SDRAM_BSS int32_t tables[2][kNumTables][kLength]; // As curveEntry() has them
 PLACE_SDRAM_BSS std::complex<double> spectrum[kLength];
 PLACE_SDRAM_BSS std::complex<double> work[kLength];
 PLACE_SDRAM_BSS double prototype[kLength];
 bool isBuilt = false;
 
 // In-place radix-2 FFT. inverse leaves out the 1/N.
-void fft(std::complex<double>* x, bool inverse) {
+PLACE_SDRAM_TEXT void fft(std::complex<double>* x, bool inverse) {
 	for (int32_t i = 1, j = 0; i < kLength; i++) {
 		int32_t bit = kLength >> 1;
 		for (; j & bit; bit >>= 1) {
@@ -122,7 +410,7 @@ void fft(std::complex<double>* x, bool inverse) {
 }
 
 // Open303's 303 saw: rises from 0 to 1 over the first half, jumps to -1 and rises back to 0
-void fillSaw() {
+PLACE_SDRAM_TEXT void fillSaw() {
 	constexpr int32_t n1 = 1024; // roundToInt(0.5 * (kLength - 1))
 	constexpr int32_t n2 = kLength - n1;
 	for (int32_t n = 0; n < n1; n++) {
@@ -134,7 +422,7 @@ void fillSaw() {
 }
 
 // Open303's 303 square: the saw, through a tanh with an offset, half a cycle out
-void fillSquare() {
+PLACE_SDRAM_TEXT void fillSquare() {
 	const double drive = std::exp(36.9 * 0.11512925464970228);
 	constexpr double offset = 4.37;
 	fillSaw();
@@ -144,19 +432,12 @@ void fillSquare() {
 	std::rotate(prototype, prototype + kLength / 2, prototype + kLength);
 }
 
-void addGuardSamples(float* table) {
-	for (int32_t i = 0; i < 4; i++) {
-		table[kLength + i] = table[i];
-	}
-}
-
 // Like Open303: table 0 is the waveform as drawn, and each table after it keeps half the harmonics of the one before
-void buildMipMap(float (*mipMap)[kStride]) {
+PLACE_SDRAM_TEXT void buildMipMap(int32_t (*mipMap)[kLength]) {
 	for (int32_t n = 0; n < kLength; n++) {
-		mipMap[0][n] = (float)prototype[n];
+		mipMap[0][n] = curveEntry(prototype[n], prototype[(n + 1) % kLength]);
 		spectrum[n] = prototype[n];
 	}
-	addGuardSamples(mipMap[0]);
 	fft(spectrum, false);
 
 	for (int32_t t = 1; t < kNumTables; t++) {
@@ -168,19 +449,28 @@ void buildMipMap(float (*mipMap)[kStride]) {
 		}
 		fft(work, true);
 		for (int32_t n = 0; n < kLength; n++) {
-			mipMap[t][n] = (float)(work[n].real() / kLength);
+			mipMap[t][n] = curveEntry(work[n].real() / kLength, work[(n + 1) % kLength].real() / kLength);
 		}
-		addGuardSamples(mipMap[t]);
 	}
 }
 } // namespace
 
-void ensureBuilt() {
+PLACE_SDRAM_TEXT void ensureBuilt() {
 	if (isBuilt) {
 		return;
 	}
-	sweepCoeffs = {leakyCoeff(3.f, Open303::kSampleRate), leakyCoeff(15.f, Open303::kSampleRate),
-	               leakyCoeff(60.f, Open303::kSampleRate), leakyCoeff(400.f, Open303::kSampleRate)};
+	sweepCoeffs = {.upFast = leakyCoeff(3.f, Open303::kSampleRate),
+	               .downFast = leakyCoeff(15.f, Open303::kSampleRate),
+	               .upSlow = leakyCoeff(60.f, Open303::kSampleRate),
+	               .downSlow = leakyCoeff(400.f, Open303::kSampleRate),
+	               .normal = leakyCoeff(15.f, Open303::kSampleRate),
+	               .normalPowers = {}};
+	float power = 1.f;
+	for (float& p : sweepCoeffs.normalPowers) {
+		p = power *= sweepCoeffs.normal;
+	}
+	buildCoefficients();
+	buildFilters();
 	fillSaw();
 	buildMipMap(tables[SAW]);
 	fillSquare();
@@ -191,137 +481,81 @@ void ensureBuilt() {
 bool built() {
 	return isBuilt;
 }
-
-const float* get(Wave wave, int32_t table) {
-	return tables[wave][table];
-}
 } // namespace wavetables
-
-// Filters
-
-void OnePole::setup(Mode mode, float cutoff, float sampleRate) {
-	if (mode == HIGHPASS) {
-		float x = std::exp(-2.f * kPiF * cutoff / sampleRate);
-		b0 = 0.5f * (1.f + x);
-		b1 = -b0;
-		a1 = x;
-	}
-	else {
-		float t = std::tan(kPiF * cutoff / sampleRate);
-		float x = (t - 1.f) / (t + 1.f);
-		b0 = x;
-		b1 = 1.f;
-		a1 = -x;
-	}
-}
-
-void Biquad::setupLowpass(float frequency, float q, float sampleRate) {
-	float w = 2.f * kPiF * frequency / sampleRate;
-	float s = std::sin(w);
-	float c = std::cos(w);
-	float alpha = s / (2.f * q);
-	float scale = 1.f / (1.f + alpha);
-	a1 = 2.f * c * scale;
-	a2 = (alpha - 1.f) * scale;
-	b1 = (1.f - c) * scale;
-	b0 = 0.5f * b1;
-	b2 = b0;
-}
-
-void Biquad::setupNotch(float frequency, float bandwidthOctaves, float sampleRate) {
-	// In double: the notch sits a few Hz up, where single precision cos() is too coarse
-	double w = 2 * kPi * frequency / sampleRate;
-	double s = std::sin(w);
-	double c = std::cos(w);
-	double alpha = s * std::sinh(0.5 * std::log(2.0) * bandwidthOctaves * w / s);
-	double scale = 1.0 / (1.0 + alpha);
-	a1 = (float)(2.0 * c * scale);
-	a2 = (float)((alpha - 1.0) * scale);
-	b0 = (float)scale;
-	b1 = (float)(-2.0 * c * scale);
-	b2 = (float)scale;
-}
-
-void TeeBeeFilter::setSampleRate(float sampleRate) {
-	twoPiOverSampleRate = 2.f * kPiF / sampleRate;
-	// The ladder's coefficients are a fit that holds, and stays stable at full resonance, up to about 0.17 of the rate:
-	// 20 kHz at 4x is well inside it, while 2x tops out at 15 kHz and 1x at 7.5 kHz
-	highestCutoff_ = std::min(20000.f, 0.17f * sampleRate);
-	feedbackHighpass.setup(OnePole::HIGHPASS, 150.f, sampleRate);
-}
-
-void TeeBeeFilter::setResonance(float percent) {
-	float r = 0.01f * percent;
-	resonancePos_ = std::clamp(r, 0.f, 1.f);
-	setHot(hot_);
-	resonanceSkewed = (1.f - std::exp(-3.f * r)) / (1.f - std::exp(-3.f));
-}
-
-TeeBeeFilter::Coefficients TeeBeeFilter::coefficientsFor(float cutoff) const {
-	float wc = twoPiOverSampleRate * clampTo(cutoff, lowestCutoff_, highestCutoff_);
-	float r = resonanceSkewed;
-
-	if (mode_ != FilterMode::LP18) {
-		// Ala mystran and kunn, from the KVR thread
-		float fx = wc * (0.70710678f / (2.f * kPiF));
-		float b0 = (0.00045522346f + 6.1922189f * fx) * reciprocal(1.f + 12.358354f * fx + 4.4156345f * (fx * fx));
-		float k = fx * (fx * (fx * (fx * (fx * (fx + 7198.6997f) - 5837.7917f) - 476.47308f) + 614.95611f) + 213.87126f)
-		          + 16.998792f;
-		float g = k * (1.f / 17.f);
-		g = (g - 1.f) * r + 1.f;
-		g = g * (1.f + r);
-		return {b0, 0.f, k * r, g};
-	}
-
-	// 12th order polynomial for the one-pole coefficient, and 8th order for the resonance scale
-	float wc2 = wc * wc;
-	float tmp = wc2 * -1.341281325101042e-02f + 8.168739417977708e-02f * wc + -2.365036766021623e-01f;
-	tmp = wc2 * tmp + 4.439739664918068e-01f * wc + -6.297350825423579e-01f;
-	tmp = wc2 * tmp + 7.529691648678890e-01f * wc + -8.249882473764324e-01f;
-	tmp = wc2 * tmp + 8.736418933533319e-01f * wc + -9.164580250284832e-01f;
-	tmp = wc2 * tmp + 9.583192455599817e-01f * wc + -9.999994950291231e-01f;
-	float a1 = wc2 * tmp + 9.999999927726119e-01f * wc + -9.999999999857464e-01f;
-
-	tmp = wc2 * -4.554677015609929e-05f + -2.022131730719448e-05f * wc + 2.784706718370008e-03f;
-	tmp = wc2 * tmp + 2.079921151733780e-03f * wc + -8.333236384240325e-02f;
-	tmp = wc2 * tmp + -1.666668203490468e-01f * wc + 1.000000012124230e+00f;
-	tmp = wc2 * tmp + 3.999999999650040e+00f * wc + 4.000000000000113e+00f;
-	return {1.f + a1, a1, r * tmp, 1.f};
-}
-
-void TeeBeeFilter::reset() {
-	feedbackHighpass.reset();
-	y1 = y2 = y3 = y4 = 0.f;
-}
 
 // The voice
 
 Open303::Open303() {
-	filter.setSampleRate(oversampledRate());
-	setBass(false);
-	allpass.setup(OnePole::ALLPASS, 14.008f, kSampleRate);
-	notch.setupNotch(7.5164f, 4.7f, kSampleRate);
-	ampDeClicker.setupLowpass(200.f, 0.70710678f, kSampleRate);
-	rc2Coeff = leakyCoeff(15.f, kSampleRate);
+	setFilterRates();
 	applyControls(controls, true);
 	setAccentState(false);
 	reset();
 }
 
 void Open303::setBass(bool fish) {
-	// The Devil Fish's bass: 32 Hz down 1 dB rather than 5. Open303's input and output highpasses, lowered.
 	fishBass = fish;
-	highpass1.setup(OnePole::HIGHPASS, fish ? 12.f : 44.486f, oversampledRate());
-	highpass2.setup(OnePole::HIGHPASS, fish ? 12.f : 24.167f, kSampleRate);
+	setFilterRates();
+}
+
+/// Everything about the filters that goes by the rate they run at
+void Open303::setFilterRates() {
+	const float rate = oversampledRate();
+	inputLowCoeff = fixed(1. - std::exp(-2. * kPi * (fishBass ? 12. : 44.486) / rate), 32);
+	const double feedbackPole = std::exp(-2. * kPi * 150. / rate);
+	ladderSetup.lowCoeff = fixed(1. - feedbackPole, 32);
+	feedbackHighpassGain = (float)(0.5 * (1. + feedbackPole));
+	// The ladder's coefficients are a fit that holds, and stays stable at full resonance, up to about 0.17 of the rate:
+	// 2x tops out at 15 kHz and 1x at 7.5 kHz. The bottom is Open303's 200 Hz, lower on the Devil Fish range.
+	const float perOctave = kPitchScale;
+	ladderSetup.lowest =
+	    (int32_t)((std::log2((controls.fishRange ? 40.f : 200.f) / rate) - (float)kLowestPitch) * perOctave);
+	ladderSetup.highest = (int32_t)((std::log2(0.17f) - (float)kLowestPitch) * perOctave);
+	setResonance();
+	setInput();
+}
+
+/// The oscillator's levels into the ladder
+void Open303::setInput() {
+	withScale(controls.filterMode, [&](auto scale) {
+		using Scale = decltype(scale);
+		const double level = -0.5 * (1. + std::exp(-2. * kPi * (fishBass ? 12. : 44.486) / oversampledRate()))
+		                     * Scale::input / Scale::unit / kCurveUnit;
+		sawLevel = fixed(level * (1.f - controls.waveform), Scale::feedback + 32);
+		squareLevel = fixed(level * 0.5f * controls.waveform, Scale::feedback + 32);
+		inputBias = (Scale::unit != 1.) ? fixed(kDirtBias / Scale::unit, Scale::feedback) : 0;
+	});
 }
 
 void Open303::setOversampling(int32_t oversampling) {
 	oversampling_ = oversampling;
-	filter.setSampleRate(oversampledRate());
-	highpass1.setup(OnePole::HIGHPASS, fishBass ? 12.f : 44.486f, oversampledRate());
+	setFilterRates();
 	// The decimator's state belongs to the old rate. The filter's coefficients jump to the new one.
-	decimator.reset();
+	decimatorState = {};
 	filterJump = true;
+}
+
+/// The ladder's settings that go by the resonance and its mode
+void Open303::setResonance() {
+	const float r = 0.01f * controls.resonance;
+	resonancePos = std::clamp(r, 0.f, 1.f);
+	resonanceSkewed = (1.f - std::exp(-3.f * r)) / (1.f - std::exp(-3.f));
+	const float s = resonanceSkewed;
+	const float hotAmount = controls.hiResonance ? resonancePos * resonancePos : 0.f;
+	withScale(controls.filterMode, [&](auto scale) {
+		using Scale = decltype(scale);
+		ladderSetup.resonance = fixed(s * feedbackHighpassGain / Scale::unit, 31);
+		ladderSetup.hot = fixed(hotAmount * Scale::unit / Scale::hotLimit, 20 - Scale::feedback - Scale::hotShift + 32);
+		const auto toFloat = (float)std::ldexp(Scale::output, -Scale::y);
+		if (Scale::output == LadderScale<FilterMode::LP18>::output) {
+			gainBase = toFloat;
+			gainPerK = 0.f;
+		}
+		else {
+			// (1 + r) (1 + r (k / 17 - 1)), in terms of the k with the resonance in it
+			gainBase = (1.f + s) * (1.f - s) * toFloat;
+			gainPerK = (1.f + s) * (1.f / 17.f) * toFloat * (float)std::ldexp(Scale::unit / feedbackHighpassGain, -24);
+		}
+	});
 }
 
 void Open303::setControls(Controls const& newControls) {
@@ -335,40 +569,72 @@ void Open303::applyControls(Controls const& newControls, bool all) {
 	auto changed = [](float a, float b) { return floatBits(a) != floatBits(b); };
 	const int32_t oversampling = (newControls.oversampling >= 2) ? 2 : 1;
 	const bool rateChanged = oversampling != oversampling_;
-	if (rateChanged) {
-		setOversampling(oversampling);
-	}
 	const bool driveChanged = all || rateChanged || changed(newControls.drive, controls.drive);
 	const bool decayChanged =
 	    all || changed(newControls.decay, controls.decay) || changed(newControls.accentDecay, controls.accentDecay);
 	const bool slideChanged = all || changed(newControls.slideTime, controls.slideTime);
 	const bool ampDecayChanged = all || changed(newControls.ampDecay, controls.ampDecay);
-	const bool envModChanged = all || changed(newControls.envMod, controls.envMod)
-	                           || changed(newControls.cutoff, controls.cutoff)
-	                           || newControls.fishRange != controls.fishRange;
-	bool resonanceChanged = changed(newControls.resonance, controls.resonance);
-	if (newControls.hiResonance != controls.hiResonance || newControls.fishRange != controls.fishRange) {
-		filterJump = true;
-	}
+	const bool cutoffChanged = all || changed(newControls.cutoff, controls.cutoff);
+	const bool envModChanged =
+	    cutoffChanged || changed(newControls.envMod, controls.envMod) || newControls.fishRange != controls.fishRange;
+	const bool modeChanged = newControls.filterMode != controls.filterMode;
+	const bool resonanceChanged = all || modeChanged || changed(newControls.resonance, controls.resonance)
+	                              || newControls.hiResonance != controls.hiResonance;
 	// Open303 applies these at once, so the filter jumps to them rather than gliding. The cutoff knob counts too, as it
 	// moves the envelope's scaling and offset.
-	if (resonanceChanged || changed(newControls.cutoff, controls.cutoff) || changed(newControls.envMod, controls.envMod)
-	    || newControls.filterMode != controls.filterMode) {
+	if (resonanceChanged || envModChanged) {
 		filterJump = true;
 	}
+	const bool fishChanged = newControls.fishRange != controls.fishRange;
+	const bool waveformChanged = changed(newControls.waveform, controls.waveform);
+	const bool mufflerChanged = newControls.muffler != controls.muffler;
+	const FilterMode oldMode = controls.filterMode;
 	controls = newControls;
-	if (resonanceChanged || !sounding) {
-		filter.setResonance(controls.resonance);
+	if (rateChanged) {
+		setOversampling(oversampling);
 	}
-	filter.setMode(controls.filterMode);
-	filter.setHot(controls.hiResonance);
-	filter.setLimited(controls.hiResonance || !isZero(controls.filterFm));
-	filter.setLowestCutoff(controls.fishRange ? 40.f : 200.f);
-	if (controls.fishRange != fishBass) {
+	if (fishChanged) {
 		setBass(controls.fishRange);
+	}
+	if (modeChanged) {
+		// The state carries over, in the new mode's units
+		double was = 0., wasFeedback = 0., wasInput = 0.;
+		withScale(oldMode, [&](auto scale) {
+			using Scale = decltype(scale);
+			was = std::ldexp(1., -Scale::y);
+			wasFeedback = std::ldexp(Scale::unit, -Scale::feedback);
+			wasInput = std::ldexp(Scale::unit / Scale::input, -Scale::feedback);
+		});
+		withScale(controls.filterMode, [&](auto scale) {
+			using Scale = decltype(scale);
+			// y1 is halved but on LP18
+			const double half = (oldMode == FilterMode::LP18)               ? 0.5
+			                    : (controls.filterMode == FilterMode::LP18) ? 2.
+			                                                                : 1.;
+			// One mode's loudest whistle can be more than the next has room for
+			auto carry = [&](int32_t y, double most) { return fixed(std::clamp(y * was, -most, most), Scale::y); };
+			ladder.y1 = carry((int32_t)(ladder.y1 * half), Scale::most);
+			ladder.y2 = carry(ladder.y2, Scale::most);
+			ladder.y3 = carry(ladder.y3, Scale::most);
+			ladder.y4 = carry(ladder.y4, Scale::mostLast);
+			ladder.low = fixed(ladder.low * wasFeedback / Scale::unit, Scale::feedback);
+			inputLow = fixed(inputLow * wasInput * Scale::input / Scale::unit, Scale::feedback);
+		});
+	}
+	if (resonanceChanged) {
+		setResonance();
+	}
+	if (modeChanged || waveformChanged) {
+		setInput();
+	}
+	if (cutoffChanged) {
+		cutoffPitch = std::log2(controls.cutoff);
 	}
 	if (driveChanged) {
 		setDrive(controls.drive);
+	}
+	if (driveChanged || resonanceChanged || mufflerChanged) {
+		setShaper();
 	}
 	if (decayChanged) {
 		mainEnvCoeff = std::exp(-1.f / (0.001f * (accented ? controls.accentDecay : controls.decay) * kSampleRate));
@@ -418,11 +684,38 @@ float Open303::noteToFrequency(int32_t note) const {
 void Open303::setDrive(float drive) {
 	// Up to 30 dB into the clipper, evenly in dB. At 0 a plain note peaks near 0.4, barely touching the curve, and an
 	// accent near 1.2. The level out undoes the gain while the clipper is soft, then levels off as it flattens, so the
-	// pattern's level holds, and 3 dB goes on top over the knob. The tone lowpass closes from 12 kHz to 4 kHz as it
-	// goes up, to keep the fizz down.
+	// pattern's level holds, and 3 dB goes on top over the knob.
 	driveIn = 0.4f * std::pow(10.f, 1.5f * drive);
 	driveOut = std::sqrt(1.f / (driveIn * driveIn) + 0.35f * 0.35f) * std::pow(10.f, 0.15f * drive);
-	driveToneCoeff = 1.f - std::exp(-2.f * kPiF * 12000.f * std::pow(1.f / 3.f, drive) / oversampledRate());
+}
+
+/// Everything the shaper needs that goes by the drive, the muffler, the filter and the rate
+void Open303::setShaper() {
+	ShaperSetup& s = shaperSetup;
+	const float limitWas = s.limit;
+	s.driven = isPositive(controls.drive);
+	s.muffled = controls.muffler != Muffler::OFF;
+	s.hard = controls.muffler == Muffler::HARD;
+	s.limit = s.hard ? 0.7f : 1.2f;
+	shaperState.muffler = (int32_t)((float)shaperState.muffler * (limitWas / s.limit));
+	const float perSample = 2.f * kPiF / oversampledRate();
+	s.driveLow = fixed(250.f * perSample, 32);
+	s.mufflerLow = fixed(200.f * perSample, 32);
+	// Drive's tone lowpass closes from 12 kHz to 4 kHz as it goes up, to keep the fizz down
+	s.tone = fixed(1.f - std::exp(-12000.f * std::pow(1.f / 3.f, controls.drive) * perSample), 31);
+	s.biasOut = limiter<kShaperBits>(clipCurve.data() + (1 << (kClipMagnitude - 1)), kShaperBias);
+	s.driveToMuffler = fixed(driveOut / s.limit, 32 + kShaperBits - (kShaperBits + 9));
+	s.gainOut = s.muffled ? std::ldexp(s.limit, -kShaperBits) : std::ldexp(driveOut, -(kShaperBits + 9));
+	const float gainIn = s.driven ? driveIn : 1.f / s.limit;
+	withScale(controls.filterMode, [&](auto scale) {
+		using Scale = decltype(scale);
+		s.levelIn = std::ldexp(gainIn, kShaperBits + 32 - Scale::shapeUp - Scale::shapeUpAfter);
+		// With filter FM the level is this one's by the ladder's output gain, which is in whole numbers too
+		s.levelInFm = s.levelIn * (float)std::ldexp(Scale::output, -Scale::y + 32 - Scale::outputGain);
+		const auto toWhole = (float)std::ldexp(1. / Scale::output, Scale::y + Scale::outputGain - 4);
+		s.gainBase = (int32_t)(gainBase * toWhole);
+		s.gainPerK = fixed(gainPerK * toWhole, 32);
+	});
 }
 
 void Open303::setAccentState(bool accent) {
@@ -433,7 +726,9 @@ void Open303::setAccentState(bool accent) {
 	mainEnvCoeff = std::exp(-1.f / (0.001f * (accent ? controls.accentDecay : controls.decay) * kSampleRate));
 	if (accent) {
 		// The FAST and SLOW sweeps hold the accent level past the note, as the sweep circuit's capacitor does. FAST
-		// kicks hard from rest, less with each accent close behind.
+		// kicks hard from rest, less with each accent close behind: it cools off over about a quarter second.
+		sweepFatigue *= std::exp((float)sinceAccent * (-1.f / (0.25f * kSampleRate)));
+		sinceAccent = 0;
 		sweepAmount = 0.01f * controls.accent;
 		sweepKickNow = (controls.sweepSpeed == SweepSpeed::FAST) ? 2.5f / (1.f + sweepFatigue) : 2.f;
 		sweepFatigue = std::min(sweepFatigue + 1.f, 4.f);
@@ -443,19 +738,20 @@ void Open303::setAccentState(bool accent) {
 	filterJump = true;
 }
 
+void Open303::clearFilters() {
+	ladder.y1 = ladder.y2 = ladder.y3 = ladder.y4 = ladder.low = 0;
+	inputLow = 0;
+	outputState = {};
+	decimatorState = {};
+	declickState = {};
+	shaperState = {};
+	fmLast = 0.f;
+}
+
 void Open303::triggerNote(int32_t note, bool accent) {
 	// Only start the filters afresh from silence, to avoid clicks. The oscillator runs free, as on a 303.
 	if (!sounding) {
-		filter.reset();
-		highpass1.reset();
-		highpass2.reset();
-		allpass.reset();
-		notch.reset();
-		decimator.reset();
-		ampDeClicker.reset();
-		driveLowIn = driveLowOut = driveTone = 0.f;
-		mufflerLow = 0.f;
-		fmLast = 0.f;
+		clearFilters();
 	}
 	setAccentState(accent);
 	// Devil Fish soft attack: plain notes fade in, accents stay instant
@@ -541,345 +837,827 @@ void Open303::reset() {
 	mainEnv = 0.f;
 	rc2 = 0.f;
 	phase = 0;
-	filter.reset();
-	highpass1.reset();
-	highpass2.reset();
-	allpass.reset();
-	notch.reset();
-	decimator.reset();
-	ampDeClicker.reset();
-	driveLowIn = driveLowOut = driveTone = 0.f;
-	mufflerLow = 0.f;
-	fmLast = 0.f;
+	clearFilters();
 	attackRamp = 1.f;
 	sweepFatigue = 0.f;
 	sweepAmount = 0.f;
 }
 
-template <FilterMode mode, int32_t oversampling, bool plain>
-void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
-	// Glide the cutoff across the buffer so turning the knob doesn't zipper
-	const int32_t size = (int32_t)buffer.size();
-	const float cutoffStep = (controls.cutoff - cutoffNow) / (float)size;
+// The ladder
 
-	// Drive: an overdrive pedal after the filter, run oversampled so it doesn't alias. The lows are cut 6 dB on the way
-	// into the clipper and put back after it, so the bass stays full but doesn't turn to mush, and accents, louder,
-	// bite first. A plain note peaks near 1 and an accent near 3.
-	constexpr float kDriveLowCut = 0.5f;
-	constexpr float kDriveLowCoeff = 2.f * kPiF * 250.f / (kSampleRate * oversampling);
-	const bool driven = isPositive(controls.drive);
-	const float drivePre = driveIn;
-	const float drivePost = driveOut;
-	const float toneCoeff = driveToneCoeff;
-	float lowIn = driveLowIn;
-	float lowOut = driveLowOut;
-	float tone = driveTone;
+namespace {
+/// The same number, worked out before what comes after it: the ladder is one long chain of sums that each wait for the
+/// last, and the compiler would otherwise put the parts that could be done early into the chain
+[[gnu::always_inline]] inline int32_t first(int32_t x) {
+#if defined(__arm__)
+	asm("" : "+r"(x));
+#endif
+	return x;
+}
 
-	// Fully saw or fully square only needs the one wavetable
-	const float blend = controls.waveform;
-	const bool sawOnly = isZero(blend);
-	const bool squareOnly = floatBits(blend) == floatBits(1.f);
-	const float sawLevel = 1.f - blend;
-	const float squareLevel = 0.5f * blend;
+/// The four poles, each with the next one's load on it. y1 is held halved. bias comes off the input.
+template <typename L>
+[[gnu::always_inline]] inline void poles(L& s, int32_t y0, int32_t bias, int32_t b) {
+	const int32_t to1 = first(s.y2 - (s.y1 << 1) - bias);
+	const int32_t to2 = first(s.y3 - (s.y2 << 1));
+	const int32_t to3 = first(s.y4 - (s.y3 << 1));
+	s.y1 = mla(s.y1, b, y0 + to1);
+	s.y2 = mla(s.y2, b, to2 + (s.y1 << 1));
+	s.y3 = mla(s.y3, b, s.y2 + to3);
+	s.y4 = mla(s.y4, b, s.y3 - (s.y4 << 1));
+}
+
+/// One pass round the ladder: the input in, and the pole the output is taken from out. special: with the high
+/// resonance's extra feedback, and the safety limiter in the CLASSIC and LP18 loops, which are linear (with filter FM
+/// as well, where the feedback could otherwise run away).
+template <FilterMode mode, typename Special, typename L>
+[[gnu::always_inline]] inline int32_t ladderStep(Special special, L& s, int32_t in, int32_t b, int32_t k,
+                                                 int32_t lowCoeff, int32_t hot, const int32_t* clip) {
+	using Scale = LadderScale<mode>;
+	constexpr auto limit = [](double level, int32_t bits) consteval {
+		return (int32_t)(level * (double)(1LL << (bits + 32 - 29)) + 0.5); // limiter<20>()'s 1.0 has 29
+	};
+	if constexpr (mode == FilterMode::DIRT) {
+		// The classic ladder, with the input and the resonance meeting in a saturating stage, as at a diode ladder's
+		// input pair. A plain note sits in the soft part of the curve, and loud resonance squashes and growls instead
+		// of ringing clean. In units of 1.5, the clip is where the number itself is held, and the cubic x - x^3 / 3.
+		const int32_t before = first(in + s.low);
+		const int32_t bent = mul(s.y4 << 3, k);
+		const int32_t feedback = bent - s.low;
+		const int32_t x = saturate<Scale::feedback + 1>(before - bent) << 7;
+		s.low = mla(s.low, feedback, lowCoeff);
+		int32_t y0 = mul(x, 0x60000000 - (mul(x, x) << 3));
+		if (special) {
+			// The extra feedback goes round the saturating stage, so the whistle can't squash the note there
+			y0 -= mul(limiter<20>(clip, mul(saturate<32 - Scale::hotShift>(feedback) << Scale::hotShift, hot)),
+			          limit(Scale::hotLimit, Scale::y));
+		}
+		poles(s, y0, kDirtBiasOut, b);
+		return s.y4;
+	}
+	else if constexpr (mode == FilterMode::CLASSIC) {
+		int32_t feedback = mul(s.y4 << 3, k) - s.low;
+		s.low = mla(s.low, feedback, lowCoeff);
+		if (special) {
+			feedback += mul(limiter<20>(clip, mul(saturate<32 - Scale::hotShift>(feedback) << Scale::hotShift, hot)),
+			                limit(Scale::hotLimit, Scale::feedback));
+		}
+		int32_t y0 = in - feedback;
+		if (special) {
+			y0 = mul(limiter<20>(clip, y0), limit(2., Scale::y));
+		}
+		else {
+			y0 = saturate<32 - (Scale::y - Scale::feedback)>(y0) << (Scale::y - Scale::feedback);
+		}
+		poles(s, y0, 0, b);
+		return s.y4;
+	}
+	else {
+		int32_t feedback = mul(s.y4 << 2, k) - s.low;
+		s.low = mla(s.low, feedback, lowCoeff);
+		if (special) {
+			feedback += mul(limiter<20>(clip, mul(saturate<32 - Scale::hotShift>(feedback) << Scale::hotShift, hot)),
+			                limit(Scale::hotLimit, Scale::feedback));
+		}
+		int32_t y0 = in - feedback;
+		if (special) {
+			y0 = mul(limiter<20>(clip, y0 >> 1), limit(0.25, Scale::y));
+		}
+		else {
+			y0 = saturate<32 - 1 - (Scale::y - Scale::feedback)>(y0) << (Scale::y - Scale::feedback);
+		}
+		s.y1 = mla(s.y1, b, (y0 - s.y1) << 1);
+		s.y2 = mla(s.y2, b, (s.y1 - s.y2) << 1);
+		s.y3 = mla(s.y3, b, (s.y2 - s.y3) << 1);
+		s.y4 = mla(s.y4, b, (s.y3 - s.y4) << 1);
+		return s.y3;
+	}
+}
+
+[[gnu::always_inline]] inline int32_t within(int32_t x, int32_t lowest, int32_t highest) {
+	return std::min(std::max(x, lowest), highest);
+}
+} // namespace
+
+/// The ladder over n output samples. Its coefficients are worked out for the last of every four and glide there from
+/// the last ones, or from the first sample's if it's to jump. kEnds gets the k at the start and after every four.
+template <FilterMode mode, int32_t oversampling, typename Special>
+[[gnu::noinline]] void Open303::runLadder(Special special, Ladder& state, LadderSetup const& setup,
+                                          const int32_t* pitch, const int32_t* in, int32_t* out, int32_t* kEnds,
+                                          int32_t n, bool jump) {
+	Ladder s = state;
+	const Coefficients* const table = coefficients[mode == FilterMode::LP18];
+	const int32_t* const clip = clipCurve.data() + (1 << (kClipMagnitude - 1));
+	const int32_t lowCoeff = setup.lowCoeff;
+	const int32_t hot = setup.hot;
+	*kEnds++ = s.k;
+	while (n > 0) {
+		const int32_t now = std::min(n, kControlInterval);
+		Coefficients to = coefficientsAt(table, pitch[now - 1]);
+		to.k = mul(to.k, setup.resonance);
+		int32_t bStep = to.b - s.b;
+		int32_t kStep = to.k - s.k;
+		if (jump) [[unlikely]] {
+			Coefficients from = coefficientsAt(table, pitch[0]);
+			from.k = mul(from.k, setup.resonance);
+			// The first sample lands on it. The step before that may be out of range, but only for as long as it takes
+			// to be added back on; the output's gain has it held.
+			const int32_t steps = std::max<int32_t>(now - 1, 1);
+			bStep = (to.b - from.b) / steps;
+			kStep = (to.k - from.k) / steps;
+			s.b = (int32_t)((uint32_t)from.b - (uint32_t)bStep);
+			s.k = (int32_t)((uint32_t)from.k - (uint32_t)kStep);
+			kEnds[-1] = (int32_t)std::clamp<int64_t>((int64_t)from.k - kStep, 0, INT32_MAX);
+			jump = false;
+		}
+		else if (now == kControlInterval) [[likely]] {
+			bStep >>= 2;
+			kStep >>= 2;
+		}
+		else {
+			bStep /= now;
+			kStep /= now;
+		}
+		for (int32_t i = 0; i < now; i++) {
+			s.b = (int32_t)((uint32_t)s.b + (uint32_t)bStep);
+			s.k = (int32_t)((uint32_t)s.k + (uint32_t)kStep);
+#pragma GCC unroll 2
+			for (int32_t j = 0; j < oversampling; j++) {
+				*out++ = ladderStep<mode>(special, s, *in++, s.b, s.k, lowCoeff, hot, clip);
+			}
+		}
+		s.b = to.b;
+		s.k = to.k;
+		*kEnds++ = to.k;
+		pitch += now;
+		n -= now;
+	}
+	state = s;
+}
+
+// What comes after the ladder
+
+namespace {
+/// How far the ladder's output goes up on its way into Shaper, and how far after the level's been put on
+struct ShapeShifts {
+	int32_t up, after;
+};
+[[gnu::always_inline]] constexpr ShapeShifts shapeShifts(FilterMode mode) {
+	switch (mode) {
+	case FilterMode::CLASSIC:
+		return {LadderScale<FilterMode::CLASSIC>::shapeUp, LadderScale<FilterMode::CLASSIC>::shapeUpAfter};
+	case FilterMode::LP18:
+		return {LadderScale<FilterMode::LP18>::shapeUp, LadderScale<FilterMode::LP18>::shapeUpAfter};
+	default:
+		return {LadderScale<FilterMode::DIRT>::shapeUp, LadderScale<FilterMode::DIRT>::shapeUpAfter};
+	}
+}
+
+/// Drive and the muffler, after the VCA: a sample at a time at the ladder's rate, so they don't alias, in whole
+/// numbers. What comes in has 19 bits below the point, in units of the muffler's limit if drive is off.
+struct Shaper {
+	ShaperSetup setup;
+	ShaperState state;
+	const int32_t* clip;
+
+	/// Drive: an overdrive pedal after the filter. The lows are cut 6 dB on the way into the clipper and put back after
+	/// it, so the bass stays full but doesn't turn to mush, and accents, louder, bite first. A plain note peaks near 1
+	/// and an accent near 3. The clipper is a tanh-like soft clip with an offset for even harmonics (the offset's DC is
+	/// taken back out, so silence stays silent). It comes out with 28 bits.
+	[[gnu::always_inline]] int32_t drive(int32_t x) {
+		state.lowIn = mla(state.lowIn, x - state.lowIn, setup.driveLow);
+		x = limiter<kShaperBits>(clip, x - (state.lowIn >> 1) + kShaperBias);
+		x += (state.lowOut >> 1) - setup.biasOut;
+		state.lowOut = mla(state.lowOut, x - state.lowOut, setup.driveLow);
+		state.tone = mla(state.tone, (x - state.tone) << 1, setup.tone);
+		return state.tone;
+	}
+
+	/// The muffler's clipper, on what's left above its bass split: the bass goes round it. A plain note's top end peaks
+	/// near 0.9 and an accent's near 2.8: SOFT rounds off from about 0.6, so it barely touches plain notes and squashes
+	/// accents, and HARD squares off at 0.7 for the buzz.
+	template <bool hard>
+	[[gnu::always_inline]] int32_t muffle(int32_t x) {
+		state.muffler = mla(state.muffler, x - state.muffler, setup.mufflerLow);
+		x -= state.muffler;
+		return state.muffler + (hard ? saturate<kShaperBits + 1>(x) : limiter<kShaperBits>(clip, x) >> 9);
+	}
+
+	/// Whichever are on
+	[[gnu::always_inline]] int32_t operator()(int32_t x) {
+		if (setup.driven) {
+			x = drive(x);
+		}
+		if (setup.muffled) {
+			if (setup.driven) {
+				x = mul(x, setup.driveToMuffler);
+			}
+			x = setup.hard ? muffle<true>(x) : muffle<false>(x);
+		}
+		return x;
+	}
+};
+
+/// Each sample's share of the way from one k to the next, for a block of this many (up to four)
+[[gnu::always_inline]] inline float32x4_t shares(int32_t n) {
+	const float32x4_t oneToFour = {1.f, 2.f, 3.f, 4.f};
+	constexpr std::array<float, 5> kShare{0.f, 1.f, 1.f / 2.f, 1.f / 3.f, 1.f / 4.f};
+	return vmulq_n_f32(oneToFour, kShare[std::min<int32_t>(n, 4)]);
+}
+
+/// The decimator, a pair of samples in, the earlier first, and one out, as two floats to be summed
+struct DecimatorState {
+	float32x4_t earlier, later;
+	[[gnu::always_inline]] float32x2_t operator()(float32x2_t x) {
+		const float32x4_t sum = vaddq_f32(earlier, later);
+		step(x);
+		return vmla_f32(vpadd_f32(vget_low_f32(sum), vget_high_f32(sum)), vld1_f32(kDecimator.direct.data()), x);
+	}
+	[[gnu::always_inline]] void step(float32x2_t x) {
+		earlier = vmlaq_f32(vmulq_lane_f32(vld1q_f32(kDecimator.inToPole.data()), x, 0), earlier,
+		                    vld1q_f32(kDecimator.pole.data()));
+		later = vmlaq_f32(vmulq_lane_f32(vld1q_f32(kDecimator.inToPole.data() + 4), x, 1), later,
+		                  vld1q_f32(kDecimator.pole.data() + 4));
+	}
+};
+
+/// The decimator and the output's filters for one output sample: for filter FM, which needs each before the next, and
+/// for what's left over from a run of fours
+template <int32_t oversampling>
+struct OneSample {
+	DecimatorState decimator;
+	float32x4_t filters;
+	OutputFilters const& f;
+
+	/// What they bring to the next sample, which can be worked out before it comes
+	float32x2_t ahead, decimatorAhead;
+	[[gnu::always_inline]] void lookAhead() {
+		const float32x4_t fromState = vmulq_f32(filters, vld1q_f32(f.stateToOut1.data()));
+		ahead = vpadd_f32(vget_low_f32(fromState), vget_high_f32(fromState));
+		ahead = vpadd_f32(ahead, ahead);
+		if constexpr (oversampling == 2) {
+			const float32x4_t sum = vaddq_f32(decimator.earlier, decimator.later);
+			decimatorAhead = vpadd_f32(vget_low_f32(sum), vget_high_f32(sum));
+			decimatorAhead = vpadd_f32(decimatorAhead, decimatorAhead);
+		}
+	}
+
+	/// x: the sample, or the pair of them
+	[[gnu::always_inline]] float32x2_t operator()(float32x2_t x) {
+		if constexpr (oversampling == 2) {
+			const float32x2_t direct = vmul_f32(vld1_f32(kDecimator.direct.data()), x);
+			decimator.step(x);
+			x = vadd_f32(vpadd_f32(direct, direct), decimatorAhead);
+		}
+		const float32x2_t out = vmla_f32(ahead, x, vld1_dup_f32(&f.inToOut1));
+		float32x4_t next = vmulq_lane_f32(vld1q_f32(f.stateToState1[0].data()), vget_low_f32(filters), 0);
+		next = vmlaq_lane_f32(next, vld1q_f32(f.stateToState1[1].data()), vget_low_f32(filters), 1);
+		next = vmlaq_lane_f32(next, vld1q_f32(f.stateToState1[2].data()), vget_high_f32(filters), 0);
+		next = vmlaq_lane_f32(next, vld1q_f32(f.stateToState1[3].data()), vget_high_f32(filters), 1);
+		filters = vmlaq_lane_f32(next, vld1q_f32(f.inToState1.data()), x, 0);
+		lookAhead();
+		return out;
+	}
+};
+/// Onto what's there
+[[gnu::always_inline]] inline void addTo(int32_t* buffer, float32x2_t x) {
+	vst1_lane_s32(buffer, vadd_s32(vld1_dup_s32(buffer), vcvt_s32_f32(x)), 0);
+}
+} // namespace
+
+/// Drive and the muffler over a stretch of the ladder's output, with the ladder's gain and the VCA put on first
+template <int32_t oversampling>
+[[gnu::noinline]] void Open303::shape(int32_t* y, const float* amp, const int32_t* kEnds, int32_t n) {
+	alignas(16) std::array<int32_t, kStretch * oversampling> levels;
+	const float32x2_t scale = vdup_n_f32(shaperSetup.levelIn);
+	const float32x4_t base = vdupq_n_f32(gainBase);
+	const float32x2_t perK = vdup_n_f32(gainPerK);
+	for (int32_t i = 0; i < n; i += 4) {
+		const float32x2_t k = vcvt_f32_s32(vld1_s32(kEnds + (i >> 2)));
+		const float32x4_t kNow =
+		    vmlaq_lane_f32(vdupq_lane_f32(k, 0), shares(n - i), vsub_f32(vdup_lane_f32(k, 1), k), 0);
+		const float32x4_t level = vmulq_f32(vmlaq_lane_f32(base, kNow, perK, 0), vld1q_f32(amp + i));
+		const int32x4_t whole = vcvtq_s32_f32(vmulq_lane_f32(level, scale, 0));
+		if constexpr (oversampling == 2) {
+			const int32x4x2_t each = vzipq_s32(whole, whole);
+			vst1q_s32(levels.data() + 2 * i, each.val[0]);
+			vst1q_s32(levels.data() + 2 * i + 4, each.val[1]);
+		}
+		else {
+			vst1q_s32(levels.data() + i, whole);
+		}
+	}
+
+	Shaper shaper{shaperSetup, shaperState, clipCurve.data() + (1 << (kClipMagnitude - 1))};
+	const auto [up, after] = shapeShifts(controls.filterMode);
+	const int32_t* const end = levels.data() + n * oversampling;
+	const int32_t* level = levels.data();
+	int32_t* at = y;
+	if (shaper.setup.driven) {
+		do {
+			*at = shaper.drive(mul(*at << up, *level++) << after);
+			at++;
+		} while (level != end);
+	}
+	else {
+		do {
+			*at = mul(*at << up, *level++) << after;
+			at++;
+		} while (level != end);
+	}
+	if (shaper.setup.muffled) {
+		const int32_t* const last = at;
+		auto muffle = [&](auto hard) __attribute__((always_inline)) {
+			at = y;
+			do {
+				const int32_t x = shaper.setup.driven ? mul(*at, shaper.setup.driveToMuffler) : *at;
+				*at++ = shaper.muffle<hard.value>(x);
+			} while (at != last);
+		};
+		if (shaper.setup.hard) {
+			muffle(std::true_type{});
+		}
+		else {
+			muffle(std::false_type{});
+		}
+	}
+	shaperState = shaper.state;
+}
+
+/// The gain, the decimator, the output's filters and the VCA
+template <int32_t oversampling>
+[[gnu::noinline]] void Open303::output(const int32_t* in, const float* amp, const int32_t* kEnds, float gainBase,
+                                       float gainPerK, int32_t* buffer, int32_t n, float gain) {
+	OutputFilters const& f = outputFilters[fishBass];
+	OneSample<oversampling> one{
+	    {vld1q_f32(decimatorState.data()), vld1q_f32(decimatorState.data() + 4)}, vld1q_f32(outputState.data()), f};
+	alignas(16) std::array<float, (kStretch + 4) * oversampling> x;
+	const int32_t fours = n & ~3;
+	const float32x4_t base = vdupq_n_f32(gainBase);
+	const float32x2_t perK = vdup_n_f32(gainPerK);
+
+	for (int32_t i = 0; i < n; i += 4) {
+		// The ladder's output gain goes by its k, and glides with it
+		const float32x2_t k = vcvt_f32_s32(vld1_s32(kEnds + (i >> 2)));
+		const float32x4_t kNow =
+		    vmlaq_lane_f32(vdupq_lane_f32(k, 0), shares(n - i), vsub_f32(vdup_lane_f32(k, 1), k), 0);
+		const float32x4_t level = vmlaq_lane_f32(base, kNow, perK, 0);
+		if constexpr (oversampling == 2) {
+			const float32x4x2_t each = vzipq_f32(level, level);
+			vst1q_f32(x.data() + 2 * i, vmulq_f32(vcvtq_f32_s32(vld1q_s32(in + 2 * i)), each.val[0]));
+			vst1q_f32(x.data() + 2 * i + 4, vmulq_f32(vcvtq_f32_s32(vld1q_s32(in + 2 * i + 4)), each.val[1]));
+		}
+		else {
+			vst1q_f32(x.data() + i, vmulq_f32(vcvtq_f32_s32(vld1q_s32(in + i)), level));
+		}
+	}
+
+	if constexpr (oversampling == 2) {
+		for (int32_t i = 0; i < fours; i += 4) {
+			const float* pair = x.data() + 2 * i;
+			const float32x2_t a = one.decimator(vld1_f32(pair));
+			const float32x2_t b = one.decimator(vld1_f32(pair + 2));
+			const float32x2_t c = one.decimator(vld1_f32(pair + 4));
+			const float32x2_t d = one.decimator(vld1_f32(pair + 6));
+			vst1q_f32(x.data() + i, vcombine_f32(vpadd_f32(a, b), vpadd_f32(c, d)));
+		}
+	}
+
+	// Allpass, highpass and notch, then the VCA
+	float32x2_t last = vdup_n_f32(fmLast);
+	const float32x2_t gains = vdup_n_f32(gain);
+	for (int32_t i = 0; i < fours; i += 4) {
+		const float32x4_t v = vld1q_f32(x.data() + i);
+		const float32x4_t s = one.filters;
+		float32x4_t out = vmulq_lane_f32(vld1q_f32(f.stateToOut[0].data()), vget_low_f32(s), 0);
+		float32x4_t next = vmulq_lane_f32(vld1q_f32(f.stateToState[0].data()), vget_low_f32(s), 0);
+		out = vmlaq_lane_f32(out, vld1q_f32(f.stateToOut[1].data()), vget_low_f32(s), 1);
+		next = vmlaq_lane_f32(next, vld1q_f32(f.stateToState[1].data()), vget_low_f32(s), 1);
+		out = vmlaq_lane_f32(out, vld1q_f32(f.stateToOut[2].data()), vget_high_f32(s), 0);
+		next = vmlaq_lane_f32(next, vld1q_f32(f.stateToState[2].data()), vget_high_f32(s), 0);
+		out = vmlaq_lane_f32(out, vld1q_f32(f.stateToOut[3].data()), vget_high_f32(s), 1);
+		next = vmlaq_lane_f32(next, vld1q_f32(f.stateToState[3].data()), vget_high_f32(s), 1);
+		out = vmlaq_lane_f32(out, vld1q_f32(f.inToOut[0].data()), vget_low_f32(v), 0);
+		next = vmlaq_lane_f32(next, vld1q_f32(f.inToState[0].data()), vget_low_f32(v), 0);
+		out = vmlaq_lane_f32(out, vld1q_f32(f.inToOut[1].data()), vget_low_f32(v), 1);
+		next = vmlaq_lane_f32(next, vld1q_f32(f.inToState[1].data()), vget_low_f32(v), 1);
+		out = vmlaq_lane_f32(out, vld1q_f32(f.inToOut[2].data()), vget_high_f32(v), 0);
+		next = vmlaq_lane_f32(next, vld1q_f32(f.inToState[2].data()), vget_high_f32(v), 0);
+		out = vmlaq_lane_f32(out, vld1q_f32(f.inToOut[3].data()), vget_high_f32(v), 1);
+		one.filters = vmlaq_lane_f32(next, vld1q_f32(f.inToState[3].data()), vget_high_f32(v), 1);
+		out = vmulq_f32(out, vld1q_f32(amp + i));
+		last = vget_high_f32(out);
+		const int32x4_t whole = vcvtq_s32_f32(vmulq_lane_f32(out, gains, 0));
+		vst1q_s32(buffer + i, vaddq_s32(vld1q_s32(buffer + i), whole));
+	}
+
+	if (fours != n) [[unlikely]] {
+		one.lookAhead();
+		for (int32_t i = fours; i < n; i++) {
+			const float* at = x.data() + ((oversampling == 2) ? fours * 2 + (i - fours) * 2 : i);
+			last = vmul_f32(one((oversampling == 2) ? vld1_f32(at) : vld1_dup_f32(at)), vld1_dup_f32(amp + i));
+			last = vdup_lane_f32(last, 0);
+			addTo(buffer + i, vmul_f32(last, gains));
+		}
+	}
+	vst1_lane_f32(&fmLast, last, 1);
+	vst1q_f32(decimatorState.data(), one.decimator.earlier);
+	vst1q_f32(decimatorState.data() + 4, one.decimator.later);
+	vst1q_f32(outputState.data(), one.filters);
+}
+
+/// The ladder and everything after it, a sample at a time, with the filter FM: the VCA's output into the cutoff, at
+/// audio rate
+template <int32_t oversampling, typename Mode, typename Shaped>
+[[gnu::noinline]] void Open303::runWithFm(Mode mode, Shaped isShaped, const float* amp, const int32_t* pitch,
+                                          const int32_t* in, int32_t* buffer, int32_t n, float gain) {
+	OneSample<oversampling> one{{vld1q_f32(decimatorState.data()), vld1q_f32(decimatorState.data() + 4)},
+	                            vld1q_f32(outputState.data()),
+	                            outputFilters[fishBass]};
+	const Coefficients* const table = coefficients[mode == FilterMode::LP18];
+	const int32_t* const clip = clipCurve.data() + (1 << (kClipMagnitude - 1));
+	const LadderSetup setup = ladderSetup;
+	Ladder s = ladder;
+	auto step = [&](int32_t x, int32_t b, int32_t k) __attribute__((always_inline)) {
+		constexpr std::true_type special;
+		if (mode == FilterMode::DIRT) {
+			return ladderStep<FilterMode::DIRT>(special, s, x, b, k, setup.lowCoeff, setup.hot, clip);
+		}
+		if (mode == FilterMode::CLASSIC) {
+			return ladderStep<FilterMode::CLASSIC>(special, s, x, b, k, setup.lowCoeff, setup.hot, clip);
+		}
+		return ladderStep<FilterMode::LP18>(special, s, x, b, k, setup.lowCoeff, setup.hot, clip);
+	};
+	Shaper shaper{shaperSetup, shaperState, clip};
+	const ShapeShifts shifts = shapeShifts(mode);
+	alignas(16) std::array<int32_t, kStretch> levels;
+	if (isShaped) {
+		// The VCA comes before the shaper, which is in whole numbers
+		const float32x2_t scale = vdup_n_f32(shaper.setup.levelInFm);
+		for (int32_t i = 0; i < n; i += 4) {
+			vst1q_s32(levels.data() + i, vcvtq_s32_f32(vmulq_lane_f32(vld1q_f32(amp + i), scale, 0)));
+		}
+	}
+	const float32x2_t base = vdup_n_f32(isShaped ? shaper.setup.gainOut : gainBase);
+	const float32x2_t perK = vdup_n_f32(gainPerK);
+	const float32x2_t gains = vdup_n_f32(gain);
+	const float32x2_t depth = vdup_n_f32(controls.filterFm * kPitchScale);
+	float32x2_t last = vdup_n_f32(fmLast);
+	one.lookAhead();
+	for (int32_t i = 0; i < n; i++) {
+		// At most 8 octaves either way
+		const int32_t swing = saturate<25>(vget_lane_s32(vcvt_s32_f32(vmul_f32(last, depth)), 0));
+		static_assert(kPitchScale == (float)(1 << (24 - 3)));
+		const Coefficients c = coefficientsAt(table, within(pitch[i] + swing, setup.lowest, setup.highest));
+		const int32_t k = mul(c.k, setup.resonance);
+		int32_t level = 0;
+		if (isShaped) {
+			level = mul(mla(shaper.setup.gainBase, k, shaper.setup.gainPerK) << 4, levels[i]);
+		}
+		auto sample = [&]() __attribute__((always_inline)) {
+			int32_t y = step(*in++, c.b, k);
+			if (isShaped) {
+				y = shaper(mul(y << shifts.up, level) << shifts.after);
+			}
+			return y;
+		};
+		int32x2_t y = vdup_n_s32(sample());
+		if constexpr (oversampling == 2) {
+			const int32_t later = sample();
+			y = vset_lane_s32(later, y, 1);
+		}
+		const float32x2_t outGain = isShaped ? base : vmla_f32(base, perK, vcvt_f32_s32(vdup_n_s32(k)));
+		last = one(vmul_f32(vcvt_f32_s32(y), outGain));
+		if (!isShaped) {
+			last = vmul_f32(last, vld1_dup_f32(amp + i));
+		}
+		addTo(buffer + i, vmul_f32(last, gains));
+		s.b = c.b;
+		s.k = k;
+	}
+	vst1_lane_f32(&fmLast, last, 0);
+	vst1q_f32(decimatorState.data(), one.decimator.earlier);
+	vst1q_f32(decimatorState.data() + 4, one.decimator.later);
+	vst1q_f32(outputState.data(), one.filters);
+	shaperState = shaper.state;
+	ladder = s;
+}
+
+// What comes before it
+
+/// The amplitude, with the declicker on it, and the ladder's cutoff as a table position, for each of n samples (and up
+/// to the next four)
+[[gnu::noinline]] void Open303::envelopes(int32_t n, Glide const& glide, float* amp, int32_t* pitch) {
+	// Each envelope is an exponential, so four samples of it are its value times four powers, kept until they change
+	if (floatBits(mainEnvCoeff) != floatBits(mainPowerOf)) [[unlikely]] {
+		mainPowerOf = mainEnvCoeff;
+		float power = 1.f;
+		float sweep = 0.f;
+		for (int32_t i = 0; i < 4; i++) {
+			mainPowers[i] = power *= mainEnvCoeff;
+			sweepOfMain[i] = sweep = sweepCoeffs.normal * sweep + (1.f - sweepCoeffs.normal) * power;
+		}
+	}
+	const float ampCoeff = ampNoteOn ? ampDecayCoeff : ampReleaseCoeff;
+	if (floatBits(ampCoeff) != floatBits(ampPowerOf)) [[unlikely]] {
+		ampPowerOf = ampCoeff;
+		float power = 1.f;
+		for (float& p : ampPowers) {
+			p = power *= 1.f - ampCoeff;
+		}
+	}
+	const float target = ampNoteOn ? controls.ampSustain : 0.f;
+	if (ampAttackPending) {
+		// Jumps to 1 on the first sample
+		ampEnv = target + (1.f - target) / ampPowers[0];
+		ampAttackPending = false;
+	}
 
 	// Devil Fish. The accent sweep: off, Open303's (NORMAL), or a charge that outlasts the note (FAST, SLOW).
-	enum : uint8_t { kSweepOff, kSweepNormal, kSweepHeld } sweepMode =
-	    !controls.accentSweep                         ? kSweepOff
-	    : controls.sweepSpeed == SweepSpeed::NORMAL ? kSweepNormal
-	                                                  : kSweepHeld;
-	const bool fast = controls.sweepSpeed == SweepSpeed::FAST;
-	const float sweepKick = sweepKickNow;
-	const bool accentOn = isPositive(accentGain); // Set by the note, so tested here rather than every sample
-	const float sweepUp = fast ? sweepCoeffs.upFast : sweepCoeffs.upSlow;
-	const float sweepDown = fast ? sweepCoeffs.downFast : sweepCoeffs.downSlow;
-	// The FAST sweep cools off over about a quarter second: -1 / (250 ms) in log2 per sample
-	constexpr float kFatigueLog2 = -1.4426950f / (0.25f * kSampleRate);
+	const bool accentOn = isPositive(accentGain);
+	const bool sweepHeld = controls.accentSweep && controls.sweepSpeed != SweepSpeed::NORMAL;
+	const bool sweepNormal = controls.accentSweep && !sweepHeld;
+	const float32x4_t sweepPowers = sweepNormal ? vld1q_f32(sweepCoeffs.normalPowers.data()) : vdupq_n_f32(1.f);
+	const float32x4_t fromMain = (sweepNormal && accentOn) ? vld1q_f32(sweepOfMain.data()) : vdupq_n_f32(0.f);
 	// The VCA: the main envelope lifts it, and more on an accent while the sweep circuit is in
-	const float vcaEnvelope = 0.45f + ((sweepMode != kSweepOff) ? 4.f * accentGain : 0.f);
+	const float vcaEnvelope = ampNoteOn ? 0.45f + (controls.accentSweep ? 4.f * accentGain : 0.f) : 0.f;
+	const float32x4_t vca = vdupq_n_f32(vcaEnvelope);
+
+	// The cutoff in octaves: the knob's, the main envelope's and, on accents, its smoothed copy's. In table positions.
+	const float rateOctaves = (oversampling_ == 2) ? 16.4284908f : 15.4284908f; // log2 of the ladder's rate
+	const float base = glide.from - rateOctaves - (float)kLowestPitch - envScaler * envOffset;
+	const float32x4_t oneToFour = {1.f, 2.f, 3.f, 4.f};
+	const float32x4_t start = vdupq_n_f32(base * kPitchScale);
+	const float32x4_t mainOctaves = vdupq_n_f32(envScaler * kPitchScale);
+	const float32x4_t sweepOctaves = vdupq_n_f32((sweepHeld     ? sweepAmount
+	                                              : sweepNormal ? accentGain
+	                                                            : 0.f)
+	                                             * kPitchScale);
+	// Filter FM has its own say after this, so they're held to the table there
+	const bool fmOn = !isZero(controls.filterFm);
+	const int32x4_t lowest = vdupq_n_s32(fmOn ? INT32_MIN : ladderSetup.lowest);
+	const int32x4_t highest = vdupq_n_s32(fmOn ? INT32_MAX : ladderSetup.highest);
+
+	const bool gliding = !isZero(glide.perSample);
+
 	// Filter tracking, from the note through the slide, centred on C2 as on the Devil Fish's bottom octave
 	const bool tracking = !isZero(controls.tracking);
-	// Filter FM from the VCA's output, at audio rate, so the coefficients are worked out every sample
-	const bool fmOn = !isZero(controls.filterFm);
-	const float fmDepth = controls.filterFm;
-	const Muffler muffler = controls.muffler;
-	const bool muffled = muffler != Muffler::OFF;
-	constexpr float kMufflerCoeff = 2.f * kPiF * 200.f / (kSampleRate * oversampling);
-	float mLow = mufflerLow;
+	float slew = pitchSlew;
 
-	// The state the oversampled loop works on, in locals so it can stay in registers. It goes back at the end.
-	uint32_t phaseNow = phase;
-	uint32_t increment = phaseIncrement;
-	OnePole inputHighpass = highpass1;
-	TeeBeeFilter ladder = filter;
-	HalfbandDecimator decimatorNow = decimator;
-	float amp = lastAmp;
+	const float32x4_t mainPow = vld1q_f32(mainPowers.data());
+	const float32x4_t ampPow = vld1q_f32(ampPowers.data());
+	const float32x4_t targets = vdupq_n_f32(target);
+	float32x2_t mainNow = vdup_n_f32(mainEnv); // These three are in the top lane
+	float32x2_t away = vdup_n_f32(ampEnv - target);
+	float32x2_t sweepNow = vdup_n_f32(rc2);
+	float32x2_t state = vld1_f32(declickState.data());
 
-	// The plain loop's amplitude: the note steady through the buffer, so its decay or release as one sum. A note just
-	// started jumps to 1, held there for its first sample by a coefficient of 0.
-	const float ampTarget = ampNoteOn ? controls.ampSustain : 0.f;
-	const float ampCoeff = ampNoteOn ? ampDecayCoeff : ampReleaseCoeff;
-	const float vcaAmount = ampNoteOn ? vcaEnvelope : 0.f;
-	float ampCoeffNow = ampCoeff;
-	if (plain && ampAttackPending) {
-		ampEnv = 1.f;
-		ampAttackPending = false;
-		ampCoeffNow = 0.f;
-	}
-	// And the one wave it reads, at the level the general loop gives it
-	const wavetables::Wave waveOnly = sawOnly ? wavetables::SAW : wavetables::SQUARE;
-	const float waveLevel = sawOnly ? 1.f : 0.5f;
-	Biquad deClicker = ampDeClicker;
-	OnePole allpassNow = allpass;
-	OnePole highpass2Now = highpass2;
-	Biquad notchNow = notch;
+	// Most of the time none of these is on, and the loop below is one straight line
+	const bool more = gliding || sweepHeld || tracking || isBelow(attackRamp, 1.f);
 
-	constexpr int32_t fracBits = 32 - wavetables::kLengthMagnitude;
-	int32_t* sample = buffer.data();
-
-	for (int32_t done = 0; done < size;) {
-		const int32_t n = std::min(kControlInterval, size - done);
-
-		// The cutoff, from the main envelope and, on accents, its smoothed copy, through the block. It moves slowly, so
-		// the filter coefficients are worked out for the block's last sample only, and glide there from the last
-		// block's.
-		std::array<float, kControlInterval> envelope;
-		std::array<float, kControlInterval> cutoffs; // Each sample's, for the filter FM
-		float firstCutoff = 0.f;
-		float exponent = 0.f;
-		const float trackExp = tracking ? controls.tracking * std::log2(pitchSlew * (1.f / 65.406f)) : 0.f;
-		for (int32_t i = 0; i < n; i++) {
-			cutoffNow += cutoffStep;
-			mainEnv *= mainEnvCoeff;
-			float sweep = 0.f;
-			if (sweepMode == kSweepNormal) {
-				rc2 = (accentOn ? mainEnv : 0.f) * (1.f - rc2Coeff) + rc2Coeff * rc2;
-				sweep = accentGain * rc2;
+	for (int32_t i = 0; i < n; i += 4) {
+		const float32x4_t main = vmulq_lane_f32(mainPow, mainNow, 1);
+		const float32x4_t fall = vmulq_lane_f32(ampPow, away, 1);
+		float32x4_t octaves = vmlaq_f32(start, main, mainOctaves);
+		float32x4_t level = vmlaq_f32(vaddq_f32(targets, fall), main, vca);
+		float32x4_t sweep = vmlaq_lane_f32(vmulq_lane_f32(sweepPowers, sweepNow, 1), fromMain, mainNow, 1);
+		if (more) [[unlikely]] {
+			const int32_t now = std::min<int32_t>(n - i, 4);
+			if (gliding) {
+				const float32x4_t way =
+				    vmulq_n_f32(vaddq_f32(vdupq_n_f32((float)(glide.done + i)), oneToFour), glide.perSample);
+				octaves = vmlaq_f32(octaves, way, vmlaq_n_f32(vdupq_n_f32(glide.linear), way, glide.square));
 			}
-			else if (sweepMode == kSweepHeld) {
-				float target = accentOn ? sweepKick * mainEnv : 0.f;
-				const float fromTarget = rc2 - target; // Below the target (sign set): charging
-				rc2 = target + ((floatBits(fromTarget) < 0) ? sweepUp : sweepDown) * fromTarget;
-				sweep = sweepAmount * rc2;
+			if (sweepHeld) {
+				// Below the target: charging
+				const bool fast = controls.sweepSpeed == SweepSpeed::FAST;
+				const float up = fast ? sweepCoeffs.upFast : sweepCoeffs.upSlow;
+				const float down = fast ? sweepCoeffs.downFast : sweepCoeffs.downSlow;
+				std::array<float, 4> each;
+				vst1q_f32(each.data(), main);
+				float charge = vget_lane_f32(sweepNow, 1);
+				for (float& e : each) {
+					const float to = accentOn ? sweepKickNow * e : 0.f;
+					const float from = charge - to;
+					charge = to + ((floatBits(from) < 0) ? up : down) * from;
+					e = charge;
+				}
+				sweep = vld1q_f32(each.data());
 			}
-			envelope[i] = mainEnv;
-			exponent = envScaler * (mainEnv - envOffset) + sweep + trackExp;
-			if (fmOn) {
-				cutoffs[i] = cutoffNow * fastExp2(exponent);
+			if (tracking) {
+				if (floatBits(slew) != floatBits(trackPitchOf)) {
+					trackPitchOf = slew;
+					trackPitch = std::log2(slew * (1.f / 65.406f));
+				}
+				octaves = vaddq_f32(octaves, vdupq_n_f32(controls.tracking * trackPitch * kPitchScale));
+				for (int32_t k = 0; k < now; k++) {
+					slew = oscFreq + pitchSlewCoeff * (slew - oscFreq);
+				}
 			}
-			if (i == 0 && filterJump) {
-				firstCutoff = cutoffNow * fastExp2(exponent);
+			if (isBelow(attackRamp, 1.f)) {
+				// The soft attack
+				const float32x4_t ramp = vmlaq_n_f32(vdupq_n_f32(attackRamp), oneToFour, attackStep);
+				level = vmulq_f32(level, vminq_f32(ramp, vdupq_n_f32(1.f)));
+				attackRamp = std::min(1.f, attackRamp + (float)now * attackStep);
 			}
 		}
-		if (isPositive(sweepFatigue)) {
-			sweepFatigue *= fastExp2((float)n * kFatigueLog2);
-		}
-		done += n;
+		octaves = vmlaq_f32(octaves, sweep, sweepOctaves);
+		vst1q_s32(pitch + i, vminq_s32(vmaxq_s32(vcvtq_s32_f32(octaves), lowest), highest));
 
-		if (fmOn) {
-			filterJump = false;
+		float32x2_t next = vmul_lane_f32(vld1_f32(declicker.stateToState[0].data()), state, 0);
+		next = vmla_lane_f32(next, vld1_f32(declicker.stateToState[1].data()), state, 1);
+		next = vmla_lane_f32(next, vld1_f32(declicker.inToState[0].data()), vget_low_f32(level), 0);
+		next = vmla_lane_f32(next, vld1_f32(declicker.inToState[1].data()), vget_low_f32(level), 1);
+		next = vmla_lane_f32(next, vld1_f32(declicker.inToState[2].data()), vget_high_f32(level), 0);
+		next = vmla_lane_f32(next, vld1_f32(declicker.inToState[3].data()), vget_high_f32(level), 1);
+		float32x4_t out = vmulq_lane_f32(vld1q_f32(declicker.stateToOut[0].data()), state, 0);
+		out = vmlaq_lane_f32(out, vld1q_f32(declicker.stateToOut[1].data()), state, 1);
+		out = vmlaq_lane_f32(out, vld1q_f32(declicker.inToOut[0].data()), vget_low_f32(level), 0);
+		out = vmlaq_lane_f32(out, vld1q_f32(declicker.inToOut[1].data()), vget_low_f32(level), 1);
+		out = vmlaq_lane_f32(out, vld1q_f32(declicker.inToOut[2].data()), vget_high_f32(level), 0);
+		out = vmlaq_lane_f32(out, vld1q_f32(declicker.inToOut[3].data()), vget_high_f32(level), 1);
+		vst1q_f32(amp + i, out);
+
+		if (n - i >= 4) [[likely]] {
+			state = next;
+			mainNow = vget_high_f32(main);
+			away = vget_high_f32(fall);
+			sweepNow = vget_high_f32(sweep);
 		}
 		else {
-			const float lastCutoff = cutoffNow * fastExp2(exponent);
-			// Asked of filter rather than ladder, which has the same settings, so ladder never has its address taken
-			TeeBeeFilter::Coefficients target = filter.coefficientsFor(lastCutoff);
-			if (filterJump) {
-				ladder.jumpTo(filter.coefficientsFor(firstCutoff), target, n);
-				filterJump = false;
+			// Cut short, to three or fewer: everything as it was at the last of them
+			const int32_t at = n - i - 1;
+			auto pick = [at](float32x4_t from) {
+				std::array<float, 4> each;
+				vst1q_f32(each.data(), from);
+				return vdup_n_f32(each[at]);
+			};
+			mainNow = pick(main);
+			away = pick(fall);
+			sweepNow = pick(sweep);
+			std::array<float, 4> in;
+			std::array<float, 2> s;
+			vst1q_f32(in.data(), level);
+			vst1_f32(s.data(), state);
+			for (int32_t k = 0; k <= at; k++) {
+				declicker.one(in[k], s[0], s[1]);
+			}
+			state = vld1_f32(s.data());
+		}
+	}
+	vst1_lane_f32(&mainEnv, mainNow, 1);
+	vst1_lane_f32(&rc2, sweepNow, 1);
+	vst1_f32(declickState.data(), state);
+	vst1_lane_f32(&ampEnv, vadd_f32(away, vdup_n_f32(target)), 1);
+	lastAmp = amp[n - 1];
+}
+
+namespace {
+/// A wave, or two of them mixed, through the input's highpass
+template <bool two>
+[[gnu::always_inline]] inline int32_t* playWave(int32_t* out, int32_t count, const int32_t* waveA, const int32_t* waveB,
+                                                int32_t levelA, int32_t levelB, uint32_t& phase, uint32_t step,
+                                                int32_t& state, int32_t lowCoeff, int32_t bias) {
+	constexpr int32_t kIndexShift = 32 - wavetables::kLengthMagnitude;
+	uint32_t at = phase;
+	int32_t low = state;
+	const int32_t* const end = out + count;
+	do {
+		const uint32_t index = at >> kIndexShift;
+		const int32_t way = (at >> (kIndexShift - 15)) & 32767;
+		at += step;
+		int32_t x = mul(readCurve(waveA[index], way), levelA);
+		if constexpr (two) {
+			x = mla(x, readCurve(waveB[index], way), levelB);
+		}
+		x -= low;
+		low = mla(low, x, lowCoeff);
+		*out++ = x + bias;
+	} while (out != end);
+	phase = at;
+	state = low;
+	return out;
+}
+} // namespace
+
+/// The oscillator and the input's highpass, as the ladder takes it
+[[gnu::noinline]] void Open303::oscillator(int32_t* out, int32_t n) {
+	constexpr int32_t kIndexShift = 32 - wavetables::kLengthMagnitude;
+	const float perHz = (oversampling_ == 2) ? 4294967296.f / (kSampleRate * 2) : 4294967296.f / kSampleRate;
+	const int32_t oversampling = oversampling_;
+	const int32_t lowCoeff = inputLowCoeff;
+	const int32_t bias = inputBias;
+	const int32_t sawIn = sawLevel;
+	const int32_t squareIn = squareLevel;
+	uint32_t at = phase;
+	uint32_t step = phaseIncrement;
+	int32_t low = inputLow;
+
+	// Like Open303: choose the table from the increment, with an octave of headroom. At 2x that keeps the harmonics
+	// between 22 and 44 kHz, for the decimator to take off. 1x has no decimator, so the octave holds them under 22 kHz:
+	// from 11 kHz at the bottom of each octave.
+	auto play = [&](int32_t count) {
+		const int32_t octave = (31 - __builtin_clz(step | 1)) - kIndexShift;
+		const int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
+		const int32_t* const wave = wavetables::tables[(squareIn != 0) ? wavetables::SQUARE : wavetables::SAW][table];
+		if (sawIn == 0 || squareIn == 0) {
+			// Fully saw or fully square only needs the one wavetable
+			out = playWave<false>(out, count, wave, wave, sawIn + squareIn, 0, at, step, low, lowCoeff, bias);
+		}
+		else {
+			out = playWave<true>(out, count, wave, wavetables::tables[wavetables::SAW][table], squareIn, sawIn, at,
+			                     step, low, lowCoeff, bias);
+		}
+	};
+	auto inRange = [](float hz) { return isPositive(hz) && isBelow(hz, 20000.f); };
+
+	if (std::abs(floatBits(pitchSlew) - floatBits(oscFreq)) < 32) [[likely]] {
+		// Not sliding, or within a hair of there
+		if (floatBits(pitchSlew) != floatBits(oscFreq) || floatBits(oscFreq) != floatBits(incrementOf)
+		    || oversampling != incrementRate) {
+			pitchSlew = oscFreq;
+			incrementOf = oscFreq;
+			incrementRate = oversampling;
+			if (inRange(oscFreq)) {
+				step = (uint32_t)(oscFreq * perHz);
+			}
+		}
+		play(n * oversampling);
+	}
+	else {
+		incrementOf = 0.f;
+		while (n > 0) {
+			// Through the slide in straight lines of four samples
+			const int32_t now = std::min(n, kControlInterval);
+			const float from = pitchSlew;
+			for (int32_t i = 0; i < now; i++) {
+				pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
+			}
+			if (inRange(from) && inRange(pitchSlew)) {
+				const auto start = (int32_t)(from * perHz);
+				const int32_t change = ((int32_t)(pitchSlew * perHz) - start) / now;
+				step = (uint32_t)start;
+				for (int32_t i = 0; i < now; i++) {
+					step += (uint32_t)change;
+					play(oversampling);
+				}
 			}
 			else {
-				ladder.glideTo(target, n);
+				if (inRange(pitchSlew)) {
+					step = (uint32_t)(pitchSlew * perHz);
+				}
+				play(now * oversampling);
 			}
-		}
-
-		if constexpr (plain) {
-			// The same sums in the same order as the general loop below, with every switch the plain case leaves off
-			// taken out, so the whole sample is one run of code with no branches for the A9 to schedule across.
-			// Amplitude: the note's decay, or the release (the same sum with a target of 0), and on the first sample of
-			// a note a coefficient of 0, which leaves the envelope on the 1 it starts at.
-			for (int32_t i = 0; i < n; i++) {
-				ampEnv += ampCoeffNow * (ampTarget - ampEnv);
-				ampCoeffNow = ampCoeff;
-				amp = deClicker.process(ampEnv + vcaAmount * envelope[i]);
-
-				pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
-				if (isPositive(pitchSlew) && isBelow(pitchSlew, 20000.f)) {
-					increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * oversampling)));
-				}
-				int32_t octave = (31 - __builtin_clz(increment | 1)) - (32 - wavetables::kLengthMagnitude);
-				int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
-				const float* wave = wavetables::tables[waveOnly][table];
-
-				ladder.step();
-				float out = 0.f;
-				float x0 = 0.f; // At 2x, the earlier of the pair for the decimator
-#pragma GCC unroll 2
-				for (int32_t j = 0; j < oversampling; j++) {
-					int32_t index = phaseNow >> fracBits;
-					float frac = (float)(phaseNow & ((1u << fracBits) - 1)) * (1.f / (1u << fracBits));
-					phaseNow += increment;
-					float x = waveLevel * readTable(wave, index, frac);
-					x = inputHighpass.process(-x);
-					x = ladder.process<mode, true>(x);
-					if constexpr (oversampling > 1) {
-						if (j == 0) {
-							x0 = x;
-						}
-						else {
-							out = decimatorNow.process(x0, x);
-						}
-					}
-					else {
-						out = x;
-					}
-				}
-				out = allpassNow.process(out);
-				out = highpass2Now.process(out);
-				out = notchNow.process(out);
-				out *= amp;
-				fmLast = out;
-				out *= gain;
-				*sample++ += toInt32Saturated(out);
-			}
-		}
-		else {
-			for (int32_t i = 0; i < n; i++) {
-				// Oscillator pitch, through the slide
-				pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
-				if (isPositive(pitchSlew) && isBelow(pitchSlew, 20000.f)) {
-					increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * oversampling)));
-				}
-
-				// Amplitude
-				if (ampAttackPending) {
-					ampEnv = 1.f;
-					ampAttackPending = false;
-				}
-				else if (ampNoteOn) {
-					ampEnv += ampDecayCoeff * (controls.ampSustain - ampEnv);
-				}
-				else {
-					ampEnv -= ampReleaseCoeff * ampEnv;
-				}
-				amp = ampEnv;
-				if (ampNoteOn) {
-					amp += vcaEnvelope * envelope[i];
-				}
-				if (isBelow(attackRamp, 1.f)) {
-					attackRamp = clampTo(attackRamp + attackStep, 0.f, 1.f);
-					amp *= attackRamp;
-				}
-				amp = ampDeClicker.process(amp);
-
-				// Like Open303: choose the table from the increment, with an octave of headroom. At 2x that keeps the
-				// harmonics between 22 and 44 kHz, for the decimator to take off. 1x has no decimator, so the octave
-				// holds them under 22 kHz: from 11 kHz at the bottom of each octave.
-				int32_t octave = (31 - __builtin_clz(increment | 1)) - (32 - wavetables::kLengthMagnitude);
-				int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
-				const float* saw = wavetables::tables[wavetables::SAW][table];
-				const float* square = wavetables::tables[wavetables::SQUARE][table];
-
-				if (fmOn) {
-					float swing = clampTo(fmDepth * fmLast, -8.f, 8.f);
-					TeeBeeFilter::Coefficients c = filter.coefficientsFor(cutoffs[i] * fastExp2(swing));
-					ladder.jumpTo(c, c, 1);
-				}
-				ladder.step();
-				float out = 0.f;
-				float x0 = 0.f; // At 2x, the earlier of the pair for the decimator
-				for (int32_t j = 0; j < oversampling; j++) {
-					int32_t index = phaseNow >> fracBits;
-					float frac = (float)(phaseNow & ((1u << fracBits) - 1)) * (1.f / (1u << fracBits));
-					phaseNow += increment;
-					if (sawOnly) {
-						out = readTable(saw, index, frac);
-					}
-					else if (squareOnly) {
-						out = 0.5f * readTable(square, index, frac);
-					}
-					else {
-						out = sawLevel * readTable(saw, index, frac) + squareLevel * readTable(square, index, frac);
-					}
-					out = inputHighpass.process(-out);
-					out = ladder.process<mode>(out);
-					if (driven) {
-						float x = out * amp * drivePre;
-						lowIn += kDriveLowCoeff * (x - lowIn);
-						x = overdrive(x - kDriveLowCut * lowIn);
-						x += kDriveLowCut * lowOut;
-						lowOut += kDriveLowCoeff * (x - lowOut);
-						tone += toneCoeff * (x - tone);
-						out = tone * drivePost;
-					}
-					else if (muffled) {
-						out *= amp;
-					}
-					if (muffled) {
-						// The bass goes round the clipper
-						mLow += kMufflerCoeff * (out - mLow);
-						float high = out - mLow;
-						high = (muffler == Muffler::HARD) ? muffle<Muffler::HARD>(high) : muffle<Muffler::SOFT>(high);
-						out = mLow + high;
-					}
-					if constexpr (oversampling > 1) {
-						if (j == 0) {
-							x0 = out;
-						}
-						else {
-							out = decimatorNow.process(x0, out);
-						}
-					}
-				}
-				out = allpass.process(out);
-				out = highpass2.process(out);
-				out = notch.process(out);
-				if (!driven && !muffled) {
-					out *= amp;
-				}
-				fmLast = out;
-				out *= gain;
-				*sample++ += toInt32Saturated(out);
-			}
+			n -= now;
 		}
 	}
-
-	if constexpr (plain) {
-		ampDeClicker = deClicker;
-		allpass = allpassNow;
-		highpass2 = highpass2Now;
-		notch = notchNow;
-	}
-	phase = phaseNow;
-	phaseIncrement = increment;
-	highpass1 = inputHighpass;
-	filter = ladder;
-	decimator = decimatorNow;
-	lastAmp = amp;
-	driveLowIn = lowIn;
-	driveLowOut = lowOut;
-	driveTone = tone;
-	mufflerLow = mLow;
-	cutoffNow = controls.cutoff;
+	phase = at;
+	phaseIncrement = step;
+	inputLow = low;
 }
 
 template <int32_t oversampling>
-void Open303::renderAt(std::span<int32_t> buffer, float gain) {
-	// Plain: what a stock 303 patch uses. Anything else takes the general loop. Only at 2x: at 1x the plain loop saves
-	// too little to be worth another 10 KB of code.
-	const float blend = controls.waveform;
-	const bool plain = oversampling > 1 && !isPositive(controls.drive) && controls.muffler == Muffler::OFF
-	                   && !controls.hiResonance && isZero(controls.filterFm) && !isBelow(attackRamp, 1.f)
-	                   && (isZero(blend) || floatBits(blend) == floatBits(1.f));
-	auto run = [&](auto modeTag) {
-		constexpr FilterMode mode = decltype(modeTag)::value;
-		if constexpr (oversampling > 1) {
-			if (plain) {
-				renderVoice<mode, oversampling, true>(buffer, gain);
-				return;
+void Open303::renderStretch(int32_t* buffer, int32_t n, float gain, Glide const& glide) {
+	std::array<float, kStretch> amp;
+	std::array<int32_t, kStretch> pitch;
+	std::array<int32_t, kStretch * oversampling> in;
+	envelopes(n, glide, amp.data(), pitch.data());
+	oscillator(in.data(), n);
+	// At 2x, where it usually is, there's a loop for each way of having it, and at 1x they share, to keep the code
+	// small
+	const bool fm = !isZero(controls.filterFm);
+	const bool isShaped = shaperSetup.driven || shaperSetup.muffled;
+	if constexpr (oversampling == 1) {
+		if (fm) {
+			runWithFm<1>(controls.filterMode, isShaped, amp.data(), pitch.data(), in.data(), buffer, n, gain);
+			return;
+		}
+	}
+	std::array<int32_t, kStretch / kControlInterval + 1> kEnds;
+	auto run = [&](auto mode) {
+		auto ladderFor = [&](auto special) {
+			runLadder<mode.value, oversampling>(special, ladder, ladderSetup, pitch.data(), in.data(), in.data(),
+			                                    kEnds.data(), n, filterJump);
+		};
+		if constexpr (oversampling == 1) {
+			ladderFor(controls.hiResonance);
+		}
+		else if (fm) {
+			if (isShaped) {
+				runWithFm<2>(mode, std::true_type{}, amp.data(), pitch.data(), in.data(), buffer, n, gain);
+			}
+			else {
+				runWithFm<2>(mode, std::false_type{}, amp.data(), pitch.data(), in.data(), buffer, n, gain);
 			}
 		}
-		renderVoice<mode, oversampling, false>(buffer, gain);
+		else if (controls.hiResonance) {
+			ladderFor(std::true_type{});
+		}
+		else {
+			ladderFor(std::false_type{});
+		}
 	};
-	switch (filter.mode()) {
+	switch (controls.filterMode) {
 	case FilterMode::CLASSIC:
 		run(std::integral_constant<FilterMode, FilterMode::CLASSIC>{});
 		break;
@@ -890,18 +1668,50 @@ void Open303::renderAt(std::span<int32_t> buffer, float gain) {
 		run(std::integral_constant<FilterMode, FilterMode::DIRT>{});
 		break;
 	}
+	filterJump = false;
+	if (!fm) {
+		if (isShaped) {
+			shape<oversampling>(in.data(), amp.data(), kEnds.data(), n);
+			amp.fill(1.f); // It's had it
+			output<oversampling>(in.data(), amp.data(), kEnds.data(), shaperSetup.gainOut, 0.f, buffer, n, gain);
+		}
+		else {
+			output<oversampling>(in.data(), amp.data(), kEnds.data(), gainBase, gainPerK, buffer, n, gain);
+		}
+	}
 }
 
 void Open303::render(std::span<int32_t> buffer, float gain) {
 	if (!sounding || !wavetables::built()) {
 		return;
 	}
+	auto left = (int32_t)buffer.size();
+	int32_t* out = buffer.data();
+	sinceAccent = std::min<int32_t>(sinceAccent, 1 << 24) + left;
 
-	if (oversampling_ == 2) {
-		renderAt<2>(buffer, gain);
+	// Glide the cutoff across the buffer so turning the knob doesn't zipper: evenly in Hz, so in octaves it's a curve,
+	// through its middle
+	Glide glide{.from = cutoffPitch};
+	if (floatBits(controls.cutoff) != floatBits(cutoffNow)) [[unlikely]] {
+		const float from = std::log2(cutoffNow);
+		const float middle = std::log2(0.5f * (cutoffNow + controls.cutoff));
+		glide = {.from = from,
+		         .linear = (4.f * middle - 3.f * from - cutoffPitch) * kPitchScale,
+		         .square = (2.f * from + 2.f * cutoffPitch - 4.f * middle) * kPitchScale,
+		         .perSample = 1.f / (float)left};
+		cutoffNow = controls.cutoff;
 	}
-	else {
-		renderAt<1>(buffer, gain);
+	while (left > 0) {
+		const int32_t n = std::min(left, kStretch);
+		if (oversampling_ == 2) {
+			renderStretch<2>(out, n, gain, glide);
+		}
+		else {
+			renderStretch<1>(out, n, gain, glide);
+		}
+		glide.done += n;
+		out += n;
+		left -= n;
 	}
 
 	// Gone quiet, so stop rendering until the next note
