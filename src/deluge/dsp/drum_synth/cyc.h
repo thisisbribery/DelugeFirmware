@@ -198,6 +198,7 @@ public:
 		int16_t index, levelB, levelC;
 	};
 	struct ToneCoefs {
+		float restHz, indexHz, burstHz; ///< Its highest partial, and what the index and the burst put on that
 		Keep indexKeep, burstKeep;
 		int16_t index, burst; ///< Phase modulation depths, a quarter of them
 	};

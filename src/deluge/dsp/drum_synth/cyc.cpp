@@ -251,6 +251,10 @@ inline void rise(const int16_t* __restrict x, int16_t* __restrict out, int32_t n
 constexpr float kHoldKnob = 0.995f;
 /// An engine whose highest partials that matter are under this is made at half the sample rate
 constexpr float kHalfRateHz = 8000.f;
+/// The same for Cyc Tone and Cyc Chord, and for Cyc Perc, whose drive and feedback put more above those: over these,
+/// their top octave comes within 40 dB of the rest
+constexpr float kDullHz = 2500.f;
+constexpr float kDullPercHz = 1900.f;
 
 /// A voice ends once its level is below -60 dB, fading out over a chunk so it doesn't click
 constexpr float kEndLevel = 1e-3f;
@@ -950,7 +954,7 @@ CYC_SMALL void preparePerc(Voice& v, const Ctx& c) {
 		v.p_.inc[i] = c.incFor(c.hz * ratios[i]);
 		p.sweep[i] = sweepFor(c.hz * ratios[i], depth, c.maxHz, fall, c.sr);
 	}
-	v.p_.half = c.hz * (std::max(1.26f, (p.levelC != 0) ? ratios[2] : 0.f) + 1.f) * (1.f + 0.5f * depth) < kHalfRateHz;
+	v.p_.half = c.hz * (std::max(1.26f, (p.levelC != 0) ? ratios[2] : 0.f) + 1.f) * (1.f + 0.5f * depth) < kDullPercHz;
 }
 
 [[gnu::noinline]] void renderPerc(Voice& v, int16_t* __restrict out, int32_t n, bool half) {
@@ -1049,10 +1053,14 @@ CYC_SMALL void prepareTone(Voice& v, const Ctx& c) {
 	    (contourKnob < 1.f) ? 1.f : decayFor(expf(interp(kToneContourKnob, kToneIndexTime, contourKnob)), c.sr));
 	p.burst = fixed16(burst * 0.25f, 16);
 	p.burstKeep = keepFor(decayFor(interp(kToneSweepKnob, kToneBurstTime, sweepKnob), c.sr));
-	v.p_.half = c.hz + modHz * (2.f + 6.28f * (index + burst)) < kHalfRateHz;
+	// The half rate, once the modulation is down to what fits it
+	p.restHz = c.hz + modHz * 2.f;
+	p.indexHz = modHz * 6.28f * index * 4.6566129e-10f; // of an envelope in q31
+	p.burstHz = modHz * 6.28f * burst * 4.6566129e-10f;
+	v.p_.half = p.restHz < kDullHz;
 }
 
-void settleTone(Voice& v) {
+bool settleTone(Voice& v) {
 	auto& d = v.s_.tone;
 	// The modulation moves the carrier's phase by up to idx cycles
 	constexpr float kGone = goneFor(Kind::TONE) / (kToneLevel * 6.2831853f * kToneMaxIndex);
@@ -1062,6 +1070,8 @@ void settleTone(Voice& v) {
 	if (under(d.burstEnv, kGone)) {
 		d.burstEnv = 0;
 	}
+	const auto& p = v.p_.e.tone;
+	return p.restHz + p.indexHz * static_cast<float>(d.indexEnv) + p.burstHz * static_cast<float>(d.burstEnv) < kDullHz;
 }
 
 [[gnu::noinline]] void renderTone(Voice& v, int16_t* __restrict out, int32_t n, bool half) {
@@ -1220,9 +1230,9 @@ CYC_SMALL void prepareChord(Voice& v, const Ctx& c) {
 	// envelope
 	auto fits = [&](float env) {
 		return fb * env < kChordFed
-		       && top * (1.f + ((odd > 0.f) ? 2.f + 12.57f * odd * env : 0.f) + 25.f * fb * env) < kHalfRateHz;
+		       && top * (1.f + ((odd > 0.f) ? 2.f + 12.57f * odd * env : 0.f) + 25.f * fb * env) < kDullHz;
 	};
-	v.p_.half = top < kHalfRateHz;
+	v.p_.half = top < kDullHz;
 	float env = 1.f;
 	while (env > 1e-3f && !fits(env)) {
 		env *= 0.7f;
@@ -1829,8 +1839,7 @@ bool settle(Voice& v, Kind kind) {
 		settlePerc(v);
 		return true;
 	case Kind::TONE:
-		settleTone(v);
-		return true;
+		return settleTone(v);
 	case Kind::CHORD:
 		return settleChord(v);
 	case Kind::VSNR:
