@@ -30,10 +30,11 @@ enum class Range : uint8_t { LO, R32, R16, R8, R4, R2, NUM };
 /// serves them all; the first unison part to render fills it, the ladder empties it.
 struct FilterFm {
 	static constexpr int32_t kMaxSamples = 128;
-	alignas(16) std::array<float, kMaxSamples> octaves;
+	alignas(16) std::array<float, kMaxSamples + 4> octaves;
 	int32_t numSamples = 0; ///< 0 = nothing waiting
 	bool held = false;      ///< The modulation is slow: the first is for the whole buffer
-	bool coarse = false;    ///< One for every four samples, their mean
+	bool coarse = false;    ///< One for every four samples, their mean (and the last twice)
+	bool slower = false;    ///< and every eight would do
 };
 extern FilterFm filterFm;
 
