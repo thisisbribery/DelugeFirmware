@@ -1746,56 +1746,25 @@ void Voice::start(Kind kind, uint32_t phaseIncrement, float sampleRate) {
 	finished_ = false;
 }
 
-void Voice::renderAdd(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples,
-                      int32_t amplitude, int32_t amplitudeIncrement) {
+void Voice::make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples) {
 	if (pendingTrigger_ || kind != kind_) {
 		const bool trigger = pendingTrigger_;
 		pendingTrigger_ = false;
-		carried_ = 0; // what's left of the last note's group goes
 		if (!trigger && kind_ == Kind::NUM_KINDS) {
+			std::fill(out, out + numSamples, 0);
 			return;
 		}
 		start(kind, phaseIncrement, sampleRate);
 	}
-	if (finished_ && carried_ == 0) {
+	if (finished_) {
+		std::fill(out, out + numSamples, 0);
 		return;
 	}
 	if (!preparedFor(kind, phaseIncrement, sampleRate)) {
 		prepare(kind, phaseIncrement, sampleRate);
 	}
 	// The voice runs in groups of four samples counted from the note's start, so its envelopes can step and its
-	// oscillators run four at a time, and sound the same at any host block size: a group split by the host's blocks is
-	// rendered whole and the rest carried to the next call.
-	alignas(16) std::array<int32_t, kChunk + 16> buf;
-	while (numSamples > 0) {
-		const int32_t n = std::min(numSamples, kChunk);
-		int32_t have = carried_;
-		std::copy(carry_.begin(), carry_.begin() + have, buf.begin());
-		if (have < n) {
-			const int32_t more = (n - have + 3) & ~3;
-			renderGroups(buf.data() + have, more);
-			have += more;
-		}
-		carried_ = have - n;
-		std::copy(buf.begin() + n, buf.begin() + have, carry_.begin());
-		for (int32_t i = n; (i & 7) != 0; i++) {
-			buf[i] = 0; // the output stage runs eight at a time
-		}
-		// Level trim, then drive after the envelopes, so the tail cleans up as it dies away
-		static constexpr std::array<float, 4> kStill{1.f, 1.f, 1.f, 1.f};
-		(p_.driven ? whole::output<true> : whole::output<false>)(buf.data(), out, n, p_.trim * kPerOne, kStill, 1.f,
-		                                                         p_.driveGain, amplitude, amplitudeIncrement);
-		amplitude += amplitudeIncrement * n;
-		out += n;
-		numSamples -= n;
-	}
-}
-
-void Voice::renderGroups(int32_t* out, int32_t numSamples) {
-	if (finished_) {
-		std::fill(out, out + numSamples, 0);
-		return;
-	}
+	// oscillators run four at a time, and sound the same whatever numSamples is
 	alignas(16) std::array<int32_t, kRoom> buf;
 	while (numSamples > 0) {
 		const int32_t offset = static_cast<int32_t>(pos_ % kChunk);
@@ -1856,7 +1825,10 @@ void Voice::renderGroups(int32_t* out, int32_t numSamples) {
 		// Punch eases off to nothing in about a fifth of a second, then costs nothing
 		s_.punchEnv =
 		    (p_.punch && s_.punchEnv > 1e-3f) ? punch(buf.data(), n, s_.punchEnv, p_.punchCoef4, p_.trim) : 0.f;
-		std::copy(buf.begin(), buf.begin() + n, out);
+		// Level trim, then drive after the envelopes, so the tail cleans up as it dies away
+		static constexpr std::array<float, 4> kStill{1.f, 1.f, 1.f, 1.f};
+		(p_.driven ? whole::output<true, false> : whole::output<false, false>)(buf.data(), out, n, p_.trim * kPerOne,
+		                                                                       kStill, 1.f, p_.driveGain);
 		pos_ += n;
 		out += n;
 		numSamples -= n;

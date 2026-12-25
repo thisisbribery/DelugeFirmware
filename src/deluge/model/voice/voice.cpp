@@ -922,13 +922,13 @@ namespace {
 	return sound.getSmoothedPatchedParamValue(params::LOCAL_OSC_A_VOLUME + s, paramManager) != -2147483648;
 }
 
-/// Puts the samples a drum synth engine that works ahead (BRINGS) has made already in the buffer, if it has as many:
+/// Puts the samples a drum synth engine that works ahead (BRINGS, the kits') has made in the buffer, if it has as many:
 /// all there is to do for it in most renders, with nothing worked out about pitch or controls. False, and nothing done,
 /// if not.
 [[gnu::always_inline]] inline bool putMadeAhead(const VoiceUnisonPartSource& part, const Source& source,
                                                 int32_t* buffer, int32_t numSamples, int32_t amplitude,
                                                 int32_t amplitudeIncrement) {
-	if (!part.active || part.ringsVoice == nullptr || part.drumVoice == nullptr) {
+	if (!part.active || part.drumVoice == nullptr) {
 		return false;
 	}
 	const bool probing = deluge::cpu_meter::probing();

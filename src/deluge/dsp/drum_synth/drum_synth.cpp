@@ -81,27 +81,6 @@ uint32_t toPhaseIncrement(float f) {
 	return sineWaveSmall[index] * strength1 + sineWaveSmall[index + 1] * strength2;
 }
 
-/// Add a chunk of an engine's q31 output into out at the Deluge's amplitude, which steps on by amplitudeIncrement
-/// before each sample: halved, which leaves it q30 like the LXR engines', then up 2 bits. Four at a time where there's
-/// NEON (to within 3 of the 2^31 scale of the one at a time sum).
-void addAtAmplitude(int32_t* out, const int32_t* in, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement) {
-	int32_t i = 0;
-#if defined(__ARM_NEON)
-	int32x4_t amps = vaddq_s32(vdupq_n_s32(amplitude), vmulq_n_s32(int32x4_t{1, 2, 3, 4}, amplitudeIncrement));
-	const int32x4_t step = vdupq_n_s32(amplitudeIncrement * 4);
-	for (; i + 4 <= n; i += 4) {
-		// (x * a) >> 31, the same as ((x >> 1) * a >> 32) << 2 but for its last two bits
-		vst1q_s32(out + i, vaddq_s32(vld1q_s32(out + i), vqdmulhq_s32(vld1q_s32(in + i), amps)));
-		amps = vaddq_s32(amps, step);
-	}
-	amplitude += amplitudeIncrement * i;
-#endif
-	for (; i < n; i++) {
-		amplitude += amplitudeIncrement;
-		out[i] += multiply_32x32_rshift32(in[i] >> 1, amplitude) << 2;
-	}
-}
-
 /// Full-range triangle, starting at its lowest point
 [[gnu::always_inline]] inline int32_t triangle(uint32_t phase) {
 	const uint32_t folded = std::min<uint32_t>((phase >= 0x80000000u) ? -phase : phase, 0x7FFFFFFFu);
@@ -1439,6 +1418,10 @@ void Voice::renderMetal(int32_t* __restrict out, int32_t n) {
 
 void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
                    uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
+	// Before updateSettings() takes note of them. (The kits have no switches on control slots for it to miss.)
+	const bool moving = !isSynthEngine(settings_.engine)
+	                    && (basePhaseIncrement != madePitch_
+	                        || !sameWords(controls.values.data(), rawControls_.data(), sizeof(rawControls_)));
 	updateSettings(patch, controls);
 	if (isBrophet(settings_.engine)) {
 		renderBrophet(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
@@ -1463,104 +1446,163 @@ void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* bu
 		renderRings(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
 		return;
 	}
-	// Every drum engine below writes q30 at unity amplitude, 12 dB under a sample row at the same volume (VoiceSample
-	// shifts a sample's amplitude up 3 bits; q30 here plus the << 2 at the end comes to 2 bits less than that). Up 2
-	// bits, so a drum synth kit hits as hard as a factory sample kit. The amplitude comes in under 2^27, so it stays
-	// under 2^29 and every engine's multiply keeps its headroom. The synth engines above are left as they were.
-	amplitude <<= 2;
-	amplitudeIncrement <<= 2;
-	if (isTribe(settings_.engine)) {
-		if (!tribeReady_) {
-			xia_.tribe.reset();
-			tribeReady_ = true;
-			ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ = brash101Ready_ =
-			    false;
-			xiaEngine_ = Engine::DRUM;
-		}
-		if (pendingTrigger_) {
-			pendingTrigger_ = false;
-			xia_.tribe.trigger();
-		}
-		renderTribe(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
-		return;
-	}
-	if (isUltrakik(settings_.engine)) {
-		if (!ultrakikReady_) {
-			xia_.ultrakik.reset();
-			ultrakikReady_ = true;
-			tribeReady_ = false;
-			ginReady_ = false;
-			cycReady_ = false;
-			brophetReady_ = false;
-			bruno106Ready_ = broogReady_ = brash101Ready_ = false;
-			xiaEngine_ = Engine::DRUM;
-		}
-		if (pendingTrigger_) {
-			pendingTrigger_ = false;
-			xia_.ultrakik.trigger();
-		}
-		renderUltrakik(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
-		return;
-	}
-	if (isGin(settings_.engine)) {
-		if (!ginReady_) {
-			xia_.gin.reset();
-			ginReady_ = true;
-			tribeReady_ = false;
-			ultrakikReady_ = false;
-			cycReady_ = false;
-			brophetReady_ = false;
-			bruno106Ready_ = broogReady_ = brash101Ready_ = false;
-			xiaEngine_ = Engine::DRUM;
-		}
-		if (pendingTrigger_) {
-			pendingTrigger_ = false;
-			xia_.gin.trigger();
-		}
-		renderGin(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
-		return;
-	}
-	if (isCyc(settings_.engine)) {
-		if (!cycReady_) {
-			xia_.cyc.reset();
-			cycReady_ = true;
-			tribeReady_ = false;
-			ginReady_ = false;
-			ultrakikReady_ = false;
-			brophetReady_ = false;
-			bruno106Ready_ = broogReady_ = brash101Ready_ = false;
-			xiaEngine_ = Engine::DRUM;
-		}
-		if (pendingTrigger_) {
-			pendingTrigger_ = false;
-			xia_.cyc.trigger();
-		}
-		renderCyc(settings_.engine, settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude,
-		          amplitudeIncrement);
-		return;
-	}
-	if (isXia(settings_.engine)) {
-		if (pendingTrigger_) {
-			pendingTrigger_ = false;
-			startXia(settings_.engine);
-		}
-		renderXia(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
-		return;
-	}
+	// The kits' engines work a block ahead: the end of the last one first, unless there's a new note
 	if (pendingTrigger_) {
-		pendingTrigger_ = false;
+		madeFrom_ = kBlock;
+	}
+	if (moving) {
+		madePitch_ = basePhaseIncrement;
+		rawControls_ = controls.values;
+	}
+	while (true) {
+		const int32_t n = std::min(numSamples, madeLeft());
+		if (n > 0) {
+			handOut<true>(buffer, n, amplitude, amplitudeIncrement);
+			amplitude += amplitudeIncrement * n;
+			buffer += n;
+			numSamples -= n;
+		}
+		if (numSamples <= 0) {
+			return;
+		}
+		if (xiaFinished_) {
+			return; // It has all been played: finished() says so
+		}
+		makeBlock(controls, numSamples, basePhaseIncrement, moving);
+	}
+}
+
+template <bool kAdd>
+void Voice::handOut(int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
+	const int32_t* in = &made_[madeFrom_];
+	madeFrom_ += n;
+	// Every drum engine comes to q30 at unity amplitude, 12 dB under a sample row at the same volume (VoiceSample
+	// shifts a sample's amplitude up 3 bits; q30 here plus the << 2 at the end comes to 2 bits less than that). Up 2
+	// bits, so a drum synth kit hits as hard as a factory sample kit. The amplitude comes in under 2^27, so it keeps its
+	// headroom.
+	amplitude <<= madeShift_;
+	amplitudeIncrement = static_cast<int32_t>(static_cast<uint32_t>(amplitudeIncrement) << madeShift_);
+	int32x4_t ampsA = vmlaq_n_s32(vdupq_n_s32(amplitude), int32x4_t{1, 2, 3, 4}, amplitudeIncrement);
+	const int32x4_t half = vshlq_n_s32(vdupq_n_s32(amplitudeIncrement), 2);
+	int32x4_t ampsB = vaddq_s32(ampsA, half);
+	const int32x4_t step = vaddq_s32(half, half);
+	for (; n >= 8; n -= 8, in += 8, out += 8) {
+		int32x4_t a = vqdmulhq_s32(vld1q_s32(in), ampsA);
+		int32x4_t b = vqdmulhq_s32(vld1q_s32(in + 4), ampsB);
+		ampsA = vaddq_s32(ampsA, step);
+		ampsB = vaddq_s32(ampsB, step);
+		if constexpr (kAdd) {
+			a = vaddq_s32(a, vld1q_s32(out));
+			b = vaddq_s32(b, vld1q_s32(out + 4));
+		}
+		vst1q_s32(out, a);
+		vst1q_s32(out + 4, b);
+	}
+	if (n >= 4) {
+		int32x4_t a = vqdmulhq_s32(vld1q_s32(in), ampsA);
+		if constexpr (kAdd) {
+			a = vaddq_s32(a, vld1q_s32(out));
+		}
+		vst1q_s32(out, a);
+		ampsA = ampsB;
+		n -= 4, in += 4, out += 4;
+	}
+	if (n >= 2) {
+		int32x2_t a = vqdmulh_s32(vld1_s32(in), vget_low_s32(ampsA));
+		if constexpr (kAdd) {
+			a = vadd_s32(a, vld1_s32(out));
+		}
+		vst1_s32(out, a);
+		ampsA = vcombine_s32(vget_high_s32(ampsA), vget_high_s32(ampsA));
+		n -= 2, in += 2, out += 2;
+	}
+	if (n > 0) {
+		const int32_t a = vget_lane_s32(vqdmulh_s32(vld1_dup_s32(in), vget_low_s32(ampsA)), 0);
+		*out = kAdd ? *out + a : a;
+	}
+}
+template void Voice::handOut<true>(int32_t*, int32_t, int32_t, int32_t);
+template void Voice::handOut<false>(int32_t*, int32_t, int32_t, int32_t);
+
+void Voice::readyKit() {
+	const Engine engine = settings_.engine;
+	auto take = [&](bool& ready, auto& state) {
+		if (!ready) {
+			tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ =
+			    brash101Ready_ = false;
+			xiaEngine_ = Engine::DRUM;
+			state.reset();
+			ready = true;
+		}
+		if (pendingTrigger_) {
+			state.trigger();
+		}
+	};
+	if (isTribe(engine)) {
+		take(tribeReady_, xia_.tribe);
+	}
+	else if (isCyc(engine)) {
+		take(cycReady_, xia_.cyc);
+	}
+	else if (isGin(engine)) {
+		take(ginReady_, xia_.gin);
+	}
+	else if (isUltrakik(engine)) {
+		take(ultrakikReady_, xia_.ultrakik);
+	}
+	else if (isXia(engine)) {
+		if (pendingTrigger_ || engine != xiaEngine_) { // or switched while the note was sounding: start the new one fresh
+			startXia(engine);
+		}
+	}
+	else if (pendingTrigger_) {
 		startLxr();
 		lxrLevel_ = 1.f;
 	}
-	xiaFinished_ = false;
-	lxrQuiet_ = false;
-
-	renderLxr(buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement,
-	          controls.value(DrumControls::LXR_DRIVE), controls.value(DrumControls::COMMON_DECAY));
 }
 
-void Voice::renderLxr(int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-                      int32_t amplitudeIncrement, int32_t driveKnob, int32_t decayKnob) {
+void Voice::makeBlock(const DrumControls& controls, int32_t numSamples, uint32_t basePhaseIncrement, bool moving) {
+	const Engine engine = settings_.engine;
+	// A whole block at a time, unless something's moving the pitch or a control: then no more than this render needs, in
+	// eights, so it's followed as closely as ever
+	int32_t n = kBlock;
+	if (pendingTrigger_) {
+		static uint8_t turn = 0;
+		n = std::max(((numSamples + 7) & ~7), static_cast<int32_t>((++turn & 7) + 1) * 8);
+	}
+	else if (moving) {
+		n = (numSamples + 7) & ~7;
+	}
+	readyKit();
+	pendingTrigger_ = false;
+
+	n = isXia(engine) ? xia::kBlockSize : std::min(n, kBlock);
+	madeFrom_ = kBlock - n;
+	madeShift_ = 2;
+	int32_t* const out = &made_[madeFrom_];
+	if (isTribe(engine)) {
+		makeTribe(settingsFrom_, controls, out, n, basePhaseIncrement);
+	}
+	else if (isCyc(engine)) {
+		makeCyc(settingsFrom_, controls, out, n, basePhaseIncrement);
+	}
+	else if (isGin(engine)) {
+		makeGin(settingsFrom_, controls, out, n, basePhaseIncrement);
+	}
+	else if (isUltrakik(engine)) {
+		makeUltrakik(settingsFrom_, controls, out, n, basePhaseIncrement);
+	}
+	else if (isXia(engine)) {
+		makeXia(settingsFrom_, controls, out, basePhaseIncrement);
+	}
+	else {
+		makeLxr(out, n, basePhaseIncrement, controls.value(DrumControls::LXR_DRIVE),
+		        controls.value(DrumControls::COMMON_DECAY));
+	}
+}
+
+void Voice::makeLxr(int32_t* out, int32_t numSamples, uint32_t basePhaseIncrement, int32_t driveKnob,
+                    int32_t decayKnob) {
 	const int32_t knobs = (driveKnob << 8) | decayKnob;
 	if (knobs != lxrKnobs_) {
 		lxrKnobs_ = knobs;
@@ -1570,49 +1612,40 @@ void Voice::renderLxr(int32_t* buffer, int32_t numSamples, uint32_t basePhaseInc
 		    (decayKnob >= 127) ? 1.f : expf(-6.907755f / (0.03f * powf(400.f, decayKnob / 126.f) * kSampleRate));
 	}
 	const float coef = lxrDecayCoef_;
-	const std::array<float, 4> powers{coef, coef * coef, coef * coef * coef, coef * coef * coef * coef};
+	const float coef2 = coef * coef;
+	const float coef4 = coef2 * coef2;
+	const std::array<float, 4> powers{coef, coef2, coef2 * coef, coef4};
 	const bool driven = driveKnob > 0;
 	// The voices run to twice full scale with their transient in, which only the drive takes down: half as much out,
 	// at twice the amplitude
 	const float scale = driven ? 1.f / (1 << 30) : 0.5f / (1 << 30);
-	const int32_t doubled = driven ? 0 : 1;
-	constexpr int32_t kMost = 64;
-	alignas(16) std::array<int32_t, kMost + 8> scratch;
-	while (numSamples > 0) {
-		const int32_t n = std::min(numSamples, kMost);
-		for (int32_t done = 0; done < n;) {
-			if (samplesUntilTick_ <= 0) {
-				controlTick(basePhaseIncrement);
-				samplesUntilTick_ = kTickSamples;
-			}
-			const int32_t part = std::min(n - done, samplesUntilTick_);
-			samplesUntilTick_ -= part;
-			switch (settings_.engine) {
-			case Engine::DRUM:
-				renderDrum(&scratch[done], part);
-				break;
-			case Engine::SNARE:
-				renderSnare(&scratch[done], part);
-				break;
-			default:
-				renderMetal(&scratch[done], part);
-				break;
-			}
-			done += part;
+	madeShift_ = driven ? 2 : 3;
+	alignas(16) std::array<int32_t, kBlock> scratch;
+	for (int32_t done = 0; done < numSamples;) {
+		if (samplesUntilTick_ <= 0) {
+			controlTick(basePhaseIncrement);
+			samplesUntilTick_ = kTickSamples;
 		}
-		addTransient(scratch.data(), n);
-		for (int32_t i = n; (i & 7) != 0; i++) {
-			scratch[i] = 0; // the output stage runs eight at a time
+		const int32_t part = std::min(numSamples - done, samplesUntilTick_);
+		samplesUntilTick_ -= part;
+		switch (settings_.engine) {
+		case Engine::DRUM:
+			renderDrum(&scratch[done], part);
+			break;
+		case Engine::SNARE:
+			renderSnare(&scratch[done], part);
+			break;
+		default:
+			renderMetal(&scratch[done], part);
+			break;
 		}
-		(driven ? whole::output<true> : whole::output<false>)(scratch.data(), buffer, n, lxrLevel_ * scale, powers,
-		                                                      powers[3], lxrGain_, amplitude << doubled,
-		                                                      amplitudeIncrement << doubled);
-		amplitude += amplitudeIncrement * n;
-		buffer += n;
-		numSamples -= n;
-		for (int32_t left = n; left > 0; left -= 4) {
-			lxrLevel_ *= powers[std::min<int32_t>(left, 4) - 1];
-		}
+		done += part;
+	}
+	addTransient(scratch.data(), numSamples);
+	(driven ? whole::output<true, true> : whole::output<false, true>)(scratch.data(), out, numSamples,
+	                                                                  lxrLevel_ * scale, powers, coef4, lxrGain_);
+	for (int32_t left = numSamples; left > 0; left -= 4) {
+		lxrLevel_ *= coef4;
 	}
 	// Once the decay has died away, so has the voice: 60 dB down, counting the drive's gain. Holding, it's never over.
 	const float level = lxrLevel_ * std::max(lxrGain_, 1.f);
@@ -1705,87 +1738,62 @@ void Voice::startXia(Engine engine) {
 	else {
 		xia::reset(xia_.iia);
 	}
-	xiaBlockPos_ = xia::kBlockSize;
 	xiaTrigger_ = true;
 	xiaFinished_ = false;
 }
 
-void Voice::renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-                      int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
+void Voice::makeXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+                    uint32_t basePhaseIncrement) {
 	auto knob = [&](uint8_t slot) {
 		return std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00);
 	};
-	const auto engine = static_cast<Engine>(p[Patch::ENGINE]);
-	if (engine != xiaEngine_) {
-		// Switched engine while the note was sounding: start the new one fresh
-		startXia(engine);
+	const int32_t pitch = xiaPitch(basePhaseIncrement);
+	if (xiaEngine_ == Engine::TIA) {
+		const xia::TiaSettings t{
+		    .variant = p[Patch::XIA_VARIANT],
+		    .freq = {knob(DrumControls::TIA_FREQ1), knob(DrumControls::TIA_FREQ2),
+		             knob(DrumControls::TIA_FREQ3)},
+		    .blendex = {fullKnob(knob(DrumControls::TIA_BLENDEX1)), fullKnob(knob(DrumControls::TIA_BLENDEX2)),
+		                fullKnob(knob(DrumControls::TIA_BLENDEX3))},
+		    .lowPass = kLowPassOff,
+		    .drive = knob(DrumControls::DRIVE),
+		    .decay = knob(DrumControls::ENGINE_DECAY),
+		    .pitch = pitch,
+		    .punch = p[Patch::XIA_PUNCH],
+		    .gate = 0,
+		    .release = 0,
+		};
+		xia::render(xia_.tia, t, xiaTrigger_, false, out);
+		xiaFinished_ = !xia_.tia.active;
 	}
-
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		if (xiaBlockPos_ >= xia::kBlockSize) {
-			const int32_t pitch = xiaPitch(basePhaseIncrement);
-			if (engine == Engine::TIA) {
-				const xia::TiaSettings t{
-				    .variant = p[Patch::XIA_VARIANT],
-				    .freq = {knob(DrumControls::TIA_FREQ1), knob(DrumControls::TIA_FREQ2),
-				             knob(DrumControls::TIA_FREQ3)},
-				    .blendex = {fullKnob(knob(DrumControls::TIA_BLENDEX1)), fullKnob(knob(DrumControls::TIA_BLENDEX2)),
-				                fullKnob(knob(DrumControls::TIA_BLENDEX3))},
-				    .lowPass = kLowPassOff,
-				    .drive = knob(DrumControls::DRIVE),
-				    .decay = knob(DrumControls::ENGINE_DECAY),
-				    .pitch = pitch,
-				    .punch = p[Patch::XIA_PUNCH],
-				    .gate = 0,
-				    .release = 0,
-				};
-				xia::render(xia_.tia, t, xiaTrigger_, false, xiaBlock_.data());
-				xiaFinished_ = !xia_.tia.active;
-			}
-			else {
-				const xia::IiaSettings t{
-				    .variant = p[Patch::XIA_VARIANT],
-				    .weight = knob(DrumControls::IIA_WEIGHT),
-				    .alloy = knob(DrumControls::IIA_ALLOY),
-				    .lowPass = kLowPassOff,
-				    .drive = knob(DrumControls::DRIVE),
-				    .shape = knob(DrumControls::IIA_SHAPE),
-				    .decay = knob(DrumControls::ENGINE_DECAY),
-				    .attack = iiaAttackForStrike(knob(DrumControls::IIA_STRIKE)),
-				    .pitch = pitch,
-				    .punch = p[Patch::XIA_PUNCH],
-				    .gate = 0,
-				    .release = 0,
-				};
-				xia::render(xia_.iia, t, xiaTrigger_, false, xiaBlock_.data());
-				xiaFinished_ = !xia_.iia.active;
-			}
-			xiaTrigger_ = false;
-			xiaBlockPos_ = 0;
-		}
-
-		const int32_t n = std::min(remaining, xia::kBlockSize - xiaBlockPos_);
-		const int32_t* in = &xiaBlock_[xiaBlockPos_];
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// Twice the Cycles' own voice level (it halves each voice), which puts DXIA and DIIA level with the LXR and
-			// Cyc engines. Saturates rather than wrapping when driven and punched to full scale.
-			const int64_t sample = (static_cast<int64_t>(in[i]) * amplitude) >> 30;
-			out[i] += static_cast<int32_t>(std::clamp<int64_t>(sample, INT32_MIN, INT32_MAX));
-		}
-		out += n;
-		xiaBlockPos_ += n;
-		remaining -= n;
+	else {
+		const xia::IiaSettings t{
+		    .variant = p[Patch::XIA_VARIANT],
+		    .weight = knob(DrumControls::IIA_WEIGHT),
+		    .alloy = knob(DrumControls::IIA_ALLOY),
+		    .lowPass = kLowPassOff,
+		    .drive = knob(DrumControls::DRIVE),
+		    .shape = knob(DrumControls::IIA_SHAPE),
+		    .decay = knob(DrumControls::ENGINE_DECAY),
+		    .attack = iiaAttackForStrike(knob(DrumControls::IIA_STRIKE)),
+		    .pitch = pitch,
+		    .punch = p[Patch::XIA_PUNCH],
+		    .gate = 0,
+		    .release = 0,
+		};
+		xia::render(xia_.iia, t, xiaTrigger_, false, out);
+		xiaFinished_ = !xia_.iia.active;
 	}
+	xiaTrigger_ = false;
+	// Twice the Cycles' own voice level (it halves each voice), which puts DXIA and DIIA level with the LXR and Cyc
+	// engines
+	madeShift_ = 3;
 }
 
 // Cyc engines ---------------------------------------------------------------------------------------------------------
 
-void Voice::renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
-                      int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-                      int32_t amplitudeIncrement) {
+void Voice::makeCyc(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+                    int32_t numSamples, uint32_t basePhaseIncrement) {
 	// The controls are converted when they move, which most buffers they don't
 	const std::array<int32_t, cyc::kNumMacros + 3> raw{controls.values[DrumControls::CYC_MACRO1],
 	                                                   controls.values[DrumControls::CYC_MACRO1 + 1],
@@ -1809,17 +1817,15 @@ void Voice::renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS
 		xia_.cyc.use(settings);
 	}
 
-	// Like the XIA engines: the Cycles' level halved, which leaves it q30 like the LXR engines'. Added straight into
-	// the buffer at the Deluge's amplitude, in the engine's own output pass.
-	xia_.cyc.renderAdd(cycKind(engine), basePhaseIncrement, static_cast<float>(kSampleRate), buffer, numSamples,
-	                   amplitude, amplitudeIncrement);
+	xia_.cyc.make(cycKind(static_cast<Engine>(p[Patch::ENGINE])), basePhaseIncrement, static_cast<float>(kSampleRate),
+	              out, numSamples);
 	xiaFinished_ = xia_.cyc.finished();
 }
 
 // GIN -----------------------------------------------------------------------------------------------------------------
 
-void Voice::renderGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-                      int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
+void Voice::makeGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+                    int32_t numSamples, uint32_t basePhaseIncrement) {
 	auto knob = [&](int32_t slot) {
 		return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00)) / 0x7F00;
 	};
@@ -1852,17 +1858,7 @@ void Voice::renderGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 	s.eqGain = (eqGain <= 64) ? eqGain / 128.f : 0.5f + (eqGain - 64) / 126.f;
 	s.level = gin::levelGain(p[Patch::GIN_LEVEL] / 127.f);
 
-	constexpr int32_t kChunk = 64;
-	std::array<int32_t, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		xia_.gin.render(s, basePhaseIncrement, chunk.data(), n);
-		addAtAmplitude(out, chunk.data(), n, amplitude, amplitudeIncrement);
-		out += n;
-		remaining -= n;
-	}
+	xia_.gin.render(s, basePhaseIncrement, out, numSamples);
 	xiaFinished_ = xia_.gin.finished();
 }
 
@@ -1899,25 +1895,10 @@ ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>
 	return s;
 }
 
-void Voice::renderUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
-                           int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-                           int32_t amplitudeIncrement) {
+void Voice::makeUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+                         int32_t numSamples, uint32_t basePhaseIncrement) {
 	const ultrakik::Settings s = ultrakikSettings(p, controls);
-	constexpr int32_t kChunk = 64;
-	std::array<int32_t, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		xia_.ultrakik.render(s, basePhaseIncrement, static_cast<float>(kSampleRate), chunk.data(), n);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// Halved like the Cyc engines, which leaves it q30 like the LXR engines'
-			out[i] += multiply_32x32_rshift32(chunk[i] >> 1, amplitude) << 2;
-		}
-		out += n;
-		remaining -= n;
-	}
+	xia_.ultrakik.render(s, basePhaseIncrement, static_cast<float>(kSampleRate), out, numSamples);
 	xiaFinished_ = xia_.ultrakik.finished();
 }
 
@@ -2306,9 +2287,8 @@ RowSetup rowSetupForTribe(const TribeRow& row) {
 	return setup;
 }
 
-void Voice::renderTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-                        int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-                        int32_t amplitudeIncrement) {
+void Voice::makeTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+                      int32_t numSamples, uint32_t basePhaseIncrement) {
 	static_assert(static_cast<int32_t>(DrumControls::TR_MORPH) == tribe::MORPH
 	                  && static_cast<int32_t>(DrumControls::TR_DRIVE) == tribe::DRIVE
 	                  && static_cast<int32_t>(DrumControls::TR_DECAY) == tribe::DECAY
@@ -2332,8 +2312,8 @@ void Voice::renderTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 		s.punch = p[Patch::XIA_PUNCH] != 0;
 		voice.use(s);
 	}
-	voice.renderAdd(tribeKind(static_cast<Engine>(p[Patch::ENGINE])), basePhaseIncrement,
-	                static_cast<float>(kSampleRate), buffer, numSamples, amplitude, amplitudeIncrement);
+	voice.make(tribeKind(static_cast<Engine>(p[Patch::ENGINE])), basePhaseIncrement, static_cast<float>(kSampleRate),
+	           out, numSamples);
 	xiaFinished_ = xia_.tribe.finished();
 }
 
