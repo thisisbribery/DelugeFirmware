@@ -32,6 +32,8 @@ public:
 	                      q31_t gain);
 	void doFilterStereoFeedback(q31_t* startSample, q31_t* endSample, FeedbackChannel& fbL, FeedbackChannel& fbR,
 	                            q31_t gain);
+	/// Whether setConfig() with these same settings again would change nothing, frequency being the cutoff it was given
+	[[nodiscard]] bool settled(q31_t frequency) const { return cached_ && !moving_ && frequency == lastFrequency_; }
 	void resetFilter() {
 		l = {};
 		r = {};

@@ -112,8 +112,7 @@ private:
 
 	// What setConfig() was last given, and returned (community PR #5248). The stock filters only need configuring again
 	// when that changes, and reset() zeroes configValid_, so the first setConfig() after it always configures. Bribes'
-	// own low passes are always configured: they glide from the setting before to this one, so they count every call,
-	// and they do their own caching.
+	// own low passes glide from the setting before to this one, so they are configured until they have arrived.
 	struct ConfigArgs {
 		q31_t lpfFrequency;
 		q31_t lpfResonance;
@@ -131,5 +130,6 @@ private:
 	ConfigArgs lastConfig_;
 	q31_t lastFilterGain_;
 	bool configValid_;
+	[[nodiscard]] bool lowPassSettled(q31_t frequency) const;
 };
 } // namespace deluge::dsp::filter

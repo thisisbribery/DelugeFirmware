@@ -33,6 +33,8 @@ public:
 	                      q31_t gain);
 	void doFilterStereoFeedback(q31_t* startSample, q31_t* endSample, FeedbackChannel& fbL, FeedbackChannel& fbR,
 	                            q31_t gain);
+	/// Whether setConfig() with these same settings again would change nothing, frequency being the cutoff it was given
+	[[nodiscard]] bool settled(q31_t frequency) const { return !jump_ && frequency == lastFrequency_; }
 	void resetFilter() {
 		l = {};
 		r = {};
@@ -68,11 +70,17 @@ private:
 	/// Ready the coefficients for a buffer, FILTER MOD's included if it's slow. Back come its octaves, one a sample, if
 	/// it's at audio rate, or null.
 	const float* prepare(int32_t numSamples);
+	/// The same when there's something to work out
+	const float* prepareMoved(int32_t numSamples);
 	template <int32_t kChannels>
 	void filter(q31_t* sample, int32_t n);
-	/// The ladder in place, from the pair's input to the last stage
+	/// The same with a corner a sample, kick being the hiss
+	template <int32_t kChannels>
+	void filterSwept(q31_t* sample, int32_t n, const float* octaves, q31_t kick);
+	/// One channel through the ladder in place, its samples kStride apart
 	/// before: the last buffer's coefficients, if they've moved
-	void run(q31_t* sample, int32_t n, State& state, const Coefs* before) const;
+	template <int32_t kStride>
+	void run(q31_t* sample, int32_t n, State& state, const Coefs* before, q31_t kick) const;
 	void runSwept(q31_t* const* at, int32_t channels, int32_t n, const float* octaves);
 	/// The voice FEEDBACK round the ladder, a loop for each channel (up to 128 samples)
 	template <int32_t kChannels>

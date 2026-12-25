@@ -139,6 +139,108 @@ struct Kernel {
 	}
 };
 
+#if defined(__arm__)
+/// Kernel's step() without drive for n samples (at least 1), LOW or HIGH, by hand: the same sums in an order worked out
+/// for the A9 (bench/prof/eng15/filters/sched.py). The compiler leaves the chain that comes back to its own start
+/// waiting for the output's sums.
+template <Range kRange>
+[[gnu::always_inline]] inline void runPlain(Kernel<false, kRange>& kernel, q31_t* sample, int32_t n,
+                                            int32_t increment) {
+	State& s = kernel.s;
+	q31_t bpf = s.bpf, lpf = s.lpf, nbpf = s.nbpf, nlpf = s.nlpf, dc = s.dc, fed = kernel.fed, size = kernel.size;
+	const uint32_t f = (kSat << 16) | (kernel.f & 0xFFFF);
+	const q31_t* const end = sample + n * increment;
+	const int32_t step = increment * static_cast<int32_t>(sizeof(q31_t));
+	const q31_t dcCoef = kDcCoef;
+	q31_t w, x, y, z;
+	if constexpr (kRange == Range::LOW) {
+		asm volatile(
+		    "1:\n"
+		    "smulwb %[w], %[bpf], %[damp]\n"
+		    "ldr %[x], [%[p]]\n"
+		    "add %[w], %[lpf], %[w], lsl #2\n"
+		    "ssat %[x], #27, %[x], asr #4\n"
+		    "sub %[w], %[x], %[w]\n"
+		    "ldr %[x], %[coef]\n"
+		    "sub %[w], %[w], %[fed], asr #1\n"
+		    "smmlar %[w], %[fed], %[size], %[w]\n"
+		    "smlawb %[bpf], %[w], %[f], %[bpf]\n"
+		    "smlawb %[lpf], %[bpf], %[f], %[lpf]\n"
+		    "sub %[w], %[lpf], %[nbpf]\n"
+		    "smulwb %[w], %[w], %[damp]\n"
+		    "rsb %[w], %[nlpf], %[w], lsl #2\n"
+		    "smlawb %[nbpf], %[w], %[f], %[nbpf]\n"
+		    "smlawb %[nlpf], %[nbpf], %[f], %[nlpf]\n"
+		    "sub %[w], %[nlpf], %[dc]\n"
+		    "ssat %[y], #26, %[nlpf]\n"
+		    "smulwt %[z], %[w], %[damp]\n"
+		    "smmlar %[dc], %[w], %[x], %[dc]\n"
+		    "ssat %[z], #27, %[z]\n"
+		    "smulwt %[fed], %[y], %[f]\n"
+		    "eor %[y], %[y], %[y], asr #31\n"
+		    "ldr %[x], %[step]\n"
+		    "lsl %[size], %[y], #5\n"
+		    "ldr %[y], %[end]\n"
+		    "lsl %[z], %[z], #5\n"
+		    "str %[z], [%[p]], %[x]\n"
+		    "cmp %[p], %[y]\n"
+		    "bne 1b\n"
+		    : [bpf] "+r"(bpf), [lpf] "+r"(lpf), [nbpf] "+r"(nbpf), [nlpf] "+r"(nlpf), [dc] "+r"(dc), [fed] "+r"(fed),
+		      [size] "+r"(size), [p] "+r"(sample), [w] "=&r"(w), [x] "=&r"(x), [y] "=&r"(y), [z] "=&r"(z)
+		    : [f] "r"(f), [damp] "r"(kernel.damping), [coef] "m"(dcCoef), [step] "m"(step), [end] "m"(end)
+		    : "cc", "memory");
+	}
+	else {
+		asm volatile(
+		    "1:\n"
+		    "ldr %[w], [%[p]]\n"
+		    "smulwb %[x], %[bpf], %[damp]\n"
+		    "ssat %[w], #27, %[w], asr #4\n"
+		    "add %[x], %[lpf], %[x], lsl #2\n"
+		    "sub %[x], %[w], %[x]\n"
+		    "sub %[x], %[x], %[fed], asr #1\n"
+		    "smmlar %[x], %[fed], %[size], %[x]\n"
+		    "add %[w], %[bpf], %[x]\n"
+		    "smlawb %[bpf], %[x], %[f], %[w]\n"
+		    "add %[w], %[lpf], %[bpf]\n"
+		    "smlawb %[lpf], %[bpf], %[f], %[w]\n"
+		    "sub %[w], %[lpf], %[nbpf]\n"
+		    "smulwb %[w], %[w], %[damp]\n"
+		    "rsb %[w], %[nlpf], %[w], lsl #2\n"
+		    "add %[x], %[nbpf], %[w]\n"
+		    "smlawb %[nbpf], %[w], %[f], %[x]\n"
+		    "ldr %[w], %[coef]\n"
+		    "add %[x], %[nlpf], %[nbpf]\n"
+		    "smlawb %[nlpf], %[nbpf], %[f], %[x]\n"
+		    "ssat %[x], #26, %[nlpf]\n"
+		    "sub %[y], %[nlpf], %[dc]\n"
+		    "smulwt %[z], %[y], %[damp]\n"
+		    "smulwt %[fed], %[x], %[f]\n"
+		    "smmlar %[dc], %[y], %[w], %[dc]\n"
+		    "eor %[x], %[x], %[x], asr #31\n"
+		    "ldr %[y], %[end]\n"
+		    "ssat %[z], #27, %[z]\n"
+		    "ldr %[w], %[step]\n"
+		    "lsl %[z], %[z], #5\n"
+		    "lsl %[size], %[x], #5\n"
+		    "str %[z], [%[p]], %[w]\n"
+		    "cmp %[p], %[y]\n"
+		    "bne 1b\n"
+		    : [bpf] "+r"(bpf), [lpf] "+r"(lpf), [nbpf] "+r"(nbpf), [nlpf] "+r"(nlpf), [dc] "+r"(dc), [fed] "+r"(fed),
+		      [size] "+r"(size), [p] "+r"(sample), [w] "=&r"(w), [x] "=&r"(x), [y] "=&r"(y), [z] "=&r"(z)
+		    : [f] "r"(f), [damp] "r"(kernel.damping), [coef] "m"(dcCoef), [step] "m"(step), [end] "m"(end)
+		    : "cc", "memory");
+	}
+	s.bpf = bpf;
+	s.lpf = lpf;
+	s.nbpf = nbpf;
+	s.nlpf = nlpf;
+	s.dc = dc;
+	kernel.fed = fed;
+	kernel.size = size;
+}
+#endif
+
 [[gnu::always_inline]] inline bool small(const State& s, uint32_t limit) {
 	auto under = [limit](q31_t x) { return static_cast<uint32_t>(x) + limit < 2 * limit; };
 	return under(s.nlpf) && under(s.nbpf) && under(s.lpf) && under(s.bpf);
@@ -283,10 +385,19 @@ void BrophetFilter::run(q31_t* sample, int32_t n, int32_t increment, State& stat
 		while (true) {
 			int32_t left = std::min(length, n);
 			n -= left;
-			do {
-				*sample = kernel.step(*sample);
-				sample += increment;
-			} while (--left > 0);
+#if defined(__arm__)
+			if constexpr (!kDrive && kRange != Range::ANY) {
+				runPlain(kernel, sample, left, increment);
+				sample += left * increment;
+			}
+			else
+#endif
+			{
+				do {
+					*sample = kernel.step(*sample);
+					sample += increment;
+				} while (--left > 0);
+			}
 			if (n <= 0) {
 				break;
 			}

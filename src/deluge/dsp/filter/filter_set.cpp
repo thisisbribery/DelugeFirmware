@@ -290,6 +290,21 @@ bool ownLowPass(FilterMode mode) {
 }
 } // namespace
 
+/// Whether one of them has arrived at these settings, from its glide there from the last ones
+[[gnu::noinline]] bool FilterSet::lowPassSettled(q31_t frequency) const {
+	switch (lpfMode_) {
+	case FilterMode::BROPHET:
+		return lpfilter.brophet.settled();
+	case FilterMode::BRUNO106:
+	case FilterMode::BRASH101:
+		return lpfilter.bruno106Fast.settled(frequency);
+	case FilterMode::BROOG:
+		return lpfilter.broog.settled(frequency);
+	default: // (CHIP, always configured)
+		return false;
+	}
+}
+
 int32_t FilterSet::setConfig(q31_t lpfFrequency, q31_t lpfResonance, FilterMode lpfmode, q31_t lpfMorph,
                              q31_t hpfFrequency, q31_t hpfResonance, FilterMode hpfmode, q31_t hpfMorph,
                              q31_t filterGain, FilterRoute routing, bool adjustVolumeForHPFResonance,
@@ -391,9 +406,10 @@ int32_t FilterSet::setConfig(q31_t lpfFrequency, q31_t lpfResonance, FilterMode 
 		lastHPFMode_ = FilterMode::OFF;
 	}
 
+	const bool held = lpfFrequency == lastConfig_.lpfFrequency; // (or it's still on its way)
 	lastConfig_ = args;
 	lastFilterGain_ = filterGain;
-	configValid_ = !ownLowPass(lpfmode);
+	configValid_ = !ownLowPass(lpfmode) || (held && lowPassSettled(lpfFrequency));
 	return filterGain;
 }
 
