@@ -107,12 +107,6 @@ template <typename F>
 }
 // filter an interleaved stereo buffer
 [[gnu::hot]] void HpLadderFilter::doFilterStereo(q31_t* startSample, q31_t* endSample) {
-	if ((cpu_meter::variant & cpu_meter::kStereoInTurn) != 0) [[unlikely]] { // TEST BINS ONLY
-		dispatch([&]<int kSaturation, bool kMorph>() {
-			doFilterStereoInTurnT<kSaturation, kMorph>(startSample, endSample);
-		});
-		return;
-	}
 	dispatch([&]<int kSaturation, bool kMorph>() { doFilterStereoT<kSaturation, kMorph>(startSample, endSample); });
 }
 template <int kSaturation, bool kMorph>
@@ -191,21 +185,6 @@ LADDER_IN_ORDER void HpLadderFilter::doFilterStereoT(q31_t* startSample, q31_t* 
 	}
 	l.hpfLastWorkingValue = lastL;
 	r.hpfLastWorkingValue = lastR;
-}
-/// TEST BINS ONLY, for timing against
-template <int kSaturation, bool kMorph>
-void HpLadderFilter::doFilterStereoInTurnT(q31_t* startSample, q31_t* endSample) {
-	const Coeffs c = getCoeffs();
-	HPLadderState sl = l;
-	HPLadderState sr = r;
-	q31_t* currentSample = startSample;
-	do {
-		currentSample[0] = doHPF<kSaturation, kMorph>(currentSample[0], sl, c);
-		currentSample[1] = doHPF<kSaturation, kMorph>(currentSample[1], sr, c);
-		currentSample += 2;
-	} while (currentSample < endSample);
-	l = sl;
-	r = sr;
 }
 template <int kSaturation, bool kMorph>
 [[gnu::always_inline]] inline q31_t HpLadderFilter::doHPF(q31_t input, HPLadderState& state, const Coeffs& c) {

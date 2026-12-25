@@ -14,9 +14,9 @@ constexpr uint8_t kCheaperRings = 2; ///< BRINGS' strings and modes go to half r
                                      ///< kHz. Sounds a little different: for the ear to judge
 constexpr uint8_t kRingsInSdram = 4; ///< BRINGS voices live in SDRAM, whatever there is on-chip (from the next note on)
 constexpr uint8_t kNoCeiling = 8;
-constexpr uint8_t kStereoInTurn = 16; ///< The stock ladders' stereo a channel at a time, as test 10 did it
-constexpr uint8_t kProbe = 32;        ///< Count what the voices wait for (cpu_probe.h). It costs some CPU itself.
-constexpr uint8_t kCoarseMod = 64;    ///< BROOG's OSC MOD, FILTER MOD and 3 > 1 FM move every four samples (by their mean
-                                      ///< over the four), not every one. Not bit for bit: for the ear to judge
-/// Closest to test 10's own code: kRingsInSdram | kStereoInTurn = 20
+constexpr uint8_t kKeepSmooth = 16; ///< The Bribe synths never leave out the anti-aliasing at their saws' edges,
+                                    ///< however short of CPU it is (stock's saw does without, from cpuDireness 1)
+constexpr uint8_t kProbe = 32;     ///< Count what the voices wait for (cpu_probe.h). It costs some CPU itself.
+constexpr uint8_t kCoarseMod = 64; ///< BROOG's OSC MOD, FILTER MOD and 3 > 1 FM move every four samples (by their mean
+                                   ///< over the four), not every one. Not bit for bit: for the ear to judge
 } // namespace deluge::cpu_meter

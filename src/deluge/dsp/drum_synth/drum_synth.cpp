@@ -1072,6 +1072,7 @@ void Voice::updateSettings(const Patch& patch, const DrumControls& controls) {
 			}
 		}
 		else {
+			// (A synth engine only comes here with a cable on one of its switches: see takeUp())
 			if (from != 0) {
 				return;
 			}
@@ -1085,8 +1086,13 @@ void Voice::updateSettings(const Patch& patch, const DrumControls& controls) {
 			}
 		}
 	}
+	makeSettings(patch, controls);
+}
+
+void Voice::makeSettings(const Patch& patch, const DrumControls& controls) {
 	rawPatch_ = patch.bytes();
 	rawControls_ = controls.values;
+	generation_ = 0;
 
 	std::array<uint8_t, Patch::NUM_PARAMS> effective;
 	for (uint8_t p = 0; p < Patch::NUM_PARAMS; p++) {
@@ -1116,7 +1122,10 @@ void Voice::updateSettings(const Patch& patch, const DrumControls& controls) {
 	settingsValid_ = true;
 
 	Settings& s = settings_;
-	s.engine = engine;
+	s.engine = engine_ = engine;
+	if (isSynthEngine(engine)) {
+		return; // The rest are the LXR engines', worked out when one of those takes over (every note starts here)
+	}
 	s.oscWave = static_cast<Wave>(effective[Patch::OSC_WAVE]);
 	s.modWave = static_cast<Wave>(effective[Patch::MOD_WAVE]);
 	s.mod2Wave = static_cast<Wave>(effective[Patch::MOD2_WAVE]);
@@ -1417,29 +1426,106 @@ void Voice::renderMetal(int32_t* __restrict out, int32_t n) {
 	}
 }
 
+namespace {
+/// Whether two of the same are, sixteen bytes at a time
+template <typename T, size_t kNum>
+[[gnu::always_inline]] inline bool sameBytes(const std::array<T, kNum>& a, const std::array<T, kNum>& b) {
+	constexpr size_t kBytes = sizeof(a);
+	static_assert(kBytes >= 16);
+	const auto* x = reinterpret_cast<const uint8_t*>(a.data());
+	const auto* y = reinterpret_cast<const uint8_t*>(b.data());
+	uint8x16_t differ = veorq_u8(vld1q_u8(x + kBytes - 16), vld1q_u8(y + kBytes - 16));
+	for (size_t i = 0; i + 16 <= kBytes; i += 16) {
+		differ = vorrq_u8(differ, veorq_u8(vld1q_u8(x + i), vld1q_u8(y + i)));
+	}
+	const uint32x4_t words = vreinterpretq_u32_u8(differ);
+	const uint32x2_t two = vorr_u32(vget_low_u32(words), vget_high_u32(words));
+	return vget_lane_u32(vpmax_u32(two, two), 0) == 0;
+}
+} // namespace
+
+bool Voice::takeUp(const Patch& patch, uint32_t& generation, const DrumControls& shared, const DrumControls& own,
+                   uint32_t cabledSlots) {
+	static uint32_t lastGeneration = 0;
+	const bool sameEngine = settingsValid_ && patch.bytes()[Patch::ENGINE] == rawPatch_[Patch::ENGINE];
+	if ((cabledSlots & (sameEngine ? switchSlots_ : switchSlotsOf(patch.engine()))) != 0) {
+		// A cable moves a switch, so this voice's settings are its own
+		if (!sameEngine) {
+			madeFrom_ = kBlock;
+		}
+		updateSettings(patch, own);
+		generation_ = 0;
+		return false;
+	}
+	bool same = false;
+	if (sameEngine && sameBytes(patch.bytes(), rawPatch_)) {
+		if (generation_ != 0 && sameBytes(shared.values, rawControls_)) {
+			same = true;
+			if (generation == 0) { // The first voice this render, and nothing has moved: the number stays as it was
+				generation = generation_;
+				return true;
+			}
+		}
+		else {
+			// A knob that isn't a switch goes straight to the engine
+			int32_t moved = 0;
+			for (uint32_t slots = switchSlots_; slots != 0; slots &= slots - 1) {
+				const int32_t slot = __builtin_ctz(slots);
+				moved |= shared.values[slot] ^ rawControls_[slot];
+			}
+			if (moved != 0) {
+				makeSettings(patch, shared);
+			}
+			rawControls_ = shared.values;
+		}
+	}
+	else {
+		if (!sameEngine) {
+			madeFrom_ = kBlock; // What a kit engine had made ahead isn't this one's
+		}
+		makeSettings(patch, shared);
+	}
+	if (generation == 0) {
+		lastGeneration += (lastGeneration == UINT32_MAX) ? 2 : 1;
+		generation = lastGeneration;
+	}
+	generation_ = generation;
+	return same;
+}
+
+[[gnu::hot]] void Voice::renderSynth(const Patch& patch, SoundRender& now, int32_t source, const DrumControls& controls,
+                                     int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement,
+                                     int32_t amplitude, int32_t amplitudeIncrement) {
+	const uint32_t cabledSlots = now.cabledSlots;
+	bool same = generation_ == now.generation[source] && generation_ != 0;
+	if (!same) [[unlikely]] {
+		same = takeUp(patch, now.generation[source], now.controls, controls, cabledSlots);
+	}
+	held_ = same && cabledSlots == 0 && !wasCabled_;
+	wasCabled_ = cabledSlots != 0;
+	switch (engine_) {
+	case Engine::BROPHET:
+		renderBrophet(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
+		break;
+	case Engine::BRUNO106:
+		renderBruno106(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
+		break;
+	case Engine::BROOG:
+		renderBroog(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
+		break;
+	default:
+		renderBrash101(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
+		break;
+	}
+}
+
 void Voice::render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
                    uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
 	// Before updateSettings() takes note of them. (The kits have no switches on control slots for it to miss.)
-	const bool moving = !isSynthEngine(settings_.engine)
+	const bool moving = !isSynthEngine(settings_.engine) // (it was one until now)
 	                    && (basePhaseIncrement != madePitch_
 	                        || !sameWords(controls.values.data(), rawControls_.data(), sizeof(rawControls_)));
 	updateSettings(patch, controls);
-	if (isBrophet(settings_.engine)) {
-		renderBrophet(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
-		return;
-	}
-	if (isBruno106(settings_.engine)) {
-		renderBruno106(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
-		return;
-	}
-	if (isBroog(settings_.engine)) {
-		renderBroog(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
-		return;
-	}
-	if (isBrash101(settings_.engine)) {
-		renderBrash101(settingsFrom_, controls, buffer, numSamples, basePhaseIncrement, amplitude, amplitudeIncrement);
-		return;
-	}
 	if (isRings(settings_.engine)) {
 		tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ =
 		    brash101Ready_ = false;
@@ -1479,8 +1565,8 @@ void Voice::handOut(int32_t* out, int32_t n, int32_t amplitude, int32_t amplitud
 	madeFrom_ += n;
 	// Every drum engine comes to q30 at unity amplitude, 12 dB under a sample row at the same volume (VoiceSample
 	// shifts a sample's amplitude up 3 bits; q30 here plus the << 2 at the end comes to 2 bits less than that). Up 2
-	// bits, so a drum synth kit hits as hard as a factory sample kit. The amplitude comes in under 2^27, so it keeps its
-	// headroom.
+	// bits, so a drum synth kit hits as hard as a factory sample kit. The amplitude comes in under 2^27, so it keeps
+	// its headroom.
 	amplitude <<= madeShift_;
 	amplitudeIncrement = static_cast<int32_t>(static_cast<uint32_t>(amplitudeIncrement) << madeShift_);
 	int32x4_t ampsA = vmlaq_n_s32(vdupq_n_s32(amplitude), int32x4_t{1, 2, 3, 4}, amplitudeIncrement);
@@ -1552,7 +1638,8 @@ void Voice::readyKit() {
 		take(ultrakikReady_, xia_.ultrakik);
 	}
 	else if (isXia(engine)) {
-		if (pendingTrigger_ || engine != xiaEngine_) { // or switched while the note was sounding: start the new one fresh
+		if (pendingTrigger_
+		    || engine != xiaEngine_) { // or switched while the note was sounding: start the new one fresh
 			startXia(engine);
 		}
 	}
@@ -1564,8 +1651,8 @@ void Voice::readyKit() {
 
 void Voice::makeBlock(const DrumControls& controls, int32_t numSamples, uint32_t basePhaseIncrement, bool moving) {
 	const Engine engine = settings_.engine;
-	// A whole block at a time, unless something's moving the pitch or a control: then no more than this render needs, in
-	// eights, so it's followed as closely as ever
+	// A whole block at a time, unless something's moving the pitch or a control: then no more than this render needs,
+	// in eights, so it's followed as closely as ever
 	int32_t n = kBlock;
 	if (pendingTrigger_) {
 		static uint8_t turn = 0;
@@ -1752,8 +1839,7 @@ void Voice::makeXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumC
 	if (xiaEngine_ == Engine::TIA) {
 		const xia::TiaSettings t{
 		    .variant = p[Patch::XIA_VARIANT],
-		    .freq = {knob(DrumControls::TIA_FREQ1), knob(DrumControls::TIA_FREQ2),
-		             knob(DrumControls::TIA_FREQ3)},
+		    .freq = {knob(DrumControls::TIA_FREQ1), knob(DrumControls::TIA_FREQ2), knob(DrumControls::TIA_FREQ3)},
 		    .blendex = {fullKnob(knob(DrumControls::TIA_BLENDEX1)), fullKnob(knob(DrumControls::TIA_BLENDEX2)),
 		                fullKnob(knob(DrumControls::TIA_BLENDEX3))},
 		    .lowPass = kLowPassOff,

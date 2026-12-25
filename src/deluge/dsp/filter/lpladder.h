@@ -139,7 +139,6 @@ private:
 	[[gnu::always_inline]] inline void stereoBySettings(q31_t* startSample, q31_t* endSample);
 	template <Slope kSlope, Input kInput>
 	void stereoLoop(q31_t* startSample, q31_t* endSample);
-	void doFilterStereoInTurn(q31_t* startSample, q31_t* endSample);
 	[[gnu::always_inline]] inline q31_t do24dBLPFAny(q31_t input, LpLadderState& state);
 	[[gnu::always_inline]] inline q31_t do12dBLPFAny(q31_t input, LpLadderState& state);
 	[[gnu::always_inline]] inline q31_t doDriveLPFAny(q31_t input, LpLadderState& state);
