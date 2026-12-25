@@ -140,6 +140,8 @@ private:
 	static void oscillate(Wave wave, const uint32_t* phases, const uint32_t* steps, const float* env, float* sub,
 	                      float* body, int32_t n);
 	/// A whole chunk of a sine falling by coef a sample from env, without its phases, if its pitch is still or near it
+	/// Sets bendMul_ and bendStep_ for the next n samples
+	void followBend(int32_t n);
 	bool spin(float* __restrict out, float env, float coef, bool sweeping);
 	void fold(const float* in, float* body, int32_t n, float top) const;
 	void drive(float* body, int32_t n) const;
@@ -158,8 +160,11 @@ private:
 	float pitchEnv_;
 	float punchEnv_;
 	float bendPos_;  ///< Through the bend, 0 to 1
-	float bendMul_;  ///< The bend's pitch multiplier, now
-	float bendStep_; ///< How much it moves each sample of this chunk
+	float bendMul_;  ///< The bend's pitch multiplier, at the start of these samples
+	float bendStep_; ///< How much it moves each sample of them
+	float bendNow_;  ///< Where the bend's own lines have got to
+	float bendLineStep_;
+	int32_t bendLineLeft_; ///< Samples left of the one it's on
 	float amp_;
 	uint32_t holdLeft_;
 	float clickEnv_;

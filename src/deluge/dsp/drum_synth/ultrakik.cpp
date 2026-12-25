@@ -139,8 +139,9 @@ void Voice::start(const Settings& settings, uint32_t phaseIncrement, float sampl
 	pitchEnv_ = 1.f;
 	punchEnv_ = 1.f;
 	bendPos_ = 0.f;
-	bendMul_ = 1.f;
-	bendStep_ = 0.f;
+	bendMul_ = bendNow_ = 1.f;
+	bendStep_ = bendLineStep_ = 0.f;
+	bendLineLeft_ = 0;
 	amp_ = 1.f;
 	holdLeft_ = p_.holdSamples;
 	clickEnv_ = 1.f;
@@ -478,6 +479,40 @@ bool Voice::foldAndDrive(const float* in, float* body, int32_t n, float top) con
 	return true;
 }
 
+void Voice::followBend(int32_t n) {
+	const Prepared& p = p_;
+	if (p.bendSemis == 0.f || (bendPos_ >= 1.f && bendLineLeft_ == 0)) {
+		bendNow_ = (p.bendSemis == 0.f) ? 1.f : bendNow_;
+		bendMul_ = bendNow_;
+		bendStep_ = 0.f;
+		return;
+	}
+	// The bend goes in straight lines of kChunk samples from the start of the hit. The one line these samples follow
+	// ends where that does, and takes the phase just as far.
+	float sum = 0.f;
+	float now = bendNow_;
+	for (int32_t left = n; left > 0;) {
+		if (bendLineLeft_ == 0) {
+			bendLineLeft_ = kChunk;
+			bendLineStep_ = 0.f;
+			if (bendPos_ < 1.f) {
+				bendPos_ = std::min(1.f, bendPos_ + p.bendPerChunk);
+				bendLineStep_ = (exp2f(p.bendSemis * bendPos_ * bendPos_ * (1.f / 12.f)) - now) * (1.f / kChunk);
+			}
+		}
+		const int32_t some = std::min(left, bendLineLeft_);
+		const float count = static_cast<float>(some);
+		sum += count * (now + bendLineStep_ * 0.5f * (count - 1.f));
+		now += bendLineStep_ * count;
+		bendLineLeft_ -= some;
+		left -= some;
+	}
+	const float count = static_cast<float>(n);
+	bendStep_ = (now - bendNow_) / count;
+	bendMul_ = sum / count - bendStep_ * 0.5f * (count - 1.f);
+	bendNow_ = now;
+}
+
 bool Voice::spin(float* __restrict out, float env, float coef, bool sweeping) {
 	const Prepared& p = p_;
 	// The middle of the bend's straight line, which bows the phase just as a sweep does
@@ -507,7 +542,6 @@ bool Voice::spin(float* __restrict out, float env, float coef, bool sweeping) {
 	if (std::abs(bow) > 0.02f) {
 		return false;
 	}
-	bendMul_ += bendStep_ * kChunk;
 	const four::Sine sine;
 	static constexpr uint32x4_t kLanes{1, 2, 3, 4};
 	const U4 quarter = vdupq_n_u32(0x40000000u);
@@ -663,20 +697,8 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 			}
 			// Grit rides on the body squared: once the driven body is under -26 dB it's under -55 dB, so it stops
 			gritty_ = p.grit > 0.f && amp_ * (driven ? p.driveGain * p.driveNorm : 1.f) > 0.05f;
-			// The bend, followed in straight lines from one chunk boundary to the next
-			if (p.bendSemis == 0.f) {
-				bendMul_ = 1.f;
-				bendStep_ = 0.f;
-			}
-			else if (bendPos_ < 1.f) {
-				bendPos_ = std::min(1.f, bendPos_ + p.bendPerChunk * static_cast<float>(n) * (1.f / kChunk));
-				const float nextMul = exp2f(p.bendSemis * bendPos_ * bendPos_ * (1.f / 12.f));
-				bendStep_ = (nextMul - bendMul_) / static_cast<float>(n);
-			}
-			else {
-				bendStep_ = 0.f;
-			}
 		}
+		followBend(n);
 		const bool sweeping = sweeping_;
 		const bool clicking = clicking_;
 		const bool gritty = gritty_;
@@ -769,7 +791,6 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 				F4 noteA = vmulq_n_f32(vmlaq_n_f32(vdupq_n_f32(bendMul_), kLanes, bendStep), p.baseInc);
 				F4 noteB = vaddq_f32(noteA, vdupq_n_f32(4.f * bendStep * p.baseInc));
 				const F4 noteStep = vdupq_n_f32(8.f * bendStep * p.baseInc);
-				bendMul_ += bendStep * static_cast<float>(n);
 				const F4 most = vdupq_n_f32(p.maxInc);
 				uint32x2_t phase = vdup_n_u32(phase_);
 				auto put = [&](int32_t i, F4 incA, F4 incB) __attribute__((always_inline)) {

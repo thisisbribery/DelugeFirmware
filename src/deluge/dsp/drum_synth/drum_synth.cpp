@@ -1691,6 +1691,7 @@ void Voice::readyKit() {
 			tribeReady_ = ultrakikReady_ = ginReady_ = cycReady_ = brophetReady_ = bruno106Ready_ = broogReady_ =
 			    brash101Ready_ = false;
 			xiaEngine_ = Engine::DRUM;
+			kitSettled_ = false;
 			state.reset();
 			ready = true;
 		}
@@ -2669,11 +2670,10 @@ void Voice::renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 		seed += 0x9E3779B9;
 		brash101::triggerVco(v, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
 	}
-	const bool moved =
-	    ((controls.values[S::BRASH_PULSE] ^ v.rawPulse) | (controls.values[S::BRASH_SAW] ^ v.rawSaw)
-	     | (controls.values[S::BRASH_SUB] ^ v.rawSub) | (controls.values[S::BRASH_NOISE] ^ v.rawNoise)
-	     | (controls.values[S::BRASH_PW] ^ v.rawPw))
-	    != 0;
+	const bool moved = ((controls.values[S::BRASH_PULSE] ^ v.rawPulse) | (controls.values[S::BRASH_SAW] ^ v.rawSaw)
+	                    | (controls.values[S::BRASH_SUB] ^ v.rawSub) | (controls.values[S::BRASH_NOISE] ^ v.rawNoise)
+	                    | (controls.values[S::BRASH_PW] ^ v.rawPw))
+	                   != 0;
 	// Just the saw and nothing moving. (A new note isn't plain yet, and with no sub its mode can wait.)
 	if (!moved && v.plain) {
 		const int32_t amplitudeTo = amplitude + amplitudeIncrement * numSamples;
