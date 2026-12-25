@@ -143,7 +143,7 @@ private:
 	/// Sets bendMul_ and bendStep_ for the next n samples
 	void followBend(int32_t n);
 	bool spin(float* __restrict out, float env, float coef, bool sweeping);
-	void fold(const float* in, float* body, int32_t n, float top) const;
+	void fold(const float* in, float* body, int32_t n) const;
 	void drive(float* body, int32_t n) const;
 	/// The two in one. False, and nothing done, if the drive isn't one it does
 	bool foldAndDrive(const float* in, float* body, int32_t n, float top) const;

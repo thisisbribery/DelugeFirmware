@@ -2042,6 +2042,18 @@ void Voice::makeCyc(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumC
 
 // GIN -----------------------------------------------------------------------------------------------------------------
 
+namespace {
+/// A knob, 0 to 1. (Out of line: they're only read when something moves.)
+[[gnu::noinline, gnu::cold]] float knobOf(int32_t raw) {
+	return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(raw), 0, 0x7F00)) / 0x7F00;
+}
+/// A knob as -1 to 1 around its centre
+[[gnu::noinline, gnu::cold]] float bipolarKnobOf(int32_t raw) {
+	const int32_t d = std::clamp<int32_t>(DrumControls::toKnob(raw), 0, 0x7F00) - 0x4000;
+	return static_cast<float>(d) / ((d < 0) ? 0x4000 : 0x3F00);
+}
+} // namespace
+
 void Voice::makeGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
                     int32_t numSamples, uint32_t basePhaseIncrement) {
 	if (kitSettled_) {
@@ -2049,14 +2061,8 @@ void Voice::makeGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumC
 		xiaFinished_ = xia_.gin.finished();
 		return;
 	}
-	auto knob = [&](int32_t slot) {
-		return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00)) / 0x7F00;
-	};
-	/// A knob as -1 to 1 around its centre
-	auto bipolar = [&](int32_t slot) {
-		const int32_t d = std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00) - 0x4000;
-		return static_cast<float>(d) / ((d < 0) ? 0x4000 : 0x3F00);
-	};
+	auto knob = [&](int32_t slot) { return knobOf(controls.values[slot]); };
+	auto bipolar = [&](int32_t slot) { return bipolarKnobOf(controls.values[slot]); };
 	// The Decay knob moves both decays together, up to 0.6 either way: 63 times longer or shorter
 	const float decayOffset = bipolar(DrumControls::COMMON_DECAY) * 0.6f;
 	const uint8_t eqGain = p[Patch::GIN_EQ_GAIN];
@@ -2091,10 +2097,9 @@ void Voice::makeGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumC
 
 namespace deluge::dsp::drum_synth {
 
-ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls) {
-	auto knob = [&](int32_t slot) {
-		return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00)) / 0x7F00;
-	};
+[[gnu::cold]] ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p,
+                                                  const DrumControls& controls) {
+	auto knob = [&](int32_t slot) { return knobOf(controls.values[slot]); };
 	ultrakik::Settings s;
 	s.sweep = knob(DrumControls::UK_SWEEP);
 	s.sweepTime = knob(DrumControls::UK_SWEEP_TIME);
@@ -2103,8 +2108,7 @@ ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>
 	s.drive = knob(DrumControls::UK_DRIVE);
 	s.click = knob(DrumControls::UK_CLICK);
 	s.clickTone = knob(DrumControls::UK_CLICK_TONE);
-	const int32_t bend = std::clamp<int32_t>(DrumControls::toKnob(controls.values[DrumControls::UK_BEND]), 0, 0x7F00);
-	s.bend = static_cast<float>(bend - 0x4000) / ((bend < 0x4000) ? 0x4000 : 0x3F00);
+	s.bend = bipolarKnobOf(controls.values[DrumControls::UK_BEND]);
 	s.punch = knob(DrumControls::UK_PUNCH);
 	s.decay = knob(DrumControls::UK_DECAY);
 	s.hold = knob(DrumControls::UK_HOLD);
