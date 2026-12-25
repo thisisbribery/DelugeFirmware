@@ -1104,6 +1104,7 @@ void Voice::makeSettings(const Patch& patch, const DrumControls& controls) {
 		return;
 	}
 	settingsFrom_ = effective;
+	kitSettled_ = false;
 	settingsValid_ = true;
 
 	Settings& s = settings_;
@@ -1616,6 +1617,7 @@ void Voice::mixOn(const Patch& patch, const DrumControls& controls, uint32_t bas
 	if (moving) {
 		madePitch_ = basePhaseIncrement;
 		rawControls_ = controls.values;
+		kitSettled_ = false;
 	}
 	while (true) {
 		const int32_t n = std::min(numSamples, madeLeft());
@@ -1733,6 +1735,7 @@ void Voice::makeBlock(const DrumControls& controls, int32_t numSamples, uint32_t
 		n = (numSamples + 7) & ~7;
 	}
 	readyKit();
+	kitSettled_ = kitSettled_ && !pendingTrigger_;
 	pendingTrigger_ = false;
 
 	n = isXia(engine) ? xia::kBlockSize : std::min(n, kBlock);
@@ -1758,6 +1761,7 @@ void Voice::makeBlock(const DrumControls& controls, int32_t numSamples, uint32_t
 		makeLxr(out, n, basePhaseIncrement, controls.value(DrumControls::LXR_DRIVE),
 		        controls.value(DrumControls::COMMON_DECAY));
 	}
+	kitSettled_ = true;
 }
 
 void Voice::makeLxr(int32_t* out, int32_t numSamples, uint32_t basePhaseIncrement, int32_t driveKnob,
@@ -2039,6 +2043,11 @@ void Voice::makeCyc(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumC
 
 void Voice::makeGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
                     int32_t numSamples, uint32_t basePhaseIncrement) {
+	if (kitSettled_) {
+		xia_.gin.render(xia_.gin.settings(), basePhaseIncrement, out, numSamples);
+		xiaFinished_ = xia_.gin.finished();
+		return;
+	}
 	auto knob = [&](int32_t slot) {
 		return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00)) / 0x7F00;
 	};
@@ -2110,8 +2119,14 @@ ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>
 
 void Voice::makeUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
                          int32_t numSamples, uint32_t basePhaseIncrement) {
-	const ultrakik::Settings s = ultrakikSettings(p, controls);
-	xia_.ultrakik.render(s, basePhaseIncrement, static_cast<float>(kSampleRate), out, numSamples);
+	auto& voice = xia_.ultrakik;
+	if (kitSettled_) {
+		voice.render(voice.settings(), basePhaseIncrement, static_cast<float>(kSampleRate), out, numSamples);
+	}
+	else {
+		voice.render(ultrakikSettings(p, controls), basePhaseIncrement, static_cast<float>(kSampleRate), out,
+		             numSamples);
+	}
 	xiaFinished_ = xia_.ultrakik.finished();
 }
 

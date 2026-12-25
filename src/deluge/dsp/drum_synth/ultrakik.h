@@ -92,6 +92,8 @@ public:
 	void render(const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples);
 
 	[[nodiscard]] bool finished() const { return finished_; }
+	/// What the last block was made from
+	[[nodiscard]] const Settings& settings() const { return p_.settings; }
 	/// The amp envelope, 0 to 1. The voice ends once this falls below -60 dB.
 	[[nodiscard]] float level() const { return finished_ ? 0.f : level_; }
 
@@ -141,6 +143,8 @@ private:
 	bool spin(float* __restrict out, float env, float coef, bool sweeping);
 	void fold(const float* in, float* body, int32_t n, float top) const;
 	void drive(float* body, int32_t n) const;
+	/// The two in one. False, and nothing done, if the drive isn't one it does
+	bool foldAndDrive(const float* in, float* body, int32_t n, float top) const;
 	float finish(const float* body, const float* sub, int32_t* out, int32_t n, float gain);
 	/// Returns the peak there was
 	static float knee(const float* body, const float* sub, float32x2_t gains, int32_t* out, int32_t n);

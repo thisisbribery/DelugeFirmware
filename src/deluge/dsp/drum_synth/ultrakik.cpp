@@ -373,25 +373,110 @@ void Voice::drive(float* __restrict body, int32_t n) const {
 
 /// The output again, eased towards full scale above -1 dB
 /// The body less its DC, by its gain, and the sub, into out. Returns the loudest of them.
+bool Voice::foldAndDrive(const float* in, float* body, int32_t n, float top) const {
+	const Prepared& p = p_;
+	const DriveType type = p.settings.driveType;
+	if (p.settings.drive < 0.1f || type == DriveType::FUZZ) {
+		return false; // Some of it goes round the drive, or it's bent first
+	}
+	const bool tube = type == DriveType::TUBE;
+	const float turnedUp = p.driveGain;
+	const F4 bias = four::held(vdupq_n_f32(tube ? p.tubeBias : 0.f));
+	const F4 offset = four::held(vdupq_n_f32(tube ? -p.tubeOffset * p.driveNorm : 0.f));
+	const F4 first = four::held(vdupq_n_f32((type == DriveType::HARD) ? p.driveNorm : 1.5f * p.driveNorm));
+	const float32x2_t third = four::held(vdup_n_f32(0.5f * p.driveNorm));
+	// Two groups of four go through side by side, each step of one while the other's last one is on its way
+	struct Two {
+		F4 a, b;
+	};
+	auto squared = [](Two x) __attribute__((always_inline)) { return Two{vmulq_f32(x.a, x.a), vmulq_f32(x.b, x.b)}; };
+	auto plus = [](Two c, Two x, Two y)
+	                __attribute__((always_inline)) { return Two{vmlaq_f32(c.a, x.a, y.a), vmlaq_f32(c.b, x.b, y.b)}; };
+	auto curve = [](F4 k0, F4 k2, float32x2_t k13, Two x2) __attribute__((always_inline)) {
+		Two low{vmlaq_lane_f32(k0, x2.a, k13, 0), vmlaq_lane_f32(k0, x2.b, k13, 0)};
+		const Two high{vmlaq_lane_f32(k2, x2.a, k13, 1), vmlaq_lane_f32(k2, x2.b, k13, 1)};
+		x2 = Two{vmulq_f32(x2.a, x2.a), vmulq_f32(x2.b, x2.b)};
+		low = Two{vmlaq_f32(low.a, x2.a, high.a), vmlaq_f32(low.b, x2.b, high.b)};
+		return low;
+	};
+	// What drive() does to one already turned up, and with the tube's bias. (To a whole number and back clips it.)
+	auto driven = [&](auto folded) __attribute__((always_inline)) {
+		for (int32_t i = 0; i < n; i += 8) {
+			Two x = folded(Two{vld1q_f32(in + i), vld1q_f32(in + i + 4)});
+			const int32x4_t wholeA = vcvtq_n_s32_f32(x.a, 31);
+			const int32x4_t wholeB = vcvtq_n_s32_f32(x.b, 31);
+			x = Two{vcvtq_n_f32_s32(wholeA, 31), vcvtq_n_f32_s32(wholeB, 31)};
+			if (type == DriveType::HARD) {
+				x = Two{vmulq_f32(x.a, first), vmulq_f32(x.b, first)};
+			}
+			else {
+				const Two x2 = squared(x);
+				const Two by{vmlsq_lane_f32(first, x2.a, third, 0), vmlsq_lane_f32(first, x2.b, third, 0)};
+				x = plus(Two{offset, offset}, x, by);
+			}
+			vst1q_f32(body + i, x.a);
+			vst1q_f32(body + i + 4, x.b);
+		}
+	};
+	if (top * p.foldGain < 0.2499f) {
+		// As fold()'s
+		const four::Sine sine;
+		const float g = 4.f * p.foldGain;
+		const float g2 = g * g;
+		const float k = p.foldMix * g * turnedUp;
+		const F4 k0 = four::held(vdupq_n_f32((1.f - p.foldMix) * turnedUp + k * vgetq_lane_f32(sine.k0, 0)));
+		const F4 k2 = four::held(vdupq_n_f32(k * g2 * g2 * vgetq_lane_f32(sine.k2, 0)));
+		const float32x2_t k13 =
+		    four::held(float32x2_t{k * g2 * vget_lane_f32(sine.k13, 0), k * g2 * g2 * g2 * vget_lane_f32(sine.k13, 1)});
+		driven([&](Two x)
+		           __attribute__((always_inline)) { return plus(Two{bias, bias}, x, curve(k0, k2, k13, squared(x))); });
+		return true;
+	}
+	const four::Sine wet(p.foldMix * turnedUp);
+	const float32x2_t gains = four::held(float32x2_t{p.foldGain, (1.f - p.foldMix) * turnedUp});
+	driven([&](Two x) __attribute__((always_inline)) {
+		const Two dry{vmlaq_lane_f32(bias, x.a, gains, 1), vmlaq_lane_f32(bias, x.b, gains, 1)};
+		x = Two{vmulq_lane_f32(x.a, gains, 0), vmulq_lane_f32(x.b, gains, 0)};
+		int32x4_t a = vcvtq_n_s32_f32(x.a, 28);
+		int32x4_t b = vcvtq_n_s32_f32(x.b, 28);
+		a = vshlq_n_s32(a, 4);
+		b = vshlq_n_s32(b, 4);
+		const Two t{wet.triangle(vreinterpretq_u32_s32(a)), wet.triangle(vreinterpretq_u32_s32(b))};
+		return plus(dry, t, curve(wet.k0, wet.k2, wet.k13, squared(t)));
+	});
+	return true;
+}
+
 bool Voice::spin(float* __restrict out, float env, float coef, bool sweeping) {
 	const Prepared& p = p_;
-	uint32_t w = static_cast<uint32_t>(std::min(p.baseInc * bendMul_, p.maxInc));
-	float bow = 0.f; // How far the phase gets ahead of an even pitch, half way through, in radians
+	// The middle of the bend's straight line, which bows the phase just as a sweep does
+	constexpr float kPerStep = 6.2831853f / 4294967296.f;
+	const float note = p.baseInc * (bendMul_ + bendStep_ * (0.5f * (kChunk - 1)));
+	if (note > p.maxInc * 0.9f) {
+		return false;
+	}
+	uint32_t w = static_cast<uint32_t>(note);
+	float bow = bendStep_ * p.baseInc * (-kChunk * kChunk / 8.f * kPerStep); // How far the phase gets ahead of an even
+	                                                                         // pitch, half way through, in radians
 	float fall = 1.f;
 	if (sweeping) {
 		const float e = p.fallen.eight[0];
 		const float e2 = e * e;
 		const float e4 = e2 * e2;
 		// How far the sweep takes the phase in half a chunk, and in all of it
-		const float half = p.baseInc * bendMul_ * p.depth * pitchEnv_ * p.fallen.sums[0][7] * (1.f + e) * (1.f + e2);
+		const float half = note * p.depth * pitchEnv_ * p.fallen.sums[0][7] * (1.f + e) * (1.f + e2);
 		const float all = half * (1.f + e4);
 		fall = e4 * e4;
-		bow = (half - 0.5f * all) * (6.2831853f / 4294967296.f);
-		if (bow > 0.02f || bow * (1.f - fall) > 0.001f || all > 2147483648.f) {
+		bow += (half - 0.5f * all) * kPerStep;
+		if (bow * (1.f - fall) > 0.001f || all > 2147483648.f) {
 			return false;
 		}
 		w += static_cast<uint32_t>(all * (1.f / kChunk));
 	}
+	if (std::abs(bow) > 0.02f) {
+		return false;
+	}
+	bendMul_ += bendStep_ * kChunk;
 	const four::Sine sine;
 	static constexpr uint32x4_t kLanes{1, 2, 3, 4};
 	const U4 quarter = vdupq_n_u32(0x40000000u);
@@ -523,9 +608,9 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 	}
 	const Prepared& p = p_;
 
-	// A chunk starts with each call, so a block is one chunk and not the end of one and the start of the next, unless a
-	// bend or the fade at the end is part way through its own
-	if (!ending_ && bendStep_ == 0.f && (p.bendSemis == 0.f || bendPos_ >= 1.f)) {
+	// A chunk starts with each call, so a block is one chunk and not the end of one and the start of the next, unless
+	// the fade at the end is part way through its own
+	if (!ending_) {
 		at_ = 0;
 	}
 	while (numSamples > 0) {
@@ -553,9 +638,9 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 				bendStep_ = 0.f;
 			}
 			else if (bendPos_ < 1.f) {
-				bendPos_ = std::min(1.f, bendPos_ + p.bendPerChunk);
+				bendPos_ = std::min(1.f, bendPos_ + p.bendPerChunk * static_cast<float>(n) * (1.f / kChunk));
 				const float nextMul = exp2f(p.bendSemis * bendPos_ * bendPos_ * (1.f / 12.f));
-				bendStep_ = (nextMul - bendMul_) * (1.f / kChunk);
+				bendStep_ = (nextMul - bendMul_) / static_cast<float>(n);
 			}
 			else {
 				bendStep_ = 0.f;
@@ -584,7 +669,7 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 
 		const float punchTop = p.punchDepth * punchEnv_;
 		const float top = (holdLeft_ > 0) ? amp_ : amp_ * p.ampCoef;
-		const bool spun = wave == Wave::SINE && n == kChunk && bendStep == 0.f && punchTop <= 1e-5f
+		const bool spun = wave == Wave::SINE && n == kChunk && offset == 0 && punchTop <= 1e-5f
 		                  && (holdLeft_ == 0 || holdLeft_ >= static_cast<uint32_t>(n))
 		                  && spin(sub.data(), amp_, (holdLeft_ > 0) ? 1.f : p.ampCoef, sweeping);
 		if (spun) {
@@ -714,9 +799,15 @@ void Voice::render(const Settings& s, uint32_t phaseIncrement, float sr, int32_t
 		}
 
 		if (folding) {
-			fold(spun ? sub.data() : body.data(), body.data(), n, top);
+			const float* const in = spun ? sub.data() : body.data();
+			if (!driven || !foldAndDrive(in, body.data(), n, top)) {
+				fold(in, body.data(), n, top);
+				if (driven) {
+					drive(body.data(), n);
+				}
+			}
 		}
-		if (driven) {
+		else if (driven) {
 			drive(body.data(), n);
 		}
 
