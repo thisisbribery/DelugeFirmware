@@ -3052,6 +3052,11 @@ void InstrumentClipView::editPadAction(bool state, uint8_t yDisplay, uint8_t xDi
 			return;
 		}
 
+		// Mono: notes from outside the 8 rows are only drawn there until the first edit makes them octave shifted steps
+		if (!numEditPadPresses) {
+			clip->foldMonoNotes(modelStack);
+		}
+
 		// Get existing NoteRow if there was one
 		ModelStackWithNoteRow* modelStackWithNoteRow = clip->getNoteRowOnScreen(yDisplay, modelStack);
 
@@ -8639,6 +8644,21 @@ void InstrumentClipView::performActualRender(uint32_t whichRows, RGB* image,
 				}
 			}
 
+			// Mono: notes from outside the 8 rows show on their own step's row, in their octave's colour
+			if (clip->isMono()) {
+				const int32_t yNote = clip->getYNoteFromYDisplay(yDisplay, currentSong);
+				for (int32_t i = 0; i < clip->noteRows.getNumElements(); i++) {
+					NoteRow* other = clip->noteRows.getElement(i);
+					const int32_t octaves = clip->getMonoOctavesOffGrid(other->y, currentSong);
+					if (octaves && other->y - 12 * octaves == yNote) {
+						const int32_t loopLength =
+						    other->loopLengthIfIndependent ? other->loopLengthIfIndependent : clip->loopLength;
+						renderMonoRow(other, loopLength, image, renderWidth, xScroll, xZoom, octaves,
+						              occupancyMaskOfRow);
+					}
+				}
+			}
+
 			if (drawUndefinedArea) {
 				int32_t effectiveLength = modelStackWithNoteRow->getLoopLength();
 
@@ -9628,14 +9648,16 @@ void InstrumentClipView::clearOtherMonoRows(NoteRow* keep, int32_t start, int32_
 		if (thisNoteRow == keep || thisNoteRow->hasNoNotes()) {
 			continue;
 		}
-		ModelStackWithNoteRow* modelStackWithNoteRow = modelStack->addNoteRow(i, thisNoteRow);
+		ModelStackWithNoteRow* modelStackWithNoteRow =
+		    modelStack->addNoteRow(clip->getNoteRowId(thisNoteRow, i), thisNoteRow);
 		thisNoteRow->clearArea(start, width, modelStackWithNoteRow, action, clip->getWrapEditLevel());
 	}
 	uiNeedsRendering(this, 0xFFFFFFFF, 0);
 }
 
 void InstrumentClipView::renderMonoRow(NoteRow* noteRow, int32_t loopLength, RGB* image, int32_t renderWidth,
-                                       int32_t xScroll, uint32_t xZoom) {
+                                       int32_t xScroll, uint32_t xZoom, int32_t octavesOffGrid,
+                                       uint8_t* occupancyMaskOfRow) {
 	// White for notes in their own octave, reds going up and blues going down, warmed toward orange when a note has
 	// been edited (nudged, ratcheted, or given a probability, iterance or fill)
 	static constexpr RGB kUp[InstrumentClip::kMonoMaxOctave] = {
@@ -9681,7 +9703,18 @@ void InstrumentClipView::renderMonoRow(NoteRow* noteRow, int32_t loopLength, RGB
 		    && (notesInSquare > 1 || first->pos != squareStart || first->getProbability() != kNumProbabilityValues
 		        || first->getIterance() != kDefaultIteranceValue || first->getFill() != FillMode::OFF);
 
-		int32_t octave = InstrumentClip::getMonoOctave(first->getLift());
+		if (octavesOffGrid) {
+			// Drawn over the row's own notes: a tail doesn't hide one of those
+			if (!head && image[x] != colours::black) {
+				continue;
+			}
+			if (occupancyMaskOfRow) {
+				occupancyMaskOfRow[x] = 64;
+			}
+		}
+
+		int32_t octave = std::clamp<int32_t>(InstrumentClip::getMonoOctave(first->getLift()) + octavesOffGrid,
+		                                     -InstrumentClip::kMonoMaxOctave, InstrumentClip::kMonoMaxOctave);
 		RGB colour = (octave > 0) ? kUp[octave - 1] : (octave < 0) ? kDown[-octave - 1] : RGB{170, 170, 170};
 		if (edited) {
 			colour = RGB{(uint8_t)((colour.r * 7 + kOrange.r * 3) / 10), (uint8_t)((colour.g * 7 + kOrange.g * 3) / 10),

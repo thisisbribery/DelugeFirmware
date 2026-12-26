@@ -742,9 +742,14 @@ int32_t Song::getYVisualFromYNote(int32_t yNote, bool inKeyMode, const MusicalKe
 		return yNote;
 	}
 	int32_t yNoteRelativeToRoot = yNote - key.rootNote;
-	int32_t yNoteWithinOctave = (uint16_t)(yNoteRelativeToRoot + 120) % 12;
+	// Rounds down for notes below the root. Casting to uint16_t here instead wrapped any note more than 10 octaves
+	// below the root round to a row around 40,000
+	int32_t yNoteWithinOctave = yNoteRelativeToRoot % 12;
+	if (yNoteWithinOctave < 0) {
+		yNoteWithinOctave += 12;
+	}
 
-	int32_t octave = (uint16_t)(yNoteRelativeToRoot + 120 - yNoteWithinOctave) / 12 - 10;
+	int32_t octave = (yNoteRelativeToRoot - yNoteWithinOctave) / 12;
 
 	int32_t yVisualWithinOctave = 0;
 	for (int32_t i = 0; i < key.modeNotes.count() && key.modeNotes[i] <= yNoteWithinOctave; i++) {

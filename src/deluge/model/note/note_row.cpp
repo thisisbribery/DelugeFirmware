@@ -3262,8 +3262,9 @@ uint32_t NoteRow::getNumNotes() {
 }
 
 Error NoteRow::readFromFile(Deserializer& reader, int32_t* minY, InstrumentClip* parentClip, Song* song,
-                            int32_t readAutomationUpToPos) {
+                            int32_t readAutomationUpToPos, bool* stray) {
 	char const* tagName;
+	bool yRead = false;
 
 	drum = (Drum*)0xFFFFFFFF; // Code for "no drum". We swap this for a real value soon
 
@@ -3282,6 +3283,7 @@ Error NoteRow::readFromFile(Deserializer& reader, int32_t* minY, InstrumentClip*
 
 		else if (!strcmp(tagName, "y")) {
 			y = reader.readTagOrAttributeValueInt();
+			yRead = true;
 		}
 
 		else if (!strcmp(tagName, "colourOffset")) {
@@ -3604,6 +3606,15 @@ getOut: {}
 		}
 
 		reader.exitTag();
+	}
+
+	// Rows are saved lowest first, so a negative one after a higher one is a stray: up to v1.79, pads pressed while a
+	// mono clip's grid was blank (see InstrumentClip::getMonoYScroll()) made rows around 65,000, which wrap to about
+	// -80 in y. Moving it up like any other row out of order would make it a real note at the top of the line
+	if (stray != nullptr && yRead && y < 0 && y < *minY) {
+		*stray = true;
+		reader.match('}');
+		return Error::NONE;
 	}
 
 	y = std::max(y, (int16_t)*minY);

@@ -3009,9 +3009,14 @@ createNewParamManager:
 					if (!newNoteRow) {
 						goto ramError;
 					}
-					error = newNoteRow->readFromFile(reader, &minY, this, song, readAutomationUpToPos);
+					bool stray = false;
+					error = newNoteRow->readFromFile(reader, &minY, this, song, readAutomationUpToPos, &stray);
 					if (error != Error::NONE) {
 						goto someError;
+					}
+					if (stray) {
+						newNoteRow->drum = nullptr; // Not a real pointer while loading
+						noteRows.deleteNoteRowAtIndex(noteRows.getNumElements() - 1);
 					}
 				}
 				reader.match('}');             // leave value object.
@@ -3908,34 +3913,74 @@ bool InstrumentClip::monoShiftsNoteCode() const {
 	return isMono() && output->type != OutputType::CV;
 }
 
-int32_t InstrumentClip::getMonoYScroll(Song* song) {
+int32_t InstrumentClip::getMonoGridBottom(int32_t octave, Song* song) {
 	int32_t yNote = ((uint16_t)(song->key.rootNote + 120) % 12) + 60;
 	if (yNote > 66) {
 		yNote -= 12;
 	}
+	return yNote + 12 * octave;
+}
 
-	// Follow the notes an octave at a time, so they stay on the grid after the whole clip is transposed. The grid
-	// stays where it is while the notes fit it: a note on the root is both the bottom row of one octave and the top row
-	// of the one below, so working it out from the notes alone moved the grid as notes were added and removed.
-	int32_t lowest = std::numeric_limits<int32_t>::max();
-	int32_t highest = std::numeric_limits<int32_t>::min();
+int32_t InstrumentClip::getMonoGridTop(int32_t octave, Song* song) {
+	return getYNoteFromYVisual(getYVisualFromYNote(getMonoGridBottom(octave, song), song) + kMonoNumRows - 1, song);
+}
+
+bool InstrumentClip::getMonoNoteRange(int32_t& lowest, int32_t& highest) {
+	lowest = std::numeric_limits<int32_t>::max();
+	highest = std::numeric_limits<int32_t>::min();
 	for (int32_t i = 0; i < noteRows.getNumElements(); i++) {
 		NoteRow* noteRow = noteRows.getElement(i);
-		if (!noteRow->hasNoNotes()) {
+		if (!noteRow->hasNoNotes() && noteRow->y >= 0 && noteRow->y <= kMaxMIDIValue) {
 			lowest = std::min<int32_t>(lowest, noteRow->y);
 			highest = std::max<int32_t>(highest, noteRow->y);
 		}
 	}
-	if (lowest <= highest) {
-		auto bottomOf = [&](int32_t octave) { return yNote + 12 * octave; };
-		auto topOf = [&](int32_t octave) {
-			return getYNoteFromYVisual(getYVisualFromYNote(bottomOf(octave), song) + kMonoNumRows - 1, song);
+	return lowest <= highest;
+}
+
+int32_t InstrumentClip::countMonoGridNotes(int32_t octave, Song* song) {
+	const int32_t bottom = getMonoGridBottom(octave, song);
+	const int32_t top = getMonoGridTop(octave, song);
+	int32_t count = 0;
+	for (int32_t i = 0; i < noteRows.getNumElements(); i++) {
+		NoteRow* noteRow = noteRows.getElement(i);
+		if (noteRow->y >= bottom && noteRow->y <= top) {
+			count += noteRow->notes.getNumElements();
+		}
+	}
+	return count;
+}
+
+int32_t InstrumentClip::getFullestMonoGridOctave(Song* song) {
+	int32_t fullest = 0;
+	int32_t most = countMonoGridNotes(0, song);
+	for (int32_t distance = 1; distance <= 6; distance++) {
+		for (int32_t octave : {-distance, distance}) {
+			const int32_t count = countMonoGridNotes(octave, song);
+			if (count > most) {
+				most = count;
+				fullest = octave;
+			}
+		}
+	}
+	return fullest;
+}
+
+int32_t InstrumentClip::getMonoYScroll(Song* song) {
+	// Follow the notes an octave at a time, so they stay on the grid after the whole clip is transposed. The grid
+	// stays where it is while the notes fit it: a note on the root is both the bottom row of one octave and the top row
+	// of the one below, so working it out from the notes alone moved the grid as notes were added and removed.
+	int32_t lowest;
+	int32_t highest;
+	if (getMonoNoteRange(lowest, highest)) {
+		auto fits = [&](int32_t octave) {
+			return lowest >= getMonoGridBottom(octave, song) && highest <= getMonoGridTop(octave, song);
 		};
-		auto fits = [&](int32_t octave) { return lowest >= bottomOf(octave) && highest <= topOf(octave); };
 
 		if (!fits(monoGridOctave)) {
-			// The nearest octave the notes fit, looking first the way they moved
-			int32_t step = (lowest < bottomOf(monoGridOctave)) ? -1 : 1;
+			// The nearest octave the notes fit, looking first the way they moved. The notes are all playable ones, so
+			// only octaves that reach the playable range can hold them
+			int32_t step = (lowest < getMonoGridBottom(monoGridOctave, song)) ? -1 : 1;
 			bool found = false;
 			for (int32_t distance = 1; distance <= 11 && !found; distance++) {
 				for (int32_t octave : {monoGridOctave + step * distance, monoGridOctave - step * distance}) {
@@ -3946,27 +3991,122 @@ int32_t InstrumentClip::getMonoYScroll(Song* song) {
 					}
 				}
 			}
-			// Too spread out for any octave: keep the lowest note on the grid
-			if (!found && (lowest < bottomOf(monoGridOctave) || lowest > topOf(monoGridOctave))) {
-				monoGridOctave = (lowest - yNote) / 12 - (lowest < yNote && (yNote - lowest) % 12);
+			// Too spread out for any octave: leave the grid where it is while it shows some of the notes. The rest are
+			// drawn on it too, coloured by their octave (see getMonoOctavesOffGrid())
+			if (!found && !countMonoGridNotes(monoGridOctave, song)) {
+				monoGridOctave = getFullestMonoGridOctave(song);
 			}
 		}
 	}
-	yNote += 12 * monoGridOctave;
-	return getYVisualFromYNote(yNote, song);
+	return getYVisualFromYNote(getMonoGridBottom(monoGridOctave, song), song);
+}
+
+int32_t InstrumentClip::getMonoOctavesOffGrid(int32_t yNote, Song* song) {
+	if (yNote < 0 || yNote > kMaxMIDIValue) {
+		return 0;
+	}
+	const int32_t bottom = getMonoGridBottom(monoGridOctave, song);
+	if (yNote >= bottom && yNote <= getMonoGridTop(monoGridOctave, song)) {
+		return 0;
+	}
+	const int32_t above = yNote - bottom;
+	return (above >= 0) ? above / 12 : -((11 - above) / 12);
+}
+
+bool InstrumentClip::monoNoteFitsRow(Note* note, NoteRow* noteRow, int32_t loopLength) {
+	const int32_t numNotes = noteRow->notes.getNumElements();
+	if (!numNotes) {
+		return true;
+	}
+	const int32_t end = note->pos + note->length;
+	const int32_t i = noteRow->notes.search(note->pos, GREATER_OR_EQUAL);
+	if (i < numNotes && noteRow->notes.getElement(i)->pos < end) {
+		return false;
+	}
+	if (i > 0) {
+		Note* previous = noteRow->notes.getElement(i - 1);
+		if (previous->pos + previous->length > note->pos) {
+			return false;
+		}
+	}
+	// Tails can carry on past the end of the loop, round to its start
+	Note* first = noteRow->notes.getElement(0);
+	Note* last = noteRow->notes.getElement(numNotes - 1);
+	return first->pos >= end - loopLength && note->pos >= last->pos + last->length - loopLength;
+}
+
+void InstrumentClip::foldMonoNotes(ModelStackWithTimelineCounter* modelStack) {
+	// On CV with CUSTOM voltages the 8 rows play their own voltages, so a note moved onto one would change pitch
+	if (!isMono() || (isMonoCV() && monoCustom)) {
+		return;
+	}
+	bool anyMoved = false;
+	for (int32_t yNote = 0; yNote <= kMaxMIDIValue; yNote++) {
+		const int32_t octaves = getMonoOctavesOffGrid(yNote, modelStack->song);
+		NoteRow* from = octaves ? getNoteRowForYNote(yNote) : nullptr;
+		// Pitch bend and the like recorded on the row would be left behind
+		if (!from || from->hasNoNotes() || from->paramManager.containsAnyParamCollectionsIncludingExpression()) {
+			continue;
+		}
+		const int32_t yOnGrid = yNote - 12 * octaves;
+		if (!getNoteRowForYNote(yOnGrid) && !noteRows.insertNoteRowAtY(yOnGrid)) {
+			return;
+		}
+		// That may have moved the rows in memory
+		from = getNoteRowForYNote(yNote);
+		NoteRow* to = getNoteRowForYNote(yOnGrid);
+		if (from->muted != to->muted || from->loopLengthIfIndependent != to->loopLengthIfIndependent
+		    || from->sequenceDirectionMode != to->sequenceDirectionMode) {
+			continue;
+		}
+		const int32_t rowLength = from->loopLengthIfIndependent ? from->loopLengthIfIndependent : loopLength;
+
+		bool rowStarted = false;
+		for (int32_t i = 0; i < from->notes.getNumElements();) {
+			Note* note = from->notes.getElement(i);
+			const int32_t octave = getMonoOctave(note->getLift()) + octaves;
+			if (std::abs(octave) > kMonoMaxOctave || !monoNoteFitsRow(note, to, rowLength)) {
+				i++;
+				continue;
+			}
+			if (!rowStarted) {
+				Action* action = actionLogger.getNewAction(ActionType::NOTE_EDIT, ActionAddition::ALLOWED);
+				if (!action
+				    || action->recordNoteArrayChangeIfNotAlreadySnapshotted(this, yNote, &from->notes, false)
+				           != Error::NONE
+				    || action->recordNoteArrayChangeIfNotAlreadySnapshotted(this, yOnGrid, &to->notes, false)
+				           != Error::NONE) {
+					return;
+				}
+				from->stopCurrentlyPlayingNote(modelStack->addNoteRow(yNote, from));
+				rowStarted = true;
+			}
+			const int32_t newI = to->notes.insertAtKey(note->pos);
+			if (newI < 0) {
+				return;
+			}
+			Note* moved = to->notes.getElement(newI);
+			moved->length = note->length;
+			moved->velocity = note->velocity;
+			moved->probability = note->probability;
+			moved->iterance = note->iterance;
+			moved->fill = note->fill;
+			moved->lift = getMonoLift(octave, isMonoSlide(note->getLift()));
+			from->notes.deleteAtIndex(i);
+			anyMoved = true;
+		}
+	}
+	if (anyMoved) {
+		expectEvent();
+	}
 }
 
 bool InstrumentClip::shiftEmptyMonoGridOctave(int32_t direction, Song* song) {
 	if (!direction || !isMono() || containsAnyNotes()) {
 		return false;
 	}
-	// The grid's bottom row, as getMonoYScroll() works it out, and its top an octave up
-	int32_t yNote = ((uint16_t)(song->key.rootNote + 120) % 12) + 60;
-	if (yNote > 66) {
-		yNote -= 12;
-	}
 	const int32_t octave = monoGridOctave + ((direction > 0) ? 1 : -1);
-	const int32_t bottom = yNote + 12 * octave;
+	const int32_t bottom = getMonoGridBottom(octave, song);
 	if (bottom < 0 || bottom + 12 > kMaxMIDIValue) {
 		return false;
 	}
@@ -4486,6 +4626,9 @@ haveNoDrum:
 			SoundInstrument* sound = (SoundInstrument*)output;
 			sound->possiblySetupDefaultExpressionPatching(&paramManager);
 		}
+
+		// The mono grid's octave isn't saved: open a line that's too wide for the grid where most of it is
+		monoGridOctave = getFullestMonoGridOctave(modelStack->song);
 
 		// Occasionally we get a song file with a crazy scroll value. Not sure how. It happened to Tia
 		if (!isScrollWithinRange(0, yScroll)) {
