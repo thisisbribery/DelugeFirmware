@@ -255,22 +255,42 @@ void bribeSatIsoBrdy(void) {
 				staged[n] = USB200.D1FIFO.UINT32;
 			}
 			const uint8_t* b = (const uint8_t*)staged;
-			uint32_t any[7] = {};
-			for (uint32_t n = frames; n; n--) {
-				for (uint32_t c = 0; c < 7u; c++, b += 3) {
-					const uint32_t v = (uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24;
-					to[c] = v;
-					any[c] |= v;
-				}
-				to[7] = 0;
-				if (to[6] & SAT_MARK) {
-					to[6] &= ~SAT_MARK;
-					satMarkAt = w - n;
-					satMarks++;
-				}
+			// (a frame at a time: 21 bytes looked up into 8 words, where 255 gives a 0. The interrupt handler keeps
+			// the vector registers)
+			static const uint8_t kPick[32] = {255, 0,  1,  2,  255, 3,  4,  5,  255, 6,  7,  8,  255, 9,   10,  11,
+			                                  255, 12, 13, 14, 255, 15, 16, 17, 255, 18, 19, 20, 255, 255, 255, 255};
+			const uint8x8_t pick0 = vld1_u8(kPick), pick1 = vld1_u8(kPick + 8), pick2 = vld1_u8(kPick + 16),
+			                pick3 = vld1_u8(kPick + 24);
+			uint32x4_t anyLow = vdupq_n_u32(0), anyHigh = vdupq_n_u32(0);
+			uint32_t* const first = to;
+			for (uint32_t n = frames; n; n--, b += 21) {
+				const uint8x8x3_t in = {{vld1_u8(b), vld1_u8(b + 8), vld1_u8(b + 16)}};
+				const uint32x4_t low = vreinterpretq_u32_u8(vcombine_u8(vtbl3_u8(in, pick0), vtbl3_u8(in, pick1)));
+				const uint32x4_t high = vreinterpretq_u32_u8(vcombine_u8(vtbl3_u8(in, pick2), vtbl3_u8(in, pick3)));
+				vst1q_u32(to, low);
+				vst1q_u32(to + 4, high);
+				anyLow = vorrq_u32(anyLow, low);
+				anyHigh = vorrq_u32(anyHigh, high);
 				to += SAT_PARTS;
 				if (to == &satRing[SAT_RING_WORDS]) {
 					to = satRing;
+				}
+			}
+			uint32_t any[8];
+			vst1q_u32(any, anyLow);
+			vst1q_u32(any + 4, anyHigh);
+			if (any[6] & SAT_MARK) { // (twice a second)
+				to = first;
+				for (uint32_t n = frames; n; n--) {
+					if (to[6] & SAT_MARK) {
+						to[6] &= ~SAT_MARK;
+						satMarkAt = w - n;
+						satMarks++;
+					}
+					to += SAT_PARTS;
+					if (to == &satRing[SAT_RING_WORDS]) {
+						to = satRing;
+					}
 				}
 			}
 			any[6] &= ~SAT_MARK;
@@ -460,35 +480,52 @@ static void satFillParts(int32_t* in, uint32_t numFrames, uint64_t step) {
 	const uint32_t unclaimed = ~satClaimed & ((1u << BRIBE_SAT_NUM_PARTS) - 1u); // (never the kit's channels)
 	const uint32_t halves = (satChannels == 7 || satChannels == 11) ? 2u : 1u;
 	uint32_t r = satRead, frac = satFrac;
-	for (uint32_t half = 0; half < halves; half++) {
-		r = satRead;
-		frac = satFrac;
-		out = &satParts[satPartsFrames * SAT_PARTS + half * 4u];
-		float32x4_t xm1 = satPartsFrame(r - 1, half), x0 = satPartsFrame(r, half), x1 = satPartsFrame(r + 1, half),
-		            x2 = satPartsFrame(r + 2, half);
+	float32x4_t am1 = satPartsFrame(r - 1, 0), a0 = satPartsFrame(r, 0), a1 = satPartsFrame(r + 1, 0),
+	            a2 = satPartsFrame(r + 2, 0);
+	if (halves == 2u) {
+		float32x4_t bm1 = satPartsFrame(r - 1, 1), b0 = satPartsFrame(r, 1), b1 = satPartsFrame(r + 1, 1),
+		            b2 = satPartsFrame(r + 2, 1);
 		for (uint32_t i = 0; i < numFrames; i++) {
 			float w[4];
 			satWeights((float)frac * (1.0f / 4294967296.0f), w);
-			float32x4_t y = vmulq_n_f32(x0, w[1]);
-			y = vmlaq_n_f32(y, xm1, w[0]);
-			y = vmlaq_n_f32(y, x1, w[2]);
-			y = vmlaq_n_f32(y, x2, w[3]);
+			float32x4_t y = vmulq_n_f32(a0, w[1]), z = vmulq_n_f32(b0, w[1]);
+			y = vmlaq_n_f32(y, am1, w[0]);
+			z = vmlaq_n_f32(z, bm1, w[0]);
+			y = vmlaq_n_f32(y, a1, w[2]);
+			z = vmlaq_n_f32(z, b1, w[2]);
+			y = vmlaq_n_f32(y, a2, w[3]);
+			z = vmlaq_n_f32(z, b2, w[3]);
 			vst1q_s32(out, vcvtq_s32_f32(y)); // (saturates: Hermite can overshoot)
+			vst1q_s32(out + 4, vcvtq_s32_f32(z));
 			out += SAT_PARTS;
 			const uint64_t next = (uint64_t)frac + step;
 			frac = (uint32_t)next;
 			for (uint32_t n = (uint32_t)(next >> 32); n; n--) {
 				r++;
-				xm1 = x0;
-				x0 = x1;
-				x1 = x2;
-				x2 = satPartsFrame(r + 2, half);
+				am1 = a0, a0 = a1, a1 = a2;
+				bm1 = b0, b0 = b1, b1 = b2;
+				a2 = satPartsFrame(r + 2, 0);
+				b2 = satPartsFrame(r + 2, 1);
 			}
 		}
-		if (halves == 1u) {
-			out = &satParts[satPartsFrames * SAT_PARTS + 4u];
-			for (uint32_t i = 0; i < numFrames; i++, out += SAT_PARTS) {
-				out[0] = out[1] = out[2] = out[3] = 0;
+	}
+	else {
+		for (uint32_t i = 0; i < numFrames; i++) {
+			float w[4];
+			satWeights((float)frac * (1.0f / 4294967296.0f), w);
+			float32x4_t y = vmulq_n_f32(a0, w[1]);
+			y = vmlaq_n_f32(y, am1, w[0]);
+			y = vmlaq_n_f32(y, a1, w[2]);
+			y = vmlaq_n_f32(y, a2, w[3]);
+			vst1q_s32(out, vcvtq_s32_f32(y));
+			vst1q_s32(out + 4, vdupq_n_s32(0));
+			out += SAT_PARTS;
+			const uint64_t next = (uint64_t)frac + step;
+			frac = (uint32_t)next;
+			for (uint32_t n = (uint32_t)(next >> 32); n; n--) {
+				r++;
+				am1 = a0, a0 = a1, a1 = a2;
+				a2 = satPartsFrame(r + 2, 0);
 			}
 		}
 	}

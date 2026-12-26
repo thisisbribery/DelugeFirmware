@@ -40,22 +40,14 @@ bool activeSlow(Sound const* sound);
 bool soundingSlow(Sound const* sound);
 void forgetSlow(Sound const* sound);
 
-/// Whether notes for this sound go to the computer now
-inline bool active(Sound const* sound) {
-	return anyOwned && activeSlow(sound);
-}
+/// Whether notes for this sound go to the computer (or the FM-1) now
+inline bool active(Sound const* sound); // (in sound.h, as is sounding(): they read its sharePlace)
 /// Whether the computer has a note of this sound's down, or is still sounding one
-inline bool sounding(Sound const* sound) {
-	return anyOwned && soundingSlow(sound);
-}
+inline bool sounding(Sound const* sound);
 /// The song's about to stop being the current one: its tracks give up their places, before its clips are deleted
 void songGoing();
 /// The sound is being deleted
-inline void forget(Sound const* sound) {
-	if (anyOwned) [[unlikely]] {
-		forgetSlow(sound);
-	}
-}
+inline void forget(Sound const* sound);
 
 // For sounds that are active()
 void noteOn(Sound& sound, ParamManagerForTimeline* params, int32_t note, int32_t velocity, int32_t channel,

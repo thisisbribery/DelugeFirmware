@@ -211,6 +211,8 @@ public:
 
 	SynthMode synthMode = SynthMode::SUBTRACTIVE;
 	bool modulator1ToModulator0 = false;
+	/// Its place on the FM-1 or the computer, 0 none. share_link.cpp's: nothing else writes it
+	uint8_t sharePlace = 0;
 
 	int32_t volumeNeutralValueForUnison{0};
 
@@ -556,3 +558,17 @@ private:
 	/// @brief Force a voice to release, or speed up its release if it's already releasing
 	void forceReleaseOneActiveVoice();
 };
+
+namespace deluge::share {
+inline bool active(Sound const* sound) {
+	return sound->sharePlace != 0 && activeSlow(sound);
+}
+inline bool sounding(Sound const* sound) {
+	return sound->sharePlace != 0 && soundingSlow(sound);
+}
+inline void forget(Sound const* sound) {
+	if (sound->sharePlace != 0) [[unlikely]] {
+		forgetSlow(sound);
+	}
+}
+} // namespace deluge::share
