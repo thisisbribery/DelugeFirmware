@@ -17,7 +17,6 @@
 #include "dsp/drum_synth/drum_synth.h"
 #include "dsp/drum_synth/per_sample.h"
 #include "dsp/oscillators/basic_waves.h"
-#include "processing/engines/cpu_variant.h"
 #include "util/fixedpoint.h"
 #include <algorithm>
 #include <arm_neon.h>
@@ -875,7 +874,7 @@ template <bool kTwo>
 		                                                           &p.gain[osc], amps, amplitudeIncrement);
 		// Where stock would play its saw as a plain ramp for the load there is, so does this. It then wraps as late as
 		// its edges are on average: the same level, and nothing to hear where it changes over.
-		if (AudioEngine::cpuDireness > 0 && (cpu_meter::variant & cpu_meter::kKeepSmooth) == 0
+		if (AudioEngine::cpuDireness > 0
 		    && deluge::dsp::getTableNumber(inc).first < AudioEngine::cpuDireness + 6) {
 			continue;
 		}

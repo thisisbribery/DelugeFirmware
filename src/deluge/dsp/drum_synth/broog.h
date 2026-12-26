@@ -33,8 +33,6 @@ struct FilterFm {
 	alignas(16) std::array<float, kMaxSamples + 4> octaves;
 	int32_t numSamples = 0; ///< 0 = nothing waiting
 	bool held = false;      ///< The modulation is slow: the first is for the whole buffer
-	bool coarse = false;    ///< One for every four samples, their mean (and the last twice)
-	bool slower = false;    ///< and every eight would do
 };
 extern FilterFm filterFm;
 
@@ -86,7 +84,7 @@ struct Voice {
 	};
 	std::array<Recip, 3> recip; ///< One over each oscillator's increment, and the one that was for
 	uint8_t mods;               ///< Unless it's plain, what is on (a bit each: OSC_MOD on)
-	enum Mods : uint8_t { OSC_MOD = 1, FILTER_MOD = 2, FM_ON = 4, NOISE_MODS = 8, SYNC_ON = 16, COARSE = 32 };
+	enum Mods : uint8_t { OSC_MOD = 1, FILTER_MOD = 2, FM_ON = 4, NOISE_MODS = 8, SYNC_ON = 16 };
 	std::array<int32_t, 4> target; ///< The mixer: the oscillators and the noise, 1 = 2^28
 	/// The modulation through the wheel, as octaves: its rest, and its shares of oscillator 3 and of the noise
 	struct Reach {

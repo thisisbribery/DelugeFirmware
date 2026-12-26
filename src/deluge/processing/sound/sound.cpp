@@ -78,7 +78,6 @@
 #include <ranges>
 
 #include "processing/engines/cpu_meter.h"
-#include "processing/engines/cpu_probe.h"
 #include "processing/sound/drum_synth_params.h"
 
 namespace params = deluge::modulation::params;
@@ -3049,7 +3048,7 @@ bool Sound::renderStraight(ModelStackWithSoundFlags* modelStack, std::span<Stere
 	    || unpatched.getValue(params::UNPATCHED_SAMPLE_RATE_REDUCTION) != std::numeric_limits<q31_t>::min()
 	    || unpatched.getValue(params::UNPATCHED_BITCRUSHING) >= -2113929216
 	    || unpatched.getValue(params::UNPATCHED_BASS) != 0 || unpatched.getValue(params::UNPATCHED_TREBLE) != 0
-	    || stutterer.isStuttering(this) || cpu::probing()) {
+	    || stutterer.isStuttering(this)) {
 		return false;
 	}
 	const bool drumSynth = sources[0].oscType == OscType::DRUM_SYNTH;
@@ -3368,10 +3367,6 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 			ActiveVoice& voice = *it;
 
 			const bool timing = deluge::cpu_meter::timingVoices();
-			const bool probing = timing && deluge::cpu_meter::probing();
-			if (probing) [[unlikely]] {
-				deluge::cpu_meter::probe.begin();
-			}
 			uint32_t startTicks = timing ? getSystemTicks() : 0;
 			bool stillGoing =
 			    voice->render(modelStackWithSoundFlags, sound_mono.data(), sound_mono.size(), voice_rendered_in_stereo,
@@ -3380,9 +3375,6 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 				const uint32_t endTicks = getSystemTicks();
 				deluge::cpu_meter::voices.add(startTicks, endTicks, sound_mono.size());
 				deluge::cpu_meter::kinds[cpuKind].add(startTicks, endTicks, sound_mono.size());
-			}
-			if (probing) [[unlikely]] {
-				deluge::cpu_meter::probe.end(sound_mono.size());
 			}
 			if (!stillGoing) {
 				this->checkVoiceExists(voice, "E201");
@@ -3480,8 +3472,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	// sooner. Rounded off here, ahead of the reverb send, by the volume about to go on; the compressor may put level
 	// back on, so then again after it. Kit rows come out lower, through the kit's own volume.
 	bool ceiling = false;
-	if (!isDrum() && sources[0].oscType == OscType::DRUM_SYNTH
-	    && (deluge::cpu_meter::variant & deluge::cpu_meter::kNoCeiling) == 0) {
+	if (!isDrum() && sources[0].oscType == OscType::DRUM_SYNTH) {
 		namespace ds = deluge::dsp::drum_synth;
 		const ds::Engine engine = sources[0].drumPatch().engine();
 		ceiling = ds::isBruno106(engine) || ds::isBrash101(engine) || ds::isBrophet(engine) || ds::isBroog(engine);

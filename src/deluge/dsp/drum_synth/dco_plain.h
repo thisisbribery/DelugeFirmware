@@ -15,7 +15,6 @@
 #include "dsp/drum_synth/per_sample.h"
 #include "dsp/oscillators/basic_waves.h"
 #include "processing/engines/audio_engine.h"
-#include "processing/engines/cpu_variant.h"
 #include "util/fixedpoint.h"
 #include <algorithm>
 #include <cstdint>
@@ -25,7 +24,7 @@ namespace deluge::dsp::drum_synth::dco {
 /// While the CPU is overloaded, the notes the Deluge's own saw plays as a bare ramp go without their edges smoothed too
 [[gnu::always_inline]] inline bool leaveRough(uint32_t inc) {
 	const int32_t direness = AudioEngine::cpuDireness;
-	return direness > 0 && (cpu_meter::variant & cpu_meter::kKeepSmooth) == 0 && getTableNumber(inc).first < direness + 6;
+	return direness > 0 && getTableNumber(inc).first < direness + 6;
 }
 
 /// The saw's steps, for the few buffers with one in reach. before is the phase two samples before the first.

@@ -15,7 +15,6 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 #include "dsp/filter/hpladder.h"
-#include "processing/engines/cpu_variant.h"
 
 namespace deluge::dsp::filter {
 

@@ -41,7 +41,6 @@
 #include "definitions.h"
 #include "dsp/drum_synth/drum_synth.h"
 #include "dsp/drum_synth/sine_q31.h"
-#include "processing/engines/cpu_probe.h"
 #include "util/fixedpoint.h"
 
 #include <algorithm>
@@ -935,11 +934,6 @@ public:
 	uint32_t rng;
 	uint32_t wp;       ///< Where the strings write next, in a whole line
 	uint32_t lineMask; ///< As much of a line as the strings go round in, less one (fitLines())
-	bool half;         ///< It runs at half the sample rate (rings_halves.h),
-	bool halfNew;      ///< since just now,
-	float halfNote;    ///< from this note on
-	int32_t halfWait;  ///< Runs since something moved
-	int32_t halfReady; ///< Strings that are worked out for it
 	int32_t valid;     ///< Samples back from wp that hold string data (since the voice was reset), up to a whole line
 	Model model;
 	bool pendingStrike;
@@ -1037,8 +1031,6 @@ void resetFm(Voice& v) {
 }
 
 /// Rings switches models by setting its resonators up again: so do we
-void restartHalf(Voice& v);
-
 RINGS_SELDOM void startModel(Voice& v, Model model) {
 	v.model = model;
 	std::memset(v.excState, 0, sizeof(v.excState));
@@ -1047,8 +1039,6 @@ RINGS_SELDOM void startModel(Voice& v, Model model) {
 	}
 	v.excNote = -1.f;
 	v.limiterPeak = 1 << 21; // Half
-	v.half = false;
-	restartHalf(v);
 	resetModes(v);
 	resetStrings(v);
 	resetFm(v);
@@ -1079,9 +1069,6 @@ alignas(32) constexpr std::array<float, kHissStride> kHiss = [] {
 	return hiss;
 }();
 
-/// White noise is as strong in each Hz at half rate
-constexpr float kHalfNoise = 0.70710678f;
-
 /// The bow's noise level, before the excitation filter
 float bowGain(float bow) {
 	return bow * bow * 0.5f;
@@ -1091,21 +1078,12 @@ float bowGain(float bow) {
 struct Entry {
 	float shelf = 0.f, gain = 1.f;
 };
-/// (at half rate a third of the way up: as at a sixth here, a cosine of kHalfEntry)
-constexpr float kHalfEntry = 0.8660254f;
 [[gnu::always_inline]] inline Entry entryOf(const float* taps, float cosine = 0.5f) {
 	// The FIR's amplitude is middle + 2 outer cos w, on a low pass's 1 + cos w: both together as p + q cos w, the same
 	// at 0 and at a sixth of the sample rate
 	const float outer = 2.f * taps[0], middle = taps[1];
 	const float gain = outer + middle;
 	return {3.f - 3.f * (middle + cosine * outer) / gain, gain};
-}
-
-/// The excitation filter's g for half rate: as it was at the cutoff, or at 4 kHz if that's lower
-float halfRateG(float cutoff) {
-	const float g = std::min(tanDirty(cutoff), 3.f); // Over 7 kHz it's all the same
-	const float t = std::min(g, 0.2929f);
-	return g * 2.f / (1.f - t * t);
 }
 
 /// Keeps Rings' excitation filter (low pass, q 1.5) on the note and brightness
@@ -1121,9 +1099,9 @@ RINGS_SELDOM void tuneExciter(Voice& v, float f0, float brightness, Entry entry)
 	v.excGain = entry.gain;
 	const float cutoff = brightness * (2.f - brightness);
 	v.excCutoff = std::min(f0 * semitonesToRatio((cutoff - 0.5f) * 96.f), 0.499f);
-	const float g = v.half ? halfRateG(v.excCutoff) : tanDirty(v.excCutoff);
+	const float g = tanDirty(v.excCutoff);
 	// Up high the shelf would lift what's near half the sample rate
-	v.entryApart = !v.half && g > 0.4f && (entry.shelf != 0.f || entry.gain != 1.f);
+	v.entryApart = g > 0.4f && (entry.shelf != 0.f || entry.gain != 1.f);
 	v.entryApart ? v.exciter.set(g, 1.f / 1.5f) : v.exciter.set(g, 1.f / 1.5f, entry.shelf, entry.gain);
 	if (fresh) {
 		// From one rate to the other: it goes on from where it was, at rest
@@ -1202,8 +1180,8 @@ RINGS_SELDOM void shapeModes(Voice& v, float structure, float brightness, float 
 	}
 }
 
-/// The highest mode, in cycles a sample, and at half rate
-constexpr float kModesTop = 0.49f, kHalfTop = 0.2f;
+/// The highest mode, in cycles a sample
+constexpr float kModesTop = 0.49f;
 
 /// The rest of it, into direct form biquads
 void tuneModes(Voice& v, float frequency, float top) {
@@ -1787,10 +1765,7 @@ void squareModes(Voice& v);
 				v.modalKey[2] = s.damping;
 				v.modalValid = true;
 			}
-			tuneModes(v, f0, v.half ? kHalfTop : kModesTop);
-			if (v.half) {
-				squareModes(v);
-			}
+			tuneModes(v, f0, kModesTop);
 		}
 	}
 
@@ -1798,7 +1773,7 @@ void squareModes(Voice& v);
 	alignas(16) float x[4 + kRun + 8];
 	alignas(16) float dx[kRun];
 	const float pulse = strike ? 0.25f * semitonesToRatio(v.excCutoff * v.excCutoff * 24.f) / v.excCutoff : 0.f;
-	bool hasInput = excite(v, v.half ? bowGain(s.bow) * kHalfNoise : bowGain(s.bow), pulse, x + 4);
+	bool hasInput = excite(v, bowGain(s.bow), pulse, x + 4);
 	if (!hasInput && (v.u1 != 0.f || v.u2 != 0.f)) {
 		std::memset(x + 4, 0, kRun * sizeof(float));
 		hasInput = true;
@@ -1815,9 +1790,8 @@ void squareModes(Voice& v);
 		if (std::fabs(v.u1) + std::fabs(v.u2) < 1e-7f) {
 			v.u1 = v.u2 = 0.f;
 		}
-		const float* const past = x + (v.half ? 3 : 2); // Two samples of the full rate
 		for (int32_t i = 0; i < kRun; i += 4) {
-			vst1q_f32(dx + i, vsubq_f32(vld1q_f32(x + 4 + i), vld1q_f32(past + i)));
+			vst1q_f32(dx + i, vsubq_f32(vld1q_f32(x + 4 + i), vld1q_f32(x + 2 + i)));
 		}
 		v.alive = (1u << v.numGroups) - 1u;
 	}
@@ -2214,7 +2188,6 @@ bool stringInput(Voice& v, const Settings& s, float f0, bool strike, int32_t num
 	if (hasInput && v.entryApart) {
 		enter(v, x);
 	}
-	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartInput);
 	return hasInput;
 }
 
@@ -3450,8 +3423,6 @@ void advanceStrings(Voice& v) {
 	advanceStrings(v);
 }
 
-#include "dsp/drum_synth/rings_halves.h"
-
 // FM -----------------------------------------------------------------------------------------------------------------
 
 /// How far something that moves this share of the way in 16 samples gets in a run
@@ -4222,8 +4193,6 @@ template <bool kAdd>
 
 /// Works out the voice's next run. False if it's silent and nothing wakes it.
 bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
-	using namespace deluge::cpu_meter;
-	probePart(kPartWrapper);
 	takeControls(v, controls);
 	const Settings& s = v.settings;
 	if (s.model != v.model) {
@@ -4253,19 +4222,9 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 		v.moved = true;
 	}
 	const float f0 = v.note;
-	probePart(kPartSetup);
 	// A string or two that hold still can do two runs in one, from an even one on: their lines' ends don't come up in
 	// it. Nor do modes that only ring have anything to look at in between.
 	const bool isStrings = s.model == Model::STRING || s.model == Model::SYMPATHETIC || s.model == Model::CHORD;
-	// The cheaper way: strings that hold still, and modes while the bow's on them, go at half rate. One string alone
-	// gains nothing by it.
-	const bool cheaper = (variant & kCheaperRings) != 0 && s.model != Model::STRING && s.model != Model::FM;
-	if (strike || (isStrings ? v.moved : turned)) {
-		restartHalf(v);
-	}
-	if (v.half && (!cheaper || v.halfWait == 0 || (!isStrings && (!bowed || f0 > 1.06f * v.halfNote)))) [[unlikely]] {
-		toFull(v);
-	}
 	const bool still = !v.moved && !strike;
 	const bool ringing = s.model == Model::MODAL && still && onlyRings(v, s, f0);
 	// The FM voice's runs are the same two at a time, unless the feedback (the position) moves between them
@@ -4277,10 +4236,7 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 	alignas(16) float peaks[kLongRun / 8];
 	bool clean = false; // It's what's played already, up to peak
 	int32_t peak = 0;
-	switch (v.half ? Model::NUM_MODELS : s.model) {
-	case Model::NUM_MODELS:
-		renderHalf(v, s, f0, x, peaks);
-		break;
+	switch (s.model) {
 	case Model::MODAL:
 		ringing ? ring(v, x) : renderModal(v, s, f0, strike, x);
 		findPeaks(x, peaks, v.run);
@@ -4324,17 +4280,9 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 	}
 	}
 	v.moved = false;
-	if (cheaper) {
-		halfSince = std::min<int32_t>(halfSince + v.run, 1 << 20);
-	}
-	if (cheaper && !v.half && ++v.halfWait >= kHalfWait
-	    && ((isStrings && v.steady && !v.plActive) || (s.model == Model::MODAL && bowed))) [[unlikely]] {
-		toHalf(v, s, f0, x, v.run);
-	}
 	if (!clean) {
 		makeRoom(v);
 	}
-	probePart(kPartModel);
 	if (clean) {
 		followLevel(v, peak);
 	}
@@ -4342,7 +4290,6 @@ bool makeRun(Voice& v, const Controls& controls, uint32_t basePhaseIncrement) {
 		peak = outputStage(v, x, peaks, v.made + Voice::kMadeEnd - v.run, kModelGain[static_cast<size_t>(s.model)], s);
 	}
 
-	probePart(kPartOutput);
 	// Level: the run's peak, falling by half each run without one
 	v.levelValue = std::max(peak, v.levelValue >> (v.run / 32));
 	if (v.holdoff > 0) {
@@ -4411,10 +4358,8 @@ void trigger(Voice& v) {
 
 namespace {
 RINGS_IN_ORDER void play(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement) {
-	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartSetup);
 	mixRun<true>(v.made + Voice::kMadeEnd - v.madeLeft, out, n, amplitude, amplitudeIncrement);
 	v.madeLeft -= n;
-	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartAdd);
 }
 } // namespace
 
@@ -4422,7 +4367,6 @@ bool renderMade(Voice& v, int32_t* out, int32_t n, int32_t amplitude, int32_t am
 	if (v.madeLeft < n) {
 		return false;
 	}
-	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartWrapper);
 	play(v, out, n, amplitude, amplitudeIncrement);
 	return true;
 }
@@ -4432,11 +4376,9 @@ RINGS_IN_ORDER bool putMade(Voice& v, int32_t* out, int32_t n, int32_t amplitude
 	if (left < 0) {
 		return false;
 	}
-	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartWrapper);
 	const float* const from = v.made + Voice::kMadeEnd - n - left;
 	v.madeLeft = left;
 	mixRun<false>(from, out, n, amplitude, amplitudeIncrement);
-	deluge::cpu_meter::probePart(deluge::cpu_meter::kPartAdd);
 	return true;
 }
 

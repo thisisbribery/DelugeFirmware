@@ -40,7 +40,6 @@
 #include "modulation/patch/patch_cable_set.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
-#include "processing/engines/cpu_probe.h"
 #include "processing/live/live_pitch_shifter.h"
 #include "processing/render_wave.h"
 #include "processing/sound/sound.h"
@@ -938,10 +937,6 @@ inline bool putMadeAhead(const VoiceUnisonPartSource& part, const deluge::dsp::d
 	if (!part.active || part.drumVoice == nullptr) {
 		return false;
 	}
-	const bool probing = deluge::cpu_meter::probing();
-	if (probing) [[unlikely]] {
-		deluge::cpu_meter::probe.mark(0);
-	}
 	const bool timing = deluge::cpu_meter::timingDrumVoice();
 	const uint32_t startTicks = timing ? getSystemTicks() : 0;
 	if (!part.drumVoice->putAhead(patch, buffer, numSamples, amplitude, amplitudeIncrement)) {
@@ -949,9 +944,6 @@ inline bool putMadeAhead(const VoiceUnisonPartSource& part, const deluge::dsp::d
 	}
 	if (timing) {
 		deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), numSamples);
-	}
-	if (probing) [[unlikely]] {
-		deluge::cpu_meter::probe.mark(1);
 	}
 	return true;
 }
@@ -1531,7 +1523,6 @@ skipAutoRelease: {}
 
 	// Normal mode: subtractive / samples. We do each source first, for all unison
 	if (synthMode == SynthMode::SUBTRACTIVE) {
-		deluge::cpu_meter::probeStep(0);
 		bool unisonPartBecameInactive = firstSourceDone == PlainDrumSynth::OVER;
 
 		uint32_t oscSyncPhaseIncrement[kMaxNumVoicesUnison];
@@ -1626,7 +1617,6 @@ skipAutoRelease: {}
 			didStereoTempBuffer = true;
 		}
 
-		deluge::cpu_meter::probeStep(1);
 		// If any unison part became inactive (for either source), and no noise-source, then it might be time to
 		// unassign the voice...
 		if (unisonPartBecameInactive && areAllUnisonPartsInactive(*modelStack)) {
@@ -1943,11 +1933,10 @@ skipUnisonPart: {}
 		}
 		// Filters
 		deluge::dsp::filter::lightStereo =
-		    (deluge::cpu_meter::variant & deluge::cpu_meter::kLightStereo) != 0 && synthMode == SynthMode::SUBTRACTIVE
+		    synthMode == SynthMode::SUBTRACTIVE
 		    && (sound.sources[0].oscType == OscType::BRIBERSAW || sound.sources[1].oscType == OscType::BRIBERSAW);
 		filterSet.renderLongStereo(oscBuffer, oscBufferEnd, voiceFeedback);
 		deluge::dsp::filter::lightStereo = false;
-		deluge::cpu_meter::probeStep(2);
 		deluge::dsp::drum_synth::broog::filterFm.numSamples = 0; // BROOG's FILTER MOD is this voice's alone
 
 		// No clipping
@@ -2068,7 +2057,6 @@ skipUnisonPart: {}
 		}
 
 		filterSet.renderLong(oscBuffer, oscBufferEnd, numSamples, 1, voiceFeedback);
-		deluge::cpu_meter::probeStep(2);
 		deluge::dsp::drum_synth::broog::filterFm.numSamples = 0; // BROOG's FILTER MOD is this voice's alone
 
 		// No clipping

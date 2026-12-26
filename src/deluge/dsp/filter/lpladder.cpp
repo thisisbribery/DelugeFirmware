@@ -16,7 +16,6 @@
  */
 #include "dsp/filter/lpladder.h"
 #include "processing/engines/audio_engine.h"
-#include "processing/engines/cpu_variant.h"
 #include "util/waves.h"
 
 namespace deluge::dsp::filter {

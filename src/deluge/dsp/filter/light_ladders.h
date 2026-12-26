@@ -16,7 +16,7 @@
  */
 
 
-// The stock 24 dB ladder and ladder high pass for a stereo voice, in one go (TEST: cpu_meter::kLightStereo).
+// The stock 24 dB ladder and ladder high pass for a stereo voice, in one go.
 //
 // Both are chains of the same one pole step, so without saturation a sample is a sum of the states times numbers that
 // stay the same all render. Worked out that way, in floats, the two channels sit side by side in the NEON unit and no

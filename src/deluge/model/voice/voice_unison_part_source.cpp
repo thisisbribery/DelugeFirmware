@@ -27,7 +27,6 @@
 #include "model/voice/voice_sample.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
-#include "processing/engines/cpu_variant.h"
 #include "processing/live/live_pitch_shifter.h"
 #include "processing/source.h"
 #include "storage/multi_range/multisample_range.h"
@@ -123,7 +122,6 @@ private:
 		int32_t numFree[2];
 
 		void* acquire(uint32_t size, bool fast) {
-			fast = fast && (deluge::cpu_meter::variant & deluge::cpu_meter::kRingsInSdram) == 0;
 			if (fast && numFree[1] > 0) {
 				given[1]++;
 				return free[1][--numFree[1]];

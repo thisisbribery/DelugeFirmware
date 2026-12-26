@@ -64,7 +64,6 @@
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/engines/cpu_meter.h"
-#include "processing/engines/cpu_probe.h"
 #include "processing/sound/bribe_schema.h"
 #include "processing/sound/drum_synth_params.h"
 #include "processing/sound/sound_drum.h"
@@ -5974,10 +5973,10 @@ void regionFree(int32_t region, uint32_t& total, uint32_t& largest) {
 int32_t buildCpu(uint8_t* out) {
 	namespace cpu = deluge::cpu_meter;
 	int32_t i = 0;
-	out[i++] = cpu::probing() ? 3 : kCpuVersion; // TEST ONLY: 3
+	out[i++] = kCpuVersion;
 	out[i++] = cpuSeq;
 	cpuSeq = (cpuSeq + 1) & 0x7F;
-	out[i++] = (playbackHandler.isEitherClockActive() ? 1 : 0) | ((cpu::variant & 0x3F) << 1); // TEST ONLY: variant
+	out[i++] = playbackHandler.isEitherClockActive() ? 1 : 0;
 	for (const cpu::Counter* c : {&cpu::audio, &cpu::voices, &cpu::drumSynth}) {
 		i += put28(out + i, c->ticks);
 		i += put28(out + i, c->samples);
@@ -6033,24 +6032,6 @@ int32_t buildCpu(uint8_t* out) {
 	for (const cpu::Counter& c : cpu::sections) {
 		i += put28(out + i, c.ticks);
 		i += put28(out + i, c.samples);
-	}
-	if (cpu::probing()) { // TEST ONLY
-		out[i++] = cpu::kProbeSets + 2;
-		out[i++] = 1 + cpu::kProbeEvents;
-		for (int32_t set = 0; set < cpu::kProbeSets; set++) {
-			for (const uint32_t c : cpu::probe.counted[set]) {
-				i += put28(out + i, c);
-				i += put28(out + i, cpu::probe.samples[set]);
-			}
-		}
-		for (int32_t step = 0; step < 1 + cpu::kProbeEvents; step++) {
-			i += put28(out + i, (step < cpu::kProbeSteps) ? cpu::probe.steps[step] : 0);
-			i += put28(out + i, cpu::probe.samples[0] + cpu::probe.samples[1]);
-		}
-		for (int32_t part = 0; part < 1 + cpu::kProbeEvents; part++) {
-			i += put28(out + i, (part < cpu::kProbeParts) ? cpu::probe.parts[part] : 0);
-			i += put28(out + i, cpu::probe.samples[0] + cpu::probe.samples[1]);
-		}
 	}
 	return i;
 }
@@ -6175,12 +6156,6 @@ namespace {} // namespace
 
 void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 	if (len < 3) {
-		return;
-	}
-	if (data[2] == 40) { // TEST ONLY: 40 <bits> = the bench's old / new code paths
-		if (len >= 4) {
-			deluge::cpu_meter::variant = data[3] & 0x7F;
-		}
 		return;
 	}
 	if (data[2] == 19) {

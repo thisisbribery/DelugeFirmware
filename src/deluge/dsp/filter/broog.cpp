@@ -903,89 +903,6 @@ struct Rest {
 	}
 	return first.wide();
 }
-/// The same with octaves for every four samples (and one more after), worked out for each or, kEight, for each two's
-/// mean, and straight lines from one's middle to the next's
-template <bool kEight>
-[[gnu::noinline]] bool sweepCoarse(Swept* to, int32_t count, const float* octaves, float corner, float loop,
-                                   bool wide) {
-	alignas(16) Swept at[kSweep / 4 + 1];
-	const int32_t points = kEight ? (count + 7) >> 3 : (count + 3) >> 2;
-	alignas(16) static constexpr float kNumbers[6][4] = {
-	    {12582912.f, 12582912.f, 12582912.f, 12582912.f}, // 1.5 x 2^23
-	    {15.f, 15.f, 15.f, 15.f},
-	    {kTopCorner, kTopCorner, kTopCorner, kTopCorner},
-	    {0.99992807f, 0.69326099f, 0.24261126f, 0.05517165f},
-	};
-	const float32x4_t nearest = vld1q_f32(kNumbers[0]), fifteen = vld1q_f32(kNumbers[1]);
-	const float32x4_t top = vld1q_f32(kNumbers[2]), law = vmulq_n_f32(vld1q_f32(kNumbers[3]), corner);
-	const float32x4_t one = vdupq_n_f32(1.f);
-	const float32x2_t with = {loop, wide ? 0.5f : 1.f};
-	float32x4_t most = vdupq_n_f32(0.f);
-	q31_t* next = &at[0].g;
-	for (int32_t i = 0; i < points; i += 4) {
-		float32x4_t x = vld1q_f32(octaves);
-		octaves += 4;
-		if constexpr (kEight) {
-			const float32x4_t y = vld1q_f32(octaves);
-			octaves += 4;
-			x = vcombine_f32(vpadd_f32(vget_low_f32(x), vget_high_f32(x)), vpadd_f32(vget_low_f32(y), vget_high_f32(y)));
-			x = vmulq_n_f32(x, 0.5f);
-		}
-		// (as Gains and Rest, four at a time)
-		float32x4_t whole = vaddq_f32(x, nearest);
-		asm("" : "+w"(whole));
-		const int32x4_t up = vshlq_n_s32(vreinterpretq_s32_f32(whole), 23);
-		whole = vsubq_f32(whole, nearest);
-		asm("" : "+w"(whole));
-		const float32x4_t f = vsubq_f32(x, whole);
-		float32x4_t p = vmlaq_lane_f32(vdupq_lane_f32(vget_high_f32(law), 0), f, vget_high_f32(law), 1);
-		p = vmlaq_f32(vdupq_lane_f32(vget_low_f32(law), 1), p, f);
-		p = vmlaq_f32(vdupq_lane_f32(vget_low_f32(law), 0), p, f);
-		const float32x4_t w = vminq_f32(vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), up)), top);
-		const float32x4_t w2 = vmulq_f32(w, w);
-		const float32x4_t num = vmulq_f32(w, vsubq_f32(fifteen, w2));
-		const float32x4_t den = vmlsq_n_f32(vaddq_f32(num, fifteen), w2, 6.f);
-		float32x4_t r = vrecpeq_f32(den);
-		const float32x4_t g = vmulq_f32(num, vmulq_f32(r, vrecpsq_f32(den, r)));
-		most = vmaxq_f32(most, g);
-		const float32x4_t kh = vmulq_lane_f32(vsubq_f32(one, g), with, 0);
-		const float32x4_t g2 = vmulq_f32(g, g);
-		const float32x4_t kg4 = vmulq_lane_f32(vmulq_f32(g2, g2), with, 0);
-		const float32x4_t back = vaddq_f32(kg4, one);
-		r = vrecpeq_f32(back);
-		r = vmulq_f32(r, vrecpsq_f32(back, r));
-		vst4q_s32(next, (int32x4x4_t{vcvtq_n_s32_f32(vmulq_lane_f32(g, with, 1), 32), vcvtq_n_s32_f32(kh, 27),
-		                             vcvtq_n_s32_f32(kg4, 27), vcvtq_n_s32_f32(r, 30)}));
-		next += 16;
-	}
-	const q31_t* from = &at[0].g;
-	vst1q_s32(&at[points].g, vld1q_s32(&at[points - 1].g));
-	q31_t* out = &to->g;
-	int32x4_t here = vld1q_s32(from), x = here;
-	for (int32_t left = points; left > 0; left--) {
-		from += 4;
-		const int32x4_t after = vld1q_s32(from), mid = vhaddq_s32(here, after);
-		const int32x4_t by = vshrq_n_s32(vsubq_s32(mid, x), kEight ? 3 : 2);
-		x = vsraq_n_s32(x, by, 1);
-		for (int32_t half = kEight ? 2 : 1; half > 0; half--) {
-			const int32x4_t second = vaddq_s32(x, by), third = vaddq_s32(second, by), fourth = vaddq_s32(third, by);
-			vst1q_s32(out, x);
-			vst1q_s32(out + 4, second);
-			vst1q_s32(out + 8, third);
-			vst1q_s32(out + 12, fourth);
-			out += 16;
-			x = vaddq_s32(fourth, by);
-		}
-		x = mid;
-		here = after;
-	}
-	const float32x2_t any = vmax_f32(vget_low_f32(most), vget_high_f32(most));
-	return vget_lane_s32(vreinterpret_s32_f32(vpmax_f32(any, any)), 0) >= std::bit_cast<int32_t>(0.5f);
-}
-/// How FILTER MOD's octaves came, and so which
-[[gnu::always_inline]] inline auto sweepFor(const drum_synth::broog::FilterFm& fm) {
-	return !fm.coarse ? sweep : fm.slower ? sweepCoarse<true> : sweepCoarse<false>;
-}
 } // namespace
 
 float BroogFilter::ladderCorner() const {
@@ -1213,16 +1130,14 @@ template <int32_t kStride>
 // FILTER MOD at audio rate: each sample its own corner. The coefficients come first, the same for both channels.
 void BroogFilter::runSwept(q31_t* const* at, int32_t channels, int32_t n, const float* octaves) {
 	alignas(16) Swept room[kSweep + 1];
-	const bool coarse = drum_synth::broog::filterFm.coarse;
-	const auto work = sweepFor(drum_synth::broog::filterFm);
 	Swept* const coefs = room + 1;
 	const float corner = ladderCorner();
 	for (int32_t done = 0; done < n; done += kSweep) {
 		const int32_t count = std::min(n - done, kSweep);
-		const float* const from = octaves + (coarse ? done >> 2 : done);
-		const bool wide = work(coefs, count, from, corner, k_, wide_);
+		const float* const from = octaves + done;
+		const bool wide = sweep(coefs, count, from, corner, k_, wide_);
 		if (wide && !wide_) {
-			(void)work(coefs, count, from, corner, k_, true);
+			(void)sweep(coefs, count, from, corner, k_, true);
 		}
 		const bool each = wide_ || wide;
 		wide_ = wide;
@@ -1295,9 +1210,7 @@ void BroogFilter::feedback(q31_t* sample, int32_t n, int32_t stride, FeedbackCha
 		alignas(16) Swept room[kLongest + 1];
 		Swept* const coefs = room + 1;
 		for (int32_t i = 0; i < n; i += kSweep) {
-			const bool coarse = drum_synth::broog::filterFm.coarse;
-			sweepFor(drum_synth::broog::filterFm)(coefs + i, std::min(n - i, kSweep), octaves + (coarse ? i >> 2 : i),
-			                                      ladderCorner(), k_, true);
+			(void)sweep(coefs + i, std::min(n - i, kSweep), octaves + i, ladderCorner(), k_, true);
 		}
 		coefs[-1] = coefs[0];
 		for (int32_t c = 0; c < kChannels; c++) {
