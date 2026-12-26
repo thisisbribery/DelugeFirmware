@@ -37,6 +37,7 @@
 #include "gui/menu_item/bribe/controls.h"
 #include "gui/menu_item/colour.h"
 #include "gui/menu_item/cpu/load.h"
+#include "gui/menu_item/cpu/render_headroom.h"
 #include "gui/menu_item/cpu/voice_usage.h"
 #include "gui/menu_item/cv/cv2Mapping.h"
 #include "gui/menu_item/cv/mono.h"
@@ -1200,6 +1201,7 @@ PLACE_SDRAM_BSS firmware::Version firmwareVersionMenu{STRING_FOR_FIRMWARE_VERSIO
 
 PLACE_SDRAM_BSS battery::Level batteryLevelMenu{STRING_FOR_BATTERY_LEVEL, STRING_FOR_BATTERY_LEVEL_MENU_TITLE};
 PLACE_SDRAM_BSS cpu::VoiceUsage voiceUsageMenu{STRING_FOR_VOICE_USAGE, STRING_FOR_VOICE_USAGE};
+PLACE_SDRAM_BSS cpu::RenderHeadroom renderHeadroomMenu{STRING_FOR_RENDER_HEADROOM, STRING_FOR_RENDER_HEADROOM};
 PLACE_SDRAM_BSS cpu::Load cpuLoadMenu{STRING_FOR_CPU_LOAD, STRING_FOR_CPU_LOAD};
 
 PLACE_SDRAM_BSS runtime_feature::Settings runtimeFeatureSettingsMenu{STRING_FOR_COMMUNITY_FTS,
@@ -3331,6 +3333,7 @@ PLACE_SDRAM_BSS Submenu settingsRootMenu{
         &runtimeFeatureSettingsMenu,
         &batteryLevelMenu,
         &voiceUsageMenu,
+        &renderHeadroomMenu,
         &cpuLoadMenu,
         &firmwareVersionMenu,
     },
