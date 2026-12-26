@@ -142,11 +142,6 @@ public:
 		}
 		return Selection::selectButtonPress();
 	}
-	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
-		(void)whichThing;
-		// A SAT sound's patch says whether it's mono or poly
-		return modControllable == nullptr || !static_cast<Sound*>(modControllable)->isSat();
-	}
 
 	void getColumnLabel(StringBuf& label) override {
 		label.append(deluge::l10n::get(l10n::String::STRING_FOR_POLYPHONY_SHORT));

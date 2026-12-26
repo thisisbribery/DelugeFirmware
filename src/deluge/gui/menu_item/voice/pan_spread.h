@@ -49,7 +49,7 @@ inline void forEachTargetSound(Fn fn) {
 
 inline bool relevantFor(ModControllableAudio* modControllable) {
 	Sound* sound = static_cast<Sound*>(modControllable);
-	return sound->polyphonic == PolyphonyMode::POLY && sound->synthMode != SynthMode::TB303 && !sound->isSat();
+	return sound->polyphonic == PolyphonyMode::POLY && sound->synthMode != SynthMode::TB303;
 }
 } // namespace pan_spread_detail
 

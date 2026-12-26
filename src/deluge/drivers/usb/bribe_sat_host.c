@@ -380,7 +380,7 @@ PLACE_SDRAM_TEXT void bribeSatRoutine(void) {
 	else if (state == SAT_STARTING && satPackets) {
 		satEpoch++;
 		if (!satEpoch) {
-			satEpoch = 1; // 0 is never a link (sat_link.h)
+			satEpoch = 1; // 0 is never a link (share_link.h)
 		}
 		satState = state = SAT_STREAMING;
 	}

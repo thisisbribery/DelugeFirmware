@@ -211,7 +211,6 @@
 #include "gui/menu_item/sample/start_offset.h"
 #include "gui/menu_item/sample/time_stretch.h"
 #include "gui/menu_item/sample/transpose.h"
-#include "gui/menu_item/sat/settings.h"
 #include "gui/menu_item/satellite.h"
 #include "gui/menu_item/sequence/direction.h"
 #include "gui/menu_item/shortcuts/version.h"
@@ -2718,11 +2717,6 @@ PLACE_SDRAM_BSS tb303::Menu tb303Menu{
      &tb303SlideMenu, &tb303DriveMenu, &tb303AmpDecayMenu, &tb303FilterMenu, &tb303ShikakaMenu, &tb303OversamplingMenu},
 };
 
-// SYNTH MODE SAT
-PLACE_SDRAM_BSS satellite::Patch satPatchMenu{STRING_FOR_SAT_PATCH};
-PLACE_SDRAM_BSS satellite::Part satPartMenu{STRING_FOR_SAT_PART};
-PLACE_SDRAM_BSS satellite::Menu satMenu{STRING_FOR_SAT, {&satPatchMenu, &satPartMenu}};
-
 // In 303 mode its knobs sit on the oscillator columns as every Bribesynth's do (row 2 stays the tuning): OSC1 accent,
 // wave, env mod, slide; OSC2 Shikaka Piranha's knobs and the filter; FM MOD 1 its switches. Cutoff and resonance are
 // the Deluge's LPF pads, and the Deluge's own filter drive and envelope decay pads, which do nothing else on a 303,
@@ -2919,7 +2913,6 @@ PLACE_SDRAM_BSS Submenu soundEditorRootMenu{
         &soundEditorRootActionsMenu,
         &soundMasterMenu,
         &tb303Menu,
-        &satMenu,
         &satelliteMenu,
         &arpMenu,
         &randomizerMenu,

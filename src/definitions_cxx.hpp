@@ -430,9 +430,8 @@ enum class SynthMode : uint8_t {
 	FM,
 	RINGMOD,
 	TB303, // One mono Open303 voice in place of the Deluge's oscillators, filters and envelopes
-	SAT,   // A part of a hosted FM-1 in place of them (processing/sound/sat_link.h)
 };
-constexpr int kNumSynthModes = util::to_underlying(::SynthMode::SAT) + 1;
+constexpr int kNumSynthModes = util::to_underlying(::SynthMode::TB303) + 1;
 
 constexpr int32_t SAMPLE_MAX_TRANSPOSE = 24;
 constexpr int32_t SAMPLE_MIN_TRANSPOSE = (-96);
@@ -988,8 +987,6 @@ constexpr int32_t MIDI_TYPE_MAX = IS_A_DEST + NUM_INTERNAL_DESTS;
 // To be used instead of MIDI_CHANNEL_MPE_LOWER_ZONE etc for functions that require a "midi output filter". Although in
 // fact, any number <16 or >=18 would work, the way I've defined it.
 constexpr int32_t kMIDIOutputFilterNoMPE = 0;
-constexpr int32_t kMIDIOutputFilterSatellite =
-    0x7001; ///< Not a filter: to the hosted FM-1 a SAT track plays, no one else
 
 // OLED -----------------
 constexpr int32_t kOLEDWidthChars = 16;

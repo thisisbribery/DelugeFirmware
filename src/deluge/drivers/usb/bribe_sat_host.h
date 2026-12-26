@@ -19,7 +19,7 @@
 // When the Deluge is the USB host and the device it hosts has a UAC1 audio stream to the host (isochronous IN) next to
 // its MIDI port, the Deluge selects that stream. Two kinds:
 //  - 4 channels of 32 bits: an FM-1 running the SAT firmware, a channel per part. Each part is rendered by the synth
-//    track in SYNTH MODE SAT that plays it (sat_link.h, Sound::renderSat); parts no track plays are mixed into USB
+//    track that plays it (share_link.h); parts no track plays are mixed into USB
 //    input 1, so the FM-1's own keys are still heard
 //  - 16-bit stereo (any class-compliant full-speed synth): USB input 1 (usb_audio.cpp's ring, which nothing else uses
 //    while the Deluge is a host), mixed into the outputs or into an audio track set to it

@@ -28,7 +28,6 @@
 #include "modulation/patch/patch_cable_set.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
-#include "processing/sound/sat_link.h"
 #include "playback/autofill.h"
 #include "processing/sound/share_ahead.h"
 #include "processing/sound/share_setup.h"
@@ -586,7 +585,6 @@ PLACE_SDRAM_TEXT void checkSatellite() {
 	};
 	std::array<Candidate, 32> candidates;
 	int32_t count = 0;
-	const uint32_t taken = deluge::sat::claimedParts(); // A SAT track that has one of the parts keeps it
 	std::array<bool, kSatelliteSlots> kept{};
 	bool ownerNeedsStereo = false;
 	for (Output* output = currentSong->firstOutput;
@@ -604,9 +602,6 @@ PLACE_SDRAM_TEXT void checkSatellite() {
 		const bool stereo = !acid && needsStereo(*sound, knobs);
 		Candidate& candidate = candidates[count];
 		candidate = {sound, {!acid, !acid && !stereo, acid}};
-		for (int32_t s = 0; s < kSatelliteSlots; s++) {
-			candidate.fits[s] = candidate.fits[s] && (taken & kSatelliteParts[s]) == 0;
-		}
 		if (slot == nullptr) {
 			count++;
 		}
@@ -631,8 +626,7 @@ PLACE_SDRAM_TEXT void checkSatellite() {
 			}
 		}
 		if (free < 0) {
-			if (candidate.fits[STEREO_SLOT] && !candidate.fits[MONO_SLOT] && (taken & kSatelliteParts[MONO_SLOT]) == 0
-			    && slots[MONO_SLOT].owner == nullptr && !ownerNeedsStereo) {
+			if (candidate.fits[STEREO_SLOT] && !candidate.fits[MONO_SLOT] && slots[MONO_SLOT].owner == nullptr && !ownerNeedsStereo) {
 				release(slots[STEREO_SLOT]); // The one there can have the mono place
 				return;
 			}

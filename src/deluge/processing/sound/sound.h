@@ -33,7 +33,6 @@
 #include "modulation/patch/patcher.h"
 #include "modulation/sidechain/sidechain.h"
 #include "processing/engines/audio_engine.h"
-#include "processing/sound/sat_link.h"
 #include "processing/sound/share_link.h"
 #include "processing/source.h"
 #include "util/misc.h"
@@ -187,8 +186,7 @@ public:
 	VoiceSpreadMode voiceSpreadMode = VoiceSpreadMode::ALTERNATE;
 	uint8_t voiceSpreadCounter = 0;
 	[[nodiscard]] bool voiceSpreadActive() const {
-		return voiceStereoSpread != 0 && polyphonic == PolyphonyMode::POLY && synthMode != SynthMode::TB303
-		       && synthMode != SynthMode::SAT;
+		return voiceStereoSpread != 0 && polyphonic == PolyphonyMode::POLY && synthMode != SynthMode::TB303;
 	}
 	int32_t nextVoiceSpreadPan(int32_t noteCode);
 
@@ -398,7 +396,7 @@ public:
 	uint32_t getSyncedLFOPhaseIncrement(const LFOConfig& config);
 
 	/// @brief Does this sound have any active voices? A 303 counts while it sounds.
-	[[nodiscard]] bool hasActiveVoices() const override { return !voices_.empty() || tb303Sounding() || satSounding(); }
+	[[nodiscard]] bool hasActiveVoices() const override { return !voices_.empty() || tb303Sounding(); }
 
 	// 303 mode: one mono Open303 voice, played from this sound's knobs, in place of the Deluge's voices
 
@@ -425,25 +423,6 @@ public:
 	/// The Devil Fish's 303 params, put back to their defaults (leaving 303 mode, so a soft attack doesn't become
 	/// noise)
 	static void clearTb303FishParams(ParamManager* paramManager);
-
-	// SAT mode: a part of a hosted FM-1 in place of the Deluge's voices (sat_link.h). Synth tracks only
-
-	[[nodiscard]] bool isSat() const { return synthMode == SynthMode::SAT; }
-	/// Its side of the link. Always there in SAT mode
-	[[nodiscard]] deluge::sat::State* sat() const {
-		const EngineFxState* fx = engineFx_.get();
-		return (fx != nullptr) ? fx->sat.get() : nullptr;
-	}
-	[[nodiscard]] bool satSounding() const { return isSat() && sat()->sounding(); }
-	[[nodiscard]] bool satNoteHeld(int32_t noteCode) const {
-		return isSat() && sat()->noteHeld(noteCode + sat()->transpose);
-	}
-	/// Makes the link's state. Call from outside the audio routine. False if out of memory
-	bool ensureSat();
-	/// Puts the knobs the FM-1 follows at their centre, where they leave its patch as it is, keeping what they were
-	void setupSatDefaults(ParamManager* paramManager);
-	/// Puts them back (before leaving SAT mode)
-	void restoreSatParams(ParamManager* paramManager);
 
 	/// @brief Get the number of active voices
 	[[nodiscard]] size_t numActiveVoices() const { return voices_.size(); }
@@ -481,7 +460,6 @@ private:
 		// The 303's saturation state, as each voice keeps its own
 		deluge::dsp::Saturator::Channel tb303Saturation{};
 		uint32_t tb303ClassicSaturation = 2147483648u;
-		deluge::memory::LazyBlock<deluge::sat::State> sat;
 		/// The 303's knob mapping (its powf, logf and exp2f), kept from the last render with the knob values it came
 		/// from, so a buffer with those knobs still skips it
 		struct Tb303Mapping {
@@ -526,9 +504,6 @@ private:
 
 	std::unique_ptr<deluge::dsp::tb303::Open303> tb303_;
 	void renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> buffer);
-	void renderSat(ParamManagerForTimeline* paramManager, std::span<q31_t> buffer);
-	/// Sends the FM-1 what's changed. Returns whether the part is this sound's
-	bool syncSat(ParamManagerForTimeline* paramManager, bool playing);
 	/// The sound's saturation on an engine that renders mono in place of the voices, where each voice gets it
 	void saturateEngine(std::span<q31_t> buffer);
 

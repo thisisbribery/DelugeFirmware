@@ -17,7 +17,6 @@
 
 #include "processing/sound/sound.h"
 #include "definitions_cxx.hpp"
-#include "drivers/usb/bribe_sat_host.h"
 #include "dsp/dx/engine.h"
 #include "dsp/oscillators/chip.h"
 #include "dsp/timestretch/chop_stretch.h"
@@ -933,9 +932,6 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 		if (synthMode == SynthMode::TB303 && !ensureTb303()) {
 			synthMode = SynthMode::SUBTRACTIVE;
 		}
-		if (synthMode == SynthMode::SAT && (isDrum() || !ensureSat())) {
-			synthMode = SynthMode::SUBTRACTIVE;
-		}
 		// Uart::print("synth mode set to: ");
 		// Uart::println(synthMode);
 		reader.exitTag("mode");
@@ -1771,21 +1767,6 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 		reader.exitTag("envelope3", true);
 	}
 
-	else if (!strcmp(tagName, "satPatch")) {
-		const int32_t patch = reader.readTagOrAttributeValueInt();
-		if (isSat()) {
-			sat()->setPatch(patch);
-		}
-		reader.exitTag("satPatch");
-	}
-	else if (!strcmp(tagName, "satPart")) {
-		const int32_t part = reader.readTagOrAttributeValueInt();
-		if (isSat() && part >= 0 && part < deluge::sat::kNumParts) {
-			sat()->setPart(part);
-		}
-		reader.exitTag("satPart");
-	}
-
 	else if (!strcmp(tagName, "tb303Filter")) {
 		tb303FilterMode = (deluge::dsp::tb303::FilterMode)std::clamp<int32_t>(
 		    reader.readTagOrAttributeValueInt(), 0, (int32_t)deluge::dsp::tb303::FilterMode::DIRT);
@@ -2100,7 +2081,7 @@ void Sound::noteOn(ModelStackWithThreeMainThings* modelStack, ArpeggiatorBase* a
 
 	ModelStackWithSoundFlags* modelStackWithSoundFlags = modelStack->addSoundFlags();
 
-	if (!((synthMode == SynthMode::RINGMOD) || (synthMode == SynthMode::TB303) || (synthMode == SynthMode::SAT)
+	if (!((synthMode == SynthMode::RINGMOD) || (synthMode == SynthMode::TB303)
 	      || (modelStackWithSoundFlags->checkSourceEverActive(0))
 	      || (modelStackWithSoundFlags->checkSourceEverActive(1))
 	      || (paramManager->getPatchedParamSet()->params[params::LOCAL_NOISE_VOLUME].containsSomething(-2147483648))))
@@ -2255,23 +2236,6 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 				AudioEngine::registerSideChainHit(sideChainSendLevel);
 			}
 			reassessRenderSkippingStatus(modelStack);
-		}
-	}
-	// SAT: the FM-1 plays it, its patch says how (mono or poly)
-	else if (synthMode == SynthMode::SAT) [[unlikely]] {
-		if (syncSat(paramManager, true)) {
-			if (sat()->transpose != transpose) {
-				sat()->allNotesOff(); // (they were sent transposed as before)
-				sat()->transpose = transpose;
-			}
-			sat()->noteOn(noteCodePostArp + transpose, velocity);
-			if (sideChainSendLevel != 0) {
-				AudioEngine::registerSideChainHit(sideChainSendLevel);
-			}
-			reassessRenderSkippingStatus(modelStack);
-		}
-		else {
-			deluge::sat::notePlayedUnlinked();
 		}
 	}
 	else if (polyphonic == PolyphonyMode::LEGATO && voiceForLegato) [[unlikely]] {
@@ -2502,15 +2466,6 @@ void Sound::noteOffPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t
 		midiEngine.sendAllNotesOff(this, outputMidiChannel, kMIDIOutputFilterNoMPE);
 	}
 
-	if (isSat()) {
-		if (noteCode == ALL_NOTES_OFF) {
-			sat()->allNotesOff();
-		}
-		else {
-			sat()->noteOff(noteCode + sat()->transpose);
-		}
-		return;
-	}
 	// Glass CPU share. Then on to the voices here, as some may be left from before the computer took the track
 	if (deluge::share::anyOwned) [[unlikely]] {
 		deluge::share::noteOff(*this, noteCode);
@@ -2588,8 +2543,8 @@ justSwitchOff:
 bool Sound::allowNoteTails(ModelStackWithSoundFlags* modelStack, bool disregardSampleLoop) {
 	// Return yes unless all active sources are play-once samples, or envelope 0 has no sustain
 
-	// The 303 has its own envelopes, and plays every note to its end. So does the FM-1
-	if (synthMode == SynthMode::TB303 || synthMode == SynthMode::SAT) {
+	// The 303 has its own envelopes, and plays every note to its end
+	if (synthMode == SynthMode::TB303) {
 		return true;
 	}
 
@@ -2846,7 +2801,7 @@ void Sound::reassessRenderSkippingStatus(ModelStackWithSoundFlags* modelStack, b
 	// A note that couldn't get a voice yet is only ever started from render(), so we must keep rendering while one is
 	// pending - otherwise it'd stay pending forever (issue #2262)
 	bool skippingStatusNow =
-	    (voices_.empty() && !tb303Sounding() && !satSounding() && !deluge::share::sounding(this)
+	    (voices_.empty() && !tb303Sounding() && !deluge::share::sounding(this)
 	     && (delay.repeatsUntilAbandon == 0u) && !stutterer.isStuttering(this)
 	     && ((arpSettings == nullptr) || !getArp()->hasAnyInputNotesActive() || arpSettings->mode == ArpMode::OFF)
 	     && !getArp()->hasPendingNotes(arpSettings));
@@ -3239,19 +3194,18 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	}
 	delayWorkingState.userDelayRate = paramFinalValues[params::GLOBAL_DELAY_RATE - params::FIRST_GLOBAL];
 	uint32_t timePerTickInverse = playbackHandler.getTimePerInternalTickInverse(true);
-	// The 303 and SAT render mono, in place of the voices
-	const bool renderingSat = satSounding();
+	// The 303 renders mono, in place of the voices
 	bool renderingTb303 = synthMode == SynthMode::TB303 && tb303Sounding();
 	const bool shared = deluge::share::active(this); // Another machine's playing the voices
 	bool anyVoicesActive =
-	    !voices_.empty() || renderingTb303 || renderingSat || (shared && deluge::share::sounding(this));
+	    !voices_.empty() || renderingTb303 || (shared && deluge::share::sounding(this));
 	delay.setupWorkingState(delayWorkingState, timePerTickInverse, anyVoicesActive);
 	delayWorkingState.analog_saturation = 8;
 
 	// Render each voice into a local buffer here
 	const bool sharedMono = shared && deluge::share::mono(this); // (an FM-1's, on one channel: panned here)
 	bool voice_rendered_in_stereo =
-	    !renderingTb303 && !renderingSat && !sharedMono && renderingVoicesInStereo(modelStackWithSoundFlags);
+	    !renderingTb303 && !sharedMono && renderingVoicesInStereo(modelStackWithSoundFlags);
 
 	// FIXME(@stellar-aria): if we have simulataneous sounds rendering, they'll overwrite
 	// each other in this buffer. It probably should be object or thread-local
@@ -3266,7 +3220,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		// Very often, we'll just apply panning here at the Sound level rather than the Voice level
 		// VOICE > SPREAD also needs every voice to pan itself
 		bool applyingPanAtVoiceLevel =
-		    !renderingTb303 && !renderingSat && AudioEngine::renderInStereo
+		    !renderingTb303 && AudioEngine::renderInStereo
 		    && (voiceSpreadActive()
 		        || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN));
 
@@ -3278,10 +3232,6 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 				deluge::cpu_meter::kinds[deluge::cpu_meter::kKindTb303].add(start303, getSystemTicks(),
 				                                                            sound_mono.size());
 			}
-		}
-
-		if (renderingSat) {
-			renderSat(paramManager, sound_mono);
 		}
 
 		// Setup filters
@@ -3914,14 +3864,7 @@ void Sound::setSynthMode(SynthMode value, Song* song) {
 		display->displayError(Error::INSUFFICIENT_RAM);
 		return;
 	}
-	if (value == SynthMode::SAT && !ensureSat()) {
-		display->displayError(Error::INSUFFICIENT_RAM);
-		return;
-	}
 	synthMode = value;
-	if (oldSynthMode == SynthMode::SAT && synthMode != SynthMode::SAT) {
-		engineFx_.get()->sat.reset(); // gives its part up
-	}
 
 	// The 303's knobs go on the gold knobs, laid out like the drum synth engines'
 	if (synthMode == SynthMode::TB303 && oldSynthMode != SynthMode::TB303) {
@@ -4181,105 +4124,6 @@ void Sound::saturateEngine(std::span<q31_t> buffer) {
 	}
 }
 
-PLACE_SDRAM_TEXT bool Sound::ensureSat() {
-	EngineFxState* fx = engineFx_.getOrMake();
-	return fx != nullptr && fx->sat.getOrMake() != nullptr;
-}
-
-namespace {
-/// The params each deluge::sat::Knob is, the last (glide) an unpatched one
-constexpr std::array<uint8_t, deluge::sat::kNumKnobs> kSatParams = {
-    params::LOCAL_LPF_FREQ,      params::LOCAL_LPF_RESONANCE, params::LOCAL_ENV_0_ATTACK,   params::LOCAL_ENV_0_DECAY,
-    params::LOCAL_ENV_0_SUSTAIN, params::LOCAL_ENV_0_RELEASE, params::LOCAL_ENV_1_ATTACK,   params::LOCAL_ENV_1_DECAY,
-    params::LOCAL_ENV_1_SUSTAIN, params::LOCAL_ENV_1_RELEASE, params::UNPATCHED_PORTAMENTO,
-};
-AutoParam& satParam(ParamManager* paramManager, size_t knob) {
-	if (knob == static_cast<size_t>(deluge::sat::Knob::GLIDE)) {
-		return paramManager->getUnpatchedParamSet()->params[kSatParams[knob]];
-	}
-	return paramManager->getPatchedParamSet()->params[kSatParams[knob]];
-}
-} // namespace
-
-PLACE_SDRAM_TEXT void Sound::setupSatDefaults(ParamManager* paramManager) {
-	deluge::sat::State* state = sat();
-	for (size_t k = 0; k < deluge::sat::kNumKnobs; k++) {
-		AutoParam& param = satParam(paramManager, k);
-		state->savedParams[k] = param.getCurrentValue();
-		param.setCurrentValueBasicForSetup(0);
-	}
-	state->haveSavedParams = true;
-}
-
-PLACE_SDRAM_TEXT void Sound::restoreSatParams(ParamManager* paramManager) {
-	const deluge::sat::State* state = sat();
-	for (size_t k = 0; k < deluge::sat::kNumKnobs; k++) {
-		int32_t value = state->savedParams[k];
-		if (!state->haveSavedParams) {
-			// It was loaded as SAT: a plain sound's, the filter open
-			switch (static_cast<deluge::sat::Knob>(k)) {
-			case deluge::sat::Knob::CUTOFF:
-			case deluge::sat::Knob::SUSTAIN:
-				value = 2147483647;
-				break;
-			case deluge::sat::Knob::DECAY:
-			case deluge::sat::Knob::FILTER_ATTACK:
-			case deluge::sat::Knob::FILTER_DECAY:
-			case deluge::sat::Knob::FILTER_SUSTAIN:
-			case deluge::sat::Knob::FILTER_RELEASE:
-				value = 0;
-				break;
-			default:
-				value = -2147483648;
-				break;
-			}
-		}
-		satParam(paramManager, k).setCurrentValueBasicForSetup(value);
-	}
-}
-
-PLACE_SDRAM_TEXT bool Sound::syncSat(ParamManagerForTimeline* paramManager, bool playing) {
-	deluge::sat::State* state = sat();
-	if (playing ? !state->attach(true) : !state->attached()) {
-		return false;
-	}
-	// The knobs: before every note, and every 6 ms or so while it sounds
-	if (playing || AudioEngine::audioSampleTimer - state->knobsSentAt >= 256) {
-		state->knobsSentAt = AudioEngine::audioSampleTimer;
-		std::array<uint8_t, deluge::sat::kNumKnobs> values;
-		for (size_t k = 0; k < deluge::sat::kNumKnobs; k++) {
-			const int32_t value = (k == static_cast<size_t>(deluge::sat::Knob::GLIDE))
-			                          ? paramManager->getUnpatchedParamSet()->getValue(kSatParams[k])
-			                          : paramManager->getPatchedParamSet()->getValue(kSatParams[k]);
-			values[k] = (static_cast<uint32_t>(value) + 2147483648u) >> 25;
-		}
-		state->sendKnobs(values);
-	}
-	// Pitch: the bend, the fine tune, and a scene's lock on the pitch setting (as the 303)
-	const ExpressionParamSet* expression = paramManager->getExpressionParamSet();
-	const float bendRange = (expression != nullptr) ? expression->bendRanges[BEND_RANGE_MAIN]
-	                                                : FlashStorage::defaultBendRange[BEND_RANGE_MAIN];
-	const float scenePitch =
-	    (float)deluge::scenes::scenes.shiftOn(&paramManager->getPatchedParamSet()->params[params::LOCAL_PITCH_ADJUST])
-	    * (12.f / 536870912.f);
-	state->sendBend((float)monophonicExpressionValues[0] * (1.f / 2147483648.f) * bendRange + (float)cents * 0.01f
-	                + scenePitch);
-	return true;
-}
-
-void Sound::renderSat(ParamManagerForTimeline* paramManager, std::span<q31_t> buffer) {
-	// The part's samples to the level a plain Deluge saw voice sits at
-	constexpr int32_t kShift = 4;
-	syncSat(paramManager, false);
-	if (const int32_t* part = bribeSatPart(sat()->partAsStored(), buffer.size())) {
-		for (q31_t& sample : buffer) {
-			sample = *part >> kShift;
-			part += BRIBE_SAT_STRIDE;
-		}
-		saturateEngine(buffer);
-	}
-}
-
 void Sound::setModulatorTranspose(int32_t m, int32_t value, ModelStackWithSoundFlags* modelStack) {
 	modulatorTranspose[m] = value;
 	recalculateAllVoicePhaseIncrements(modelStack);
@@ -4393,7 +4237,7 @@ bool Sound::anyNoteIsOn() {
 		return (getArp()->hasAnyInputNotesActive());
 	}
 
-	return !voices_.empty() || tb303Sounding() || satSounding() || deluge::share::sounding(this);
+	return !voices_.empty() || tb303Sounding() || deluge::share::sounding(this);
 }
 
 bool Sound::hasFilters() {
@@ -5544,14 +5388,6 @@ void Sound::writeToFile(Serializer& writer, bool savingSong, ParamManager* param
 		writer.writeAttribute("tb303Oversample", tb303Oversampling);
 	}
 
-	if (isSat()) {
-		writer.writeAttribute("satPatch", sat()->patch());
-		// A preset goes on whichever part is free where it's loaded
-		if (savingSong) {
-			writer.writeAttribute("satPart", sat()->part());
-		}
-	}
-
 	if (transpose != 0) {
 		writer.writeAttribute("transpose", transpose);
 	}
@@ -6362,9 +6198,6 @@ void Sound::killAllVoices() {
 	voices_.clear();
 	if (tb303_) {
 		tb303_->reset();
-	}
-	if (isSat()) {
-		sat()->silence();
 	}
 	if (deluge::share::anyOwned) [[unlikely]] {
 		deluge::share::silence(*this);
