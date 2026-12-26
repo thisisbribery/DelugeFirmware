@@ -635,8 +635,16 @@ ActionResult InstrumentClipView::buttonAction(deluge::hid::Button b, bool on, bo
 		}
 	}
 	else if (b == SAVE && currentUIMode == UI_MODE_AUDITIONING) {
+		// Saving an auditioned row is for kit rows with a sound drum. In other clips there may be no NoteRow on that
+		// row, and kit rows can have no Drum.
+		if (!on || getCurrentOutputType() != OutputType::KIT) {
+			return ActionResult::DEALT_WITH;
+		}
+		if (inCardRoutine) {
+			return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+		}
 		NoteRow* noteRow = getCurrentInstrumentClip()->getNoteRowOnScreen(lastAuditionedYDisplay, currentSong, nullptr);
-		if (noteRow->drum->type == DrumType::SOUND) {
+		if (noteRow && noteRow->drum && noteRow->drum->type == DrumType::SOUND) {
 			saveKitRowUI.setup((SoundDrum*)noteRow->drum, &noteRow->paramManager);
 			AudioEngine::stopAnyPreviewing();
 			cancelAllAuditioning();
@@ -983,6 +991,12 @@ ActionResult InstrumentClipView::handleScaleButtonAction(bool on, bool inCardRou
 			indicator_leds::indicateAlertOnLed(IndicatorLED::KIT);
 		}
 		return ActionResult::DEALT_WITH;
+	}
+
+	// Held grid pads are tied to their notes by screen row and changing the scale moves notes to other rows
+	// just end the presses for sanity
+	if (on && numEditPadPresses > 0) {
+		endAllEditPadPresses();
 	}
 
 	actionLogger.deleteAllLogs(); // Can't undo past this!
@@ -1572,7 +1586,12 @@ ramError:
 				break;
 			}
 			if (selectedDrumOnly) {
-				noteRowId = getCurrentKit()->getDrumIndex(getCurrentKit()->selectedDrum);
+				// Paste into the selected drum's NoteRow. Its index in the Kit's drum list is not a NoteRow index
+				// (the two orders differ, and it's -1 with no drum selected).
+				Drum* selectedDrum = getCurrentKit()->selectedDrum;
+				if (!selectedDrum || !getCurrentInstrumentClip()->getNoteRowForDrum(selectedDrum, &noteRowId)) {
+					break;
+				}
 			}
 
 			NoteRow* thisNoteRow = getCurrentInstrumentClip()->noteRows.getElement(noteRowId);
@@ -2018,7 +2037,8 @@ void InstrumentClipView::addRowToPresetKit(ModelStackWithTimelineCounter* modelS
 	setSelectedDrum(drum, true);
 	uiNeedsRendering(this);
 
-	if (soundEditor.setup(clip, &synthModeMenu, 0)) {
+	// The new row, even with AFFECT ENTIRE on
+	if (soundEditor.setup(clip, &synthModeMenu, 0, SoundEditor::KitTarget::DRUM)) {
 		openUI(&soundEditor);
 	}
 }
@@ -3032,6 +3052,11 @@ void InstrumentClipView::editPadAction(bool state, uint8_t yDisplay, uint8_t xDi
 			return;
 		}
 
+		// Mono: notes from outside the 8 rows are only drawn there until the first edit makes them octave shifted steps
+		if (!numEditPadPresses) {
+			clip->foldMonoNotes(modelStack);
+		}
+
 		// Get existing NoteRow if there was one
 		ModelStackWithNoteRow* modelStackWithNoteRow = clip->getNoteRowOnScreen(yDisplay, modelStack);
 
@@ -3351,6 +3376,11 @@ void InstrumentClipView::editPadAction(bool state, uint8_t yDisplay, uint8_t xDi
 							if (error != Error::NONE) {
 								display->displayError(Error::INSUFFICIENT_RAM);
 							}
+
+							// addCorrespondingNotes() rebuilds the note array and can free the old one, so firstNote
+							// and lastNote (the new note at squareStart) must be found again in the new array
+							firstNote = lastNote =
+							    noteRow->notes.getElement(noteRow->notes.search(squareStart, GREATER_OR_EQUAL));
 						}
 					}
 
@@ -3507,6 +3537,10 @@ void InstrumentClipView::endEditPadPress(uint8_t i) {
 	for (int32_t m = 0; m < kNumExpressionDimensions; m++) {
 		if (editPadPresses[i].stolenMPE[m].num) {
 			delugeDealloc(editPadPresses[i].stolenMPE[m].nodes);
+			// Not every place that reuses this slot resets it (the automation editor's pad presses don't), so leave it
+			// empty rather than pointing at freed memory
+			editPadPresses[i].stolenMPE[m].nodes = nullptr;
+			editPadPresses[i].stolenMPE[m].num = 0;
 		}
 	}
 }
@@ -4015,7 +4049,7 @@ void InstrumentClipView::adjustNoteParameterValue(int32_t withOffset, int32_t wi
 multiplePresses:
 
 		int32_t leftMostPos = 2147483647;
-		int32_t leftMostIndex;
+		int32_t leftMostIndex = -1;
 		// Find the leftmost one. There may be more than one...
 		for (int32_t i = 0; i < edit_targets.size(); i++) {
 			if (edit_targets[i].isActive) {
@@ -4054,6 +4088,12 @@ multiplePresses:
 					}
 				}
 			}
+		}
+
+		// A blurred square whose notes can't be found sets no index; with no leftmost note there's nothing to base the
+		// edit on
+		if (leftMostIndex < 0) {
+			return;
 		}
 
 		int32_t originalParameter = 0;
@@ -4275,7 +4315,8 @@ void InstrumentClipView::displayProbability(uint8_t probability, bool prevBase) 
 }
 
 void InstrumentClipView::displayIterance(Iterance iterance) {
-	char buffer[(display->haveOLED()) ? 29 : 5];
+	// 7-segment: room for the longest label, "CUSTOM", plus the terminator
+	char buffer[(display->haveOLED()) ? 29 : 8];
 	iterance.format_display_value(
 	    buffer, sizeof(buffer),
 	    {.step_format = display->haveOLED() ? "%d of %d" : "%dof%d",
@@ -4294,7 +4335,9 @@ void InstrumentClipView::displayFill(uint8_t mode) {
 	auto buffer_length = display->haveOLED() ? 29 : 5;
 	char buffer[buffer_length];
 
-	strncpy(buffer, getFillString(mode), buffer_length);
+	// strncpy doesn't terminate a truncated string ("NOT FILL" on 7-segment), so terminate it ourselves
+	strncpy(buffer, getFillString(mode), buffer_length - 1);
+	buffer[buffer_length - 1] = '\0';
 
 	if (display->haveOLED()) {
 		display->popupText(buffer, PopupType::FILL);
@@ -5432,7 +5475,14 @@ void InstrumentClipView::scrollVertical_grabNotesPressed(ModelStackWithTimelineC
 					int32_t pos = editPadPresses[i].intendedPos;
 					ModelStackWithNoteRow* modelStackWithNoteRow =
 					    clip->getNoteRowOnScreen(editPadPresses[i].yDisplay, modelStack);
-					NoteRow* thisNoteRow = modelStackWithNoteRow->getNoteRow();
+					NoteRow* thisNoteRow = modelStackWithNoteRow->getNoteRowAllowNull();
+					// If the row has gone from under the press, there's no note to carry along - let go of it
+					if (thisNoteRow == nullptr) {
+						endEditPadPress(i);
+						checkIfAllEditPadPressesEnded(false);
+						reassessAuditionStatus(editPadPresses[i].yDisplay);
+						continue;
+					}
 					thisNoteRow->deleteNoteByPos(modelStackWithNoteRow, pos, action);
 
 					ParamCollectionSummary* mpeParamsSummary = thisNoteRow->paramManager.getExpressionParamSetSummary();
@@ -5476,8 +5526,13 @@ void InstrumentClipView::scrollVertical_dragSelectedNoteRow(InstrumentClip* clip
 	// If the Kit arpeggiator is active and playback is stopped, we must reset it so notes are reassigned
 	// If playback is active, the rendering will take care of it
 	if (isKit && !playbackHandler.isEitherClockActive()) {
-		clip->noteRows.getElement(noteRowToShiftI)->drum->arpeggiator.reset();
-		clip->noteRows.getElement(noteRowToSwapWithI)->drum->arpeggiator.reset();
+		// Kit NoteRows can have no Drum
+		for (int32_t i : {noteRowToShiftI, noteRowToSwapWithI}) {
+			Drum* drum = clip->noteRows.getElement(i)->drum;
+			if (drum) {
+				drum->arpeggiator.reset();
+			}
+		}
 		((Kit*)output)->arpeggiator.reset();
 	}
 }
@@ -5565,9 +5620,10 @@ void InstrumentClipView::scrollVertical_potentiallySwitchOnAuditionedNotes(
 void InstrumentClipView::scrollVertical_placeNotesPressed(ModelStackWithTimelineCounter* modelStack,
                                                           InstrumentClip* clip, bool isKit) {
 	Action* action = actionLogger.getNewAction(ActionType::NOTE_EDIT, ActionAddition::ALLOWED);
-	// if (!action) return; // Couldn't happen?
-
-	action->updateYScrollClipViewAfter(clip);
+	// getNewAction() returns null e.g. while recording to the arrangement, or if out of memory
+	if (action) {
+		action->updateYScrollClipViewAfter(clip);
+	}
 
 	for (int32_t i = 0; i < kEditPadPressBufferSize; i++) {
 		if (editPadPresses[i].isActive) {
@@ -6541,7 +6597,7 @@ void InstrumentClipView::cancelAllAuditioning() {
 	}
 }
 
-void InstrumentClipView::enterDrumCreator(ModelStackWithNoteRow* modelStack, bool doRecording) {
+bool InstrumentClipView::setUpDrumCreator(ModelStackWithNoteRow* modelStack, bool doRecording) {
 
 	D_PRINTLN("enterDrumCreator");
 
@@ -6564,7 +6620,7 @@ void InstrumentClipView::enterDrumCreator(ModelStackWithNoteRow* modelStack, boo
 	if (error != Error::NONE) {
 doDisplayError:
 		display->displayError(error);
-		return;
+		return false;
 	}
 
 	void* memory = GeneralMemoryAllocator::get().allocMaxSpeed(sizeof(SoundDrum));
@@ -6597,12 +6653,18 @@ doDisplayError:
 
 	setSelectedDrum(newDrum); // Does this really need to render?
 
-	// This operation targets the new drum, even if a previous grid-pad action left
-	// the editor configured for kit-global FX while Affect Entire was enabled.
-	soundEditor.setupKitGlobalFXMenu = false;
-	if (!soundEditor.setup(getCurrentInstrumentClip(), &menu_item::file0SelectorMenu, 0)) {
+	// This operation targets the new drum, even with Affect Entire on
+	if (!soundEditor.setup(getCurrentInstrumentClip(), &menu_item::file0SelectorMenu, 0,
+	                       SoundEditor::KitTarget::DRUM)) {
 		// The new drum stays in the kit as an ordinary empty drum, but say why the browser didn't open
 		display->displayError(Error::UNSPECIFIED);
+		return false;
+	}
+	return true;
+}
+
+void InstrumentClipView::enterDrumCreator(ModelStackWithNoteRow* modelStack, bool doRecording) {
+	if (!setUpDrumCreator(modelStack, doRecording)) {
 		return;
 	}
 
@@ -8582,6 +8644,21 @@ void InstrumentClipView::performActualRender(uint32_t whichRows, RGB* image,
 				}
 			}
 
+			// Mono: notes from outside the 8 rows show on their own step's row, in their octave's colour
+			if (clip->isMono()) {
+				const int32_t yNote = clip->getYNoteFromYDisplay(yDisplay, currentSong);
+				for (int32_t i = 0; i < clip->noteRows.getNumElements(); i++) {
+					NoteRow* other = clip->noteRows.getElement(i);
+					const int32_t octaves = clip->getMonoOctavesOffGrid(other->y, currentSong);
+					if (octaves && other->y - 12 * octaves == yNote) {
+						const int32_t loopLength =
+						    other->loopLengthIfIndependent ? other->loopLengthIfIndependent : clip->loopLength;
+						renderMonoRow(other, loopLength, image, renderWidth, xScroll, xZoom, octaves,
+						              occupancyMaskOfRow);
+					}
+				}
+			}
+
 			if (drawUndefinedArea) {
 				int32_t effectiveLength = modelStackWithNoteRow->getLoopLength();
 
@@ -9571,14 +9648,16 @@ void InstrumentClipView::clearOtherMonoRows(NoteRow* keep, int32_t start, int32_
 		if (thisNoteRow == keep || thisNoteRow->hasNoNotes()) {
 			continue;
 		}
-		ModelStackWithNoteRow* modelStackWithNoteRow = modelStack->addNoteRow(i, thisNoteRow);
+		ModelStackWithNoteRow* modelStackWithNoteRow =
+		    modelStack->addNoteRow(clip->getNoteRowId(thisNoteRow, i), thisNoteRow);
 		thisNoteRow->clearArea(start, width, modelStackWithNoteRow, action, clip->getWrapEditLevel());
 	}
 	uiNeedsRendering(this, 0xFFFFFFFF, 0);
 }
 
 void InstrumentClipView::renderMonoRow(NoteRow* noteRow, int32_t loopLength, RGB* image, int32_t renderWidth,
-                                       int32_t xScroll, uint32_t xZoom) {
+                                       int32_t xScroll, uint32_t xZoom, int32_t octavesOffGrid,
+                                       uint8_t* occupancyMaskOfRow) {
 	// White for notes in their own octave, reds going up and blues going down, warmed toward orange when a note has
 	// been edited (nudged, ratcheted, or given a probability, iterance or fill)
 	static constexpr RGB kUp[InstrumentClip::kMonoMaxOctave] = {
@@ -9624,7 +9703,18 @@ void InstrumentClipView::renderMonoRow(NoteRow* noteRow, int32_t loopLength, RGB
 		    && (notesInSquare > 1 || first->pos != squareStart || first->getProbability() != kNumProbabilityValues
 		        || first->getIterance() != kDefaultIteranceValue || first->getFill() != FillMode::OFF);
 
-		int32_t octave = InstrumentClip::getMonoOctave(first->getLift());
+		if (octavesOffGrid) {
+			// Drawn over the row's own notes: a tail doesn't hide one of those
+			if (!head && image[x] != colours::black) {
+				continue;
+			}
+			if (occupancyMaskOfRow) {
+				occupancyMaskOfRow[x] = 64;
+			}
+		}
+
+		int32_t octave = std::clamp<int32_t>(InstrumentClip::getMonoOctave(first->getLift()) + octavesOffGrid,
+		                                     -InstrumentClip::kMonoMaxOctave, InstrumentClip::kMonoMaxOctave);
 		RGB colour = (octave > 0) ? kUp[octave - 1] : (octave < 0) ? kDown[-octave - 1] : RGB{170, 170, 170};
 		if (edited) {
 			colour = RGB{(uint8_t)((colour.r * 7 + kOrange.r * 3) / 10), (uint8_t)((colour.g * 7 + kOrange.g * 3) / 10),

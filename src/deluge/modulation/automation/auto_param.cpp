@@ -712,6 +712,15 @@ adjustNodeJustReached:
 					int32_t iNew = nodes.insertAtKey(
 					    posOverridingEnds); // Can only do this now, after updating nodeJustReached, above
 					if (iNew != -1) {
+						// The insert shifted the later nodes and may have moved the array, and nodeJustReached is read
+						// again below when reversed. (Only reversed: otherwise a redundant node may have been
+						// deleted above, so iJustReached isn't valid any more - and isn't needed.)
+						if (reversed) {
+							if (iNew <= iJustReached) {
+								iJustReached++;
+							}
+							nodeJustReached = nodes.getElement(iJustReached);
+						}
 						iRight = iNew;
 						nextNodeInOurDirection = nodes.getElement(iRight);
 						nextNodeInOurDirection->value = valueOverridingEnds;
@@ -1064,12 +1073,14 @@ void AutoParam::deleteNodesWithinRegion(ModelStackWithAutoParam const* modelStac
 		}
 
 		if (wrapping) {
-			if (resultingIndexes[0]) {
-				nodes.deleteAtIndex(0, resultingIndexes[0]);
-			}
+			// Delete the nodes at the end first: deleting the ones at the start first would shift
+			// resultingIndexes[1] down, so the end range would be computed from a stale index.
 			int32_t numAtEnd = nodes.getNumElements() - resultingIndexes[1];
 			if (numAtEnd) {
 				nodes.deleteAtIndex(resultingIndexes[1], numAtEnd);
+			}
+			if (resultingIndexes[0]) {
+				nodes.deleteAtIndex(0, resultingIndexes[0]);
 			}
 		}
 
@@ -1139,8 +1150,10 @@ void AutoParam::setValueForRegion(uint32_t pos, uint32_t length, int32_t value,
 		action->recordParamChangeIfNotAlreadySnapshotted(modelStack);
 	}
 
-	// First, special case if our region covers the whole NoteRow / Clip / TimelineCounter
-	if (length == effectiveLength) {
+	// First, special case if our region covers the whole NoteRow / Clip / TimelineCounter. A longer region covers it
+	// too: a note's region runs round its row's loop, which can be longer than the clip's, and homogenizeRegion()
+	// would wrap it onto itself.
+	if (length >= static_cast<uint32_t>(effectiveLength)) {
 		if (isAutomated()) {
 			deleteAutomation(action, modelStack);
 		}
@@ -2274,8 +2287,12 @@ void AutoParam::paste(int32_t startPos, int32_t endPos, float scaleFactor, Model
 	// put there
 	if (!overwrittingEntireRegion) {
 		// The copied parameter automation always has a node at t=0, if that doesn't match the existing content we need
-		// to insert a node right before it to preserve the automation before the paste.
-		if (startValue != copiedParamAutomation->nodes[0].value) {
+		// to insert a node right before it to preserve the automation before the paste. Before a clip's start is its
+		// loop's end. The song's automation doesn't loop round: its length (Song::getLoopLength()) is the largest
+		// position, so nothing comes before its start, and a node wrapped round to its end would sit past the longest
+		// arrangement, where inserting time takes it past the largest position.
+		bool song_start = startPos == 0 && modelStack->getTimelineCounterAllowNull() == modelStack->song;
+		if (!song_start && startValue != copiedParamAutomation->nodes[0].value) {
 			int32_t ticksBeforeStart = 1;
 			int32_t resetPos = (ticksBeforeStart > startPos) ? (effectiveLength + startPos) - ticksBeforeStart
 			                                                 : (startPos - ticksBeforeStart);
@@ -2992,6 +3009,11 @@ void AutoParam::stealNodes(ModelStackWithAutoParam const* modelStack, int32_t po
 				int32_t sourceI = resultingIndexes[0];
 				int32_t stopAtI = resultingIndexes[1];
 				int32_t destI = 0;
+				// Whether the second pass (the nodes after the wrap, at the start of the array) has been done. This
+				// used to be inferred from stopAtI != numNodesToStealAfterWrap, which is wrong whenever the first
+				// pass's end index happens to equal that count - then the second pass was skipped and its part of
+				// the allocated block was left uninitialised.
+				bool doneAfterWrap = false;
 
 goAgain:
 				while (sourceI < stopAtI) {
@@ -3007,7 +3029,8 @@ goAgain:
 					destI++;
 				}
 
-				if (stopAtI != numNodesToStealAfterWrap) {
+				if (!doneAfterWrap) {
+					doneAfterWrap = true;
 					sourceI = 0;
 					stopAtI = numNodesToStealAfterWrap;
 					goto goAgain;

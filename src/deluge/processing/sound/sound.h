@@ -19,8 +19,10 @@
 
 #include "definitions_cxx.hpp"
 #include "dsp/drum_synth/bruno106_hpf.h"
+#include "dsp/soft_ceiling.h"
 #include "dsp/tb303/open303.h"
 #include "memory/lazy_block.h"
+#include "model/clip/deferred_note_ons.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "model/sample/sample_recorder.h"
 #include "model/voiced.h"
@@ -128,6 +130,7 @@ public:
 	Sound();
 	~Sound() override {
 		deluge::share::forget(this);
+		DeferredNoteOns::forgetSound(this);
 		std::erase(AudioEngine::sounds, this);
 	}
 
@@ -185,9 +188,13 @@ public:
 	uint8_t voiceStereoSpread = 0;
 	VoiceSpreadMode voiceSpreadMode = VoiceSpreadMode::ALTERNATE;
 	uint8_t voiceSpreadCounter = 0;
-	[[nodiscard]] bool voiceSpreadActive() const {
-		return voiceStereoSpread != 0 && polyphonic == PolyphonyMode::POLY && synthMode != SynthMode::TB303;
+	/// Whether this sound plays several notes at once, so SPREAD has voices to place: POLY, or AUTO on a synth track
+	/// (which plays chords too; a kit row's AUTO is one hit after another)
+	[[nodiscard]] bool canSpreadVoices() const {
+		return synthMode != SynthMode::TB303
+		       && (polyphonic == PolyphonyMode::POLY || (polyphonic == PolyphonyMode::AUTO && !isDrum()));
 	}
+	[[nodiscard]] bool voiceSpreadActive() const { return voiceStereoSpread != 0 && canSpreadVoices(); }
 	int32_t nextVoiceSpreadPan(int32_t noteCode);
 
 	// For sending MIDI notes for SoundDrums
@@ -261,6 +268,24 @@ public:
 	               uint8_t midiChannel, Song* song) final;
 
 	bool hasFilters();
+	bool mayGoStraightFromMono(ParamManager* paramManager, bool delayOn, bool recording, bool panning);
+	/// The rest of render(), once the global patching is done, for a sound of mono voices with nothing on after them
+	/// but its volume, and a pan or reverb send. False, and nothing done, if that's not what it is
+	bool renderStraight(ModelStackWithSoundFlags* modelStack, std::span<StereoSample> output, int32_t* reverbBuffer,
+	                    int32_t reverbSendAmount, int32_t pitchAdjust);
+	/// Whether the voices need their filters: they may be there but wide open
+	struct FiltersNeeded {
+		bool lpf;
+		bool hpf;
+	};
+	FiltersNeeded filtersNeeded(ParamManagerForTimeline& paramManager);
+	/// BRUNO106's HPF slider as it is now, FLAT on any other engine
+	[[nodiscard]] deluge::dsp::drum_synth::bruno106::Hpf brunoHpfNow(ParamManager* paramManager) const {
+		const bool isBruno = sources[0].oscType == OscType::DRUM_SYNTH
+		                     && deluge::dsp::drum_synth::isBruno106(sources[0].drumPatch().engine());
+		return isBruno ? brunoHpfSetting(paramManager) : deluge::dsp::drum_synth::bruno106::Hpf::FLAT;
+	}
+	[[nodiscard]] deluge::dsp::drum_synth::bruno106::Hpf brunoHpfSetting(ParamManager* paramManager) const;
 
 	void sampleZoneChanged(MarkerType markerType, int32_t s, ModelStackWithSoundFlags* modelStack);
 	void setNumUnison(int32_t newNum, ModelStackWithSoundFlags* modelStack);
@@ -298,7 +323,7 @@ public:
 	void setSynthMode(SynthMode value, Song* song);
 	[[nodiscard]] SynthMode getSynthMode() const { return synthMode; }
 
-	virtual bool isDrum() { return false; }
+	[[nodiscard]] virtual bool isDrum() const { return false; }
 	/// Kit gate out (SoundDrum): a note of this sound began / ended after the arpeggiator
 	virtual void gateOutNoteOn(ModelStackWithSoundFlags* modelStack) {}
 	virtual void gateOutNoteOff(bool force) {}
@@ -369,6 +394,9 @@ public:
 			return paramLPF.currentValue;
 		}
 		return paramManager.getPatchedParamSet()->getValue(p);
+	}
+	[[gnu::always_inline]] int32_t getSmoothedPatchedParamValue(int32_t p, PatchedParamSet& patched) const {
+		return (paramLPF.p == p) ? paramLPF.currentValue : patched.getValue(p);
 	}
 
 	void notifyValueChangeViaLPF(int32_t p, bool shouldDoParamLPF, ModelStackWithThreeMainThings const* modelStack,
@@ -447,8 +475,8 @@ public:
 	bool anyNoteIsOn() override;
 	bool allowNoteTails(ModelStackWithSoundFlags* modelStack, bool disregardSampleLoop = false) override;
 	void prepareForHibernation() override;
-	void process_postarp_notes(ModelStackWithSoundFlags* modelStackWithSoundFlags, ArpeggiatorSettings* arpSettings,
-	                           ArpReturnInstruction instruction);
+	/// Start (or queue, see DeferredNoteOns) the voices for the note-ons an arpeggiator returned
+	void startArpNoteOns(ModelStackWithSoundFlags* modelStack, ArpReturnInstruction const& instruction);
 
 	virtual const char* getName() { return nullptr; }
 
@@ -468,6 +496,8 @@ private:
 			bool fishRange;
 			bool valid = false;
 		} tb303Mapping;
+		/// The soft ceiling on the analogue Bribe engines (dsp/soft_ceiling.h), and on what their compressor puts back
+		deluge::dsp::soft_ceiling::Limiter ceiling, compressedCeiling;
 	};
 	deluge::memory::LazyBlock<EngineFxState> engineFx_;
 	uint32_t getGlobalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::params::Global param);
@@ -506,6 +536,7 @@ private:
 	void renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> buffer);
 	/// The sound's saturation on an engine that renders mono in place of the voices, where each voice gets it
 	void saturateEngine(std::span<q31_t> buffer);
+	void updateTb303Controls(PatchedParamSet* patchedParams, int32_t sceneShift);
 
 	/// @brief Acquire a voice for use by a note
 	/// Internally this will either acquire a new voice or steal an existing one

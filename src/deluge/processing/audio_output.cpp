@@ -142,8 +142,11 @@ bool AudioOutput::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* m
                                                 bool isClipActive, int32_t pitchAdjust, int32_t amplitudeAtStart,
                                                 int32_t amplitudeAtEnd) {
 	bool rendered = false;
-	// audio outputs can have an activeClip while being muted
-	if (isClipActive) {
+	// audio outputs can have an activeClip while being muted. But a Clip that's just stopped keeps rendering until the
+	// fast release AudioClip::expectNoFurtherTicks() started has faded it out - otherwise stopping it would cut its
+	// waveform dead, with a click
+	bool fadingOut = activeClip != nullptr && envelope.state == EnvelopeStage::FAST_RELEASE;
+	if (isClipActive || fadingOut) {
 		auto& activeAudioClip = static_cast<AudioClip&>(*activeClip);
 		if (activeAudioClip.voiceSample) {
 
@@ -155,13 +158,13 @@ renderEnvelope:
 			    (envelope.render(render.size(), attack, 8388608, 2147483647, 0, decayTableSmall4) >> 1) + 1073741824;
 
 			if (envelope.state >= EnvelopeStage::OFF) {
-				if (activeAudioClip.doingLateStart) {
+				if (activeAudioClip.doingLateStart && isClipActive) {
 					resetEnvelope();
 					goto renderEnvelope;
 				}
 
 				else {
-					// I think we can only be here for one shot audio clips, so maybe we shouldn't keep it?
+					// Faded out: a one-shot AudioClip, or a Clip that's stopped
 					activeAudioClip.unassignVoiceSample(false);
 				}
 			}
@@ -460,6 +463,11 @@ void AudioOutput::getThingWithMostReverb(Sound** soundWithMostReverb, ParamManag
 ModelStackWithAutoParam* AudioOutput::getModelStackWithParam(ModelStackWithTimelineCounter* modelStack, Clip* clip,
                                                              int32_t paramID, params::Kind paramKind, bool affectEntire,
                                                              bool useMenuStack) {
+	// An audio clip has only its unpatched global parameters, whose ids a sound's mean other parameters.
+	if (paramKind != params::Kind::UNPATCHED_GLOBAL) {
+		return nullptr;
+	}
+
 	ModelStackWithAutoParam* modelStackWithParam = nullptr;
 
 	ModelStackWithThreeMainThings* modelStackWithThreeMainThings =

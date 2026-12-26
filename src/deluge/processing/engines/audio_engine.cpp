@@ -42,6 +42,7 @@
 #include "io/midi/midi_queue.h"
 #include "memory/general_memory_allocator.h"
 #include "memory/make_after_render.h"
+#include "model/clip/deferred_note_ons.h"
 #include "model/drum/drum_gates.h"
 #include "model/instrument/kit.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
@@ -130,7 +131,7 @@ namespace AudioEngine {
 // next render is done, in samples. (Not the time the audio routine takes: when catching up it renders twice, or renders
 // bigger blocks, which takes longer without the CPU being any more overloaded.) Culling starts when the margin is
 // kCullMargin or less, and a hard cull happens 32 below that. Direness starts rising 30 above it.
-// (Community #5277 / #5280 / #5347, Mark Adams; ported without #5340's voice-start budget, which Bribes doesn't have)
+// (Community #5277 / #5280 / #5347 / #5340, Mark Adams)
 constexpr int32_t kCullMargin = 48;
 // The scale cullVoices() and the direness work on, which the margin is mapped onto: numSamplesLimit at kCullMargin
 constexpr int32_t numSamplesLimit = 80;
@@ -282,6 +283,15 @@ PLACE_SDRAM_BSS alignas(SoundDrum) char sampleForPreviewMemory[sizeof(SoundDrum)
 
 SampleRecorder* firstRecorder = nullptr;
 
+bool isSampleBeingRecorded(Sample const* sample) {
+	for (SampleRecorder* recorder = firstRecorder; recorder != nullptr; recorder = recorder->next) {
+		if (recorder->sample == sample) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Let's keep these grouped - the stuff we're gonna access regularly during audio rendering
 int32_t cpuDireness = 0;
 uint32_t timeDirenessChanged;
@@ -304,6 +314,8 @@ constexpr uint32_t kInputMonitoringFadeInSamples = kSampleRate / 20;
 uint32_t i2sTXBufferPos;
 uint32_t i2sRXBufferPos;
 volatile int voices_started_this_render = 0;
+// What those voice starts took, in samples of time (see voiceStarted())
+float voiceStartTimeThisRender = 0;
 bool headphonesPluggedIn;
 bool micPluggedIn;
 bool lineInPluggedIn;
@@ -541,6 +553,9 @@ void routineWithClusterLoading(bool mayProcessUserActionsBetween) {
 		logAction("call runRoutine() from routineWithClusterLoading()");
 		runRoutine();
 	}
+
+	// The routine above may have queued MIDI for USB devices - keep it going out on time
+	MidiEngine::serviceUSBWhileBusy();
 }
 
 void runRoutine() {
@@ -568,9 +583,9 @@ uint8_t numRoutines = 0;
 void cullVoices(size_t numSamples, int32_t numAudio, int32_t numVoice) {
 
 	bool culled = false;
-	// at high loads voicesStarted is limited to 2. Since starting voices is a heavy load and we know it's temporary
-	// we can be a bit more lenient with the limit
-	auto max_num_samples = numSamplesLimit + (20 * voices_started_this_render);
+	// Starting voices takes time that won't be needed again, so don't cull for the time the last render's voice starts
+	// took - but only for that much (the voices themselves have to be rendered from now on, so they count)
+	int32_t max_num_samples = numSamplesLimit + static_cast<int32_t>(std::ceil(voiceStartTimeThisRender));
 	static int32_t last_num_samples_over = 0;
 	int32_t num_samples_over_limit = numSamples - max_num_samples;
 
@@ -629,7 +644,7 @@ void cullVoices(size_t numSamples, int32_t numAudio, int32_t numVoice) {
 		// Cull anyway if things are bad
 		if (num_samples_over_limit >= 40) {
 			D_PRINTLN("under min voices but culling anyway");
-			terminateOneVoice(numSamples);
+			forceReleaseOneVoice(numSamples);
 			cpu_meter::culls++;
 			culled = true;
 		}
@@ -909,13 +924,115 @@ void midiGateOutputTimerFired() {
 	armMidiGateOutputTimer(now, guard);
 }
 
+int32_t getTimeTilNextSongTick(int32_t* nextTickType = nullptr);
+
+// The voice-start budget (wouldRefuseVoiceStart(), voiceStarted()). Starting a voice takes about a sample of time, and
+// then the voice has to be rendered - in this render, and in the next ones, whose predicted cost (renderCost, a
+// decaying average) only catches up with the extra voices gradually. So voices start only while that still fits:
+// while what will be left queued for the codec when this render is done - what was queued when it began, minus the
+// time spent so far (song tick and voice starts included), the predicted render, and for every voice started in this
+// render or the last one (and one more), its share of a render twice over plus a voice start - stays above
+// kCullMargin, where culling would start. Notes that don't fit wait in DeferredNoteOns for a later render. At least one
+// voice starts per render, so they always get going; this replaces a fixed limit of 1 per render (4 when the CPU
+// wasn't busy), which smeared a 20-note step over 10-15 ms at the loads where it was 1.
+namespace {
+// A backstop. The charge for a voice's share of a render is rough (the voices just released by the same step are still
+// fading out and dilute it), and every voice that starts makes the next renders' predictions - which getRenderSize()
+// fills to within a few samples of what's queued - too optimistic until renderCost catches up. Measured in the
+// emulator at Deluge speed, 8 per render let the codec buffer get down to 3-5 samples from empty after a burst; 4 keeps
+// it where the old 1-per-render rule did, and still gets a 20-note step going in about half the time
+constexpr int32_t kMaxVoiceStartsPerRender = 4;
+
+// Samples of time one voice start takes: a decaying average of the measured starts, like RenderCost. They cost about
+// the same each (mostly Voice::noteOn()'s initial patching), so a short memory is plenty
+float voiceStartCost = 1.f;
+
+// Set while routine_() renders: what was queued for the codec when it began, the render's size, and what one voice
+// adds to it (its share of the predicted render, in samples of time)
+bool budgetingRender = false;
+int32_t budgetQueuedAtStart = 0;
+size_t budgetRenderSize = 0;
+float budgetVoiceRenderCost = 0;
+
+// Voices started in the previous render, which this render's prediction doesn't fully include yet
+int32_t voicesStartedLastRender = 0;
+
+/// A voice's share of a render of this size: the predicted render spread over the voices playing (so the fixed costs
+/// are shared out too, which errs on the safe side)
+float voiceRenderCost(size_t renderSize) {
+	return renderCost.predict(renderSize) / (float)std::max<int32_t>(getNumVoices(), 1);
+}
+
+float ticksToSamples(uint32_t ticks) {
+	return (float)(ticks << 8) / kSystemTicksPerSampleQ8;
+}
+
+// For renderHeadroom: what the last render started with
+bool renderedBefore = false;
+uint32_t lastRenderStartTicks;
+size_t lastRenderQueuedAfter; // Samples queued for the codec at its start, plus the ones it rendered
+
+/// Count how close this render came to the codec running out. The TX buffer position wraps every
+/// SSI_TX_BUFFER_NUM_SAMPLES, so if the codec ran right through what was queued, the space looks fine. Only the time
+/// since the last render shows that
+void noteRenderHeadroom(size_t txQueued, uint32_t startTicks) {
+	if (renderedBefore) {
+		float played = (float)(startTicks - lastRenderStartTicks) * 256.f / kSystemTicksPerSampleQ8;
+		// A couple of samples' slack for the timer and the codec's clocks not quite agreeing
+		if (played > (float)(lastRenderQueuedAfter + 2)) {
+			renderHeadroom.underruns++;
+		}
+	}
+	renderHeadroom.renders++;
+	renderHeadroom.minQueued = std::min<uint32_t>(renderHeadroom.minQueued, txQueued);
+	if (txQueued < kRenderNearMissSamples) {
+		renderHeadroom.nearMisses++;
+	}
+}
+
+void voiceStartBudgetForRender(size_t queuedAtStart, size_t renderSize) {
+	budgetingRender = true;
+	budgetQueuedAtStart = static_cast<int32_t>(queuedAtStart);
+	budgetRenderSize = renderSize;
+	budgetVoiceRenderCost = voiceRenderCost(renderSize);
+}
+
+void voiceStartBudgetBetweenRenders() {
+	budgetingRender = false;
+}
+
+/// What will be left queued for the codec when the current (or, between renders, the next) render is done, if
+/// another voice starts first. Samples
+float marginAfterAnotherVoiceStart() {
+	float margin;
+	float perVoice;
+	if (budgetingRender) {
+		float spent = ticksToSamples(getSystemTicks() - windowStartTicks);
+		margin = budgetQueuedAtStart - spent - renderCost.predict(budgetRenderSize);
+		perVoice = budgetVoiceRenderCost;
+	}
+	else {
+		// The same prediction setDireness() will make for the next render, from what's queued now
+		size_t space = ((uint32_t)((uint32_t)getTxBufferCurrentPlace() - i2sTXBufferPos)
+		                >> (2 + NUM_MONO_OUTPUT_CHANNELS_MAGNITUDE))
+		               & (SSI_TX_BUFFER_NUM_SAMPLES - 1);
+		int32_t timeTilNextTick = getTimeTilNextSongTick();
+		size_t renderSize = getRenderSize(space, timeTilNextTick);
+		margin =
+		    (SSI_TX_BUFFER_NUM_SAMPLES - space) - songTickReserve(timeTilNextTick) - renderCost.predict(renderSize);
+		perVoice = voiceRenderCost(renderSize);
+	}
+	int32_t newVoices = voices_started_this_render + voicesStartedLastRender + 1;
+	return margin - 2 * perVoice * newVoices - voiceStartCost;
+}
+} // namespace
+
 void scheduleMidiGateOutISR(size_t numSamples);
 void setMonitoringMode();
 void renderSongFX(size_t numSamples);
 void renderSamplePreview(size_t numSamples);
 void renderReverb(size_t numSamples);
 void tickSongFinalizeWindows(size_t& numSamples);
-int32_t getTimeTilNextSongTick(int32_t* nextTickType = nullptr);
 void flushMIDIGateBuffers();
 void renderAudio(size_t numSamples);
 void renderAudioForStemExport(size_t numSamples);
@@ -968,13 +1085,22 @@ bool calledFromScheduler = false;
 
 	// What's left of the TX buffer is still waiting for the codec, in front of this render
 	size_t const txQueued = SSI_TX_BUFFER_NUM_SAMPLES - numSamples;
+	noteRenderHeadroom(txQueued, windowStartTicks);
 
 	numSamples = getRenderSize(numSamples, timeTilNextTick);
+	voicesStartedLastRender = voices_started_this_render;
 	voices_started_this_render = 0;
+	voiceStartTimeThisRender = 0;
+	voiceStartBudgetForRender(txQueued, numSamples);
 
 	uint32_t const tickStartTicks = getSystemTicks();
 	tickSongFinalizeWindows(numSamples);
 	uint32_t const tickEndTicks = getSystemTicks();
+	voiceStartBudgetForRender(txQueued, numSamples); // The tick may have cut the window short
+
+	// Note-ons the song tick (this one or an earlier one) held back because they couldn't have started a voice then.
+	// Counted as part of the render, like the pending notes Sound::render() used to start
+	DeferredNoteOns::sendWhatCanStart();
 
 	numSamplesLastTime = numSamples;
 
@@ -985,6 +1111,9 @@ bool calledFromScheduler = false;
 	renderAudio(numSamples);
 	bribeSatEndRender();
 	const uint32_t renderEndTicks = getSystemTicks();
+	renderedBefore = true;
+	lastRenderStartTicks = windowStartTicks;
+	lastRenderQueuedAfter = txQueued + numSamples;
 	// Predict from the render itself (the USB input fill included, as it scales with the render), and the tick apart
 	renderCost.add(numSamples, (float)((renderEndTicks - tickEndTicks) << 8) / kSystemTicksPerSampleQ8);
 	songTickCost.add((float)((tickEndTicks - tickStartTicks) << 8) / kSystemTicksPerSampleQ8, audioSampleTimer);
@@ -1013,7 +1142,14 @@ bool calledFromScheduler = false;
 	}
 
 	bypassCulling = false;
+	voiceStartBudgetBetweenRenders();
 }
+RenderHeadroom renderHeadroom{.minQueued = SSI_TX_BUFFER_NUM_SAMPLES};
+
+void resetRenderHeadroom() {
+	renderHeadroom = RenderHeadroom{.minQueued = SSI_TX_BUFFER_NUM_SAMPLES};
+}
+
 q31_t getInputMonitoringGain(uint32_t offset) {
 	if (inputMonitoringWarmedUp) {
 		return std::numeric_limits<q31_t>::max();
@@ -1553,10 +1689,13 @@ void routine() {
 
 				size_t numSamples = 32;
 				// routine_() resets this every render, but it never runs while we render offline. Without resetting it
-				// here, allowedToStartVoice() refuses every voice after the first few, so notes stay pending for the
-				// rest of the export and stems come out silent (issue #5010).
+				// here, the per-render voice-start limit is used up after the first few voices, so DeferredNoteOns
+				// holds every later note for the rest of the export and stems come out silent (issue #5010). Offline,
+				// only that limit applies, not the time budget.
 				voices_started_this_render = 0;
+				voiceStartTimeThisRender = 0;
 				tickSongFinalizeWindows(numSamples);
+				DeferredNoteOns::sendWhatCanStart();
 				sendWindowOutputsNow();
 
 				numSamplesLastTime = numSamples;
@@ -1991,13 +2130,27 @@ void getReverbParamsFromSong(Song* song) {
 	reverbSidechain.syncLevel = song->reverbSidechainSync;
 }
 
-bool allowedToStartVoice() {
-	auto threshold = cpuDireness > 12 ? 1 : 4;
-	if (voices_started_this_render < threshold) {
-		voices_started_this_render += 1;
+bool wouldRefuseVoiceStart() {
+	if (voices_started_this_render >= kMaxVoiceStartsPerRender) {
 		return true;
 	}
-	return false;
+	// Rendering offline has no deadline (issue #5010)
+	if (stemExport.renderingOffline()) {
+		return false;
+	}
+	// At least one per render, so waiting notes always get going
+	if (budgetingRender && voices_started_this_render == 0) {
+		return false;
+	}
+	return marginAfterAnotherVoiceStart() <= kCullMargin;
+}
+
+void voiceStarted(uint32_t ticksTaken) {
+	float taken = ticksToSamples(ticksTaken);
+	voices_started_this_render += 1;
+	voiceStartTimeThisRender += taken;
+	constexpr float kDecay = 15.f / 16.f;
+	voiceStartCost = voiceStartCost * kDecay + taken * (1.f - kDecay);
 }
 
 VoiceSample* solicitVoiceSample() {

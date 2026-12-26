@@ -463,6 +463,11 @@ SECTIONS
 	end = .;
 	_end = .;
 
+	/* The boot loader copies everything up to here before it starts us. No image that ended a step higher (0x202FDFD0)
+	 * has started on a Deluge: light-synths test 9 flashed, then hung on "DONE" at every power on. The emulator doesn't
+	 * run the boot loader, so it can't catch this. */
+	ASSERT(end <= 0x202EDFD1, "Image too big: the boot loader can't start it")
+
 	/* EVERYTHING PLACED AFTER END SECTION WILL NOT BE COPIED TO RAM!!!!! */
 	
 

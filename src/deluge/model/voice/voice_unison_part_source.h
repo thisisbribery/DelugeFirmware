@@ -53,6 +53,10 @@ public:
 	[[nodiscard]] const deluge::dsp::Chip* chipIfAny() const {
 		return ownOscKind == kOwnOscChip ? static_cast<const deluge::dsp::Chip*>(ownOsc) : nullptr;
 	}
+	/// Its render is coming up: have its own oscillator's state brought into the cache meanwhile
+	void fetchAhead() const;
+	/// The second half of that, a while after
+	void fetchAheadMore() const;
 	uint32_t getSpeedParamForNoSyncing(Source* source, int32_t phaseIncrement, int32_t pitchAdjustNeutralValue);
 
 	uint32_t oscPos; // FKA phase. No longer used for Sample playback / rate conversion position. Only waves, including
@@ -69,7 +73,7 @@ public:
 	gsl::owner<DxVoice*> dxVoice = nullptr;
 	// Only drum synth sources get one, from a pool, so every other voice stays small
 	gsl::owner<deluge::dsp::drum_synth::Voice*> drumVoice = nullptr;
-	// RINGS' resonators, only on a drum synth source playing RINGS: tens of KB in SDRAM, from their own pool
+	// RINGS' resonators, only on a drum synth source playing RINGS: tens of KB, from their own pool
 	deluge::dsp::drum_synth::rings::Voice* ringsVoice = nullptr;
 	// A BRIBERSAW's saw phases or a CHIP's state (ownOscKind says which), only on such a source, from a pool. One
 	// pointer for both, so voices stay the size they were

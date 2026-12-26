@@ -269,6 +269,30 @@ void SampleBrowser::exitAndNeverDeleteDrum() {
 	close();
 }
 
+void SampleBrowser::exitToMenuHeadingTo() {
+	menu_item::HorizontalMenu* parentMenu = parentMenuHeadingTo;
+	MenuItem* menuItem = menuItemHeadingTo;
+	exitAndNeverDeleteDrum();
+	openMenuHeadingTo(parentMenu, menuItem);
+}
+
+void SampleBrowser::openMenuHeadingTo(menu_item::HorizontalMenu* parentMenu, MenuItem* menuItem) {
+	// A HorizontalMenuGroup can't be drawn as a vertical menu, so only go there if it'll render horizontally
+	if (menuItem != nullptr && parentMenu != nullptr
+	    && parentMenu->renderingStyle() == menu_item::Submenu::HORIZONTAL) {
+		if (isUIOpen(&soundEditor)) {
+			closeUI(&soundEditor);
+		}
+
+		parentMenu->focusChild(menuItem);
+		// The browser only opens from a sound's file selector, so this goes back to a drum's menu - or a synth's,
+		// for which this changes nothing. The sound editor was closed just above, so AFFECT ENTIRE would otherwise
+		// decide again, and might pick the kit's.
+		soundEditor.setup(getCurrentClip(), parentMenu, 0, SoundEditor::KitTarget::DRUM);
+		soundEditor.enterOrUpdateSoundEditor(true);
+	}
+}
+
 // Will "delete drum if possible".
 void SampleBrowser::exitAction() {
 	UI* redrawUI = nullptr;
@@ -413,6 +437,11 @@ void SampleBrowser::enterKeyPress() {
 }
 
 ActionResult SampleBrowser::backButtonAction() {
+	// Stopping the preview frees the preview sample's holder, which a preview cluster load may be using while we're in
+	// the card routine, so defer first
+	if (sdRoutineLock) {
+		return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+	}
 	AudioEngine::stopAnyPreviewing();
 
 	return Browser::backButtonAction();
@@ -428,11 +457,11 @@ ActionResult SampleBrowser::buttonAction(deluge::hid::Button b, bool on, bool in
 			if (currentFileItem) {
 				if (!currentFileItem->isFolder) { // This is an additional requirement only present in this class
 
-					AudioEngine::stopAnyPreviewing();
-
-					if (inCardRoutine) {
+					if (inCardRoutine) { // Before stopping the preview - see backButtonAction()
 						return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 					}
+
+					AudioEngine::stopAnyPreviewing();
 
 					// Ensure sample isn't used in current song
 					String filePath;
@@ -477,11 +506,11 @@ ActionResult SampleBrowser::buttonAction(deluge::hid::Button b, bool on, bool in
 		if (!on || currentUIMode != UI_MODE_NONE) {
 			return ActionResult::DEALT_WITH;
 		}
-		AudioEngine::stopAnyPreviewing();
-
-		if (inCardRoutine) {
+		if (inCardRoutine) { // Before stopping the preview - see backButtonAction()
 			return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 		}
+
+		AudioEngine::stopAnyPreviewing();
 
 		bool success = changeUISideways(&audioRecorder); // If this fails, we will become the current UI again
 		if (success) {
@@ -783,10 +812,10 @@ ActionResult SampleBrowser::padAction(int32_t x, int32_t y, int32_t on) {
 	else if (x == kDisplayWidth) { // !currentlyShowingSamplePreview ||
 possiblyExit:
 		if (on && !currentUIMode) {
-			AudioEngine::stopAnyPreviewing();
-			if (sdRoutineLock) {
+			if (sdRoutineLock) { // Before stopping the preview - see backButtonAction()
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
+			AudioEngine::stopAnyPreviewing();
 			exitAction();
 		}
 	}
@@ -1169,22 +1198,7 @@ doLoadAsSample:
 	}
 
 	if (!loadWithoutExiting) {
-		menu_item::HorizontalMenu* parentMenu = parentMenuHeadingTo;
-		MenuItem* menuItem = menuItemHeadingTo;
-		exitAndNeverDeleteDrum();
-
-		// A HorizontalMenuGroup can't be drawn as a vertical menu, so only go there if it'll render horizontally
-		if (menuItem != nullptr && parentMenu != nullptr
-		    && parentMenu->renderingStyle() == menu_item::Submenu::HORIZONTAL) {
-			if (isUIOpen(&soundEditor)) {
-				closeUI(&soundEditor);
-			}
-
-			parentMenu->focusChild(menuItem);
-			soundEditor.setup(getCurrentClip(), parentMenu);
-			soundEditor.enterOrUpdateSoundEditor(true);
-		}
-
+		exitToMenuHeadingTo();
 		uiNeedsRendering(&audioClipView);
 		display->removeWorkingAnimation();
 	}

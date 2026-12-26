@@ -106,10 +106,16 @@ public:
 	deluge::modulation::params::Kind getParamKind() override { return deluge::modulation::params::Kind::PATCH_CABLE; }
 
 	uint32_t sourcesPatchedToAnything[2]; // Only valid after setupPatching()
+	/// Of the local ones, those that go nowhere but to the FM modulators' params. Only valid after setupPatching()
+	uint32_t sourcesPatchedToModulatorsOnly = 0;
 
 	PatchCable patchCables[kMaxNumPatchCables]; // TODO: store these in dynamic memory.
 	uint8_t numUsablePatchCables;
 	uint8_t numPatchCables;
+	/// Whether anything is patched to these, which every render of a sound asks. Only valid after setupPatching()
+	bool panCabled : 1 = false;
+	bool lpfFreqCabled : 1 = false;
+	bool hpfFreqCabled : 1 = false;
 
 	Destination* destinations[2];
 

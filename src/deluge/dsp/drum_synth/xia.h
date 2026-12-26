@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdint>
+#include <type_traits>
 
 namespace deluge::dsp::drum_synth::xia {
 
@@ -81,19 +82,98 @@ struct IiaState {
 	int32_t held;
 };
 
+/// What the drive, and the low pass, come to
+struct PostMade {
+	int32_t lowPass; ///< The raw setting: the filter's off at 0x7C00 and above
+	int32_t drive;   ///< The raw setting: the folder only runs above 0xFD
+	int32_t foldGain;
+	int32_t saturation; ///< Mix of the saturator, 0 = off
+	int32_t offset;     ///< DC removed after saturating
+};
+
+/// What a voice's settings come to: everything but the pitch, the gate and the release. Only worked out again when they
+/// change.
+struct TiaMade {
+	int32_t pitch;    ///< The pitch the steps below are for
+	uint32_t step[4]; ///< Oscillators 1-3, then the carrier
+	int32_t offset[3];
+	int32_t depth[3];
+	int16_t level[4];
+	int32_t decay;
+	PostMade post;
+	uint8_t variant;
+	bool punch;
+	bool endless; ///< It never decays
+};
+
+struct IiaMade {
+	int32_t pitch;
+	uint32_t step[8];
+	uint32_t ratio[8];
+	int16_t level[6]; ///< -1 for a silent partial
+	int16_t morph;
+	int32_t depth;
+	int32_t decay;
+	int32_t attackStep; ///< 0 for no attack
+	int32_t strikeLevel;
+	int32_t strikeDecay;
+	int32_t saturation; ///< 0 for none
+	PostMade post;
+	uint8_t region;
+	uint8_t variant;
+	bool punch;
+};
+
+/// How a block is played
+struct Note {
+	int32_t pitch; ///< 16.16 semitones
+	bool trigger;  ///< Starts a note
+	bool fadeOut;  ///< Ramps the block to silence, which the Cycles does to a sounding voice before it retriggers it
+	bool held;     ///< The envelope waits for the release
+};
+
 /// Highest pitch the engines accept, 127 semitones in 16.16
 constexpr int32_t kMaxPitch = 0x7F0000;
 
 /// The 32-bit phase increment the engines use at 48 kHz for a pitch in 16.16 semitones
 uint32_t phaseIncrement(int32_t pitch);
 
+/// A voice as the kits play it: with the controls it was made from, so that nothing's worked out again until one moves
+struct Held {
+	std::array<int32_t, 14> controls;
+	uint32_t phaseIncrement; ///< The note's, as the Deluge has it
+	int32_t pitch;           ///< and as the engines do
+	uint8_t variant;
+	uint8_t punch;
+	bool any; ///< It has been worked out
+};
+struct TiaVoice : TiaState {
+	TiaMade made;
+	Held from;
+};
+struct IiaVoice : IiaState {
+	IiaMade made;
+	Held from;
+};
+
 /// Clear a voice, as the Cycles does when a track switches to the engine
 void reset(TiaState& state);
 void reset(IiaState& state);
 
-/// Render one block. trigger starts a note. fadeOut ramps the block to silence, which the Cycles does to a sounding
-/// voice the block before it retriggers it.
-void render(TiaState& state, const TiaSettings& settings, bool trigger, bool fadeOut, int32_t* out);
-void render(IiaState& state, const IiaSettings& settings, bool trigger, bool fadeOut, int32_t* out);
+/// Work out what the settings come to
+void prepare(TiaMade& made, const TiaSettings& settings);
+void prepare(IiaMade& made, const IiaSettings& settings);
+
+/// Render one block
+void render(TiaState& state, TiaMade& made, const Note& note, int32_t* out);
+void render(IiaState& state, IiaMade& made, const Note& note, int32_t* out);
+
+/// The two of them in one, from the settings as the Cycles has them
+template <class State, class Settings>
+void render(State& state, const Settings& settings, bool trigger, bool fadeOut, int32_t* out) {
+	std::conditional_t<std::is_same_v<State, TiaState>, TiaMade, IiaMade> made;
+	prepare(made, settings);
+	render(state, made, {settings.pitch, trigger, fadeOut, settings.gate && !(settings.release && !fadeOut)}, out);
+}
 
 } // namespace deluge::dsp::drum_synth::xia

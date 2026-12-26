@@ -31,6 +31,7 @@
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/clip_instance.h"
+#include "model/clip/deferred_note_ons.h"
 #include "model/consequence/consequence_note_row_mute.h"
 #include "model/consequence/consequence_scale_add_note.h"
 #include "model/drum/drum_name.h"
@@ -45,6 +46,7 @@
 #include "model/scale/preset_scales.h"
 #include "model/scale/scale_change.h"
 #include "model/scale/utils.h"
+#include "model/song/clip_iterators.h"
 #include "model/song/song.h"
 #include "modulation/arpeggiator.h"
 #include "modulation/midi/midi_param.h"
@@ -116,6 +118,7 @@ InstrumentClip::~InstrumentClip() {
 	// That's ok. Whereas, for AudioClips, it's made sure that all linear recording is stopped first
 
 	deleteBackedUpParamManagerMIDI();
+	DeferredNoteOns::forgetClip(this);
 }
 
 void InstrumentClip::deleteBackedUpParamManagerMIDI() {
@@ -726,8 +729,9 @@ void InstrumentClip::processCurrentPos(ModelStackWithTimelineCounter* modelStack
 			ticksTilNextNoteRowEvent = loopLength - lastProcessedPos;
 		}
 
-		// see if it's starting or ending - might be needed for iterance
-		bool ending = not currentPlaybackMode->willClipContinuePlayingAtEnd(modelStack);
+		// Whether this is the Clip's final loop, for LAST iterance. Only asked when a LAST note is due: in the final
+		// loop before a launch event, Session answers by checking every other Clip.
+		std::optional<bool> ending;
 		static PendingNoteOnList pendingNoteOnList; // Making this static, which it really should have always been,
 		                                            // actually didn't help max stack usage at all somehow...
 		pendingNoteOnList.count = 0;
@@ -886,7 +890,11 @@ doNewProbability:
 					ModelStackWithNoteRow* modelStackWithNoteRow = modelStack->addNoteRow(
 					    pendingNoteOnList.pendingNoteOns[i].noteRowId, pendingNoteOnList.pendingNoteOns[i].noteRow);
 
-					conditionPassed = iterance.passesCheck(modelStackWithNoteRow->getRepeatCount(), ending);
+					if (iterance.needsEnding() && !ending.has_value()) {
+						ending = !currentPlaybackMode->willClipContinuePlayingAtEnd(modelStack);
+					}
+					conditionPassed =
+					    iterance.passesCheck(modelStackWithNoteRow->getRepeatCount(), ending.value_or(false));
 				}
 
 				// lastly, if after checking iteration we still have a note on
@@ -910,9 +918,12 @@ doNewProbability:
 					conditionPassed = false;
 				}
 
-				// probability, iterance and fill conditions have passed
+				// probability, iterance and fill conditions have passed. If the note couldn't get a voice in this
+				// render anyway, it may be held back to be sent in a later one (see DeferredNoteOns)
 				if (conditionPassed) {
-					sendPendingNoteOn(modelStack, &pendingNoteOnList.pendingNoteOns[i]);
+					if (!DeferredNoteOns::tryDefer(this, pendingNoteOnList.pendingNoteOns[i])) {
+						sendPendingNoteOn(modelStack, &pendingNoteOnList.pendingNoteOns[i]);
+					}
 				}
 				else {
 					pendingNoteOnList.pendingNoteOns[i].noteRow->sequenced = false;
@@ -999,6 +1010,7 @@ void InstrumentClip::playAutofillHit(ModelStackWithTimelineCounter* modelStack, 
 	if (soundDrum) {
 		oldTranspose = soundDrum->transpose;
 		soundDrum->transpose = std::clamp<int32_t>(oldTranspose + semitones, -96, 96);
+		DeferredNoteOns::setStartAtOnce(true); // Held back, it would start at the row's own pitch
 	}
 	// A MIDI row sends its note shifted instead
 	if (semitones && noteRow->drum->type == DrumType::MIDI) {
@@ -1007,6 +1019,7 @@ void InstrumentClip::playAutofillHit(ModelStackWithTimelineCounter* modelStack, 
 	sendPendingNoteOn(modelStack, &pendingNoteOn);
 	if (soundDrum) {
 		soundDrum->transpose = oldTranspose;
+		DeferredNoteOns::setStartAtOnce(false);
 	}
 }
 
@@ -1811,6 +1824,12 @@ Error InstrumentClip::changeInstrument(ModelStackWithTimelineCounter* modelStack
                                        InstrumentRemoval instrumentRemovalInstruction,
                                        InstrumentClip* favourClipForCloningParamManager, bool keepNoteRowsWithMIDIInput,
                                        bool giveMidiAssignmentsToNewInstrument) {
+	// A parameter chosen in the automation editor is the old output's, which another kind of output hasn't or reads as
+	// another: a CV clip has no patched parameters, and a MIDI clip's ids are CCs.
+	if (newInstrument->type != output->type) {
+		clearAutomationSelection();
+	}
+
 	// If switching to Kit
 	if (newInstrument->type == OutputType::KIT) {
 
@@ -2990,9 +3009,14 @@ createNewParamManager:
 					if (!newNoteRow) {
 						goto ramError;
 					}
-					error = newNoteRow->readFromFile(reader, &minY, this, song, readAutomationUpToPos);
+					bool stray = false;
+					error = newNoteRow->readFromFile(reader, &minY, this, song, readAutomationUpToPos, &stray);
 					if (error != Error::NONE) {
 						goto someError;
+					}
+					if (stray) {
+						newNoteRow->drum = nullptr; // Not a real pointer while loading
+						noteRows.deleteNoteRowAtIndex(noteRows.getNumElements() - 1);
 					}
 				}
 				reader.match('}');             // leave value object.
@@ -3364,6 +3388,19 @@ useRootNote:
 	}
 }
 
+namespace {
+// Whether any Clip other than `clip` (of the same Kit) has a NoteRow for the Drum
+bool drumIsUsedByAnotherClipOf(Song* song, InstrumentClip* clip, Drum* drum) {
+	for (Clip* other : AllClips::everywhere(song)) {
+		if (other != clip && other->output == clip->output
+		    && static_cast<InstrumentClip*>(other)->getNoteRowForDrum(drum) != nullptr) {
+			return true;
+		}
+	}
+	return false;
+}
+} // namespace
+
 // Returns whether whole Clip should be deleted
 bool InstrumentClip::deleteSoundsWhichWontSound(Song* song) {
 
@@ -3389,10 +3426,10 @@ bool InstrumentClip::deleteSoundsWhichWontSound(Song* song) {
 				// effect. Thanks
 
 				// We'd ultimately love to just delete the Drum. But beware that multiple NoteRows in different Clips
-				// may have the same Drum. We used to just delete it, leading to a crash sometimes! Now, if we just do
-				// this for the active Clip, it should be ok right, cos no other Clip is going to be doing anything on
-				// its NoteRow?
-				if (clipIsActive && noteRow->drum) {
+				// may have the same Drum. We used to just delete it, leading to a crash sometimes! Now we only do this
+				// for the active Clip - but other Clips of this Kit can survive Song::deleteSoundsWhichWontSound()
+				// (e.g. the one the view is showing), so also check that none of them has a NoteRow for the Drum.
+				if (clipIsActive && noteRow->drum && !drumIsUsedByAnotherClipOf(song, this, noteRow->drum)) {
 
 					// Voices must not outlive their Sound - kill any before it's deallocated below, in all builds
 					if (noteRow->drum->type == DrumType::SOUND
@@ -3876,34 +3913,74 @@ bool InstrumentClip::monoShiftsNoteCode() const {
 	return isMono() && output->type != OutputType::CV;
 }
 
-int32_t InstrumentClip::getMonoYScroll(Song* song) {
+int32_t InstrumentClip::getMonoGridBottom(int32_t octave, Song* song) {
 	int32_t yNote = ((uint16_t)(song->key.rootNote + 120) % 12) + 60;
 	if (yNote > 66) {
 		yNote -= 12;
 	}
+	return yNote + 12 * octave;
+}
 
-	// Follow the notes an octave at a time, so they stay on the grid after the whole clip is transposed. The grid
-	// stays where it is while the notes fit it: a note on the root is both the bottom row of one octave and the top row
-	// of the one below, so working it out from the notes alone moved the grid as notes were added and removed.
-	int32_t lowest = std::numeric_limits<int32_t>::max();
-	int32_t highest = std::numeric_limits<int32_t>::min();
+int32_t InstrumentClip::getMonoGridTop(int32_t octave, Song* song) {
+	return getYNoteFromYVisual(getYVisualFromYNote(getMonoGridBottom(octave, song), song) + kMonoNumRows - 1, song);
+}
+
+bool InstrumentClip::getMonoNoteRange(int32_t& lowest, int32_t& highest) {
+	lowest = std::numeric_limits<int32_t>::max();
+	highest = std::numeric_limits<int32_t>::min();
 	for (int32_t i = 0; i < noteRows.getNumElements(); i++) {
 		NoteRow* noteRow = noteRows.getElement(i);
-		if (!noteRow->hasNoNotes()) {
+		if (!noteRow->hasNoNotes() && noteRow->y >= 0 && noteRow->y <= kMaxMIDIValue) {
 			lowest = std::min<int32_t>(lowest, noteRow->y);
 			highest = std::max<int32_t>(highest, noteRow->y);
 		}
 	}
-	if (lowest <= highest) {
-		auto bottomOf = [&](int32_t octave) { return yNote + 12 * octave; };
-		auto topOf = [&](int32_t octave) {
-			return getYNoteFromYVisual(getYVisualFromYNote(bottomOf(octave), song) + kMonoNumRows - 1, song);
+	return lowest <= highest;
+}
+
+int32_t InstrumentClip::countMonoGridNotes(int32_t octave, Song* song) {
+	const int32_t bottom = getMonoGridBottom(octave, song);
+	const int32_t top = getMonoGridTop(octave, song);
+	int32_t count = 0;
+	for (int32_t i = 0; i < noteRows.getNumElements(); i++) {
+		NoteRow* noteRow = noteRows.getElement(i);
+		if (noteRow->y >= bottom && noteRow->y <= top) {
+			count += noteRow->notes.getNumElements();
+		}
+	}
+	return count;
+}
+
+int32_t InstrumentClip::getFullestMonoGridOctave(Song* song) {
+	int32_t fullest = 0;
+	int32_t most = countMonoGridNotes(0, song);
+	for (int32_t distance = 1; distance <= 6; distance++) {
+		for (int32_t octave : {-distance, distance}) {
+			const int32_t count = countMonoGridNotes(octave, song);
+			if (count > most) {
+				most = count;
+				fullest = octave;
+			}
+		}
+	}
+	return fullest;
+}
+
+int32_t InstrumentClip::getMonoYScroll(Song* song) {
+	// Follow the notes an octave at a time, so they stay on the grid after the whole clip is transposed. The grid
+	// stays where it is while the notes fit it: a note on the root is both the bottom row of one octave and the top row
+	// of the one below, so working it out from the notes alone moved the grid as notes were added and removed.
+	int32_t lowest;
+	int32_t highest;
+	if (getMonoNoteRange(lowest, highest)) {
+		auto fits = [&](int32_t octave) {
+			return lowest >= getMonoGridBottom(octave, song) && highest <= getMonoGridTop(octave, song);
 		};
-		auto fits = [&](int32_t octave) { return lowest >= bottomOf(octave) && highest <= topOf(octave); };
 
 		if (!fits(monoGridOctave)) {
-			// The nearest octave the notes fit, looking first the way they moved
-			int32_t step = (lowest < bottomOf(monoGridOctave)) ? -1 : 1;
+			// The nearest octave the notes fit, looking first the way they moved. The notes are all playable ones, so
+			// only octaves that reach the playable range can hold them
+			int32_t step = (lowest < getMonoGridBottom(monoGridOctave, song)) ? -1 : 1;
 			bool found = false;
 			for (int32_t distance = 1; distance <= 11 && !found; distance++) {
 				for (int32_t octave : {monoGridOctave + step * distance, monoGridOctave - step * distance}) {
@@ -3914,27 +3991,122 @@ int32_t InstrumentClip::getMonoYScroll(Song* song) {
 					}
 				}
 			}
-			// Too spread out for any octave: keep the lowest note on the grid
-			if (!found && (lowest < bottomOf(monoGridOctave) || lowest > topOf(monoGridOctave))) {
-				monoGridOctave = (lowest - yNote) / 12 - (lowest < yNote && (yNote - lowest) % 12);
+			// Too spread out for any octave: leave the grid where it is while it shows some of the notes. The rest are
+			// drawn on it too, coloured by their octave (see getMonoOctavesOffGrid())
+			if (!found && !countMonoGridNotes(monoGridOctave, song)) {
+				monoGridOctave = getFullestMonoGridOctave(song);
 			}
 		}
 	}
-	yNote += 12 * monoGridOctave;
-	return getYVisualFromYNote(yNote, song);
+	return getYVisualFromYNote(getMonoGridBottom(monoGridOctave, song), song);
+}
+
+int32_t InstrumentClip::getMonoOctavesOffGrid(int32_t yNote, Song* song) {
+	if (yNote < 0 || yNote > kMaxMIDIValue) {
+		return 0;
+	}
+	const int32_t bottom = getMonoGridBottom(monoGridOctave, song);
+	if (yNote >= bottom && yNote <= getMonoGridTop(monoGridOctave, song)) {
+		return 0;
+	}
+	const int32_t above = yNote - bottom;
+	return (above >= 0) ? above / 12 : -((11 - above) / 12);
+}
+
+bool InstrumentClip::monoNoteFitsRow(Note* note, NoteRow* noteRow, int32_t loopLength) {
+	const int32_t numNotes = noteRow->notes.getNumElements();
+	if (!numNotes) {
+		return true;
+	}
+	const int32_t end = note->pos + note->length;
+	const int32_t i = noteRow->notes.search(note->pos, GREATER_OR_EQUAL);
+	if (i < numNotes && noteRow->notes.getElement(i)->pos < end) {
+		return false;
+	}
+	if (i > 0) {
+		Note* previous = noteRow->notes.getElement(i - 1);
+		if (previous->pos + previous->length > note->pos) {
+			return false;
+		}
+	}
+	// Tails can carry on past the end of the loop, round to its start
+	Note* first = noteRow->notes.getElement(0);
+	Note* last = noteRow->notes.getElement(numNotes - 1);
+	return first->pos >= end - loopLength && note->pos >= last->pos + last->length - loopLength;
+}
+
+void InstrumentClip::foldMonoNotes(ModelStackWithTimelineCounter* modelStack) {
+	// On CV with CUSTOM voltages the 8 rows play their own voltages, so a note moved onto one would change pitch
+	if (!isMono() || (isMonoCV() && monoCustom)) {
+		return;
+	}
+	bool anyMoved = false;
+	for (int32_t yNote = 0; yNote <= kMaxMIDIValue; yNote++) {
+		const int32_t octaves = getMonoOctavesOffGrid(yNote, modelStack->song);
+		NoteRow* from = octaves ? getNoteRowForYNote(yNote) : nullptr;
+		// Pitch bend and the like recorded on the row would be left behind
+		if (!from || from->hasNoNotes() || from->paramManager.containsAnyParamCollectionsIncludingExpression()) {
+			continue;
+		}
+		const int32_t yOnGrid = yNote - 12 * octaves;
+		if (!getNoteRowForYNote(yOnGrid) && !noteRows.insertNoteRowAtY(yOnGrid)) {
+			return;
+		}
+		// That may have moved the rows in memory
+		from = getNoteRowForYNote(yNote);
+		NoteRow* to = getNoteRowForYNote(yOnGrid);
+		if (from->muted != to->muted || from->loopLengthIfIndependent != to->loopLengthIfIndependent
+		    || from->sequenceDirectionMode != to->sequenceDirectionMode) {
+			continue;
+		}
+		const int32_t rowLength = from->loopLengthIfIndependent ? from->loopLengthIfIndependent : loopLength;
+
+		bool rowStarted = false;
+		for (int32_t i = 0; i < from->notes.getNumElements();) {
+			Note* note = from->notes.getElement(i);
+			const int32_t octave = getMonoOctave(note->getLift()) + octaves;
+			if (std::abs(octave) > kMonoMaxOctave || !monoNoteFitsRow(note, to, rowLength)) {
+				i++;
+				continue;
+			}
+			if (!rowStarted) {
+				Action* action = actionLogger.getNewAction(ActionType::NOTE_EDIT, ActionAddition::ALLOWED);
+				if (!action
+				    || action->recordNoteArrayChangeIfNotAlreadySnapshotted(this, yNote, &from->notes, false)
+				           != Error::NONE
+				    || action->recordNoteArrayChangeIfNotAlreadySnapshotted(this, yOnGrid, &to->notes, false)
+				           != Error::NONE) {
+					return;
+				}
+				from->stopCurrentlyPlayingNote(modelStack->addNoteRow(yNote, from));
+				rowStarted = true;
+			}
+			const int32_t newI = to->notes.insertAtKey(note->pos);
+			if (newI < 0) {
+				return;
+			}
+			Note* moved = to->notes.getElement(newI);
+			moved->length = note->length;
+			moved->velocity = note->velocity;
+			moved->probability = note->probability;
+			moved->iterance = note->iterance;
+			moved->fill = note->fill;
+			moved->lift = getMonoLift(octave, isMonoSlide(note->getLift()));
+			from->notes.deleteAtIndex(i);
+			anyMoved = true;
+		}
+	}
+	if (anyMoved) {
+		expectEvent();
+	}
 }
 
 bool InstrumentClip::shiftEmptyMonoGridOctave(int32_t direction, Song* song) {
 	if (!direction || !isMono() || containsAnyNotes()) {
 		return false;
 	}
-	// The grid's bottom row, as getMonoYScroll() works it out, and its top an octave up
-	int32_t yNote = ((uint16_t)(song->key.rootNote + 120) % 12) + 60;
-	if (yNote > 66) {
-		yNote -= 12;
-	}
 	const int32_t octave = monoGridOctave + ((direction > 0) ? 1 : -1);
-	const int32_t bottom = yNote + 12 * octave;
+	const int32_t bottom = getMonoGridBottom(octave, song);
 	if (bottom < 0 || bottom + 12 > kMaxMIDIValue) {
 		return false;
 	}
@@ -4031,7 +4203,8 @@ bool InstrumentClip::isScrollWithinRange(int32_t scrollAmount, int32_t newYNote)
 	}
 
 	else if (output->type == OutputType::CV) {
-		int32_t newVoltage = cvEngine.calculateVoltage(newYNote, ((CVInstrument*)output)->getChannel());
+		// getChannel() is 2 in "both" mode, which isn't a CV channel; pitch is on getPitchChannel()
+		int32_t newVoltage = cvEngine.calculateVoltage(newYNote, ((CVInstrument*)output)->getPitchChannel());
 		if (scrollAmount >= 0) {
 			if (newVoltage >= 65536 && newYNote > getTopYNote()) {
 				return false;
@@ -4453,6 +4626,9 @@ haveNoDrum:
 			SoundInstrument* sound = (SoundInstrument*)output;
 			sound->possiblySetupDefaultExpressionPatching(&paramManager);
 		}
+
+		// The mono grid's octave isn't saved: open a line that's too wide for the grid where most of it is
+		monoGridOctave = getFullestMonoGridOctave(modelStack->song);
 
 		// Occasionally we get a song file with a crazy scroll value. Not sure how. It happened to Tia
 		if (!isScrollWithinRange(0, yScroll)) {
@@ -5038,7 +5214,7 @@ void InstrumentClip::recordNoteOff(ModelStackWithNoteRow* modelStack, int32_t ve
 void InstrumentClip::yDisplayNoLongerAuditioning(int32_t yDisplay, Song* song) {
 	if (output->type == OutputType::KIT) {
 		int32_t noteRowIndex = yDisplay + yScroll;
-		if (noteRowIndex >= 0 && noteRowIndex <= noteRows.getNumElements()) {
+		if (noteRowIndex >= 0 && noteRowIndex < noteRows.getNumElements()) {
 			NoteRow* noteRow = noteRows.getElement(noteRowIndex);
 			if (noteRow->drum) {
 				noteRow->drum->auditioned = false;

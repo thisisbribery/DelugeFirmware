@@ -85,6 +85,9 @@ public:
 	std::array<int32_t, kNumSources> lastAppliedStartOffset{};
 	// Samples until a moving start offset may re-seek this source again (it reloads every reader, so not every block)
 	std::array<int32_t, kNumSources> startOffsetSettleSamples{};
+	static constexpr int32_t kStartOffsetFade = 64;
+	std::array<bool, kNumSources> startOffsetSeekPending{};  // Fading out, to jump once silent
+	std::array<int32_t, kNumSources> startOffsetFadeLevel{}; // Up to kStartOffsetFade, which is full level
 
 	int32_t filterGainLastTime;
 	bool doneFirstRender;
@@ -105,6 +108,24 @@ public:
 	            bool soundRenderingInStereo, bool applyingPanAtVoiceLevel, uint32_t sourcesChanged, bool doLPF,
 	            bool doHPF, int32_t externalPitchAdjust);
 
+	/// Where Sound::renderStraight() wants a voice: added to a mono buffer or to both sides of the output, there at the
+	/// sound's volume, which goes from one to the other over the samples
+	struct Straight {
+		int32_t* out;
+		int32_t numSamples;
+		bool stereo;
+		int32_t volumeFrom; ///< q27
+		int32_t volumeTo;
+	};
+	enum class StraightResult : uint8_t {
+		NO /**< and nothing done */,
+		DONE,
+		OVER /**< Done, and it wants unassigning */
+	};
+	/// render() for a kit engine that's going on with its note and has nothing between it and the output but levels.
+	/// Sound::renderStraight() has seen to all that goes for the whole sound
+	StraightResult renderStraight(ModelStackWithSoundFlags* modelStack, const Straight& to,
+	                              int32_t externalPitchAdjust);
 	void calculatePhaseIncrements(ModelStackWithSoundFlags* modelStack);
 	bool sampleZoneChanged(ModelStackWithSoundFlags* modelStack, int32_t s, MarkerType markerType);
 	bool noteOn(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBeforeArpeggiation,
@@ -151,6 +172,24 @@ private:
 	// phaseShift);
 	bool delete_this_voice_{false};
 
+	void playBribersaw(const Source& source, int32_t s, VoiceUnisonPartSource& part, int32_t* oscBuffer,
+	                   int32_t numSamples, bool stereoBuffer, int32_t amplitude, int32_t amplitudeIncrement,
+	                   uint32_t phaseIncrement, int32_t amplitudeL, int32_t amplitudeR);
+	void renderBribersaw(const Source& source, int32_t s, int32_t* oscBuffer, int32_t numSamples, bool stereoBuffer,
+	                     int32_t amplitude, int32_t amplitudeIncrement, int32_t overallPitchAdjust);
+	enum class PlainDrumSynth : uint8_t { NO, DONE, OVER /**< Done, and its part has finished */ };
+	PlainDrumSynth playPlainDrumSynth(ParamManagerForTimeline& paramManager, int32_t* buffer, int32_t numSamples,
+	                                  int32_t overallPitchAdjust, int32_t amplitude, int32_t amplitudeIncrement);
+	void renderPolyModEnvelope(ParamManagerForTimeline& paramManager, int32_t numSamples);
+	/// The patched pitch with that from outside (the Kit's) and the bends
+	int32_t bentPitch(ParamManagerForTimeline& paramManager, int32_t externalPitchAdjust) const;
+	/// With filterSet off and nothing else in the way, whether the LPF, a 24 dB ladder, is open enough to leave out
+	[[nodiscard]] bool lpfIsOpen() const;
+	void playSynthEngine(ParamManagerForTimeline& paramManager, int32_t s, const deluge::dsp::drum_synth::Patch& patch,
+	                     deluge::dsp::drum_synth::Voice& drumVoice, int32_t* buffer, int32_t numSamples,
+	                     uint32_t phaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	bool playDrumSynth(ParamManagerForTimeline& paramManager, int32_t s, VoiceUnisonPartSource& part, int32_t* buffer,
+	                   int32_t numSamples, uint32_t phaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManager, int32_t s, int32_t* oscBuffer,
 	                       int32_t numSamples, bool stereoBuffer, int32_t sourceAmplitude,
 	                       bool* unisonPartBecameInactive, int32_t overallPitchAdjust, bool doOscSync,

@@ -127,7 +127,16 @@ Destination* PatchCableSet::getDestinationForParam(int32_t p) {
 	return nullptr;
 }
 
+/// Only the FM modulators read these: no oscillator or filter of the other synth modes does
+static bool onlyForModulators(int32_t p) {
+	return p == params::LOCAL_MODULATOR_0_VOLUME || p == params::LOCAL_MODULATOR_1_VOLUME
+	       || p == params::LOCAL_MODULATOR_0_FEEDBACK || p == params::LOCAL_MODULATOR_1_FEEDBACK
+	       || p == params::LOCAL_MODULATOR_0_PITCH_ADJUST || p == params::LOCAL_MODULATOR_1_PITCH_ADJUST;
+}
+
 void PatchCableSet::setupPatching(ModelStackWithParamCollection const* modelStack) {
+	sourcesPatchedToModulatorsOnly = 0;
+	panCabled = lpfFreqCabled = hpfFreqCabled = false;
 
 	// Deallocate any old memory
 	freeDestinationMemory(false);
@@ -325,6 +334,21 @@ goAgainWithoutIncrement:
 			}
 		}
 	}
+
+	if (destinations[GLOBALITY_LOCAL] != nullptr) {
+		uint32_t elsewhere = 0;
+		for (const Destination* d = destinations[GLOBALITY_LOCAL]; d->sources != 0u; d++) {
+			// (A cable to another cable's depth counts as elsewhere: that depth is worked out in the patcher)
+			if (!d->destinationParamDescriptor.isJustAParam()
+			    || !onlyForModulators(d->destinationParamDescriptor.getJustTheParam())) {
+				elsewhere |= d->sources;
+			}
+		}
+		sourcesPatchedToModulatorsOnly = sourcesPatchedToAnything[GLOBALITY_LOCAL] & ~elsewhere;
+	}
+	panCabled = doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN);
+	lpfFreqCabled = doesParamHaveSomethingPatchedToIt(params::LOCAL_LPF_FREQ);
+	hpfFreqCabled = doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ);
 
 	// Also, as we've just re-arranged patched cables, we need to check again whether any have interpolation active, or
 	// are even automated.
@@ -838,8 +862,13 @@ void PatchCableSet::readPatchCablesFromFile(Deserializer& reader, int32_t readAu
 					}
 				}
 				else if (!strcmp(tagName, "destination")) {
-					destinationParamDescriptor.setToHaveParamOnly(params::fileStringToParam(
-					    params::Kind::UNPATCHED_SOUND, reader.readTagOrAttributeValue(), true));
+					const params::ParamType p = params::fileStringToParam(params::Kind::UNPATCHED_SOUND,
+					                                                      reader.readTagOrAttributeValue(), true);
+					// A destination of "none", or one this firmware doesn't know, leaves the cable without one, so
+					// it's dropped: there's no param for it to patch to
+					if (p != params::GLOBAL_NONE) {
+						destinationParamDescriptor.setToHaveParamOnly(p);
+					}
 				}
 				else if (!strcmp(tagName, "amount")) {
 					tempParam.readFromFile(reader, readAutomationUpToPos);

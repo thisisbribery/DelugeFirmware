@@ -19,6 +19,7 @@
 #include "definitions_cxx.hpp"
 #include "drivers/usb/usb_audio.h"
 #include "dsp/reverb/reverb.hpp"
+#include "dsp/soft_ceiling.h"
 #include "gui/l10n/l10n.h"
 #include "gui/ui/browser/browser.h"
 #include "gui/ui/load/load_instrument_preset_ui.h"
@@ -741,9 +742,14 @@ int32_t Song::getYVisualFromYNote(int32_t yNote, bool inKeyMode, const MusicalKe
 		return yNote;
 	}
 	int32_t yNoteRelativeToRoot = yNote - key.rootNote;
-	int32_t yNoteWithinOctave = (uint16_t)(yNoteRelativeToRoot + 120) % 12;
+	// Rounds down for notes below the root. Casting to uint16_t here instead wrapped any note more than 10 octaves
+	// below the root round to a row around 40,000
+	int32_t yNoteWithinOctave = yNoteRelativeToRoot % 12;
+	if (yNoteWithinOctave < 0) {
+		yNoteWithinOctave += 12;
+	}
 
-	int32_t octave = (uint16_t)(yNoteRelativeToRoot + 120 - yNoteWithinOctave) / 12 - 10;
+	int32_t octave = (yNoteRelativeToRoot - yNoteWithinOctave) / 12;
 
 	int32_t yVisualWithinOctave = 0;
 	for (int32_t i = 0; i < key.modeNotes.count() && key.modeNotes[i] <= yNoteWithinOctave; i++) {
@@ -1383,9 +1389,9 @@ weAreInArrangementEditorOrInClipInstance:
 		writer.writeArrayStart("arrangementOnlyTracks");
 		for (int32_t c = 0; c < arrangementOnlyClips.getNumElements(); c++) {
 			Clip* clip = arrangementOnlyClips.getClipAtIndex(c);
-			if (!clip->output->clipHasInstance(clip)) {
+			if (clip->indexForSaving == Clip::kNotSaved) {
 				continue; // Get rid of any redundant Clips. There shouldn't be any, but occasionally they somehow
-				          // get left over.
+				          // get left over. setupClipIndexesForSaving() gave them no index.
 			}
 			clip->writeToFile(writer, this);
 		}
@@ -2645,6 +2651,7 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 	        134217728,
 	        cableToLinearParamShortcut(paramManager.getUnpatchedParamSet()->getValue(params::UNPATCHED_VOLUME)))
 	    >> kSongVolumeAdjustmentShift;
+	deluge::dsp::soft_ceiling::setSongVolume(volumePostFX);
 
 	// A "post-FX volume" calculation also happens in audioDriver.render(), which is a bit more relevant really
 	// because that's where filters are happening
@@ -3792,6 +3799,7 @@ void Song::deleteOutput(Output* output) {
 	}
 
 	output->deleteBackedUpParamManagers(this);
+	Browser::forgetOutput(output);
 	void* toDealloc = dynamic_cast<void*>(output);
 	output->~Output();
 	delugeDealloc(toDealloc);
@@ -5059,6 +5067,12 @@ Output* Song::navigateThroughPresetsForInstrument(Output* output, int32_t offset
 		return output;
 	}
 
+	// A track routed to transpose stays there until transpose is turned off in its clip's Actions menu (#5356)
+	if (output->type == OutputType::MIDI_OUT && ((NonAudioInstrument*)output)->getChannel() == MIDI_CHANNEL_TRANSPOSE) {
+		display->displayPopup(l10n::get(l10n::String::STRING_FOR_TRANSPOSE));
+		return output;
+	}
+
 	actionLogger.deleteAllLogs();
 
 	Instrument* oldInstrument = (Instrument*)output;
@@ -5360,9 +5374,11 @@ void Song::setupClipIndexesForSaving() {
 	for (Clip* clip : AllClips::inSession(this)) {
 		clip->indexForSaving = sessionIndex++;
 	}
+	// An arrangement-only Clip with no instance isn't written, so it mustn't take an index, or the Clips written after
+	// it would be referred to by their instances with an index one too high when the song is read.
 	int32_t arrangerOnlyIndex = 0;
 	for (Clip* clip : AllClips::inArrangementOnly(this)) {
-		clip->indexForSaving = arrangerOnlyIndex++;
+		clip->indexForSaving = clip->output->clipHasInstance(clip) ? arrangerOnlyIndex++ : Clip::kNotSaved;
 	}
 }
 
@@ -5914,6 +5930,13 @@ void Song::swapClips(Clip* newClip, Clip* oldClip, int32_t clipIndex) {
 
 	if (oldClip == currentClip) {
 		currentClip = newClip;
+	}
+
+	// A clip-launch macro bound to the old clip would otherwise keep pointing at it after it's freed below
+	for (auto& m : sessionMacros) {
+		if (m.kind == CLIP_LAUNCH && m.clip == oldClip) {
+			m.clip = newClip;
+		}
 	}
 
 	deleteClipObject(oldClip);

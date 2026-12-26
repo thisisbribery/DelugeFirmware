@@ -19,6 +19,7 @@
 #include "definitions_cxx.hpp"
 #include "drivers/usb/usb_audio.h"
 #include "gui/views/affect_all.h"
+#include "gui/views/arranger_view.h"
 #include "gui/views/scenes.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
@@ -492,6 +493,7 @@ Error Output::possiblyBeginArrangementRecording(Song* song, int32_t newPos) {
 	if (i == -1) {
 		return Error::INSUFFICIENT_RAM;
 	}
+	arrangerView.clipInstanceInsertedElsewhere(this, i); // It may be holding a pad on one of our ClipInstances
 
 	ClipInstance* clipInstance = clipInstances.getElement(i);
 

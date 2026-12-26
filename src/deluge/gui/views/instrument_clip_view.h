@@ -385,6 +385,9 @@ public:
 
 	// public for velocity keyboard view to access
 	void enterDrumCreator(ModelStackWithNoteRow* modelStack, bool doRecording = false);
+	/// The drum creator's first part: gives the row a new drum and sets the sound editor up for it, before the
+	/// browser or the audio recorder opens. False if it couldn't
+	bool setUpDrumCreator(ModelStackWithNoteRow* modelStack, bool doRecording = false);
 
 	ModControllableAudio* getModControllableAudioOrNone() override;
 
@@ -413,7 +416,7 @@ private:
 	bool monoAccentClickPending{}; // Horizontal encoder pressed on held mono notes, not turned yet
 	void clearOtherMonoRows(NoteRow* keep, int32_t start, int32_t width, Action* action);
 	void renderMonoRow(NoteRow* noteRow, int32_t loopLength, RGB* image, int32_t renderWidth, int32_t xScroll,
-	                   uint32_t xZoom);
+	                   uint32_t xZoom, int32_t octavesOffGrid = 0, uint8_t* occupancyMaskOfRow = nullptr);
 	void adjustMonoCustomVoltage(int32_t offset);
 	/// The octave of a note held on this row, or 0 if none
 	int32_t getHeldMonoOctave(uint8_t yDisplay);

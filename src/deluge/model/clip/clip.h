@@ -194,6 +194,9 @@ public:
 
 	uint32_t indexForSaving; // For use only while saving song
 
+	// indexForSaving of an arrangement-only Clip with no ClipInstance, which isn't written, so takes no index
+	static constexpr uint32_t kNotSaved = 0x7FFFFFFF;
+
 	LaunchStyle launchStyle;
 	int64_t fillEventAtTickCount;
 	bool overdubsShouldCloneOutput;
@@ -211,6 +214,9 @@ public:
 	OutputType lastSelectedOutputType;
 	PatchSource lastSelectedPatchSource;
 	// END ~ new Automation Clip View Variables
+
+	/// Forgets the parameter last chosen in the automation editor, so the clip's automation view opens on its overview.
+	void clearAutomationSelection();
 
 	virtual bool isEmpty(bool displayPopup = true) = 0;
 

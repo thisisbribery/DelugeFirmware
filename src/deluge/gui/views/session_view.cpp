@@ -576,24 +576,25 @@ moveAfterClipInstance:
 				}
 			}
 			else if (currentUIMode == UI_MODE_NONE) {
-				if (session.hasPlaybackActive()) {
-					if (session.launchEventAtSwungTickCount) {
-						session.cancelAllArming();
-						session.cancelAllLaunchScheduling();
-						session.lastSectionArmed = 255;
-						if (display->haveOLED()) {
-							renderUIsForOled();
-						}
-						else {
-							redrawNumericDisplay();
-						}
-						requestRendering(this, 0, 0xFFFFFFFF);
+				if (session.hasPlaybackActive() && session.launchEventAtSwungTickCount) {
+					// Pressing select while launches are pending cancels them. The song menu opens on the next press.
+					session.cancelAllArming();
+					session.cancelAllLaunchScheduling();
+					session.lastSectionArmed = 255;
+					if (display->haveOLED()) {
+						renderUIsForOled();
 					}
+					else {
+						redrawNumericDisplay();
+					}
+					requestRendering(this, 0, 0xFFFFFFFF);
 				}
-				// open Song FX menu
-				display->setNextTransitionDirection(1);
-				soundEditor.setup();
-				openUI(&soundEditor);
+				else {
+					// open Song FX menu
+					display->setNextTransitionDirection(1);
+					soundEditor.setup();
+					openUI(&soundEditor);
+				}
 			}
 		}
 	}
@@ -3719,6 +3720,9 @@ Clip* SessionView::gridCreateClipInTrack(Output* targetOutput) {
 
 	// New method is cloning full clip and emptying it
 	Clip* newClip = gridCloneClip(sourceClip);
+	if (newClip == nullptr) {
+		return nullptr; // Out of memory (gridCloneClip() has shown the error), as gridCreateClip() handles it
+	}
 
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStackWithTimelineCounter* modelStack =
@@ -3888,9 +3892,9 @@ void SessionView::copyClipName(Clip* source, Clip* target, Output* targetOutput)
 	if (source->name.isEmpty()) {
 		return;
 	}
-	// Start from the original clip name. We have max 12 sections, so being able to append
-	// a two digit number is enough.
-	DEF_STACK_STRING_BUF(newName, source->name.getLength() + 2);
+	// Start from the original clip name. A number gets appended (replacing any trailing digits) until the name is
+	// unique, and that number isn't bounded by the section count, so leave room for any int32 plus the terminator.
+	DEF_STACK_STRING_BUF(newName, source->name.getLength() + 12);
 	newName.append(source->name.get());
 	// If the name already exists on the target output, we'll append a number. We start from 2,
 	// because "BRIDGE" & "BRIDGE2" make more sense than "BRIDGE" & "BRIDGE1".
@@ -4801,6 +4805,9 @@ void SessionView::gridTransitionToSessionView() {
 }
 
 void SessionView::gridTransitionToViewForClip(Clip* clip) {
+	// The pad that entered the clip is no longer held as a selection: the save button would otherwise delete the clip
+	// being entered while the zoom plays, and the gold knobs would then turn the deleted clip
+	gridResetPresses();
 	currentUIMode = UI_MODE_EXPLODE_ANIMATION;
 
 	auto clipX = std::clamp<int32_t>(gridXFromTrack(gridTrackIndexFromTrack(getCurrentOutput(), gridTrackCount())), 0,

@@ -17,7 +17,9 @@
 
 #include "dsp/filter/filter_set.h"
 #include "definitions_cxx.hpp"
+#include "dsp/filter/light_ladders.h"
 #include "model/global_effectable/output_stage_gain.h"
+#include "processing/engines/audio_engine.h"
 
 namespace deluge::dsp::filter {
 
@@ -78,10 +80,10 @@ q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate ster
 		}
 		else if (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101) {
 			if (feedback) {
-				lpfilter.bruno106.filterMonoFeedback(startSample, endSample, sampleIncrement, feedbackL_, feedback);
+				lpfilter.bruno106Fast.filterMonoFeedback(startSample, endSample, sampleIncrement, feedbackL_, feedback);
 			}
 			else {
-				lpfilter.bruno106.filterMono(startSample, endSample, sampleIncrement);
+				lpfilter.bruno106Fast.filterMono(startSample, endSample, sampleIncrement);
 			}
 		}
 		else if (lpfMode_ == FilterMode::BROOG) {
@@ -131,10 +133,10 @@ q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate ster
 		}
 		else if (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101) {
 			if (feedback) {
-				lpfilter.bruno106.filterStereoFeedback(startSample, endSample, feedbackL_, feedbackR_, feedback);
+				lpfilter.bruno106Fast.filterStereoFeedback(startSample, endSample, feedbackL_, feedbackR_, feedback);
 			}
 			else {
-				lpfilter.bruno106.filterStereo(startSample, endSample);
+				lpfilter.bruno106Fast.filterStereo(startSample, endSample);
 			}
 		}
 		else if (lpfMode_ == FilterMode::BROOG) {
@@ -243,6 +245,12 @@ q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate ster
 		return;
 	}
 
+	if (lightStereo && feedback == 0 && LPFOn && lpfMode_ == FilterMode::TRANSISTOR_24DB
+	    && (!HPFOn || (hpfMode_ == FilterMode::HPLADDER && routing_ == FilterRoute::HIGH_TO_LOW))
+	    && LightLadders::render(lpfilter.ladder, HPFOn ? &hpfilter.ladder : nullptr, startSample, endSample)) {
+		return;
+	}
+
 	switch (routing_) {
 	case FilterRoute::HIGH_TO_LOW:
 
@@ -274,17 +282,56 @@ q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate ster
 	}
 }
 
+namespace {
+/// Bribes' own low passes (see configValid_)
+bool ownLowPass(FilterMode mode) {
+	return mode == FilterMode::BROPHET || mode == FilterMode::BRUNO106 || mode == FilterMode::BRASH101
+	       || mode == FilterMode::BROOG || mode == FilterMode::CHIP;
+}
+} // namespace
+
+/// Whether one of them has arrived at these settings, from its glide there from the last ones
+[[gnu::noinline]] bool FilterSet::lowPassSettled(q31_t frequency) const {
+	switch (lpfMode_) {
+	case FilterMode::BROPHET:
+		return lpfilter.brophet.settled();
+	case FilterMode::BRUNO106:
+	case FilterMode::BRASH101:
+		return lpfilter.bruno106Fast.settled(frequency);
+	case FilterMode::BROOG:
+		return lpfilter.broog.settled(frequency);
+	default: // (CHIP, always configured)
+		return false;
+	}
+}
+
 int32_t FilterSet::setConfig(q31_t lpfFrequency, q31_t lpfResonance, FilterMode lpfmode, q31_t lpfMorph,
                              q31_t hpfFrequency, q31_t hpfResonance, FilterMode hpfmode, q31_t hpfMorph,
                              q31_t filterGain, FilterRoute routing, bool adjustVolumeForHPFResonance,
                              q31_t* overallOscAmplitude) {
+	// Insanely, having changes happen in the small bytes too often causes rustling
+	hpfResonance = (hpfResonance >> 21) << 21;
+
+	ConfigArgs args{lpfFrequency,
+	                lpfResonance,
+	                lpfMorph,
+	                hpfFrequency,
+	                hpfResonance,
+	                hpfMorph,
+	                filterGain,
+	                lpfmode,
+	                hpfmode,
+	                routing,
+	                lpfmode == FilterMode::TRANSISTOR_24DB_DRIVE && AudioEngine::cpuDireness < 14};
+	if (configValid_ && args == lastConfig_) {
+		return lastFilterGain_;
+	}
+
 	LPFOn = lpfmode != FilterMode::OFF;
 	HPFOn = hpfmode != FilterMode::OFF;
 	lpfMode_ = lpfmode;
 	hpfMode_ = hpfmode;
 	routing_ = routing;
-	// Insanely, having changes happen in the small bytes too often causes rustling
-	hpfResonance = (hpfResonance >> 21) << 21;
 
 	if (LPFOn) {
 		// The three share their memory: coming from another, each starts from a reset
@@ -295,10 +342,10 @@ int32_t FilterSet::setConfig(q31_t lpfFrequency, q31_t lpfResonance, FilterMode 
 			filterGain = lpfilter.brophet.configure(lpfFrequency, lpfResonance, lpfMode_, lpfMorph, filterGain);
 		}
 		else if (lpfMode_ == FilterMode::BRUNO106 || lpfMode_ == FilterMode::BRASH101) {
-			if (lastLPFMode_ != lpfMode_) { // from another filter, or between BRUNO106 and BRASH101
-				lpfilter.bruno106.reset(lastLPFMode_ == FilterMode::OFF);
+			if (lastLPFMode_ != lpfMode_) { // from another filter, or between the two
+				lpfilter.bruno106Fast.reset(lastLPFMode_ == FilterMode::OFF);
 			}
-			filterGain = lpfilter.bruno106.configure(lpfFrequency, lpfResonance, lpfMode_, lpfMorph, filterGain);
+			filterGain = lpfilter.bruno106Fast.configure(lpfFrequency, lpfResonance, lpfMode_, lpfMorph, filterGain);
 		}
 		else if (lpfMode_ == FilterMode::BROOG) {
 			if (lastLPFMode_ != FilterMode::BROOG) {
@@ -359,6 +406,10 @@ int32_t FilterSet::setConfig(q31_t lpfFrequency, q31_t lpfResonance, FilterMode 
 		lastHPFMode_ = FilterMode::OFF;
 	}
 
+	const bool held = lpfFrequency == lastConfig_.lpfFrequency; // (or it's still on its way)
+	lastConfig_ = args;
+	lastFilterGain_ = filterGain;
+	configValid_ = !ownLowPass(lpfmode) || (held && lowPassSettled(lpfFrequency));
 	return filterGain;
 }
 

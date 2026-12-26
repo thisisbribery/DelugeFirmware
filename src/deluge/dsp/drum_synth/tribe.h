@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include "dsp/drum_synth/four.h"
+#include "dsp/drum_synth/whole.h"
 #include <array>
 #include <cstdint>
 
@@ -73,142 +75,168 @@ public:
 	/// Start a note on the next render
 	void trigger() { pendingTrigger_ = true; }
 
-	/// Render numSamples into out, replacing what is there, q31. phaseIncrement is the note's pitch, 2^32 = one cycle
-	/// per sample.
-	void render(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
-	            int32_t numSamples);
+	/// What the voice plays with from the next render on. Once at least before the first.
+	void use(const Settings& settings) {
+		settings_ = settings;
+		moved_ = true;
+	}
+	/// The controls the settings last came from, for the caller to see when they've moved
+	std::array<int32_t, NUM_KNOBS + 1> raw_;
+
+	/// Make the next numSamples, a whole number of eights: q31, 1 = full scale. phaseIncrement is the note's pitch,
+	/// 2^32 = one cycle per sample.
+	void make(Kind kind, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples);
 
 	[[nodiscard]] bool finished() const { return finished_; }
 	/// The loudest envelope, 0 to 1. The voice ends once this falls below -60 dB.
 	[[nodiscard]] float level() const { return finished_ ? 0.f : level_; }
 
 	// State and prepared numbers, public for the voice functions in tribe.cpp; nothing else should touch them
-	struct Svf {
-		float ic1, ic2;
-	};
-	struct SvfCoefs {
-		float a1, a2, a3, k;
-	};
 	/// A wave made from a triangle: the gain ahead of its clamp (squaring it off) and the polynomial after (rounding
 	/// it)
 	struct Wave {
 		float gain, c1, c3, c5;
 	};
 
-	/// Running state, shared by all the voices (each uses what it needs)
+	/// A band or high pass filter: its gain, and what it takes of its last two outputs (q30)
+	struct Direct {
+		int32_t in, y1, y2;
+	};
+
+	/// Running state, shared by all the voices (each uses what it needs). Envelopes that feed a loop a sample at a time
+	/// are q31, the ones multiplied in four at a time are floats.
 	struct State {
 		std::array<uint32_t, 6> phase;
-		float pitchFast, pitchSlow; ///< Pitch envelopes
-		float env[4];               ///< Each voice's amplitude envelopes
-		float click;                ///< Transient envelope
-		float lp[3];                ///< One-pole filter states
-		Svf svf[3];
-		float bend;              ///< How far through the tom's bend, 0 to 1
-		float bendMul, bendStep; ///< The bend's pitch multiplier now, and its step each sample of this chunk
-		int32_t burst;           ///< Clap: bursts so far
-		int32_t toBurst;         ///< Clap: samples to the next burst
-		uint32_t hold;           ///< Samples left before the main decay starts
+		int32_t pitchFast; ///< Pitch envelopes, q31
+		union {
+			int32_t pitchSlow;
+			float noiseEnv; ///< Metal
+		};
+		float env[4];  ///< Each voice's amplitude envelopes
+		int32_t click; ///< Transient envelopes, q31
+		union {
+			int32_t clickNoise;
+			float lowEnv; ///< Cymbal: the low band's
+		};
+		int32_t lp[2];                                ///< One-pole filter states
+		int32_t low, dc;                              ///< and the cymbal's low band's and DC blocker's
+		std::array<std::array<int32_t, 2>, 2> filter; ///< What's to come of two filters' last inputs and outputs, q24
+		int32_t held;                                 ///< The metal's held sample, q28
+		float bend;                                   ///< How far through the tom's bend, 0 to 1
+		int32_t bendMul;                              ///< The bend's pitch multiplier now, q29
+		int32_t bendStep;                             ///< and its step every four samples of this chunk
+		int32_t burst;                                ///< Clap: bursts so far. Kick: the sub's count.
+		int32_t toBurst; ///< Clap: samples to the next burst. Kick, snare: what's left of a hold.
+		int32_t hold;    ///< Samples left before the main decay starts
 		uint32_t rng;
-		uint32_t jitter; ///< The clap's spacing noise, kept apart so each hit is the same
+		uint32_t jitter; ///< The clap's spacing noise, kept apart so each hit is the same. Metal: the grit's phase.
 		float punchEnv;
 		uint32_t crushPhase;
 		float crushHeld;
 	};
+	/// An envelope's fall over one to four samples
+	using Fall4 = std::array<float, 4>;
 
 	struct KickP {
-		float incPerHz, maxInc, baseInc;
-		float d1, d2, c1, c2; ///< Pitch envelopes: depth and per sample multiplier
-		int32_t stepHold;     ///< Samples the fast one holds first
-		float pulse, pulseCoef, clickNoise, clickNoiseCoef, clickLp, clickLevel;
-		float ampCoef;
-		std::array<float, 4> ampCoef4; ///< The amp's fall over one to four samples
-		uint32_t holdSamples;
+		uint32_t halfInc;         ///< Half the note's phase increment
+		int32_t d1, d2;           ///< Pitch envelopes: their depths as phase increments,
+		int32_t c1, c2;           ///< and their falls every four samples
+		int32_t stepHold;         ///< Samples the fast one holds first
+		int32_t pulse, pulseFall; ///< The click: its level (q27) and fall
+		int32_t clickNoise, clickNoiseFall;
+		int32_t clickLp; ///< Its low pass, q31
+		Fall4 ampFall;
+		int32_t holdSamples;
 		float fold, foldMix;
 		float even;       ///< Second harmonic
 		Wave wave;        ///< Sine, triangle, on to a square
 		float sub;        ///< Square sub oscillator level (the BD9's), 0 = off
 		int32_t subShift; ///< Its octave: 0, 1 or 2 below
-		float subLp;      ///< Its low pass (the BD9's jumper, as a knob)
-		float level;
+		int32_t subLp;    ///< Its low pass (the BD9's jumper, as a knob), q31
 	};
 	struct SnareP {
-		float incPerHz, maxInc, inc1, inc2;
-		float d, pc; ///< Pitch envelope, moving every four samples
-		Wave wave;   ///< Sine to shaped triangle
-		float a1, a2, c1, c2;
-		std::array<float, 4> c1x4, c2x4; ///< The heads' fall over one to four samples
-		float noise, noiseCoef;
+		std::array<uint32_t, 2> halfInc;
+		std::array<int32_t, 2> d; ///< Pitch envelope, moving every four samples
+		int32_t pc;
+		Wave wave; ///< Sine to shaped triangle
+		float a2;
+		Fall4 fall1, fall2; ///< The heads'
+		float noise;
+		Fall4 noiseFall;
 		int32_t noiseHold;
-		SvfCoefs noiseHp;
-		float noiseLp;
-		float resBp;          ///< Band pass mixed in with the resonance
+		Direct noiseHp;
+		int32_t noiseBand; ///< Its band pass, mixed in with the resonance, against that
+		Direct noiseLp;
 		float gate, gateNorm; ///< The noise VCA's turn-on, and the gain that makes up for it
 		float even;
-		float pulse, pulseCoef;
-		float level;
+		int32_t pulse, pulseFall;
 	};
 	struct ClapP {
-		SvfCoefs bp, tailBp;
+		Direct bp, tailBp;
 		int32_t spacing, bursts, jitter;
-		float burstCoef, burstLevel;
-		float tail, tailCoef;
-		float ampCoef;
-		std::array<float, 4> burstx4, tailx4, ampx4; ///< Their falls over one to four samples
-		float level;
+		float burstLevel, tail, level;
+		Fall4 burstFall, tailFall, ampFall;
 	};
 	struct TomP {
-		float incPerHz, maxInc, baseInc;
-		float d, pc, shape;
-		float ampCoef;
-		float overtone, overtoneRatio, overtoneCoef;
+		uint32_t halfInc;
+		int32_t d, pc;
+		Wave wave;
+		Fall4 ampFall;
+		float overtone;
+		int32_t overtoneRatio; ///< q29
+		Fall4 overtoneFall;
 		float bendSemis, bendPerChunk;
-		float noise, noiseCoef, noiseLp;
-		float pulse, pulseCoef;
-		float level;
+		float noise;
+		Fall4 noiseFall;
+		int32_t noiseLp;
+		int32_t pulse, pulseFall;
 	};
 	struct RimP {
-		std::array<uint32_t, 3> inc;
-		std::array<float, 3> amp, coef;
-		std::array<std::array<float, 4>, 3> coefx4; ///< Each mode's fall over one to four samples
-		float d, pc;
+		std::array<uint32_t, 3> halfInc;
+		std::array<int32_t, 3> d;
+		int32_t pc;
+		std::array<float, 3> amp;
+		std::array<Fall4, 3> fall;
 		float clipGain;
-		float hp;                ///< One-pole high pass coefficient
-		float noise, noiseCoef4; ///< The noise, its fall stepped every four samples
-		SvfCoefs noiseHp;
-		float level;
+		int32_t hp; ///< One-pole high pass coefficient, q31
+		float noise;
+		Fall4 noiseFall;
+		Direct noiseHp;
 	};
 	struct MetalP {
 		std::array<uint32_t, 6> inc;
-		float d, pc;              ///< Pitch drop of the whole bank
-		float ring;               ///< Summed squares to ring modulated pairs
-		float swingPos, swingNeg; ///< The VCA's gain on the positive and negative halves
-		float grit;               ///< The 909 end's 6-bit, 32 kHz requantise
+		int32_t d, pc;              ///< Pitch drop of the whole bank: its depth (q29), and its fall every four samples
+		float sums, rings;          ///< Summed squares to ring modulated pairs
+		int32_t swingPos, swingNeg; ///< The VCA's gain on the positive and negative halves, q30
+		bool swinging;
+		float grit; ///< The 909 end's 6-bit, 32 kHz requantise
 		uint32_t gritInc;
-		float noise, noiseCoef;
-		float noiseLp;
-		SvfCoefs bp, hp;          ///< Hat: band then high pass. Cymbal: the low band, then the high band's high pass.
-		float ampCoef;            ///< Hat: the decay. Cymbal: the high band's.
-		float lowCoef, low, high; ///< Cymbal: the low band's decay and both bands' levels
-		float lowHp;              ///< Cymbal: the low band's high pass
+		float noise, noiseFall;
+		int32_t noiseLp;
+		Direct bp, hp;            ///< Hat: band then high pass. Cymbal: the low band, then the high band's high pass.
+		Fall4 ampFall;            ///< Hat: the decay. Cymbal: the high band's.
+		float lowFall;            ///< Cymbal: the low band's decay
+		float low;                ///< and its level
+		float high;               ///< Hat: the level. Cymbal: the high band's.
+		float untrim;             ///< 1 over the voice's trim, which the levels have in them
+		int32_t lowHp;            ///< Cymbal: the low band's high pass, q31
 		float gate, gateNorm;     ///< The VCA's turn-on, and the gain that makes up for it
-		float pulse, pulseCoef;
-		float level;
+		int32_t pulse, pulseFall; ///< q27
 	};
 	struct BellP {
 		std::array<uint32_t, 2> inc;
-		std::array<float, 2> blep; ///< PolyBLEP: increment in cycles, and its reciprocal
-		std::array<float, 2> invInc;
-		float d, pc;
+		std::array<float, 2> perInc; ///< 1 / (2 inc)
+		std::array<int32_t, 2> d;    ///< Pitch envelope's depth, as phase increments
+		int32_t pc;
 		float shape; ///< Square to rounded triangle
 		float ring;
-		SvfCoefs bp;
-		float fast, fastCoef, slowCoef;
-		float pulse, pulseCoef;
-		float level;
+		Direct bp;
+		float fast;
+		Fall4 fastFall, slowFall;
+		int32_t pulse, pulseFall;
 	};
 
 	struct Prepared {
-		Settings settings;
 		uint32_t phaseIncrement;
 		float sampleRate;
 		Kind kind;
@@ -216,6 +244,7 @@ public:
 		float driveGain;
 		float trim;       ///< The voice's level at this MORPH
 		float punchCoef4; ///< Punch envelope fall over four samples
+		bool driven, punch;
 		uint32_t crushInc;
 		float crushStep, crushInvStep;
 		bool crushing;
@@ -234,21 +263,22 @@ public:
 	Prepared p_;
 
 private:
-	void start(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate);
-	/// render() for a whole number of groups of four, starting on one
-	void renderGroups(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
-	                  int32_t numSamples);
-	void prepare(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate);
+	void start(Kind kind, uint32_t phaseIncrement, float sampleRate);
+	void prepare(Kind kind, uint32_t phaseIncrement, float sampleRate);
+	[[nodiscard]] bool preparedFor(Kind kind, uint32_t phaseIncrement, float sampleRate) const {
+		return prepared_ && !moved_ && p_.kind == kind && p_.phaseIncrement == phaseIncrement
+		       && p_.sampleRate == sampleRate;
+	}
 
-	std::array<int32_t, 4> carry_; ///< The last group rendered, the end of it not yet handed out
-	int32_t carried_;              ///< How many of carry_ are still to hand out
-	uint32_t pos_;                 ///< Samples since the note started
+	Settings settings_;
+	int32_t at_; ///< Samples into its chunk
 	float level_;
 	Kind kind_;
 	bool ending_;
 	bool pendingTrigger_;
 	bool finished_;
 	bool prepared_;
+	bool moved_; ///< settings_ is newer than p_
 };
 
 } // namespace deluge::dsp::drum_synth::tribe

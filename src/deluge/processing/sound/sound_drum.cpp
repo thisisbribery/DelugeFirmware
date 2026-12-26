@@ -205,10 +205,11 @@ void SoundDrum::choke(ModelStackWithSoundFlags* modelStack) {
 			return;
 		}
 
-		// Ok, choke it
+		// Ok, choke it - including notes still waiting for a voice
 		if (deluge::share::anyOwned) [[unlikely]] {
 			deluge::share::choke(*this); // (a row of the FM-1's kit: there)
 		}
+		DeferredNoteOns::forgetSound(this);
 		fastReleaseAllVoices(modelStack); // Accepts NULL
 	}
 }

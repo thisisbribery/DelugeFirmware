@@ -41,6 +41,7 @@ class Sound;
 class ParamManagerForTimeline;
 class LiveInputBuffer;
 class SampleRecorder;
+class Sample;
 class Voice;
 class VoiceSample;
 class TimeStretcher;
@@ -229,14 +230,28 @@ extern bool routineBeenCalled;
 extern uint8_t numHopsEndedThisRoutineCall;
 extern SideChain reverbSidechain;
 extern uint32_t timeThereWasLastSomeReverb;
+
+/// How close renders have come to not keeping up with the codec, since resetRenderHeadroom()
+struct RenderHeadroom {
+	uint32_t renders;
+	uint32_t minQueued;  // Fewest samples still waiting for the codec when a render started
+	uint32_t nearMisses; // Renders that started with fewer than kRenderNearMissSamples waiting
+	uint32_t underruns;  // Times the codec ran out of rendered samples, so played old ones
+};
+constexpr uint32_t kRenderNearMissSamples = 16;
+extern RenderHeadroom renderHeadroom;
+void resetRenderHeadroom();
 extern deluge::fast_vector<Sound*> sounds;
 extern deluge::dsp::Reverb reverb;
 extern uint32_t nextVoiceState;
 extern SoundDrum* sampleForPreview;
+extern ParamManagerForTimeline* paramManagerForSamplePreview;
 extern int32_t reverbSidechainVolume;
 extern int32_t reverbSidechainShape;
 extern int32_t reverbPan;
 extern SampleRecorder* firstRecorder;
+// Whether any SampleRecorder still refers to this Sample (i.e. is still recording or finishing writing it)
+bool isSampleBeingRecorded(Sample const* sample);
 extern Metronome metronome;
 extern RMSFeedbackCompressor mastercompressor;
 extern uint32_t timeLastSideChainHit;
@@ -273,8 +288,11 @@ constexpr bool isCodecInput(AudioInputChannel channel) {
 	return channel < AUDIO_INPUT_CHANNEL_FIRST_INTERNAL_OPTION && !isUSBInput(channel);
 }
 
-/// returns whether a voice is allowed to start right now - otherwise it should be deferred to the next tick
-bool allowedToStartVoice();
+/// The voice-start budget. Only DeferredNoteOns starts voices for new notes, so only it calls these.
+/// Whether another voice start would no longer fit in this render's time (or, between renders, before the next one)
+bool wouldRefuseVoiceStart();
+/// A voice was started, taking this long (system timer ticks, see getSystemTicks())
+void voiceStarted(uint32_t ticksTaken);
 
 /// Remove these gate channels from any output waiting to be sent by the MIDI/gate timer, because they've been
 /// superseded by a newer state which is being output now

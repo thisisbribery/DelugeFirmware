@@ -38,48 +38,13 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <span>
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-#include <arm_neon.h>
-#endif
 
 // A mono TB-303 voice: Open303's oscillator, filter, envelopes, accent and slide, in single precision. Notes that
 // overlap slide, as on Open303 and the 303 itself; a note with velocity 100 or more is accented.
 namespace deluge::dsp::tb303 {
-
-// The render loop's arithmetic, without the Cortex-A9's slow paths. A float std::clamp is a compare whose flags go to
-// the integer core (vcmp, vmrs), stalling until the compare finishes; a float divide takes 15 cycles. These give the
-// same answers (the reciprocal to within a float's rounding) the quick way.
-
-/// x held between lo and hi: NEON's min and max on one lane, as BROPHET does
-[[gnu::always_inline]] inline float clampTo(float x, float lo, float hi) {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-	return vget_lane_f32(vmin_f32(vmax_f32(vdup_n_f32(x), vdup_n_f32(lo)), vdup_n_f32(hi)), 0);
-#else
-	return std::clamp(x, lo, hi);
-#endif
-}
-
-/// 1 / d: NEON's 8 bit estimate and two Newton steps, which bring it to a float's precision
-[[gnu::always_inline]] inline float reciprocal(float d) {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-	const float32x2_t v = vdup_n_f32(d);
-	float32x2_t r = vrecpe_f32(v);
-	r = vmul_f32(r, vrecps_f32(v, r));
-	r = vmul_f32(r, vrecps_f32(v, r));
-	return vget_lane_f32(r, 0);
-#else
-	return 1.f / d;
-#endif
-}
-
-/// The soft clip the 303's clippers share: tanh-like, x (27 + x^2) / (27 + 9 x^2), flat at +-1 from +-3. x must be in
-/// [-3, 3].
-[[gnu::always_inline]] inline float rationalClip(float x) {
-	const float x2 = x * x;
-	return x * (27.f + x2) * reciprocal(27.f + 9.f * x2);
-}
 
 /// Float tests done on the bits, in the integer core. A flag from a float compare is a vcmp and vmrs that GCC does
 /// again wherever the flag is used, inside the loops too; these it keeps in a register. Exact, NaN aside.
@@ -94,23 +59,10 @@ namespace deluge::dsp::tb303 {
 [[gnu::always_inline]] inline bool isZero(float x) {
 	return (std::bit_cast<uint32_t>(x) << 1) == 0;
 }
+
 /// x < limit, for limit > 0
 [[gnu::always_inline]] inline bool isBelow(float x, float limit) {
 	return floatBits(x) < floatBits(limit);
-}
-
-/// To int32, saturating, as the hardware's float to integer conversion does
-[[gnu::always_inline]] inline int32_t toInt32Saturated(float x) {
-#if defined(__arm__)
-	asm("vcvt.s32.f32 %0, %0" : "+t"(x));
-	return std::bit_cast<int32_t>(x);
-#elif defined(__aarch64__)
-	int32_t out;
-	asm("fcvtzs %w0, %s1" : "=r"(out) : "w"(x));
-	return out;
-#else
-	return (int32_t)std::clamp(x, -2147483520.f, 2147483520.f);
-#endif
 }
 
 /// Band-limited 303 saw and square, one table per octave, shared by every 303 sound
@@ -119,10 +71,10 @@ constexpr int32_t kLengthMagnitude = 11;
 constexpr int32_t kLength = 1 << kLengthMagnitude;
 constexpr int32_t kNumTables = 12;
 enum Wave : uint8_t { SAW, SQUARE };
-/// Builds the tables the first time (takes a few milliseconds). Call it from outside the audio routine.
+/// Builds the tables, and the filters' that go with them, the first time (takes a few milliseconds). Call it from
+/// outside the audio routine.
 void ensureBuilt();
 bool built();
-const float* get(Wave wave, int32_t table);
 } // namespace wavetables
 
 /// The filter models. DIRT is ours rather than Open303's: the TB-303 ladder with a saturating input stage.
@@ -162,229 +114,20 @@ struct Controls {
 	int32_t oversampling = 2;
 };
 
-class OnePole {
-public:
-	enum Mode : uint8_t { HIGHPASS, ALLPASS };
-	void setup(Mode mode, float cutoff, float sampleRate);
-	[[gnu::always_inline]] inline float process(float in) {
-		y1 = b0 * in + b1 * x1 + a1 * y1;
-		x1 = in;
-		return y1;
-	}
-	void reset() { x1 = y1 = 0.f; }
-
-private:
-	float b0 = 1.f, b1 = 0.f, a1 = 0.f;
-	float x1 = 0.f, y1 = 0.f;
+/// Drive and the muffler. The coefficients and gains are in whole numbers, but for the gains in and out.
+struct ShaperSetup {
+	bool driven = false;
+	bool muffled = false;
+	bool hard = false;
+	float limit = 1.2f;                             ///< The muffler's, which its numbers are in units of
+	int32_t driveLow = 0, tone = 0, mufflerLow = 0; ///< Lowpasses
+	int32_t biasOut = 0;                            ///< The offset in drive's clipper, as it comes out
+	int32_t driveToMuffler = 0;
+	int32_t gainBase = 0, gainPerK = 0; ///< The ladder's output gain
+	float levelIn = 0.f, levelInFm = 0.f, gainOut = 0.f;
 };
-
-class Biquad {
-public:
-	void setupLowpass(float frequency, float q, float sampleRate);
-	void setupNotch(float frequency, float bandwidthOctaves, float sampleRate);
-	[[gnu::always_inline]] inline float process(float in) {
-		float y = b0 * in + b1 * x1 + b2 * x2 + a1 * y1 + a2 * y2;
-		x2 = x1;
-		x1 = in;
-		y2 = y1;
-		y1 = y;
-		return y;
-	}
-	void reset() { x1 = x2 = y1 = y2 = 0.f; }
-
-private:
-	float b0 = 1.f, b1 = 0.f, b2 = 0.f, a1 = 0.f, a2 = 0.f;
-	float x1 = 0.f, x2 = 0.f, y1 = 0.f, y2 = 0.f;
-};
-
-/// The 2x decimator: a polyphase IIR halfband, two chains of four allpasses, one per oversampled phase (Laurent de
-/// Soras' hiir design): flat to 18 kHz, -3 dB at 22.05 kHz, 103 dB down from 26.1 kHz. Replaced a 10th order elliptic
-/// in Bribes CPU pass 3 at about a third of its cost (its phase near the top differs, and 18 to 22 kHz rolls off: not
-/// heard in a blind A/B).
-class HalfbandDecimator {
-public:
-	/// The two oversampled samples, the earlier first, in; one sample out
-	[[gnu::always_inline]] inline float process(float x0, float x1) {
-		// Each allpass, (c + z^-1) / (1 + c z^-1) at the output rate, as y = c x + k with k = x - c y kept for the next
-		// sample: one multiply-add on the chain, the other off it. The later sample takes coefficients 0, 2, 4, 6, the
-		// earlier 1, 3, 5, 7, side by side in NEON's two lanes (in d16 to d31, which leaves the scalar maths around it
-		// its registers).
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-		float32x2_t v = vset_lane_f32(x0, vdup_n_f32(x1), 1);
-#pragma GCC unroll 4
-		for (int32_t s = 0; s < kNumStages; s++) {
-			const float32x2_t c = vld1_f32(kCoefs[s]);
-			const float32x2_t y = vmla_f32(state[s], c, v);
-			state[s] = vmls_f32(v, c, y);
-			v = y;
-		}
-		return 0.5f * (vget_lane_f32(v, 0) + vget_lane_f32(v, 1));
-#else
-		float a = x1;
-		float b = x0;
-#pragma GCC unroll 4
-		for (int32_t s = 0; s < kNumStages; s++) {
-			const float ya = kCoefs[s][0] * a + state[s][0];
-			state[s][0] = a - kCoefs[s][0] * ya;
-			a = ya;
-			const float yb = kCoefs[s][1] * b + state[s][1];
-			state[s][1] = b - kCoefs[s][1] * yb;
-			b = yb;
-		}
-		return 0.5f * (a + b);
-#endif
-	}
-	void reset() { state = {}; }
-
-private:
-	static constexpr int32_t kNumStages = 4;
-	// hiir's compute_coefs_spec_order_tbw(8, (26100 - 18000) / 2 / 88200), in pairs: the later sample's, the earlier's
-	static constexpr float kCoefs[kNumStages][2] = {
-	    {0.037626514021033682f, 0.14025808959464806f},
-	    {0.28292026604941256f, 0.43826926324487847f},
-	    {0.58653433161680857f, 0.71885551178769624f},
-	    {0.83581470660382784f, 0.94476504906938996f},
-	};
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-	std::array<float32x2_t, kNumStages> state{};
-#else
-	std::array<std::array<float, 2>, kNumStages> state{};
-#endif
-};
-
-/// Open303's TeeBeeFilter: a ladder with a highpass in its feedback path. Open303 leaves it linear (its saturation is
-/// commented out, as a todo), so DIRT adds one.
-class TeeBeeFilter {
-public:
-	struct Coefficients {
-		float b0, a1, k, g;
-	};
-
-	void setSampleRate(float sampleRate);
-	void setResonance(float percent);
-	void setMode(FilterMode mode) { mode_ = mode; }
-	/// Shikaka Piranha's high resonance (the Devil Fish's): extra feedback, up to twice as much at the top of the
-	/// resonance knob, through its own limiter, so the filter whistles and self-oscillates from the middle frequencies
-	/// up at a set level without swamping the note
-	void setHot(bool hot) {
-		hot_ = hot;
-		hotAmount_ = hot ? resonancePos_ * resonancePos_ : 0.f;
-	}
-	/// A safety limiter in the CLASSIC and LP18 loops, which are linear: on with high resonance or filter FM, where
-	/// the feedback could otherwise run away
-	void setLimited(bool limited) { limited_ = limited; }
-	/// The lowest cutoff the coefficients go to: Open303's 200 Hz, lower on the Devil Fish range
-	void setLowestCutoff(float hz) { lowestCutoff_ = hz; }
-	FilterMode mode() const { return mode_; }
-	Coefficients coefficientsFor(float cutoff) const;
-
-	/// Glides the coefficients from where they are to target over the next numSamples calls to step()
-	[[gnu::always_inline]] inline void glideTo(Coefficients const& target, int32_t numSamples) {
-		// 1 / numSamples. The control blocks are 4 samples or fewer, so it's from a table (the same values a divide
-		// gives, as both round correctly), which saves the A9 a 15 cycle divide every block.
-		static constexpr float kInverse[5] = {0.f, 1.f, 1.f / 2.f, 1.f / 3.f, 1.f / 4.f};
-		float scale = (numSamples <= 4) ? kInverse[numSamples] : 1.f / (float)numSamples;
-		step_ = {(target.b0 - now.b0) * scale, (target.a1 - now.a1) * scale, (target.k - now.k) * scale,
-		         (target.g - now.g) * scale};
-	}
-	/// Like glideTo(), but the first step() lands on first rather than carrying on from where the coefficients are
-	[[gnu::always_inline]] inline void jumpTo(Coefficients const& first, Coefficients const& target,
-	                                          int32_t numSamples) {
-		now = first;
-		if (numSamples > 1) {
-			glideTo(target, numSamples - 1);
-		}
-		else {
-			step_ = {};
-		}
-		now = {now.b0 - step_.b0, now.a1 - step_.a1, now.k - step_.k, now.g - step_.g};
-	}
-	/// Once per output sample, before it's processed
-	[[gnu::always_inline]] inline void step() {
-		now = {now.b0 + step_.b0, now.a1 + step_.a1, now.k + step_.k, now.g + step_.g};
-	}
-
-	/// plain: the caller has checked hot_ and limited_ are both off, so the loop it's in has no branches
-	template <FilterMode mode, bool plain = false>
-	[[gnu::always_inline]] inline float process(float in) {
-		if constexpr (mode == FilterMode::CLASSIC) {
-			float feedback = feedbackHighpass.process(now.k * y4);
-			if (!plain && hot_) {
-				feedback += hotClip(hotAmount_ * feedback, 0.1f);
-			}
-			float y0 = in - feedback;
-			if (!plain && limited_) {
-				y0 = hotClip(y0, 2.f);
-			}
-			y1 += 2.f * now.b0 * (y0 - y1 + y2);
-			y2 += now.b0 * (y1 - 2.f * y2 + y3);
-			y3 += now.b0 * (y2 - 2.f * y3 + y4);
-			y4 += now.b0 * (y3 - 2.f * y4);
-			return 2.f * now.g * y4;
-		}
-		else if constexpr (mode == FilterMode::DIRT) {
-			// The classic ladder, with the input and the resonance meeting in a saturating stage, as at a diode
-			// ladder's input pair. A plain note sits in the soft part of the curve, and loud resonance squashes and
-			// growls instead of ringing clean.
-			float feedback = feedbackHighpass.process(now.k * y4);
-			float y0 = dirt(0.5f * in - feedback);
-			// The extra feedback goes round the saturating stage, so the whistle can't squash the note there
-			if (!plain && hot_) {
-				y0 -= hotClip(hotAmount_ * feedback, 0.05f);
-			}
-			y1 += 2.f * now.b0 * (y0 - y1 + y2);
-			y2 += now.b0 * (y1 - 2.f * y2 + y3);
-			y3 += now.b0 * (y2 - 2.f * y3 + y4);
-			y4 += now.b0 * (y3 - 2.f * y4);
-			return 4.f * now.g * y4;
-		}
-		else {
-			float feedback = feedbackHighpass.process(now.k * y4);
-			if (!plain && hot_) {
-				feedback += hotClip(hotAmount_ * feedback, 0.008f);
-			}
-			float y0 = 0.125f * in - feedback;
-			if (!plain && limited_) {
-				y0 = hotClip(y0, 0.25f);
-			}
-			y1 = y0 + now.a1 * (y0 - y1);
-			y2 = y1 + now.a1 * (y1 - y2);
-			y3 = y2 + now.a1 * (y2 - y3);
-			y4 = y3 + now.a1 * (y3 - y4);
-			return 8.f * y3;
-		}
-	}
-	void reset();
-
-private:
-	/// Cubic soft clip, flat at +-1 from +-1.5, with a little offset for even harmonics (the offset's DC is taken back
-	/// out, so silence stays silent)
-	[[gnu::always_inline]] static inline float dirt(float x) {
-		constexpr float kBias = 0.2f;
-		constexpr float kBiasOut = kBias - (4.f / 27.f) * kBias * kBias * kBias;
-		x = clampTo(x + kBias, -1.5f, 1.5f);
-		return x - (4.f / 27.f) * x * x * x - kBiasOut;
-	}
-
-	/// Tanh-like, flat at +-limit from 3 times that. On the extra feedback, its limit sets how loud the
-	/// self-oscillation gets: it settles where the limited extra makes up what the normal feedback lacks.
-	[[gnu::always_inline]] static inline float hotClip(float x, float limit) {
-		return limit * rationalClip(clampTo(x * (1.f / limit), -3.f, 3.f));
-	}
-
-	Coefficients now{0.f, 0.f, 0.f, 1.f};
-	Coefficients step_{};
-	float y1 = 0.f, y2 = 0.f, y3 = 0.f, y4 = 0.f;
-	float resonanceSkewed = 0.f;
-	float twoPiOverSampleRate = 0.f;
-	FilterMode mode_ = FilterMode::DIRT;
-	bool hot_ = false;
-	bool limited_ = false;
-	float hotAmount_ = 0.f;    // The extra feedback, as a share of the normal
-	float resonancePos_ = 0.f; // The resonance knob, 0 to 1
-	float lowestCutoff_ = 200.f;
-	float highestCutoff_ = 20000.f;
-	OnePole feedbackHighpass;
+struct ShaperState {
+	int32_t lowIn = 0, lowOut = 0, tone = 0, muffler = 0;
 };
 
 class Open303 {
@@ -394,6 +137,22 @@ public:
 	static constexpr int32_t kControlInterval = 4;
 
 	Open303();
+
+	/// Whether any of the caller's knobs and switches, as it keeps them, has moved since the last call (or this is the
+	/// first), which it asks before working out Controls from them
+	static constexpr size_t kNumRawControls = 17;
+	bool moved(std::array<int32_t, kNumRawControls> const& raw) {
+		int32_t difference = static_cast<int32_t>(!rawKnown);
+		for (size_t i = 0; i < kNumRawControls; i++) {
+			difference |= raw[i] ^ rawControls[i];
+		}
+		if (difference == 0) [[likely]] {
+			return false;
+		}
+		rawControls = raw;
+		rawKnown = true;
+		return true;
+	}
 
 	/// Picks up the latest controls. All act at once, except accent, which acts from the next note.
 	void setControls(Controls const& controls);
@@ -427,12 +186,53 @@ public:
 	void render(std::span<int32_t> buffer, float gain);
 
 private:
-	/// plain: none of drive, clipper, high resonance, filter FM, soft attack or a saw/square blend, so the sample loop
-	/// has no branches and the compiler can overlap its long chains of float maths. Same maths, same order.
-	template <FilterMode mode, int32_t oversampling, bool plain>
-	void renderVoice(std::span<int32_t> buffer, float gain);
+	/// A stretch rendered in one go. The oscillator, the ladder and what follows it each take it in their own pass.
+	static constexpr int32_t kStretch = 32;
+	/// Table positions for the ladder's coefficients: this many to the octave, with 15 bits below the point
+	static constexpr float kPitchScale = 64.f * 32768.f;
+
+	/// The ladder and its feedback, in whole numbers (scaled as LadderScale has it)
+	struct Ladder {
+		int32_t y1, y2, y3, y4; ///< y1 is half of what it stands for, but on LP18
+		int32_t low;            ///< What the highpass in the feedback path takes off
+		int32_t b, k;           ///< The coefficients now
+	};
+	/// What it needs that stays put through a render
+	struct LadderSetup {
+		int32_t lowCoeff;        ///< The feedback highpass's
+		int32_t resonance;       ///< The knob, for the table's k
+		int32_t hot;             ///< The extra feedback, into its limiter
+		int32_t lowest, highest; ///< Table positions
+	};
+
+	/// The cutoff knob's way across a buffer, in octaves
+	struct Glide {
+		float from = 0.f;
+		float linear = 0.f, square = 0.f; ///< In table positions
+		float perSample = 0.f;            ///< 0 when it's still
+		int32_t done = 0;
+	};
 	template <int32_t oversampling>
-	void renderAt(std::span<int32_t> buffer, float gain);
+	void renderStretch(int32_t* buffer, int32_t n, float gain, Glide const& glide);
+	void envelopes(int32_t n, Glide const& glide, float* amp, int32_t* pitch);
+	void oscillator(int32_t* out, int32_t n);
+	// Special, Mode and Shaped: a constant, for a loop made for it, or a value
+	template <FilterMode mode, int32_t oversampling, typename Special>
+	static void runLadder(Special special, Ladder& state, LadderSetup const& setup, const int32_t* pitch,
+	                      const int32_t* in, int32_t* out, int32_t* kEnds, int32_t n, bool jump);
+	template <int32_t oversampling, typename Mode, typename Shaped>
+	void runWithFm(Mode mode, Shaped isShaped, const float* amp, const int32_t* pitch, const int32_t* in,
+	               int32_t* buffer, int32_t n, float gain);
+	template <int32_t oversampling>
+	void shape(int32_t* y, const float* amp, const int32_t* kEnds, int32_t n);
+	template <int32_t oversampling>
+	void output(const int32_t* in, const float* amp, const int32_t* kEnds, float gainBase, float gainPerK,
+	            int32_t* buffer, int32_t n, float gain);
+	void clearFilters();
+	void setFilterRates();
+	void setResonance();
+	void setInput();
+	void setShaper();
 	/// The rate the oscillator, filter and drive run at, from the oversampling setting
 	void setOversampling(int32_t oversampling);
 	float oversampledRate() const { return kSampleRate * (float)oversampling_; }
@@ -444,30 +244,12 @@ private:
 	void setAccentState(bool accent);
 	void calculateEnvModScalerAndOffset();
 	void setDrive(float drive);
-	/// The overdrive's clipper: a tanh-like soft clip, flat at +-1 from +-3, with an offset for even harmonics (the
-	/// offset's DC is taken back out, so silence stays silent)
-	[[gnu::always_inline]] static inline float overdrive(float x) {
-		constexpr float kBias = 0.2f;
-		constexpr float kBiasOut = kBias * (27.f + kBias * kBias) / (27.f + 9.f * kBias * kBias);
-		return rationalClip(clampTo(x + kBias, -3.f, 3.f)) - kBiasOut;
-	}
-	/// The muffler's clipper, on what's left above its bass split. A plain note's top end peaks near 0.9 and an
-	/// accent's near 2.8: SOFT rounds off from about 0.6, so it barely touches plain notes and squashes accents, and
-	/// HARD squares off at 0.7 for the buzz.
-	template <Muffler kind>
-	[[gnu::always_inline]] static inline float muffle(float x) {
-		if constexpr (kind == Muffler::HARD) {
-			return clampTo(x, -0.7f, 0.7f);
-		}
-		else {
-			constexpr float t = 1.2f;
-			return t * rationalClip(clampTo(x * (1.f / t), -3.f, 3.f));
-		}
-	}
 	void setBass(bool fish);
 	float noteToFrequency(int32_t note) const;
 
 	Controls controls;
+	std::array<int32_t, kNumRawControls> rawControls{};
+	bool rawKnown = false;
 
 	// Notes held, most recent first, for slides back to an earlier note
 	static constexpr int32_t kMaxNotes = 16;
@@ -477,7 +259,8 @@ private:
 
 	float pitchOffset = 0.f;
 	float oscFreq = 440.f;
-	float cutoffNow = 500.f; // The cutoff, glided across each render
+	float cutoffNow = 500.f;        // The cutoff, glided across each render
+	float cutoffPitch = 8.9657843f; // log2 of the cutoff knob's
 	float envScaler = 1.f;
 	float envOffset = 0.f;
 	float accentGain = 0.f;
@@ -488,6 +271,11 @@ private:
 	// Oscillator: one phase for both waves, in fractions of a cycle
 	uint32_t phase = 0;
 	uint32_t phaseIncrement = 0;
+	float incrementOf = 0.f; // The pitch and rate it was worked out for
+	int32_t incrementRate = 0;
+	int32_t sawLevel = 0; // Into the ladder, as it has its numbers
+	int32_t squareLevel = 0;
+	int32_t inputBias = 0;
 
 	// Main envelope: a pure exponential decay
 	float mainEnv = 0.f;
@@ -502,37 +290,50 @@ private:
 	bool ampAttackPending = false;
 	bool ampNoteOn = false;
 
-	// Overdrive: gain in and out, the tone lowpass's coefficient, and the state of the low shelf around the clipper
-	// and of the tone lowpass
+	// Overdrive: gain in and out. Then what it and the muffler need, and their state
 	float driveIn = 1.f;
 	float driveOut = 1.f;
-	float driveToneCoeff = 1.f;
-	float driveLowIn = 0.f;
-	float driveLowOut = 0.f;
-	float driveTone = 0.f;
+	ShaperSetup shaperSetup;
+	ShaperState shaperState;
 
 	// Leaky integrators
 	float pitchSlew = 440.f;
 	float pitchSlewCoeff = 0.f;
 	float rc2 = 0.f;
-	float rc2Coeff = 0.f;
 
 	// Devil Fish
-	float attackRamp = 1.f;    // The soft attack's ramp, 0 to 1
-	float attackStep = 0.f;    // Per sample
-	float sweepFatigue = 0.f;  // FAST sweep: how worked up it is by recent accents, which makes the next one smaller
-	float sweepAmount = 0.f;   // FAST / SLOW sweep: the accent knob at the last accent, so the sweep outlasts it
-	float sweepKickNow = 2.f;  // FAST / SLOW sweep: how high this accent charges it
-	float fmLast = 0.f;        // The VCA's last output, for the filter FM
-	float mufflerLow = 0.f;    // The muffler's bass, which goes round the clipper
-	bool fishBass = false;     // The input highpasses are set for the FISH range
-	int32_t oversampling_ = 2; // 1 or 2
+	float attackRamp = 1.f;   // The soft attack's ramp, 0 to 1
+	float attackStep = 0.f;   // Per sample
+	float sweepFatigue = 0.f; // FAST sweep: how worked up it is by recent accents, which makes the next one smaller
+	int32_t sinceAccent = 0;  // Samples since it was last worked out
+	float sweepAmount = 0.f;  // FAST / SLOW sweep: the accent knob at the last accent, so the sweep outlasts it
+	float sweepKickNow = 2.f; // FAST / SLOW sweep: how high this accent charges it
+	float fmLast = 0.f;       // The VCA's last output, for the filter FM
+	bool fishBass = false;    // The input highpasses are set for the FISH range
 
-	TeeBeeFilter filter;
-	Biquad ampDeClicker;
-	OnePole highpass1, highpass2, allpass;
-	Biquad notch;
-	HalfbandDecimator decimator; ///< 2x only
+	// The envelopes' next four samples, for coefficients these were worked out from
+	float mainPowerOf = 0.f;
+	float ampPowerOf = 0.f;
+	std::array<float, 4> mainPowers{};
+	std::array<float, 4> ampPowers{};
+	std::array<float, 4> sweepOfMain{}; ///< The NORMAL accent sweep, from the main envelope
+	float trackPitch = 0.f;             ///< The filter tracking's log2, for the pitch it was worked out from
+	float trackPitchOf = 0.f;
+
+	// The filters
+	float resonanceSkewed = 0.f;
+	float resonancePos = 0.f; ///< The resonance knob, 0 to 1
+	float gainBase = 1.f;     ///< The ladder's output gain, as this and so much of its k
+	float gainPerK = 0.f;
+	float feedbackHighpassGain = 1.f;
+	Ladder ladder{};
+	LadderSetup ladderSetup{};
+	int32_t inputLow = 0; ///< What the input's highpass takes off
+	int32_t inputLowCoeff = 0;
+	int32_t oversampling_ = 2; ///< 1 or 2
+	std::array<float, 2> declickState{};
+	std::array<float, 4> outputState{};    ///< Allpass, highpass and notch
+	std::array<float, 8> decimatorState{}; ///< 2x only
 };
 
 } // namespace deluge::dsp::tb303

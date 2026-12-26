@@ -18,15 +18,18 @@
 #include "model/voice/voice.h"
 #include "arm_neon_shim.h"
 #include "definitions_cxx.hpp"
+#include "dsp/block_ops.h"
 #include "dsp/dx/engine.h"
 #include "dsp/filter/filter_set.h"
 #include "dsp/oscillators/sine_osc.h"
+#include "dsp/stereo_pan.h"
 #include "dsp/timestretch/time_stretcher.h"
 #include "dsp/util.hpp"
 #include "gui/waveform/waveform_renderer.h"
 #include "io/debug/log.h"
 #include "memory/general_memory_allocator.h"
 #include "model/clip/instrument_clip.h"
+#include "model/global_effectable/output_stage_gain.h"
 #include "model/model_stack.h"
 #include "model/sample/sample.h"
 #include "model/sample/sample_cache.h"
@@ -47,6 +50,7 @@
 #include "storage/storage_manager.h"
 #include "storage/wave_table/wave_table.h"
 
+#include "dsp/filter/light_ladders.h"
 #include "dsp/oscillators/basic_waves.h"
 #include "dsp/oscillators/bribersaw.h"
 #include "dsp/oscillators/chip.h"
@@ -484,6 +488,8 @@ activenessDetermined:
 			int32_t startOffsetParam = paramFinalValues[params::LOCAL_OSC_A_START_OFFSET + s];
 			lastAppliedStartOffset[s] = startOffsetParam;
 			startOffsetSettleSamples[s] = 0;
+			startOffsetSeekPending[s] = false;
+			startOffsetFadeLevel[s] = kStartOffsetFade;
 			// AUTOSLICE: on osc 1, the same param picks a slice instead
 			if (s == 0 && source->isSliced() && source->repeatMode != SampleRepeatMode::STRETCH) [[unlikely]] {
 				applySliceToGuide(guides[s], *source, startOffsetParam, sound);
@@ -574,8 +580,10 @@ void Voice::setupPorta(const Sound& sound) {
 	portaEnvelopePos = 0;
 	int32_t semitoneAdjustment = sound.lastNoteCode - noteCodeAfterArpeggiation;
 
-	int32_t noteWithinOctave = (semitoneAdjustment + 120) % 12;
-	int32_t octave = (semitoneAdjustment + 120) / 12;
+	// Two notes can be more than 120 semitones apart, and a signed % would then give a negative table index. The
+	// unsigned form (as in calculatePhaseIncrements()) gives the same result for everything else.
+	int32_t noteWithinOctave = (uint16_t)(semitoneAdjustment + 240) % 12;
+	int32_t octave = (uint16_t)(semitoneAdjustment + 240) / 12 - 10;
 
 	int32_t phaseIncrement = noteIntervalTable[noteWithinOctave];
 
@@ -643,7 +651,8 @@ makeInactive: // Frequency too high to render! (Higher than 22.05kHz)
 		        || source->oscType == OscType::INPUT_R || source->oscType == OscType::INPUT_STEREO)) {
 
 			int32_t pitchAdjustNeutralValue;
-			if (source->oscType == OscType::SAMPLE) {
+			// A SAMPLE source can have no holder (it was off at note-on, or its range has no file) - see above
+			if (source->oscType == OscType::SAMPLE && guides[s].audioFileHolder) {
 				pitchAdjustNeutralValue = ((SampleHolder*)guides[s].audioFileHolder)->neutralPhaseIncrement;
 			}
 			else {
@@ -695,7 +704,7 @@ makeInactive: // Frequency too high to render! (Higher than 22.05kHz)
 		}
 
 		// Cents
-		if (source->oscType == OscType::SAMPLE) { // guides[s].sampleHolder
+		if (source->oscType == OscType::SAMPLE && guides[s].audioFileHolder) { // guides[s].sampleHolder
 			phaseIncrement = ((SampleHolderForVoice*)guides[s].audioFileHolder)->fineTuner.detune(phaseIncrement);
 		}
 		else {
@@ -726,8 +735,10 @@ makeInactive: // Frequency too high to render! (Higher than 22.05kHz)
 			}
 
 			int32_t transposedNoteCode = noteCodeWithMasterTranspose + sound.modulatorTranspose[m];
-			int32_t noteWithinOctave = (transposedNoteCode + 120 - 4) % 12;
-			int32_t octave = (transposedNoteCode + 120 - 4) / 12;
+			// Unsigned, like the carrier branches above: with large negative transposes the sum is negative, and a
+			// signed % would give a negative table index. Same result as before for everything else.
+			int32_t noteWithinOctave = (uint16_t)(transposedNoteCode + 240 - 4) % 12;
+			int32_t octave = (uint16_t)(transposedNoteCode + 240 - 4) / 12 - 10;
 			int32_t shiftRightAmount = 20 - octave;
 
 			int32_t phaseIncrement;
@@ -906,6 +917,81 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 	return sound.getSyncedLFOPhaseIncrement(config);
 }
 
+namespace {
+/// Whether a source's level is up: Sound::isSourceActiveCurrently() for one that isn't a sample, in a sound that's
+/// subtractive
+[[gnu::always_inline]] inline bool isTurnedUp(const Sound& sound, int32_t s, ParamManager& paramManager) {
+	return sound.getSmoothedPatchedParamValue(params::LOCAL_OSC_A_VOLUME + s, paramManager) != -2147483648;
+}
+
+/// A change over a buffer as a step per sample. There's no divide instruction, and for a held note nothing has moved
+[[gnu::always_inline]] inline int32_t perSample(int32_t change, int32_t numSamples) {
+	return (change == 0) ? 0 : change / numSamples;
+}
+
+/// Puts the samples a drum synth engine that works ahead (BRINGS, the kits') has made in the buffer, if it has as many:
+/// all there is to do for it in most renders, with nothing worked out about pitch or controls. False, and nothing done,
+/// if not.
+inline bool putMadeAhead(const VoiceUnisonPartSource& part, const deluge::dsp::drum_synth::Patch& patch,
+                         int32_t* buffer, int32_t numSamples, int32_t amplitude, int32_t amplitudeIncrement) {
+	if (!part.active || part.drumVoice == nullptr) {
+		return false;
+	}
+	const bool timing = deluge::cpu_meter::timingDrumVoice();
+	const uint32_t startTicks = timing ? getSystemTicks() : 0;
+	if (!part.drumVoice->putAhead(patch, buffer, numSamples, amplitude, amplitudeIncrement)) {
+		return false;
+	}
+	if (timing) {
+		deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), numSamples);
+	}
+	return true;
+}
+} // namespace
+
+int32_t Voice::bentPitch(ParamManagerForTimeline& paramManager, int32_t externalPitchAdjust) const {
+	int32_t overallPitchAdjust = paramFinalValues[params::LOCAL_PITCH_ADJUST];
+
+	// Pitch adjust from "external" - e.g. the Kit
+	if (externalPitchAdjust != kMaxSampleValue) {
+		int32_t output = multiply_32x32_rshift32_rounded(overallPitchAdjust, externalPitchAdjust);
+		if (output > 8388607) {
+			output = 8388607; // Limit it a bit. Not really quite sure if necessary?
+		}
+		overallPitchAdjust = output << 8;
+	}
+
+	// Pitch adjust via MIDI pitch bend and MPE
+	const int32_t mainBend = sound.monophonicExpressionValues[0];
+	const int32_t fingerBend = localExpressionSourceValuesBeforeSmoothing[0];
+	if ((mainBend | fingerBend) == 0) [[likely]] {
+		return overallPitchAdjust & ~3; // What getExp() makes of it
+	}
+	uint8_t const* bendRanges = FlashStorage::defaultBendRange;
+	ExpressionParamSet* expressionParams = paramManager.getExpressionParamSet();
+	if (expressionParams) {
+		bendRanges = expressionParams->bendRanges;
+	}
+
+	int32_t totalBendAmount = // Comes out as a 32-bit number representing a range of +-192 semitones
+	    (mainBend / 192) * bendRanges[BEND_RANGE_MAIN] + (fingerBend / 192) * bendRanges[BEND_RANGE_FINGER_LEVEL];
+
+	return getExp(overallPitchAdjust, totalBendAmount >> 1);
+}
+
+bool Voice::lpfIsOpen() const {
+	constexpr int32_t kOpenFilterSkipMaxResonance = 268435456; // resonance knob 25 (of 50)
+	static int32_t openFreq = 0;                               // Worked out once
+	if (openFreq == 0) [[unlikely]] {
+		openFreq = getFinalParameterValueExp(paramNeutralValues[params::LOCAL_LPF_FREQ],
+		                                     multiply_32x32_rshift32(0x7FFFFFD2, paramRanges[params::LOCAL_LPF_FREQ]));
+	}
+	return paramFinalValues[params::LOCAL_LPF_MORPH] <= 0
+	       && paramFinalValues[params::LOCAL_LPF_RESONANCE] <= kOpenFilterSkipMaxResonance
+	       && paramFinalValues[params::LOCAL_VOICE_FEEDBACK] <= 0
+	       && paramFinalValues[params::LOCAL_LPF_FREQ] >= openFreq;
+}
+
 // Before calling this, you must set the filterSetConfig's doLPF and doHPF to default values
 
 // Returns false if became inactive and needs unassigning
@@ -923,6 +1009,11 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 	ParamManagerForTimeline* paramManager = (ParamManagerForTimeline*)modelStack->paramManager;
 	Sound& sound = *static_cast<Sound*>(modelStack->modControllable);
 
+	// The first unison part's own oscillators come from memory while the envelopes and patching are worked out
+	for (const VoiceUnisonPartSource& source : unisonParts[0].sources) {
+		source.fetchAhead();
+	}
+
 	bool didStereoTempBuffer = false;
 
 	// If we've previously ignored a note-off, we need to check that the user hasn't changed the preset so that we're
@@ -931,16 +1022,23 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 		noteOff(modelStack);
 	}
 
-	// A drum synth sound can ask for a steeper amp envelope
-	const bool snappyAmp = sound.sources[0].oscType == OscType::DRUM_SYNTH
-	                       && sound.sources[0].drumPatch().get(deluge::dsp::drum_synth::Patch::SNAPPY_DECAY) != 0;
+	bool snappyAmp = false;
+	if (sound.sources[0].oscType == OscType::DRUM_SYNTH) {
+		const deluge::dsp::drum_synth::Patch& patch = sound.sources[0].drumPatch();
+		// A drum synth sound can ask for a steeper amp envelope
+		snappyAmp = patch.get(deluge::dsp::drum_synth::Patch::SNAPPY_DECAY) != 0;
+		// A synth's voice comes from memory while the envelopes and patching are worked out
+		if (deluge::dsp::drum_synth::isSynthEngine(patch.engine()) && unisonParts[0].sources[0].drumVoice != nullptr) {
+			unisonParts[0].sources[0].drumVoice->fetch();
+		}
+		if (deluge::dsp::drum_synth::isBrophet(patch.engine())) {
+			renderPolyModEnvelope(*paramManager, numSamples);
+		}
+	}
 
 	// Do envelopes - if they're patched to something (always do the first one though)
-	// BROPHET's poly mod reads envelope 2 whether or not anything is patched to it
-	const bool brophetEnvelope = sound.sources[0].oscType == OscType::DRUM_SYNTH
-	                             && deluge::dsp::drum_synth::isBrophet(sound.sources[0].drumPatch().engine());
 	for (int32_t e = 0; e < kNumEnvelopes; e++) {
-		if (e == 0 || (e == 1 && brophetEnvelope)
+		if (e == 0
 		    || (paramManager->getPatchCableSet()->sourcesPatchedToAnything[GLOBALITY_LOCAL]
 		        & (1 << (util::to_underlying(PatchSource::ENVELOPE_0) + e)))) {
 			int32_t old = sourceValues[util::to_underlying(PatchSource::ENVELOPE_0) + e];
@@ -1013,6 +1111,11 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 	expressionSourcesFinalValueChanged.reset();
 
 	// Patch all the sources to their parameters
+	// Nothing but FM reads what goes to its modulators' params: a drum synth's controls are there, which sum their
+	// cables themselves, from the sources as they are then (modulatedDrumControls())
+	if (sourcesChanged != 0u && sound.getSynthMode() != SynthMode::FM) {
+		sourcesChanged &= ~paramManager->getPatchCableSet()->sourcesPatchedToModulatorsOnly;
+	}
 	if (sourcesChanged) {
 		for (int32_t s = 0; s < util::to_underlying(kFirstLocalSource); s++) {
 			sourceValues[s] = sound.globalSourceValues[s];
@@ -1020,30 +1123,10 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 		patcher.performPatching(sourcesChanged, sound, *paramManager);
 	}
 
+	unisonParts[0].sources[0].fetchAheadMore();
+
 	// Sort out pitch
-	int32_t overallPitchAdjust = paramFinalValues[params::LOCAL_PITCH_ADJUST];
-
-	// Pitch adjust from "external" - e.g. the Kit
-	if (externalPitchAdjust != kMaxSampleValue) {
-		int32_t output = multiply_32x32_rshift32_rounded(overallPitchAdjust, externalPitchAdjust);
-		if (output > 8388607) {
-			output = 8388607; // Limit it a bit. Not really quite sure if necessary?
-		}
-		overallPitchAdjust = output << 8;
-	}
-
-	// Pitch adjust via MIDI pitch bend and MPE
-	uint8_t const* bendRanges = FlashStorage::defaultBendRange;
-	ExpressionParamSet* expressionParams = paramManager->getExpressionParamSet();
-	if (expressionParams) {
-		bendRanges = expressionParams->bendRanges;
-	}
-
-	int32_t totalBendAmount = // Comes out as a 32-bit number representing a range of +-192 semitones
-	    (sound.monophonicExpressionValues[0] / 192) * bendRanges[BEND_RANGE_MAIN]
-	    + (localExpressionSourceValuesBeforeSmoothing[0] / 192) * bendRanges[BEND_RANGE_FINGER_LEVEL];
-
-	overallPitchAdjust = getExp(overallPitchAdjust, totalBendAmount >> 1);
+	int32_t overallPitchAdjust = bentPitch(*paramManager, externalPitchAdjust);
 
 	// Porta
 	if (portaEnvelopePos < 8388608) {
@@ -1226,17 +1309,10 @@ skipAutoRelease: {}
 	// for the rest of the voice, so there's never an on -> off jump mid-note; off -> on fades in as when the knob
 	// leaves fully open. Only the 24 dB ladder (the default): 12 dB, DRIVE, SVF and the engine filters always run as
 	// before.
-	constexpr int32_t kOpenFilterSkipMaxResonance = 268435456; // resonance knob 25 (of 50)
-	if (lpfMode == FilterMode::TRANSISTOR_24DB && !filterSet.isLPFOn() && paramFinalValues[params::LOCAL_LPF_MORPH] <= 0
-	    && paramFinalValues[params::LOCAL_LPF_RESONANCE] <= kOpenFilterSkipMaxResonance
-	    && paramFinalValues[params::LOCAL_VOICE_FEEDBACK] <= 0) {
-		const int32_t openFreq =
-		    getFinalParameterValueExp(paramNeutralValues[params::LOCAL_LPF_FREQ],
-		                              multiply_32x32_rshift32(0x7FFFFFD2, paramRanges[params::LOCAL_LPF_FREQ]));
-		if (paramFinalValues[params::LOCAL_LPF_FREQ] >= openFreq) {
-			lpfMode = FilterMode::OFF;
-		}
+	if (lpfMode == FilterMode::TRANSISTOR_24DB && !filterSet.isLPFOn() && lpfIsOpen()) {
+		lpfMode = FilterMode::OFF;
 	}
+	const bool lpfWasOn = filterSet.isLPFOn();
 	filterGain = filterSet.setConfig(
 	    paramFinalValues[params::LOCAL_LPF_FREQ], paramFinalValues[params::LOCAL_LPF_RESONANCE], lpfMode,
 	    paramFinalValues[params::LOCAL_LPF_MORPH], paramFinalValues[params::LOCAL_HPF_FREQ],
@@ -1305,9 +1381,13 @@ skipAutoRelease: {}
 		}
 
 		for (int32_t s = 0; s < kNumSources; s++) {
-			sourceAmplitudeIncrements[s] = (int32_t)(sourceAmplitudes[s] - sourceAmplitudesLastTime[s]) / numSamples;
+			sourceAmplitudeIncrements[s] = perSample(sourceAmplitudes[s] - sourceAmplitudesLastTime[s], numSamples);
 		}
 
+		if (synthMode != SynthMode::FM && doneFirstRender && !lpfWasOn && filterSet.isLPFOn() && filterGainLastTime > 0
+		    && filterGain > 0) {
+			filterSet.matchLPFDryLevel(filterGainLastTime, filterGain);
+		}
 		filterGainLastTime = filterGain;
 
 		// If FM, cache whether modulators are active
@@ -1347,12 +1427,11 @@ skipAutoRelease: {}
 			}
 			break;
 		}
-		overallOscillatorAmplitudeIncrement = (int32_t)(overallOscAmplitude - overallOscAmplitudeLastTime) / numSamples;
+		overallOscillatorAmplitudeIncrement = perSample(overallOscAmplitude - overallOscAmplitudeLastTime, numSamples);
 
 		for (int32_t s = 0; s < kNumSources; s++) {
-			sourceWaveIndexIncrements[s] =
-			    (int32_t)(paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s] - sourceWaveIndexesLastTime[s])
-			    / numSamples;
+			sourceWaveIndexIncrements[s] = perSample(
+			    paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s] - sourceWaveIndexesLastTime[s], numSamples);
 		}
 	}
 
@@ -1387,6 +1466,8 @@ skipAutoRelease: {}
 
 	int32_t const* const oscBufferEnd = oscBuffer + numSamples * channels;
 
+	PlainDrumSynth firstSourceDone = PlainDrumSynth::NO;
+
 	// If any noise, do that. By cutting a corner here, we do it just once for all "unison", rather than for each
 	// unison. Increasing number of unison cuts the volume of the oscillators
 	if (paramFinalValues[params::LOCAL_NOISE_VOLUME] != 0 && synthMode != SynthMode::FM) [[unlikely]] {
@@ -1412,7 +1493,15 @@ skipAutoRelease: {}
 		anythingInOscBuffer = true;
 	}
 
-	// Otherwise, clear the buffer
+	// Otherwise, if the first source is a drum synth with nothing out of the ordinary, it starts with that
+	else if (synthMode == SynthMode::SUBTRACTIVE && sound.sources[0].oscType == OscType::DRUM_SYNTH && !doingOscSync
+	         && (firstSourceDone = playPlainDrumSynth(*paramManager, oscBuffer, numSamples, overallPitchAdjust,
+	                                                  sourceAmplitudesNow[0], sourceAmplitudeIncrements[0]))
+	                != PlainDrumSynth::NO) {
+		anythingInOscBuffer = true;
+	}
+
+	// Or clear the buffer
 	else {
 		memset(oscBuffer, 0, channels * numSamples * sizeof(int32_t));
 	}
@@ -1434,12 +1523,16 @@ skipAutoRelease: {}
 
 	// Normal mode: subtractive / samples. We do each source first, for all unison
 	if (synthMode == SynthMode::SUBTRACTIVE) {
-		bool unisonPartBecameInactive = false;
+		bool unisonPartBecameInactive = firstSourceDone == PlainDrumSynth::OVER;
 
 		uint32_t oscSyncPhaseIncrement[kMaxNumVoicesUnison];
 
 		// First, render any mono sources, and note whether there are any stereo ones
-		for (int32_t s = 0; s < kNumSources; s++) {
+		// (With the first there already, there's mostly nothing more to do)
+		const int32_t firstSource = (firstSourceDone == PlainDrumSynth::NO) ? 0
+		                            : isTurnedUp(sound, 1, *paramManager)   ? 1
+		                                                                    : kNumSources;
+		for (int32_t s = firstSource; s < kNumSources; s++) {
 
 			uint32_t* getPhaseIncrements = nullptr;
 			bool getOutAfterGettingPhaseIncrements = false;
@@ -1464,10 +1557,17 @@ skipAutoRelease: {}
 			}
 
 			if (!sound.sources[s].renderInStereo(&sound, (SampleHolder*)guides[s].audioFileHolder)) {
-				renderBasicSource(sound, paramManager, s, oscBuffer, numSamples, false, sourceAmplitudesNow[s],
-				                  &unisonPartBecameInactive, overallPitchAdjust, (s == 1) && doingOscSync, oscSyncPos,
-				                  oscSyncPhaseIncrement, sourceAmplitudeIncrements[s], getPhaseIncrements,
-				                  getOutAfterGettingPhaseIncrements, sourceWaveIndexIncrements[s]);
+				if (sound.sources[s].oscType == OscType::BRIBERSAW && sound.numUnison == 1 && !doingOscSync) {
+					renderBribersaw(sound.sources[s], s, oscBuffer, numSamples, false, sourceAmplitudesNow[s],
+					                sourceAmplitudeIncrements[s], overallPitchAdjust);
+				}
+				else {
+					renderBasicSource(sound, paramManager, s, oscBuffer, numSamples, false, sourceAmplitudesNow[s],
+					                  &unisonPartBecameInactive, overallPitchAdjust, (s == 1) && doingOscSync,
+					                  oscSyncPos, oscSyncPhaseIncrement, sourceAmplitudeIncrements[s],
+					                  getPhaseIncrements, getOutAfterGettingPhaseIncrements,
+					                  sourceWaveIndexIncrements[s]);
+				}
 				anythingInOscBuffer = true;
 			}
 			else {
@@ -1496,6 +1596,11 @@ skipAutoRelease: {}
 			// increments and sync osc B to them just like the mono path above does.
 			for (int32_t s = 0; s < kNumSources; s++) {
 				if (sourcesToRenderInStereo & (1 << s)) {
+					if (sound.sources[s].oscType == OscType::BRIBERSAW && sound.numUnison == 1 && !doingOscSync) {
+						renderBribersaw(sound.sources[s], s, oscBuffer, numSamples, true, sourceAmplitudesNow[s],
+						                sourceAmplitudeIncrements[s], overallPitchAdjust);
+						continue;
+					}
 
 					uint32_t* getPhaseIncrements = ((s == 0) && doingOscSync) ? oscSyncPhaseIncrement : nullptr;
 					bool getOutAfterGettingPhaseIncrements =
@@ -1587,14 +1692,15 @@ skipAutoRelease: {}
 					amplitudeForRingMod = multiply_32x32_rshift32_rounded(amplitudeForRingMod, filterGain) << 4;
 				}
 
-				bool doingOscSyncThisOscillator = false;
-				int32_t s = 0;
-				goto cantBeDoingOscSyncForFirstOsc;
+				// Each source is rendered into its own spare buffer row: source 0 into row 3, source 1 into row 2. Only
+				// source 1 can be synced, and the osc sync renderer writes 4 samples at a time, so it can write up to 3
+				// samples past numSamples - with a full-size render, into the start of the next row. So source 1 goes
+				// first, into row 2, and source 0 then overwrites that spill when it renders row 3. (A synced source in
+				// row 3 would write past the end of spareRenderingBuffer.)
+				for (int32_t s = 1; s >= 0; s--) {
+					bool doingOscSyncThisOscillator = (s == 1) && doingOscSync;
+					int32_t* sourceBuffer = spareRenderingBuffer[3 - s];
 
-				for (; s < 2; s++) {
-					doingOscSyncThisOscillator = doingOscSync;
-
-cantBeDoingOscSyncForFirstOsc:
 					// Work out pulse width, from parameter. This has no effect if we're not actually using square
 					// waves, but just do it anyway, it's a simple calculation
 					int32_t pulseWidth =
@@ -1619,7 +1725,7 @@ cantBeDoingOscSyncForFirstOsc:
 						    .subLevel = source.bsSub,
 						    .subSquare = source.bsSubSquare,
 						};
-						bribersaw->render(spareRenderingBuffer[s + 2], nullptr, numSamples, settings, 0, 0, false);
+						bribersaw->renderPlain(sourceBuffer, numSamples, settings);
 						// Written at about 2^29 for a full saw: up to a stock saw's ring mod level
 						amplitudeForRingMod <<= 2;
 						continue;
@@ -1640,7 +1746,7 @@ cantBeDoingOscSyncForFirstOsc:
 						    .macro = static_cast<deluge::dsp::Chip::Macro>(source.chipMacro),
 						    .speed = source.chipSpeed,
 						};
-						chip->render(spareRenderingBuffer[s + 2], numSamples, settings, 0, 0, false);
+						chip->render(sourceBuffer, numSamples, settings, 0, 0, false);
 						// Written at about 2^29 for a full wave, as BRIBERSAW
 						amplitudeForRingMod <<= 2;
 						continue;
@@ -1653,11 +1759,11 @@ cantBeDoingOscSyncForFirstOsc:
 					                           ? static_cast<WaveTable*>(guides[s].audioFileHolder->audioFile)
 					                           : nullptr;
 
-					dsp::Oscillator::renderOsc(
-					    oscType, 0, spareRenderingBuffer[s + 2], spareRenderingBuffer[s + 2] + numSamples, numSamples,
-					    phaseIncrements[s], pulseWidth, &unisonParts[u].sources[s].oscPos, false, 0,
-					    doingOscSyncThisOscillator, oscSyncPos[u], phaseIncrements[0], sound.oscRetriggerPhase[s],
-					    sourceWaveIndexIncrements[s], sourceWaveIndexesLastTime[s], waveTable);
+					dsp::Oscillator::renderOsc(oscType, 0, sourceBuffer, sourceBuffer + numSamples, numSamples,
+					                           phaseIncrements[s], pulseWidth, &unisonParts[u].sources[s].oscPos, false,
+					                           0, doingOscSyncThisOscillator, oscSyncPos[u], phaseIncrements[0],
+					                           sound.oscRetriggerPhase[s], sourceWaveIndexIncrements[s],
+					                           sourceWaveIndexesLastTime[s], waveTable);
 
 					// Sine and triangle waves come out bigger in fixed-amplitude rendering (for arbitrary reasons), so
 					// we need to compensate
@@ -1670,8 +1776,8 @@ cantBeDoingOscSyncForFirstOsc:
 				}
 
 				int32_t* __restrict__ output = oscBuffer;
-				int32_t* __restrict__ input0 = spareRenderingBuffer[2];
-				int32_t* __restrict__ input1 = spareRenderingBuffer[3];
+				int32_t* __restrict__ input0 = spareRenderingBuffer[3]; // Source 0
+				int32_t* __restrict__ input1 = spareRenderingBuffer[2]; // Source 1
 
 				if (stereoUnison) {
 					int32_t const* const oscBufferEnd = oscBuffer + 2 * numSamples;
@@ -1805,10 +1911,7 @@ noModulatorsActive:
 carriersDone: {}
 				if (stereoUnison) {
 					// double up the temp buffer
-					for (int32_t i = 0; i < numSamples; i++) {
-						oscBuffer[(i << 1)] += multiply_32x32_rshift32(fmOscBuffer[i], unisonAmplitudeL) << 2;
-						oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(fmOscBuffer[i], unisonAmplitudeR) << 2;
-					}
+					dsp::addPannedMonoToStereo(oscBuffer, fmOscBuffer, numSamples, unisonAmplitudeL, unisonAmplitudeR);
 				}
 			}
 		}
@@ -1829,11 +1932,19 @@ skipUnisonPart: {}
 			dsp::foldBufferPolyApproximation(oscBuffer, oscBufferEnd, paramFinalValues[params::LOCAL_FOLD]);
 		}
 		// Filters
+		deluge::dsp::filter::lightStereo =
+		    synthMode == SynthMode::SUBTRACTIVE
+		    && (sound.sources[0].oscType == OscType::BRIBERSAW || sound.sources[1].oscType == OscType::BRIBERSAW);
 		filterSet.renderLongStereo(oscBuffer, oscBufferEnd, voiceFeedback);
+		deluge::dsp::filter::lightStereo = false;
 		deluge::dsp::drum_synth::broog::filterFm.numSamples = 0; // BROOG's FILTER MOD is this voice's alone
 
 		// No clipping
 		if (!sound.saturation.drive) {
+			if (saturatorChannels[0].prevHardness >= 0.f)
+			    [[unlikely]] { // It was on: don't let it come back in from an old sample
+				saturatorChannels.fill({});
+			}
 
 			int32_t const* __restrict__ oscBufferPos = oscBuffer; // For traversal
 			StereoSample* __restrict__ outputSample = (StereoSample*)soundBuffer;
@@ -1950,12 +2061,21 @@ skipUnisonPart: {}
 
 		// No clipping
 		if (!sound.saturation.drive) {
+			if (saturatorChannels[0].prevHardness >= 0.f)
+			    [[unlikely]] { // It was on: don't let it come back in from an old sample
+				saturatorChannels.fill({});
+			}
 			int32_t const* __restrict__ oscBufferPos = oscBuffer; // For traversal
 			int32_t* __restrict__ outputSample = soundBuffer;
 			int32_t overallOscAmplitudeNow = overallOscAmplitudeLastTime;
 
-			do {
-				int32_t output = *oscBufferPos;
+			if (synthMode != SynthMode::FM && !soundRenderingInStereo) {
+				deluge::dsp::block_ops::addAtRamp(oscBuffer, soundBuffer, numSamples, overallOscAmplitudeNow,
+				                                  overallOscillatorAmplitudeIncrement);
+				oscBufferPos = oscBufferEnd;
+			}
+			while (oscBufferPos != oscBufferEnd) {
+				int32_t output = *oscBufferPos++;
 
 				if (synthMode != SynthMode::FM) {
 					overallOscAmplitudeNow += overallOscillatorAmplitudeIncrement;
@@ -1975,7 +2095,7 @@ skipUnisonPart: {}
 					*outputSample += output;
 					outputSample++;
 				}
-			} while (++oscBufferPos != oscBufferEnd);
+			}
 		}
 
 		// Saturation with the new curves: apply the amplitude in place, saturate the block, then mix out
@@ -2332,18 +2452,18 @@ void Voice::renderFMWithFeedbackAdd(int32_t* bufferStart, int32_t numSamples, in
 // happening, which is exactly how it is currently.
 
 namespace {
-/// The controls a drum synth voice plays: each control's param as turned, automated or locked, plus every patch cable
-/// that reaches it in this voice (envelopes, LFOs, velocity, random, MPE, ...). The Patcher's final values for these
-/// params are made for the FM operators, so the cables are summed here instead, the same way for every control: a cable
-/// at 50 with its source at full moves a control 64 steps, from the centre to either end.
-deluge::dsp::drum_synth::DrumControls modulatedDrumControls(ParamManagerForTimeline& paramManager,
-                                                            std::span<const int32_t> sourceValues) {
-	using deluge::dsp::drum_synth::DrumControls;
-	DrumControls controls = deluge::dsp::drum_synth::readDrumControls(*paramManager.getPatchedParamSet());
-	PatchCableSet& cables = *paramManager.getPatchCableSet();
-	const Destination* destination = cables.destinations[GLOBALITY_LOCAL];
+/// Read what a drum synth sound's voices share in this render: each control's param as turned, automated or locked, and
+/// which of them patch cables reach
+[[gnu::noinline]] void readSoundRender(deluge::dsp::drum_synth::SoundRender& now,
+                                       ParamManagerForTimeline& paramManager) {
+	now.ready = true;
+	now.generation.fill(0);
+	now.controls = deluge::dsp::drum_synth::readDrumControls(*paramManager.getPatchedParamSet());
+	now.numCabled = 0;
+	now.cabledSlots = 0;
+	const Destination* destination = paramManager.getPatchCableSet()->destinations[GLOBALITY_LOCAL];
 	if (destination == nullptr) {
-		return controls;
+		return;
 	}
 	for (; destination->sources != 0u; destination++) {
 		if (!destination->destinationParamDescriptor.isJustAParam()) {
@@ -2351,21 +2471,337 @@ deluge::dsp::drum_synth::DrumControls modulatedDrumControls(ParamManagerForTimel
 		}
 		const int32_t slot =
 		    deluge::dsp::drum_synth::drumSlotForParam(destination->destinationParamDescriptor.getJustTheParam());
-		if (slot < 0) {
+		if (slot < 0 || now.numCabled >= now.cabled.size()) {
 			continue;
 		}
-		int64_t total = controls.values[slot];
-		for (int32_t c = destination->firstCable; c < destination->endCable; c++) {
+		now.cabled[now.numCabled++] = {static_cast<uint8_t>(slot), destination->firstCable, destination->endCable};
+		now.cabledSlots |= 1u << slot;
+	}
+}
+
+/// The controls as one voice plays them: plus every patch cable that reaches them in it (envelopes, LFOs, velocity,
+/// random, MPE, ...). The Patcher's final values for these params are made for the FM operators, so the cables are
+/// summed here instead, the same way for every control: a cable at 50 with its source at full moves a control 64 steps,
+/// from the centre to either end.
+[[gnu::noinline]] deluge::dsp::drum_synth::DrumControls withCables(const deluge::dsp::drum_synth::SoundRender& now,
+                                                                   ParamManagerForTimeline& paramManager,
+                                                                   std::span<const int32_t> sourceValues,
+                                                                   std::span<const int32_t> globalSourceValues) {
+	deluge::dsp::drum_synth::DrumControls controls = now.controls;
+	PatchCableSet& cables = *paramManager.getPatchCableSet();
+	for (uint32_t i = 0; i < now.numCabled; i++) {
+		const auto& [slot, firstCable, endCable] = now.cabled[i];
+		// The control's own value and the cables', each 2 bits down, so whole numbers of 32 bits hold the sum
+		int32_t total = controls.values[slot] >> 2;
+		for (int32_t c = firstCable; c < endCable; c++) {
 			PatchCable& cable = cables.patchCables[c];
-			const int32_t source = cable.toPolarity(sourceValues[util::to_underlying(cable.from)]);
-			total += int64_t{cable.applyRangeAdjustment(multiply_32x32_rshift32(source, cable.param.getCurrentValue()))}
-			         << 2;
+			// Those of the whole sound may have moved with nothing here to patch
+			const int32_t source =
+			    cable.toPolarity((cable.from < kFirstLocalSource) ? globalSourceValues[util::to_underlying(cable.from)]
+			                                                      : sourceValues[util::to_underlying(cable.from)]);
+			total = add_saturate(
+			    total, cable.applyRangeAdjustment(multiply_32x32_rshift32(source, cable.param.getCurrentValue())));
 		}
-		controls.values[slot] = static_cast<int32_t>(std::clamp<int64_t>(total, INT32_MIN, INT32_MAX));
+		controls.values[slot] = lshiftAndSaturate<2>(total);
 	}
 	return controls;
 }
 } // namespace
+
+/// One of the synths' voices (isSynthEngine()), added to the buffer
+[[gnu::always_inline]] inline void Voice::playSynthEngine(ParamManagerForTimeline& paramManager, int32_t s,
+                                                          const deluge::dsp::drum_synth::Patch& patch,
+                                                          deluge::dsp::drum_synth::Voice& drumVoice, int32_t* buffer,
+                                                          int32_t numSamples, uint32_t phaseIncrement,
+                                                          int32_t amplitude, int32_t amplitudeIncrement) {
+	deluge::dsp::drum_synth::SoundRender& now = deluge::dsp::drum_synth::soundRender;
+	if (!now.ready) [[unlikely]] {
+		readSoundRender(now, paramManager);
+	}
+	drumVoice.setPolyModEnvelope(sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)]);
+	if (now.numCabled == 0) [[likely]] {
+		drumVoice.renderSynth(patch, now, s, now.controls, buffer, numSamples, phaseIncrement, amplitude,
+		                      amplitudeIncrement);
+	}
+	else {
+		drumVoice.renderSynth(patch, now, s, withCables(now, paramManager, sourceValues, sound.globalSourceValues),
+		                      buffer, numSamples, phaseIncrement, amplitude, amplitudeIncrement);
+	}
+}
+
+/// One part's DRUM_SYNTH, added to the buffer. False if it's over: its engine has finished, or it never had one.
+[[gnu::noinline]] bool Voice::playDrumSynth(ParamManagerForTimeline& paramManager, int32_t s,
+                                            VoiceUnisonPartSource& part, int32_t* buffer, int32_t numSamples,
+                                            uint32_t phaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
+	namespace ds = deluge::dsp::drum_synth;
+	ds::Voice* const drumVoice = part.drumVoice;
+	// Switched to a drum synth while this note was already going: it has no engine, so it stops
+	if (drumVoice == nullptr) {
+		return false;
+	}
+	const bool timing = deluge::cpu_meter::timingDrumVoice();
+	const uint32_t startTicks = timing ? getSystemTicks() : 0;
+	const ds::Patch& patch = sound.sources[s].drumPatch();
+
+	if (ds::isSynthEngine(patch.engine())) {
+		playSynthEngine(paramManager, s, patch, *drumVoice, buffer, numSamples, phaseIncrement, amplitude,
+		                amplitudeIncrement);
+	}
+	else if (!drumVoice->renderAhead(patch, buffer, numSamples, amplitude, amplitudeIncrement)) {
+		ds::SoundRender& now = ds::soundRender;
+		if (!now.ready) {
+			readSoundRender(now, paramManager);
+		}
+		if (now.numCabled == 0) {
+			drumVoice->render(patch, now.controls, buffer, numSamples, phaseIncrement, amplitude, amplitudeIncrement);
+		}
+		else {
+			drumVoice->render(patch, withCables(now, paramManager, sourceValues, sound.globalSourceValues), buffer,
+			                  numSamples, phaseIncrement, amplitude, amplitudeIncrement);
+		}
+	}
+
+	if (timing) {
+		deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), numSamples);
+	}
+	// The XIA engines have their own amp envelope: once it's done, so is this part of the voice
+	return !drumVoice->finished();
+}
+
+/// Starts the (empty) oscillator buffer with the first source, a drum synth, if it's one part that's turned up: most of
+/// what renderBasicSource() does is finding that out. NO, and nothing done, if it isn't.
+[[gnu::noinline]] Voice::PlainDrumSynth Voice::playPlainDrumSynth(ParamManagerForTimeline& paramManager,
+                                                                  int32_t* buffer, int32_t numSamples,
+                                                                  int32_t overallPitchAdjust, int32_t amplitude,
+                                                                  int32_t amplitudeIncrement) {
+	if (sound.numUnison != 1 || !isTurnedUp(sound, 0, paramManager)) {
+		return PlainDrumSynth::NO;
+	}
+	VoiceUnisonPartSource& part = unisonParts[0].sources[0];
+	const deluge::dsp::drum_synth::Patch& patch = sound.sources[0].drumPatch();
+	const bool isSynth = deluge::dsp::drum_synth::isSynthEngine(patch.engine());
+	if (!isSynth && putMadeAhead(part, patch, buffer, numSamples, amplitude, amplitudeIncrement)) {
+		return PlainDrumSynth::DONE;
+	}
+	memset(buffer, 0, numSamples * sizeof(int32_t));
+	uint32_t phaseIncrement = part.phaseIncrementStoredValue;
+	if (!part.active || !adjustPitch(phaseIncrement, overallPitchAdjust)
+	    || !adjustPitch(phaseIncrement, paramFinalValues[params::LOCAL_OSC_A_PITCH_ADJUST])) {
+		return PlainDrumSynth::DONE;
+	}
+	bool stillGoing;
+	if (isSynth && part.drumVoice != nullptr) [[likely]] {
+		const bool timing = deluge::cpu_meter::timingDrumVoice();
+		const uint32_t startTicks = timing ? getSystemTicks() : 0;
+		playSynthEngine(paramManager, 0, patch, *part.drumVoice, buffer, numSamples, phaseIncrement, amplitude,
+		                amplitudeIncrement);
+		if (timing) {
+			deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), numSamples);
+		}
+		stillGoing = !part.drumVoice->finished();
+	}
+	else {
+		stillGoing =
+		    playDrumSynth(paramManager, 0, part, buffer, numSamples, phaseIncrement, amplitude, amplitudeIncrement);
+	}
+	if (!stillGoing) {
+		part.unassign(false);
+		return PlainDrumSynth::OVER;
+	}
+	return PlainDrumSynth::DONE;
+}
+
+Voice::StraightResult Voice::renderStraight(ModelStackWithSoundFlags* modelStack, const Straight& to,
+                                            int32_t externalPitchAdjust) {
+	namespace ds = deluge::dsp::drum_synth;
+	VoiceUnisonPartSource& part = unisonParts[0].sources[0];
+	const ds::Patch& patch = sound.sources[0].drumPatch();
+	// The first render of a note, and any with something else going on, are render()'s
+	if (!doneFirstRender || previouslyIgnoredNoteOff || !part.active || part.drumVoice == nullptr
+	    || !part.drumVoice->isGoing(patch) || filterSet.isOn() || portaEnvelopePos < 8388608
+	    || saturatorChannels[0].prevHardness >= 0.f
+	    || (expressionSourcesCurrentlySmoothing | expressionSourcesFinalValueChanged).any()
+	    || paramFinalValues[params::LOCAL_NOISE_VOLUME] != 0 || paramFinalValues[params::LOCAL_FOLD] > 0
+	    || ((sound.lpfMode == FilterMode::TRANSISTOR_24DB) ? !lpfIsOpen()
+	                                                       : paramFinalValues[params::LOCAL_VOICE_FEEDBACK] > 0)) {
+		return StraightResult::NO;
+	}
+	ds::Voice& drumVoice = *part.drumVoice;
+	std::array<int32_t, kNumSources> levels;
+	const bool hasFilters = sound.hasFilters();
+	if (hasFilters) {
+		// (FilterSet::setConfig()'s with both off)
+		const int32_t filterGain = multiply_32x32_rshift32(sound.volumeNeutralValueForUnison << 1, kFilterSetGainAdjust)
+		                           << 1;
+		if (filterGain != filterGainLastTime) {
+			return StraightResult::NO;
+		}
+		for (int32_t s = 0; s < kNumSources; s++) {
+			levels[s] = multiply_32x32_rshift32_rounded(paramFinalValues[params::LOCAL_OSC_A_VOLUME + s], filterGain);
+		}
+	}
+	else {
+		for (int32_t s = 0; s < kNumSources; s++) {
+			levels[s] = paramFinalValues[params::LOCAL_OSC_A_VOLUME + s] >> 4;
+		}
+	}
+	// The envelope's level and one other may move at once, not all three
+	if (levels[0] != sourceAmplitudesLastTime[0] && to.volumeTo != to.volumeFrom) {
+		return StraightResult::NO;
+	}
+	const bool enoughMade = drumVoice.hasMade(to.numSamples);
+	uint32_t phaseIncrement = part.phaseIncrementStoredValue;
+	if (!enoughMade) {
+		if (!adjustPitch(phaseIncrement,
+		                 bentPitch(*(ParamManagerForTimeline*)modelStack->paramManager, externalPitchAdjust))
+		    || !adjustPitch(phaseIncrement, paramFinalValues[params::LOCAL_OSC_A_PITCH_ADJUST])) {
+			return StraightResult::NO;
+		}
+	}
+	if (!ds::Voice::Mix::fits(sourceAmplitudesLastTime[0], to.volumeFrom)
+	    || !ds::Voice::Mix::fits(levels[0], to.volumeTo)) {
+		return StraightResult::NO;
+	}
+
+	// From here on it's done
+	int32_t& envelopeValue = sourceValues[util::to_underlying(PatchSource::ENVELOPE_0)];
+	const uint32_t sustain = paramFinalValues[params::LOCAL_ENV_0_SUSTAIN];
+	if (!envelopes[0].isHolding(envelopeValue, sustain)) {
+		int32_t release = paramFinalValues[params::LOCAL_ENV_0_RELEASE];
+		if (overrideAmplitudeEnvelopeReleaseRate != 0) {
+			release = overrideAmplitudeEnvelopeReleaseRate;
+		}
+		envelopeValue = envelopes[0].render(to.numSamples, paramFinalValues[params::LOCAL_ENV_0_ATTACK],
+		                                    paramFinalValues[params::LOCAL_ENV_0_DECAY], sustain, release,
+		                                    decayTableSmall8, patch.get(ds::Patch::SNAPPY_DECAY) != 0);
+	}
+	bool over = envelopes[0].state == EnvelopeStage::OFF
+	            || (envelopes[0].state > EnvelopeStage::DECAY && envelopeValue == std::numeric_limits<int32_t>::min());
+	const int32_t overall = lshiftAndSaturate<2>(
+	    multiply_32x32_rshift32(paramFinalValues[params::LOCAL_VOLUME], (envelopeValue >> 1) + 1073741824));
+
+	// All the levels as one gain
+	const int32_t levelsNow = ds::Voice::Mix::together(levels[0], to.volumeTo);
+	ds::Voice::Mix mix{.out = to.out, .stereo = to.stereo, .gain = 0};
+	if (overall == overallOscAmplitudeLastTime && levels[0] == sourceAmplitudesLastTime[0]
+	    && to.volumeTo == to.volumeFrom) {
+		mix.gain = ds::Voice::Mix::gainAt(levelsNow, overall);
+	}
+	else {
+		mix.go(ds::Voice::Mix::together(sourceAmplitudesLastTime[0], to.volumeFrom), overallOscAmplitudeLastTime,
+		       levelsNow, overall, to.numSamples);
+	}
+	const bool timing = deluge::cpu_meter::timingDrumVoice();
+	const uint32_t startTicks = timing ? getSystemTicks() : 0;
+	if (enoughMade) {
+		drumVoice.mix(mix, to.numSamples);
+	}
+	else {
+		ParamManagerForTimeline& paramManager = *(ParamManagerForTimeline*)modelStack->paramManager;
+		ds::SoundRender& now = ds::soundRender;
+		if (!now.ready) {
+			readSoundRender(now, paramManager);
+		}
+		if (now.numCabled == 0) {
+			drumVoice.mixOn(patch, now.controls, phaseIncrement, mix, to.numSamples);
+		}
+		else {
+			drumVoice.mixOn(patch, withCables(now, paramManager, sourceValues, sound.globalSourceValues),
+			                phaseIncrement, mix, to.numSamples);
+		}
+	}
+	if (timing) {
+		deluge::cpu_meter::addDrumVoice(startTicks, getSystemTicks(), to.numSamples);
+	}
+	if (drumVoice.finished()) {
+		part.unassign(false);
+		over = over || areAllUnisonPartsInactive(*modelStack);
+	}
+
+	// As render() leaves them, for when it's next
+	for (int32_t s = 0; s < kNumSources; s++) {
+		sourceAmplitudesLastTime[s] = levels[s];
+		sourceWaveIndexesLastTime[s] = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s];
+	}
+	for (int32_t m = 0; m < kNumModulators; m++) {
+		modulatorAmplitudeLastTime[m] = paramFinalValues[params::LOCAL_MODULATOR_0_VOLUME + m];
+	}
+	overallOscAmplitudeLastTime = overall;
+	return over ? StraightResult::OVER : StraightResult::DONE;
+}
+
+/// BROPHET's poly mod reads envelope 2 whether or not anything is patched to it, so if nothing is, it's rendered here.
+/// While POLY MOD's envelope knob is down nobody hears it, so its decay leaves the curve. Once it holds there's nothing
+/// to do
+[[gnu::noinline]] void Voice::renderPolyModEnvelope(ParamManagerForTimeline& paramManager, int32_t numSamples) {
+	namespace ds = deluge::dsp::drum_synth;
+	Envelope& envelope = envelopes[1];
+	int32_t& value = sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)];
+	constexpr uint32_t kBit = 1u << util::to_underlying(PatchSource::ENVELOPE_1);
+	if ((paramManager.getPatchCableSet()->sourcesPatchedToAnything[GLOBALITY_LOCAL] & kBit) != 0) {
+		return; // It's rendered like any other
+	}
+	ds::SoundRender& now = ds::soundRender;
+	if (!now.ready) {
+		readSoundRender(now, paramManager);
+	}
+	constexpr int32_t kSlot = ds::DrumControls::BROPHET_PM_ENV;
+	const bool heard =
+	    now.controls.values[kSlot] > ds::DrumControls::fromValue(0) || (now.cabledSlots & (1u << kSlot)) != 0;
+	const uint32_t decay = paramFinalValues[params::LOCAL_ENV_1_DECAY];
+	const uint32_t sustain = paramFinalValues[params::LOCAL_ENV_1_SUSTAIN];
+	if ((!heard && envelope.decayUnheard(numSamples, decay, sustain)) || envelope.isHolding(value, sustain)) {
+		return;
+	}
+	value = envelope.render(numSamples, paramFinalValues[params::LOCAL_ENV_1_ATTACK], decay, sustain,
+	                        paramFinalValues[params::LOCAL_ENV_1_RELEASE], decayTableSmall8);
+}
+
+[[gnu::always_inline]] inline void Voice::playBribersaw(const Source& source, int32_t s, VoiceUnisonPartSource& part,
+                                                        int32_t* oscBuffer, int32_t numSamples, bool stereoBuffer,
+                                                        int32_t amplitude, int32_t amplitudeIncrement,
+                                                        uint32_t phaseIncrement, int32_t amplitudeL,
+                                                        int32_t amplitudeR) {
+	// Stock osc sync doesn't apply to it. Its phase still moves on, for an osc synced to it
+	part.oscPos += phaseIncrement * static_cast<uint32_t>(numSamples);
+	deluge::dsp::Bribersaw* bribersaw = part.getBribersaw();
+	if (bribersaw == nullptr) {
+		return;
+	}
+	const deluge::dsp::Bribersaw::Settings settings{
+	    .phaseIncrement = phaseIncrement,
+	    .waveIndex = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s],
+	    .pulseWidth = (uint32_t)lshiftAndSaturate<1>(paramFinalValues[params::LOCAL_OSC_A_PHASE_WIDTH + s]),
+	    .shift = paramFinalValues[params::LOCAL_CARRIER_0_FEEDBACK + s],
+	    .density = source.bsDensity,
+	    .width = source.bsWidth,
+	    .subLevel = source.bsSub,
+	    .subSquare = source.bsSubSquare,
+	};
+	if (!stereoBuffer) {
+		bribersaw->renderMono(oscBuffer, numSamples, settings, amplitude, amplitudeIncrement);
+	}
+	else {
+		// Its own left and right, spread by WIDTH
+		bribersaw->renderStereo(oscBuffer, numSamples, settings, amplitude, amplitudeIncrement, amplitudeL, amplitudeR);
+	}
+}
+
+/// All renderBasicSource() does for a BRIBERSAW with no unison and no osc sync about: most of a note's cost there was
+/// finding that out, twice for two of them
+[[gnu::noinline]] void Voice::renderBribersaw(const Source& source, int32_t s, int32_t* oscBuffer, int32_t numSamples,
+                                              bool stereoBuffer, int32_t amplitude, int32_t amplitudeIncrement,
+                                              int32_t overallPitchAdjust) {
+	VoiceUnisonPartSource& part = unisonParts[0].sources[s];
+	uint32_t phaseIncrement = part.phaseIncrementStoredValue;
+	if (!part.active || !adjustPitch(phaseIncrement, overallPitchAdjust)
+	    || !adjustPitch(phaseIncrement, paramFinalValues[params::LOCAL_OSC_A_PITCH_ADJUST + s])) {
+		return;
+	}
+	constexpr int32_t kMiddle = 1073741823; // (as shouldDoPanning())
+	playBribersaw(source, s, part, oscBuffer, numSamples, stereoBuffer, amplitude, amplitudeIncrement, phaseIncrement,
+	              kMiddle, kMiddle);
+}
 
 void Voice::renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManager, int32_t s,
                               int32_t* __restrict__ oscBuffer, int32_t numSamples, bool stereoBuffer,
@@ -2406,8 +2842,12 @@ void Voice::renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManage
 		}
 		const int64_t offsetMoved = (int64_t)currentOffset - lastAppliedStartOffset[s];
 		const bool offsetGone = currentOffset == 0 && lastAppliedStartOffset[s] != 0;
-		if ((offsetGone || offsetMoved >= kReseekStep || offsetMoved <= -kReseekStep)
-		    && startOffsetSettleSamples[s] <= 0) {
+		const bool reseekDue = (offsetGone || offsetMoved >= kReseekStep || offsetMoved <= -kReseekStep)
+		                       && startOffsetSettleSamples[s] <= 0;
+		// The jump clicks, so fade out for it and back in after, 1.5 ms each
+		startOffsetSeekPending[s] = startOffsetSeekPending[s] || reseekDue;
+		if (startOffsetSeekPending[s] && startOffsetFadeLevel[s] == 0) {
+			startOffsetSeekPending[s] = false;
 			startOffsetSettleSamples[s] = kReseekInterval;
 			// Save old start position to compute the byte shift
 			uint32_t oldStartByte = guides[s].startPlaybackAtByte;
@@ -2481,6 +2921,17 @@ void Voice::renderBasicSource(Sound& sound, ParamManagerForTimeline* paramManage
 				}
 			}
 			lastAppliedStartOffset[s] = currentOffset;
+		}
+		if (startOffsetSeekPending[s] || startOffsetFadeLevel[s] != kStartOffsetFade) {
+			const int32_t level = startOffsetFadeLevel[s];
+			const int32_t nextLevel = startOffsetSeekPending[s]
+			                              ? std::max<int32_t>(level - numSamples, 0)
+			                              : std::min<int32_t>(level + numSamples, kStartOffsetFade);
+			const int32_t endAmplitude =
+			    ((sourceAmplitude + amplitudeIncrement * numSamples) / kStartOffsetFade) * nextLevel;
+			sourceAmplitude = (sourceAmplitude / kStartOffsetFade) * level;
+			amplitudeIncrement = (endAmplitude - sourceAmplitude) / numSamples;
+			startOffsetFadeLevel[s] = nextLevel;
 		}
 	}
 
@@ -2736,7 +3187,8 @@ dontUseCache: {}
 				// for now settle for "don't pay what you don't use", i e no extra copies/maths
 				// if you don't use unison stereo on a sample - bfredl
 				renderBuffer = spareRenderingBuffer[2]; // note: 2 and 3 are used
-				memset(renderBuffer, 0, 2 * SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+				// Only clear what render() can touch: numSamples frames, rounded up to a vector of 4
+				memset(renderBuffer, 0, numChannels * ((numSamples + 3) & ~3) * sizeof(int32_t));
 			}
 
 			// We no longer do caching when there's just time stretching with no pitch adjustment, because the time
@@ -2755,18 +3207,10 @@ dontUseCache: {}
 
 			if (stereoUnison) {
 				if (numChannels == 2) {
-					// TODO: society if renderBasicSource() took a StereoSample[] buffer already
-					for (int32_t i = 0; i < numSamples; i++) {
-						oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[(i << 1)], amplitudeL) << 2;
-						oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[(i << 1) + 1], amplitudeR) << 2;
-					}
+					dsp::addPannedStereoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 				}
 				else {
-					// TODO: if render buffer was typed we could use addPannedMono()
-					for (int32_t i = 0; i < numSamples; i++) {
-						oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[i], amplitudeL) << 2;
-						oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[i], amplitudeR) << 2;
-					}
+					dsp::addPannedMonoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 				}
 			}
 
@@ -2830,10 +3274,7 @@ dontUseCache: {}
 					source->livePitchShifter->render(renderBuffer, numSamples, phaseIncrement, sourceAmplitude,
 					                                 amplitudeIncrement, interpolationBufferSize);
 
-					for (int32_t i = 0; i < numSamples; i++) {
-						oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[i], amplitudeL) << 2;
-						oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[i], amplitudeR) << 2;
-					}
+					dsp::addPannedMonoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 				}
 				else {
 					source->livePitchShifter->render(oscBuffer, numSamples, phaseIncrement, sourceAmplitude,
@@ -2979,82 +3420,25 @@ dontUseCache: {}
 			}
 		}
 		else if (sound.sources[s].oscType == OscType::DRUM_SYNTH) {
-			deluge::dsp::drum_synth::Voice* drumVoice = unisonParts[u].sources[s].drumVoice;
-			// Switched to a drum synth while this note was already going: it has no engine, so it stops
-			if (drumVoice == nullptr) {
-				goto instantUnassign;
-			}
-			const bool timing = deluge::cpu_meter::timingVoices();
-			uint32_t startTicks = timing ? getSystemTicks() : 0;
-
 			int32_t* renderBuffer = oscBuffer;
 			if (stereoBuffer) {
 				renderBuffer = spareRenderingBuffer[2];
 				memset(renderBuffer, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
 			}
-
-			drumVoice->setPolyModEnvelope(sourceValues[util::to_underlying(PatchSource::ENVELOPE_1)]);
-			drumVoice->render(sound.sources[s].drumPatch(), modulatedDrumControls(*paramManager, sourceValues),
-			                  renderBuffer, numSamples, phaseIncrement, sourceAmplitude, amplitudeIncrement);
-
+			const bool stillGoing = playDrumSynth(*paramManager, s, unisonParts[u].sources[s], renderBuffer, numSamples,
+			                                      phaseIncrement, sourceAmplitude, amplitudeIncrement);
 			if (stereoBuffer) {
-				for (int32_t i = 0; i < numSamples; i++) {
-					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[i], amplitudeL) << 2;
-					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[i], amplitudeR) << 2;
-				}
+				dsp::addPannedMonoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 			}
-
-			if (timing) {
-				deluge::cpu_meter::drumSynth.add(startTicks, getSystemTicks(), numSamples);
-			}
-
-			// The XIA engines have their own amp envelope: once it's done, so is this part of the voice
-			if (drumVoice->finished()) {
+			if (!stillGoing) {
 				goto instantUnassign;
 			}
 
 			// Or BRIBERSAW
 		}
 		else if (sound.sources[s].oscType == OscType::BRIBERSAW) {
-			// Stock osc sync doesn't apply to it. Its phase still moves on, for an osc synced to it
-			unisonParts[u].sources[s].oscPos += phaseIncrement * static_cast<uint32_t>(numSamples);
-			deluge::dsp::Bribersaw* bribersaw = unisonParts[u].sources[s].getBribersaw();
-			if (bribersaw == nullptr) {
-				continue;
-			}
-
-			const Source& source = sound.sources[s];
-			const deluge::dsp::Bribersaw::Settings settings{
-			    .phaseIncrement = phaseIncrement,
-			    .waveIndex = paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s],
-			    .pulseWidth = (uint32_t)lshiftAndSaturate<1>(paramFinalValues[params::LOCAL_OSC_A_PHASE_WIDTH + s]),
-			    .shift = paramFinalValues[params::LOCAL_CARRIER_0_FEEDBACK + s],
-			    .density = source.bsDensity,
-			    .width = source.bsWidth,
-			    .subLevel = source.bsSub,
-			    .subSquare = source.bsSubSquare,
-			};
-
-			if (!stereoBuffer) {
-				bribersaw->render(oscBuffer, nullptr, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
-			}
-			else {
-				// WIDTH: its own left and right, else one channel panned like the other oscs
-				int32_t* renderL = spareRenderingBuffer[2];
-				int32_t* renderR = (source.bsWidth != 0) ? spareRenderingBuffer[3] : nullptr;
-				memset(renderL, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
-				if (renderR != nullptr) {
-					memset(renderR, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
-				}
-				bribersaw->render(renderL, renderR, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
-				if (renderR == nullptr) {
-					renderR = renderL;
-				}
-				for (int32_t i = 0; i < numSamples; i++) {
-					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderL[i], amplitudeL) << 2;
-					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderR[i], amplitudeR) << 2;
-				}
-			}
+			playBribersaw(sound.sources[s], s, unisonParts[u].sources[s], oscBuffer, numSamples, stereoBuffer,
+			              sourceAmplitude, amplitudeIncrement, phaseIncrement, amplitudeL, amplitudeR);
 
 			// Or CHIP
 		}
@@ -3086,10 +3470,7 @@ dontUseCache: {}
 				int32_t* render = spareRenderingBuffer[2];
 				memset(render, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
 				chip->render(render, numSamples, settings, sourceAmplitude, amplitudeIncrement, true);
-				for (int32_t i = 0; i < numSamples; i++) {
-					oscBuffer[(i << 1)] += multiply_32x32_rshift32(render[i], amplitudeL) << 2;
-					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(render[i], amplitudeR) << 2;
-				}
+				dsp::addPannedMonoToStereo(oscBuffer, render, numSamples, amplitudeL, amplitudeR);
 			}
 
 			// Or regular wave
@@ -3116,7 +3497,8 @@ dontUseCache: {}
 
 			if (stereoBuffer) {
 				renderBuffer = spareRenderingBuffer[2];
-				memset(renderBuffer, 0, SSI_TX_BUFFER_NUM_SAMPLES * sizeof(int32_t));
+				// renderOsc() accumulates in vectors of 4, so clear numSamples rounded up to that
+				memset(renderBuffer, 0, ((numSamples + 3) & ~3) * sizeof(int32_t));
 			}
 
 			int32_t* oscBufferEnd =
@@ -3139,11 +3521,7 @@ dontUseCache: {}
 			                           sourceWaveIndexesLastTime[s], waveTable);
 
 			if (stereoBuffer) {
-				// TODO: if render buffer was typed we could use addPannedMono()
-				for (int32_t i = 0; i < numSamples; i++) {
-					oscBuffer[(i << 1)] += multiply_32x32_rshift32(renderBuffer[i], amplitudeL) << 2;
-					oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(renderBuffer[i], amplitudeR) << 2;
-				}
+				dsp::addPannedMonoToStereo(oscBuffer, renderBuffer, numSamples, amplitudeL, amplitudeR);
 			}
 		}
 	}

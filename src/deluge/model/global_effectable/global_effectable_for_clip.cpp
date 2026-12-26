@@ -16,6 +16,7 @@
  */
 
 #include "model/global_effectable/global_effectable_for_clip.h"
+#include "dsp/block_ops.h"
 #include "definitions.h"
 #include "definitions_cxx.hpp"
 #include "dsp/granular/GranularProcessor.h"
@@ -62,8 +63,9 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	// Process FX and stuff. For kits, stutter happens before reverb send
 	// The >>1 is to make up for the fact that we've got the preset default to effect a multiplication of 2 already (the
 	// maximum multiplication would be 4)
-	int32_t a = cableToLinearParamShortcut(unpatchedParams->getValue(params::UNPATCHED_VOLUME));
-	int32_t volumeAdjustment = getFinalParameterValueVolume(134217728, a) >> kClipVolumeAdjustmentShift;
+	int32_t volumeAdjustment = conversions.volume(unpatchedParams->getValue(params::UNPATCHED_VOLUME), [](int32_t v) {
+		return getFinalParameterValueVolume(134217728, cableToLinearParamShortcut(v)) >> kClipVolumeAdjustmentShift;
+	});
 
 	int32_t volumePostFX = volumeAdjustment;
 
@@ -76,7 +78,8 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	int32_t reverbAmountAdjustForDrums = multiply_32x32_rshift32_rounded(reverbAmountAdjust, volumeAdjustment) << 5;
 
 	int32_t pitchAdjust =
-	    getFinalParameterValueExp(kMaxSampleValue, unpatchedParams->getValue(params::UNPATCHED_PITCH_ADJUST) >> 3);
+	    conversions.pitchAdjust(unpatchedParams->getValue(params::UNPATCHED_PITCH_ADJUST),
+	                            [](int32_t v) { return getFinalParameterValueExp(kMaxSampleValue, v >> 3); });
 
 	alignas(CACHE_LINE_SIZE) StereoSample global_effectable_memory[SSI_TX_BUFFER_NUM_SAMPLES];
 	memset(global_effectable_memory, 0, sizeof(StereoSample) * output.size());
@@ -159,6 +162,11 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 			                   global_effectable_audio.size(), saturatorChannels[0], saturatorChannels[1]);
 		}
 	}
+	else {
+		if (saturatorChannels[0].prevHardness >= 0.f) [[unlikely]] { // It was on: don't let it come back in from an old sample
+			saturatorChannels.fill({});
+		}
+	}
 
 	if (renderedLastTime) {
 		// Render filters
@@ -189,7 +197,7 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	}
 
 	// Add the global effectable data to the output
-	std::ranges::transform(global_effectable_audio, output, output.begin(), std::plus{});
+	deluge::dsp::block_ops::add(global_effectable_audio.data(), output.data(), static_cast<int32_t>(output.size()));
 
 	postReverbVolumeLastTime = postReverbVolume;
 

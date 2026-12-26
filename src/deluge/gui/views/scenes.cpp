@@ -966,7 +966,7 @@ bool Scenes::knobTurned(ModelStackWithAutoParam* modelStack, int32_t whichModEnc
 		bool riding = deluge::affect_all::affectAll.covers(target.clip);
 		int32_t from = riding ? modelStack->autoParam->getCurrentValue() : held->base;
 		int32_t knobPos = modelStack->paramCollection->paramValueToKnobPos(from, modelStack);
-		int32_t newKnobPos = view.calculateKnobPosForModEncoderTurn(target.kind, knobPos, offset);
+		int32_t newKnobPos = view.calculateKnobPosForModEncoderTurn(modelStack, knobPos, offset);
 		view.displayModEncoderValuePopup(target.kind, target.paramId, newKnobPos);
 		if (newKnobPos != knobPos) {
 			int32_t newValue = modelStack->paramCollection->knobPosToParamValue(newKnobPos, modelStack);
@@ -1008,7 +1008,7 @@ bool Scenes::lockFromKnob(int32_t scene, ModelStackWithAutoParam* modelStack, Ta
 	Lock* lock = findLock(scene, target);
 	int32_t from = (lock != nullptr) ? lock->value : modelStack->autoParam->getCurrentValue();
 	int32_t knobPos = modelStack->paramCollection->paramValueToKnobPos(from, modelStack);
-	newKnobPos = view.calculateKnobPosForModEncoderTurn(target.kind, knobPos, offset);
+	newKnobPos = view.calculateKnobPosForModEncoderTurn(modelStack, knobPos, offset);
 	int32_t newValue =
 	    (newKnobPos == knobPos) ? from : modelStack->paramCollection->knobPosToParamValue(newKnobPos, modelStack);
 

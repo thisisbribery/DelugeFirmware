@@ -51,21 +51,25 @@ inline constexpr std::array<std::pair<int32_t, int32_t>, 4> kDrumSynthEnvelope2{
 }};
 
 inline DrumControls readDrumControls(PatchedParamSet& params) {
-	DrumControls controls;
-	for (int32_t i = 0; i < DrumControls::NUM_SLOTS; i++) {
-		controls.values[i] = params.getValue(kDrumControlParams[i]);
-	}
-	return controls;
+	// Unrolled, and straight into place: every drum synth voice does this in every buffer
+	return [&]<size_t... kSlot>(std::index_sequence<kSlot...>) {
+		return DrumControls{{params.getValue(kDrumControlParams[kSlot])...}};
+	}(std::make_index_sequence<DrumControls::NUM_SLOTS>{});
 }
 
 /// The slot a patched param carries, or -1
 inline int32_t drumSlotForParam(int32_t p) {
-	for (int32_t i = 0; i < DrumControls::NUM_SLOTS; i++) {
-		if (kDrumControlParams[i] == p) {
-			return i;
+	// A table: every drum synth voice asks once per patch cable per buffer
+	constexpr int32_t kNumParams = *std::max_element(kDrumControlParams.begin(), kDrumControlParams.end()) + 1;
+	static constexpr std::array<int8_t, kNumParams> kSlots = [] {
+		std::array<int8_t, kNumParams> slots{};
+		slots.fill(-1);
+		for (int32_t i = 0; i < DrumControls::NUM_SLOTS; i++) {
+			slots[kDrumControlParams[i]] = static_cast<int8_t>(i);
 		}
-	}
-	return -1;
+		return slots;
+	}();
+	return (static_cast<uint32_t>(p) < static_cast<uint32_t>(kNumParams)) ? kSlots[p] : -1;
 }
 
 /// The display name of a Cyc engine

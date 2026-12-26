@@ -62,6 +62,8 @@ public:
 	void halveNoteRowsWithIndependentLength(ModelStackWithTimelineCounter* modelStack);
 	void repeatOrChopToExactLength(ModelStackWithTimelineCounter* modelStack, int32_t newLength);
 	void processCurrentPos(ModelStackWithTimelineCounter* modelStack, uint32_t posIncrement) override;
+	/// Send a note-on from one of this Clip's NoteRows to the Output
+	void sendPendingNoteOn(ModelStackWithTimelineCounter* modelStack, PendingNoteOn* pendingNoteOn);
 	bool renderAsSingleRow(ModelStackWithTimelineCounter* modelStack, TimelineView* editorScreen, int32_t xScroll,
 	                       uint32_t xZoom, RGB* image, uint8_t occupancyMask[], bool addUndefinedArea,
 	                       int32_t noteRowIndexStart = 0, int32_t noteRowIndexEnd = 2147483647, int32_t xStart = 0,
@@ -151,6 +153,21 @@ public:
 	bool monoShiftsNoteCode() const;
 	/// The yScroll that puts the scale's root on the bottom row
 	int32_t getMonoYScroll(Song* song);
+	/// The notes on the bottom and top rows of the mono grid in this octave
+	int32_t getMonoGridBottom(int32_t octave, Song* song);
+	int32_t getMonoGridTop(int32_t octave, Song* song);
+	/// The lowest and highest playable notes of the line. False if it has none.
+	bool getMonoNoteRange(int32_t& lowest, int32_t& highest);
+	/// How many notes the mono grid shows in this octave, and the octave where it shows the most
+	int32_t countMonoGridNotes(int32_t octave, Song* song);
+	int32_t getFullestMonoGridOctave(Song* song);
+	/// How many octaves above (or, negative, below) its row on the mono grid this note is. 0 if it's on the grid.
+	int32_t getMonoOctavesOffGrid(int32_t yNote, Song* song);
+	/// Whether the row has room for the note, start to end
+	static bool monoNoteFitsRow(Note* note, NoteRow* noteRow, int32_t loopLength);
+	/// Puts notes from outside the mono grid's 8 rows onto them, each with the octave shift that keeps its pitch. A
+	/// note that would run into another one stays where it is. Undoable, as part of the edit it's called from.
+	void foldMonoNotes(ModelStackWithTimelineCounter* modelStack);
 	/// A mono clip with no notes yet: moves the grid an octave (direction's sign), so the rows and audition pads play
 	/// there and the first notes land there. False, changing nothing, past the ends of the note range.
 	bool shiftEmptyMonoGridOctave(int32_t direction, Song* song);
@@ -314,7 +331,6 @@ private:
 
 	void deleteEmptyNoteRowsAtEitherEnd(bool onlyIfNoDrum, ModelStackWithTimelineCounter* modelStack,
 	                                    bool mustKeepLastOne = true, bool keepOnesWithMIDIInput = true);
-	void sendPendingNoteOn(ModelStackWithTimelineCounter* modelStack, PendingNoteOn* pendingNoteOn);
 	Error undoUnassignmentOfAllNoteRowsFromDrums(ModelStackWithTimelineCounter* modelStack);
 	void deleteBackedUpParamManagerMIDI();
 	bool possiblyDeleteEmptyNoteRow(NoteRow* noteRow, bool onlyIfNoDrum, Song* song, bool onlyIfNonNumeric = false,

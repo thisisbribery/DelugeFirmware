@@ -38,6 +38,7 @@
 #include "hid/buttons.h"
 #include "hid/display/oled.h"
 #include "hid/display/seven_segment.h"
+#include "hid/encoders.h"
 #include "io/midi/midi_device.h"
 #include "io/midi/midi_engine.h"
 #include "io/midi/sysex.h"
@@ -4749,7 +4750,7 @@ bool soundShows(Sound* sound, const SoundControl& s) {
 	case S_FMMOD:
 		return ownOscs && fm;
 	case S_PANSPREAD:
-		return sound->polyphonic == PolyphonyMode::POLY && mode != SynthMode::TB303;
+		return sound->canSpreadVoices();
 	case S_REVCUT: {
 		const auto model = AudioEngine::reverb.getModel();
 		return model == deluge::dsp::Reverb::Model::MUTABLE || model == deluge::dsp::Reverb::Model::DIGITAL
@@ -4874,7 +4875,9 @@ void runPendingOpenSetting() {
 	if (getCurrentUI() != getRootUI()) {
 		getCurrentUI()->close(); // Leave whatever is open, so the setting opens fresh
 	}
-	if (getCurrentUI() == getRootUI() && soundEditor.setup(getCurrentClip(), item, source)) {
+	// In a kit Glass shows the selected row, whatever AFFECT ENTIRE says
+	if (getCurrentUI() == getRootUI()
+	    && soundEditor.setup(getCurrentClip(), item, source, SoundEditor::KitTarget::DRUM)) {
 		openUI(&soundEditor);
 	}
 }
@@ -5578,8 +5581,16 @@ void runPendingGold() {
 			continue;
 		}
 		const int32_t offset = pendingGold[k] - now;
-		if (offset != 0) {
-			view.modEncoderAction(which, offset);
+		if (offset == 0) {
+			continue;
+		}
+		view.modEncoderAction(which, offset);
+		// A turn stops at the middle on its way across. Glass sends where to go rather than clicks, so carry on past it
+		const int32_t reached = view.companionModKnobPos(which);
+		const bool between = (now < reached && reached < pendingGold[k]) || (pendingGold[k] < reached && reached < now);
+		if (between && (reached == 0 || reached == -kKnobPosOffset)) { // (a patch cable's middle is -64)
+			view.modEncoderAction(which, pendingGold[k] - reached);
+			deluge::hid::encoders::modEncoderAt(which).clearCenterHold();
 		}
 	}
 	uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 10);
@@ -5927,7 +5938,7 @@ bool runPendingMenu() {
 // subscription above: building the companion screen's state costs CPU, which would show up in what's measured.
 constexpr uint8_t kCpuHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x59};
 constexpr uint8_t kCpuVersion = 2;
-constexpr int32_t kCpuBodyMax = 96 + deluge::cpu_meter::kNumKinds * 18 + deluge::cpu_meter::kNumSections * 9;
+constexpr int32_t kCpuBodyMax = 328 + deluge::cpu_meter::kNumKinds * 18 + deluge::cpu_meter::kNumSections * 9;
 MIDICable* cpuCable = nullptr;
 uint32_t cpuUntil = 0;
 int32_t cpuPeriodMs = 100;

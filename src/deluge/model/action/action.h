@@ -103,6 +103,9 @@ public:
 
 	ActionType type;
 	bool openForAdditions;
+	/// Set by ActionLogger::invalidateLogs(): what this Action recorded may no longer match the song, so it (and every
+	/// older Action in its list) must be deleted instead of reverted.
+	bool stale = false;
 
 	// A bunch of snapshot-things here store their state both before or after the action - because the action could have
 	// changed these
@@ -128,6 +131,8 @@ public:
 
 	// Grouping and navigation use the root view, including for edits made in an overlay.
 	RootUI* view;
+	// Whether view was the arranger's automation view, which edits the song's parameters, not a clip's
+	bool viewIsArrangersAutomation = false;
 
 	Clip* currentClip; // Watch out - this might get set to NULL
 

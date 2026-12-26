@@ -20,7 +20,7 @@
 #include "definitions_cxx.hpp"
 #include "dsp/filter/broog.h"
 #include "dsp/filter/brophet.h"
-#include "dsp/filter/bruno106.h"
+#include "dsp/filter/bruno106_fast.h"
 #include "dsp/filter/chip_filter.h"
 #include "dsp/filter/hpladder.h"
 #include "dsp/filter/lpladder.h"
@@ -37,7 +37,7 @@ union LowPass {
 	LpLadderFilter ladder;
 	SVFilter svf;
 	BrophetFilter brophet;
-	Bruno106Filter bruno106;
+	Bruno106FastFilter bruno106Fast;
 	BroogFilter broog;
 	ChipFilter chip;
 	LowPass() {}
@@ -68,6 +68,18 @@ public:
 
 	// used to check whether the filter is used at all
 	inline bool isLPFOn() { return LPFOn; }
+	/// The LPF has just come in during a note, and the oscillators' level went from gainBefore to gainNow for it: keep
+	/// the dry signal it's fading in from at the level it was
+	void matchLPFDryLevel(q31_t gainBefore, q31_t gainNow) {
+		const float ratio = std::min(static_cast<float>(gainBefore) / static_cast<float>(gainNow), 3.99f);
+		const auto gain = static_cast<q31_t>(ratio * (1 << 29));
+		if (lpfMode_ == FilterMode::SVF_BAND || lpfMode_ == FilterMode::SVF_NOTCH) {
+			lpfilter.svf.dryGain = gain;
+		}
+		else if (lpfMode_ <= FilterMode::TRANSISTOR_24DB_DRIVE) {
+			lpfilter.ladder.dryGain = gain;
+		}
+	}
 	inline bool isHPFOn() { return HPFOn; }
 	inline bool isOn() { return HPFOn || LPFOn; }
 
@@ -97,5 +109,27 @@ private:
 	// The voice FEEDBACK loop, per channel
 	FeedbackChannel feedbackL_;
 	FeedbackChannel feedbackR_;
+
+	// What setConfig() was last given, and returned (community PR #5248). The stock filters only need configuring again
+	// when that changes, and reset() zeroes configValid_, so the first setConfig() after it always configures. Bribes'
+	// own low passes glide from the setting before to this one, so they are configured until they have arrived.
+	struct ConfigArgs {
+		q31_t lpfFrequency;
+		q31_t lpfResonance;
+		q31_t lpfMorph;
+		q31_t hpfFrequency;
+		q31_t hpfResonance;
+		q31_t hpfMorph;
+		q31_t filterGain;
+		FilterMode lpfMode;
+		FilterMode hpfMode;
+		FilterRoute routing;
+		bool driveMayOversample; // The hot ladder's oversampling also depends on AudioEngine::cpuDireness
+		bool operator==(const ConfigArgs&) const = default;
+	};
+	ConfigArgs lastConfig_;
+	q31_t lastFilterGain_;
+	bool configValid_;
+	[[nodiscard]] bool lowPassSettled(q31_t frequency) const;
 };
 } // namespace deluge::dsp::filter

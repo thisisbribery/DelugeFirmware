@@ -63,7 +63,8 @@ void putEngineOnRow(dsp::drum_synth::Engine engine) {
 	if (kit->selectedDrum == nullptr || kit->selectedDrum->type != DrumType::SOUND) {
 		return;
 	}
-	if (soundEditor.setup(getCurrentClip(), &synthModeMenu, 0)) {
+	// The row, even with AFFECT ENTIRE on
+	if (soundEditor.setup(getCurrentClip(), &synthModeMenu, 0, SoundEditor::KitTarget::DRUM)) {
 		openUI(&soundEditor);
 		gui::menu_item::drum_synth::setDrumEngine(engine, 0);
 		synthModeMenu.readValueAgain();

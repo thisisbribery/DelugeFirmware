@@ -13,17 +13,21 @@
 #pragma once
 
 #include "dsp/drum_synth/brash101.h"
+#include "dsp/drum_synth/brash101_vco.h"
 #include "dsp/drum_synth/broog.h"
 #include "dsp/drum_synth/brophet.h"
 #include "dsp/drum_synth/bruno106.h"
+#include "dsp/drum_synth/bruno106_dco.h"
 #include "dsp/drum_synth/bruno106_hpf.h"
 #include "dsp/drum_synth/cyc.h"
 #include "dsp/drum_synth/gin.h"
 #include "dsp/drum_synth/gin_kits.h"
+#include "dsp/drum_synth/lxr.h"
 #include "dsp/drum_synth/rings.h"
 #include "dsp/drum_synth/tribe.h"
 #include "dsp/drum_synth/ultrakik.h"
 #include "dsp/drum_synth/ultrakik_presets.h"
+#include "dsp/drum_synth/whole.h"
 #include "dsp/drum_synth/xia.h"
 #include <algorithm>
 #include <array>
@@ -598,6 +602,7 @@ constexpr int32_t switchToValue(int32_t option, int32_t options) {
 	return std::clamp<int32_t>(1 + ((2 * option + 1) * 127) / (2 * options), 1, 127);
 }
 /// The switches an engine reads, overwritten by their params where those pick an option
+uint32_t switchSlotsOf(Engine engine); ///< The slots of those switches, a bit each
 void applySwitchControls(std::array<uint8_t, Patch::NUM_PARAMS>& effective, const DrumControls& controls,
                          Engine engine);
 /// Set an engine's switch slots to follow the bytes
@@ -623,9 +628,6 @@ DrumControls controlsFromPatch(const Patch& patch);
 /// ULTRAKIK's settings from its controls and patch
 ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
 
-/// RINGS' settings from its controls and patch
-rings::Settings ringsSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
-
 /// RINGS' starting knobs for a model
 DrumControls ringsControlsFor(rings::Model model);
 
@@ -638,20 +640,11 @@ brophet::Settings brophetSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& 
 /// BROPHET's starting knobs: both oscillators full, osc B a few cents up, a little drift
 DrumControls brophetControlsFor();
 
-/// BRUNO106's settings from its controls and patch
-bruno106::Settings bruno106Settings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
-
 /// BRUNO106's starting knobs: square width, no sub or noise, a little slop
 DrumControls bruno106ControlsFor();
 
-/// BRASH101's settings from its controls and patch
-brash101::Settings brash101Settings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
-
 /// BRASH101's starting knobs: the saw up, square width, the rest down, a little slop
 DrumControls brash101ControlsFor();
-
-/// BROOG's settings from its controls and patch
-broog::Settings broogSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
 
 /// BROOG's starting knobs: oscillators 1 and 2 full, 2 a hair sharp, oscillator 3 off, a little slop
 DrumControls broogControlsFor();
@@ -691,9 +684,6 @@ const TribeRow& tribeRow(Engine engine, int32_t row = -1);
 /// TRIBE's accent: velocity to ATTACK, as a patch cable user value, on every TRIBE row a kit or SYNTH MODE sets up
 inline constexpr int32_t kTribeAccentCable = 20;
 
-/// TRIBE's settings from its controls and patch
-tribe::Settings tribeSettings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls);
-
 /// A TRIBE row's knobs, as controls
 DrumControls tribeControlsFor(const TribeRow& row);
 
@@ -703,6 +693,24 @@ RowSetup rowSetupForTribe(const TribeRow& row);
 /// Copy the LXR settings back from the controls into the patch, so switching engine and back keeps them
 void storeControlsInPatch(const DrumControls& controls, Patch& patch);
 
+/// What all the voices of a sound play from in one render, read once, by the first of them that needs it: they can only
+/// differ in what patch cables bring to a control
+struct SoundRender {
+	bool ready = false; ///< Sound::render() takes this back before each round of its voices
+	uint8_t numCabled = 0;
+	uint32_t cabledSlots = 0; ///< The control slots with a patch cable, a bit each
+	/// For each source, a number that stands for its patch and these controls, as they are now: a voice that last
+	/// played from the same number has nothing to look at. 0 until a voice has found out which it is.
+	std::array<uint32_t, 2> generation{};
+	DrumControls controls; ///< Before any cables
+	struct Cabled {
+		uint8_t slot, firstCable, endCable;
+	};
+	std::array<Cabled, DrumControls::NUM_SLOTS> cabled{};
+};
+/// The sound being rendered's: only one is at a time
+inline SoundRender soundRender;
+
 /// The running state of one drum synth voice. Small and allocation-free, so every Deluge voice can carry one.
 class Voice {
 public:
@@ -711,11 +719,103 @@ public:
 
 	/// Adds numSamples of output into buffer. basePhaseIncrement is the Deluge's pitch for this note, before the
 	/// drum's pitch envelope. amplitude / amplitudeIncrement are the source's gain ramp, as for the other oscillators.
+	/// Not for the synth engines: see renderSynth().
 	void render(const Patch& patch, const DrumControls& controls, int32_t* buffer, int32_t numSamples,
 	            uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	/// Where a kit engine's samples go: added at a gain (q31, for q31 samples) to a mono buffer, or to both sides of a
+	/// stereo one. The ith sample's gain is gain + i * step + i * i * curve, i from 1: two levels' straight lines
+	/// multiplied
+	struct Mix {
+		int32_t* out;
+		bool stereo;
+		int32_t gain;
+		int32_t step = 0;
+		int32_t curve = 0;
 
-	/// True once an XIA or Cyc engine's own envelope has finished, so the Deluge voice can be freed
-	[[nodiscard]] bool finished() const { return xiaFinished_; }
+		/// A source's level times a sound's volume (q27), for gainAt(). It has to fit()
+		[[nodiscard]] static bool fits(int32_t level, int32_t volume) {
+			return (static_cast<int64_t>(level) * volume) >> 32 < (1 << 23);
+		}
+		[[nodiscard]] static int32_t together(int32_t level, int32_t volume) {
+			return static_cast<int32_t>((static_cast<int64_t>(level) * volume) >> 24);
+		}
+		/// The gain they come to with the voice's overall amplitude: always under 2^28, which leaves room for
+		/// madeShift_
+		[[nodiscard]] static int32_t gainAt(int32_t levels, int32_t overall) {
+			return static_cast<int32_t>((static_cast<int64_t>(levels) * overall) >> 34);
+		}
+		/// From one gain to another over so many samples
+		void go(int32_t levelsFrom, int32_t overallFrom, int32_t levelsTo, int32_t overallTo, int32_t numSamples) {
+			gain = gainAt(levelsFrom, overallFrom);
+			const int32_t change = gainAt(levelsTo, overallTo) - gain;
+			const float perSample = 1.f / static_cast<float>(numSamples);
+			float toStep = static_cast<float>(change) * perSample;
+			if (levelsFrom != levelsTo && overallFrom != overallTo) {
+				// The curve's whole numbers are coarse in a long render, so it's the step that gets the gain to its end
+				const float both = (static_cast<float>(levelsTo) - static_cast<float>(levelsFrom))
+				                   * static_cast<float>(overallTo - overallFrom);
+				const float bend = both * (0x1p-34f * perSample * perSample);
+				curve = static_cast<int32_t>(bend + ((bend < 0.f) ? -0.5f : 0.5f));
+				toStep -= static_cast<float>(curve * numSamples);
+			}
+			step = static_cast<int32_t>(toStep);
+		}
+	};
+	/// Whether this is a kit engine going on with its note on the same engine: what mix() and mixOn() are for
+	[[nodiscard]] bool isGoing(const Patch& patch) const {
+		return static_cast<Engine>(patch.bytes()[Patch::ENGINE]) == settings_.engine && settingsValid_
+		       && !pendingTrigger_ && !isSynthEngine(settings_.engine) && !isRings(settings_.engine);
+	}
+	[[nodiscard]] bool hasMade(int32_t numSamples) const { return madeLeft() >= numSamples; }
+	/// The next samples of those made (hasMade())
+	void mix(Mix& to, int32_t numSamples);
+	/// The same when there aren't enough: makes more, as render() does
+	void mixOn(const Patch& patch, const DrumControls& controls, uint32_t basePhaseIncrement, Mix& to,
+	           int32_t numSamples);
+
+	/// render() for the engines that are synths (isSynthEngine()). controls is now.controls itself, or this voice's own
+	/// if cables move any of them. source says which of now.generation goes with the patch.
+	void renderSynth(const Patch& patch, SoundRender& now, int32_t source, const DrumControls& controls,
+	                 int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
+	                 int32_t amplitudeIncrement);
+	/// The same for an engine that works ahead (the kits and RINGS, 64 samples at a time) while what it has lasts,
+	/// which needs no controls: it only looks at them for its next ones. False, and nothing done, if it's time for
+	/// render().
+	[[nodiscard]] bool renderAhead(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
+	                               int32_t amplitudeIncrement) {
+		const auto engine = static_cast<Engine>(patch.bytes()[Patch::ENGINE]);
+		if (madeLeft() >= numSamples && engine == settings_.engine && !pendingTrigger_) {
+			Mix to{.out = buffer, .stereo = false, .gain = amplitude, .step = amplitudeIncrement};
+			mix(to, numSamples);
+			return true;
+		}
+		return ringsPlays_ && isRings(engine)
+		       && rings::renderMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement);
+	}
+
+	/// The same, but over what's in the buffer instead of added to it
+	[[nodiscard]] bool putAhead(const Patch& patch, int32_t* buffer, int32_t numSamples, int32_t amplitude,
+	                            int32_t amplitudeIncrement) {
+		const auto engine = static_cast<Engine>(patch.bytes()[Patch::ENGINE]);
+		if (madeLeft() >= numSamples && engine == settings_.engine && !pendingTrigger_) {
+			Mix to{.out = buffer, .stereo = false, .gain = amplitude, .step = amplitudeIncrement};
+			__builtin_memset(buffer, 0, numSamples * sizeof(int32_t));
+			mix(to, numSamples);
+			return true;
+		}
+		return ringsPlays_ && isRings(engine)
+		       && rings::putMade(*rings_, buffer, numSamples, amplitude, amplitudeIncrement);
+	}
+
+	/// True once a kit engine's own envelope has finished and been played, so the Deluge voice can be freed
+	[[nodiscard]] bool finished() const { return xiaFinished_ && madeLeft() == 0; }
+	/// A render is coming up: have what a synth engine's reads first brought into the cache meanwhile (three lines)
+	void fetch() const {
+		const auto* const hot = reinterpret_cast<const uint8_t*>(&xiaEngine_);
+		__builtin_prefetch(hot);
+		__builtin_prefetch(hot + 32);
+		__builtin_prefetch(hot + 64);
+	}
 	/// True once the engine's own decay has fallen 40 dB, so culling can treat the voice like a releasing one
 	[[nodiscard]] bool quiet() const;
 
@@ -724,7 +824,7 @@ public:
 	void setRings(rings::Voice* rings) {
 		if (rings != rings_) {
 			rings_ = rings;
-			ringsReady_ = false;
+			ringsReady_ = ringsPlays_ = false;
 		}
 	}
 	[[nodiscard]] rings::Voice* ringsVoice() const { return rings_; }
@@ -738,16 +838,18 @@ private:
 		Engine engine;
 		Wave oscWave, modWave, mod2Wave;
 		bool mixMode;
-		float fmAmount, fm2Amount;
-		float modRatio, mod2Ratio;
+		float fmDepth;               ///< The drum engine's, of its most
+		std::array<float, 2> ratios; ///< The mod oscs' pitches to the note's
 		float pitchDecayPerTick, pitchSlope, pitchAmount;
-		float noiseMix;
+		float snapPerTick, snapAmount;
+		int32_t mainLevel, modLevel, mod2Level; ///< q31. The snare's modLevel is its noise.
+		int32_t bendUp;                         ///< How far up what modulates the main osc goes
 		uint32_t noisePhaseIncrement;
 		NoiseFilter noiseFilter;
-		float filterG, filterK;
-		float filterA1, filterA2, filterA3; ///< The noise filter's coefficients, from filterG and filterK
+		lxr::NoiseFilterCoefs filter; ///< The noise filter's coefficients
 		uint8_t transientMode;
-		float transientVolume, transientPitch;
+		float transientVolume;
+		int16_t transientLevel; ///< The same, q15
 		uint32_t transientPhaseIncrement;
 	};
 
@@ -757,101 +859,134 @@ private:
 		int32_t held = 0; ///< Current sample-and-hold value, for noise
 	};
 
-	void renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-	               int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	/// The kits' engines work a block ahead. Each of these makes numSamples (a whole number of eights) of q31 into out.
+	/// (makeXia: xia::kBlockSize of them.)
+	void makeXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+	             uint32_t basePhaseIncrement);
 	void startXia(Engine engine);
-	void renderLxrDriven(int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-	                     int32_t amplitudeIncrement, float driveKnob, int32_t decayKnob);
-	void renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
-	               int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
-	               int32_t amplitudeIncrement);
-	void renderGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-	               int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
-	void renderUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-	                    int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	void makeLxr(int32_t* out, int32_t numSamples, uint32_t basePhaseIncrement, int32_t driveKnob, int32_t decayKnob);
+	void makeCyc(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+	             int32_t numSamples, uint32_t basePhaseIncrement);
+	void makeGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+	             int32_t numSamples, uint32_t basePhaseIncrement);
+	void makeUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+	                  int32_t numSamples, uint32_t basePhaseIncrement);
+	void makeTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* out,
+	               int32_t numSamples, uint32_t basePhaseIncrement);
+	/// The engine that plays, given its memory (clean, if another had it) and any new note
+	void readyKit();
+	/// Makes the next block, enough for as many of numSamples as fit in one, or a whole one with nothing moving
+	void makeBlock(const DrumControls& controls, int32_t numSamples, uint32_t basePhaseIncrement, bool moving);
+	/// How much of the block is still to be handed out
+	[[nodiscard]] int32_t madeLeft() const { return kBlock - madeFrom_; }
 	void renderRings(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                 int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	/// BROPHET's state if another engine had its place, and a new note
+	void startBrophet(const DrumControls& controls);
 	void renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                   int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBruno106(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                    int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
-	void renderTribe(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
-	                 int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
+	/// A new note, in clean memory if another engine had it
+	[[gnu::noinline]] void startBroog(const DrumControls& controls);
 	void renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                 int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 	void renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
 	                    int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);
 
 	void updateSettings(const Patch& patch, const DrumControls& controls);
+	void makeSettings(const Patch& patch, const DrumControls& controls);
+	/// renderSynth()'s, when the generation isn't the one it had. True if nothing has moved after all.
+	bool takeUp(const Patch& patch, uint32_t& generation, const DrumControls& shared, const DrumControls& own,
+	            uint32_t cabledSlots);
 	void startLxr();
-	void controlTick(uint32_t basePhaseIncrement);
-	int32_t step(Wave w, Osc& osc, uint32_t phaseOffset = 0);
-	int32_t random();
-	int32_t filterNoise(int32_t input);
+	/// The next n samples of an LXR voice, by how long the pitch holds still
+	void nextStretches(uint32_t basePhaseIncrement, int32_t n, lxr::Stretches& to);
+	void play(Wave w, Osc& osc, const lxr::Stretches& s, const int32_t* bend, int16_t* out);
+	template <typename Put>
+	void hold(Osc& osc, uint32_t increment, int32_t from, int32_t to, Put put);
 
-	void renderDrum(int32_t* out, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement);
-	void renderSnare(int32_t* out, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement);
-	void renderMetal(int32_t* out, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement);
-	int32_t transientSample();
+	// Each writes n samples, a whole number of eights, q15
+	// (true: with a second one, both to be mixed at their levels)
+	bool renderDrum(const lxr::Stretches& stretches, int32_t n, int16_t* out, int16_t* mod);
+	bool renderSnare(const lxr::Stretches& stretches, int32_t n, int16_t* out, int16_t* noise);
+	void renderMetal(const lxr::Stretches& stretches, int32_t n, int16_t* out);
+	bool readTransient(int8_t* out, int32_t n);
 
 	Settings settings_{};
-	std::array<uint8_t, Patch::NUM_PARAMS> settingsFrom_{}; ///< Effective bytes settings_ was built from
 	bool settingsValid_ = false;
+	uint8_t patchPart_ = 0; ///< Which quarter of the patch updateSettings() compares next
 	// The patch and controls settingsFrom_ came from, so an unchanged buffer skips working the bytes out again
 	std::array<uint8_t, Patch::NUM_PARAMS> rawPatch_{};
 	std::array<int32_t, DrumControls::NUM_SLOTS> rawControls_{};
+	uint32_t switchSlots_ = 0; ///< The control slots that pick a switch on this engine, a bit each
 
 	Osc main_, mod_, mod2_, noise_;
 	uint32_t transientPhase_ = 0;
-	int32_t fmDepth_ = 0;        ///< q31, FM index / 8
-	int32_t mainLevel_ = 0;      ///< q31
-	int32_t modLevel_ = 0;       ///< q31
-	int32_t mod2Level_ = 0;      ///< q31
-	int32_t transientLevel_ = 0; ///< q31
+	int32_t fmDepth_ = 0; ///< q15, of the last tick
 	float pitchEnvelope_ = 0;
 	float snapEnvelope_ = 0;
-	float filterState1_ = 0;
-	float filterState2_ = 0;
+	std::array<float, 2> filterState_{};
+	uint32_t tickBase_ = 0xFFFFFFFFu; ///< The pitch the last tick settled at, all ones while anything still moves
 	uint32_t random_ = 0x12345678;
 	int32_t samplesUntilTick_ = 0;
 
-	// XIA engines render whole blocks; samples left over from the last one wait here. The Cyc engines' and GIN's state
-	// share the memory, as only one engine plays at a time.
+	// From here to the engine's own state is what a synth engine's every render looks at: a cache line or two, on from
+	// the end of the patch's bytes, where those engines' switches are
+	std::array<uint8_t, Patch::NUM_PARAMS> settingsFrom_{}; ///< Effective bytes settings_ was built from
+	Engine xiaEngine_ = Engine::DRUM;                       ///< The XIA engine xia_ holds, or DRUM for none
+	bool cycReady_ = false;                                 ///< xia_ holds a Cyc engine's state
+	bool ginReady_ = false;                                 ///< xia_ holds GIN's state
+	bool ultrakikReady_ = false;                            ///< xia_ holds ULTRAKIK's state
+	bool brophetReady_ = false;                             ///< xia_ holds BROPHET's state
+	bool bruno106Ready_ = false;                            ///< xia_ holds BRUNO106's state
+	bool broogReady_ = false;                               ///< xia_ holds BROOG's state
+	bool brash101Ready_ = false;                            ///< xia_ holds BRASH101's state
+	bool tribeReady_ = false;                               ///< xia_ holds TRIBE's state
+	bool xiaFinished_ = false;
+	bool pendingTrigger_ = false;
+	/// The synth engines: nothing in the patch or the controls has moved since this voice's last render, so what its
+	/// engine worked out from them still holds (if the engine had its memory then: see the ...Ready_ flags)
+	bool held_ = false;
+	bool wasCabled_ = false;       ///< Cables moved the controls it last played from
+	Engine engine_ = Engine::DRUM; ///< settings_.engine again, for renderSynth() to have it here
+	uint32_t generation_ = 0;      ///< The SoundRender::generation settings_ and rawControls_ are from, 0 for none
+	int32_t polyModEnvelope_ = INT32_MIN; ///< BROPHET's poly mod envelope, as the Deluge gives it
+	static constexpr int32_t kBlock = 64; ///< How far ahead the kits' engines work (see made_)
+	int32_t madeFrom_ = kBlock;
+
+	// Only one engine plays at a time, so their states share the memory
 	union {
-		xia::TiaState tia;
-		xia::IiaState iia;
+		xia::TiaVoice tia;
+		xia::IiaVoice iia;
 		cyc::Voice cyc;
 		gin::Voice gin;
 		ultrakik::Voice ultrakik;
 		brophet::Voice brophet;
-		bruno106::Voice bruno106;
+		bruno106::DcoVoice bruno106Dco;
 		broog::Voice broog;
-		brash101::Voice brash101;
+		brash101::VcoVoice brash101Vco;
 		tribe::Voice tribe;
 	} xia_{};
-	std::array<int32_t, xia::kBlockSize> xiaBlock_{};
-	int32_t xiaBlockPos_ = xia::kBlockSize;
-	Engine xiaEngine_ = Engine::DRUM;     ///< The XIA engine xia_ holds, or DRUM for none
-	bool cycReady_ = false;               ///< xia_ holds a Cyc engine's state
-	bool ginReady_ = false;               ///< xia_ holds GIN's state
-	bool ultrakikReady_ = false;          ///< xia_ holds ULTRAKIK's state
-	bool brophetReady_ = false;           ///< xia_ holds BROPHET's state
-	bool bruno106Ready_ = false;          ///< xia_ holds BRUNO106's state
-	bool broogReady_ = false;             ///< xia_ holds BROOG's state
-	bool brash101Ready_ = false;          ///< xia_ holds BRASH101's state
-	bool tribeReady_ = false;             ///< xia_ holds TRIBE's state
-	int32_t polyModEnvelope_ = INT32_MIN; ///< BROPHET's poly mod envelope, as the Deluge gives it
-	rings::Voice* rings_ = nullptr;       ///< RINGS' state, given by the Deluge voice
-	bool ringsReady_ = false;             ///< rings_ has been reset since it was given
-	int32_t ringsAge_ = 0;                ///< Samples since RINGS was struck, up to 100 ms
-	float lxrLevel_ = 1.f;                ///< The LXR voices' decay
-	float lxrGain_ = 1.f;                 ///< The LXR voices' drive gain, last render
-	int32_t lxrDecayKnob_ = -1;           ///< The decay knob lxrDecayCoef_ was worked out for
-	float lxrDecayCoef_ = 1.f;
-	bool lxrQuiet_ = false; ///< The LXR voices' decay has fallen 40 dB
+	/// What a kit engine has made ahead, q31, up to the end of the block (madeFrom_ is where the part not yet handed
+	/// out starts)
+	static_assert(kBlock % xia::kBlockSize == 0, "The XIA engines only make whole blocks of their own");
+	alignas(16) std::array<int32_t, kBlock> made_{};
+	uint32_t madePitch_ = 0;             ///< The pitch it was made at
+	bool kitSettled_ = false;     ///< A kit engine's last block came from the settings, controls and note there still are
+	uint8_t madeShift_ = 2;              ///< How far up the amplitude goes for it
+	rings::Voice* rings_ = nullptr;      ///< RINGS' state, given by the Deluge voice
+	bool ringsReady_ = false;            ///< rings_ has been reset since it was given
+	int32_t lxrLevel_ = INT32_MAX;       ///< The LXR voices' decay, q31
+	float lxrGain_ = 1.f;                ///< The LXR voices' drive gain
+	int32_t lxrKnobs_ = -1;              ///< The drive and decay knobs that and these were worked out for:
+	std::array<int16_t, 8> lxrPowers_{}; ///< The first eight samples of the decay, q15
+	int32_t lxrFallEight_ = 0;           ///< whole::fall()'s step for eight samples
+	int32_t lxrFallBlock_ = 0;           ///< and for a block
+	int16_t lxrFall_ = 0;                ///< How much of it goes in eight, q15
+	bool lxrQuiet_ = false;              ///< The LXR voices' decay has fallen 40 dB
 	bool xiaTrigger_ = false;
-	bool xiaFinished_ = false;
-	bool pendingTrigger_ = false;
+	bool ringsPlays_ = false; ///< rings_ sounds, with no new note for it to start
 };
 
 } // namespace deluge::dsp::drum_synth

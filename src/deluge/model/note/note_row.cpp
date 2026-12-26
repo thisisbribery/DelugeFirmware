@@ -24,6 +24,7 @@
 #include "io/midi/midi_device.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action.h"
+#include "model/clip/deferred_note_ons.h"
 #include "model/clip/instrument_clip.h"
 #include "model/consequence/consequence_note_existence.h"
 #include "model/drum/drum_name.h"
@@ -67,6 +68,7 @@ NoteRow::NoteRow(int16_t newY) {
 }
 
 NoteRow::~NoteRow() {
+	DeferredNoteOns::forgetNoteRow(this);
 	deleteOldDrumNames(false);
 }
 
@@ -526,7 +528,11 @@ addNewNote:
 					newLength = note->length + squareStart + squareWidth - noteEnd;
 				}
 
+				// When wrap-editing, complexSetNoteLength() rebuilds the note array and can free the old one, so find
+				// the note again by its position (which doesn't change) rather than keep the old pointer.
+				int32_t notePos = note->pos;
 				complexSetNoteLength(note, newLength, modelStack, action);
+				note = notes.getElement(notes.search(notePos, GREATER_OR_EQUAL));
 
 				*firstNote = *lastNote = note;
 
@@ -1087,20 +1093,19 @@ modifyNote:
 			                                                     modelStack->noteRowId, &notes, false);
 		}
 
-		// Doing a wrap while reversed is unique because we have to move our note from one end of the array to the other
-		if (wrapping && reversed) {
-			int32_t probability = note->getProbability();
-			Iterance iterance = note->getIterance();
-			int32_t fill = note->getFill();
-			int32_t noteOnVelocity = note->getVelocity();
+		// Doing a wrap while reversed is unique because we have to move our note from one end of the array to the
+		// other. With only one note it's at both ends already. Otherwise insert the new slot first: the insert can need
+		// memory (deleting first could even free the whole array), and if it fails nothing has changed yet.
+		if (wrapping && reversed && notes.getNumElements() > 1) {
+			int32_t newI = notes.getNumElements();
+			if (notes.insertAtIndex(newI) != Error::NONE) {
+				ignoreNoteOnsBefore_ = 0;
+				return; // Leave the note as it was
+			}
+			*notes.getElement(newI) = *notes.getElement(0); // Re-fetch both: the insert may have moved the array
 			notes.deleteAtIndex(0, 1, false);
-			i = notes.getNumElements();
-			notes.insertAtIndex(i); // Shouldn't be able to fail.
+			i = newI - 1;
 			note = notes.getElement(i);
-			note->setProbability(probability);
-			note->setVelocity(noteOnVelocity);
-			note->setIterance(iterance);
-			note->setFill(fill);
 		}
 
 		note->pos = newNoteLeftPos; // This will stay the same if we're pingponging
@@ -1892,6 +1897,8 @@ void NoteRow::stopCurrentlyPlayingNote(ModelStackWithNoteRow* modelStack, bool a
 	if (!sequenced) {
 		return;
 	}
+	// If its note-on was held back from the tick and hasn't been sent yet, it mustn't be now
+	DeferredNoteOns::forgetNoteRow(this);
 	if (actuallySoundChange) {
 		playNote(false, modelStack, note);
 	}
@@ -2219,6 +2226,7 @@ stopNote:
 				}
 				// Ideally (but optionally) supply the note, so lift-velocity can be used
 				else {
+					DeferredNoteOns::noteRowEnded(this);
 					stopCurrentlyPlayingNote(modelStack, true, thisNote);
 				}
 			}
@@ -3032,8 +3040,11 @@ bool NoteRow::generateRepeats(ModelStackWithNoteRow* modelStack, uint32_t oldLoo
 	// Go through each Note within the original length
 	for (int32_t i = 0; i < numNotesBefore; i++) {
 		Note* note = notes.getElement(i);
+		// Copy what we need: the loop below can delete this note from the array (when its first repeat fails its
+		// iterance), after which `note` points at a different note or at memory the array no longer uses
 		Iterance iterance = note->iterance;
 		int32_t pos = note->pos;
+		int32_t noteLength = note->length;
 
 		// If it's iteration dependent
 		if (iterance != kDefaultIteranceValue) {
@@ -3056,7 +3067,7 @@ bool NoteRow::generateRepeats(ModelStackWithNoteRow* modelStack, uint32_t oldLoo
 				if (pingponging && (whichRepeatTotal & 1)) {
 					thisRepeatedNotePos = -thisRepeatedNotePos;
 					if (noteTailsAllowed) {
-						thisRepeatedNotePos += (oldLoopLength - note->length);
+						thisRepeatedNotePos += (oldLoopLength - noteLength);
 						if (thisRepeatedNotePos < 0) {
 							thisRepeatedNotePos =
 							    oldLoopLength
@@ -3215,6 +3226,10 @@ void NoteRow::resumePlayback(ModelStackWithNoteRow* modelStack, bool clipMayMake
 // TODO: make this compatible with reverse playback
 void NoteRow::silentlyResumePlayback(ModelStackWithNoteRow* modelStack) {
 
+	if (!notes.getNumElements()) {
+		return; // No notes, so the play-pos can't be inside one (and the lookup below would have no element)
+	}
+
 	int32_t effectiveCurrentPos = modelStack->getLastProcessedPos(); // Why did we not opt for the "actual" one?
 
 	// See if our play-pos is inside of a note
@@ -3247,8 +3262,9 @@ uint32_t NoteRow::getNumNotes() {
 }
 
 Error NoteRow::readFromFile(Deserializer& reader, int32_t* minY, InstrumentClip* parentClip, Song* song,
-                            int32_t readAutomationUpToPos) {
+                            int32_t readAutomationUpToPos, bool* stray) {
 	char const* tagName;
+	bool yRead = false;
 
 	drum = (Drum*)0xFFFFFFFF; // Code for "no drum". We swap this for a real value soon
 
@@ -3267,6 +3283,7 @@ Error NoteRow::readFromFile(Deserializer& reader, int32_t* minY, InstrumentClip*
 
 		else if (!strcmp(tagName, "y")) {
 			y = reader.readTagOrAttributeValueInt();
+			yRead = true;
 		}
 
 		else if (!strcmp(tagName, "colourOffset")) {
@@ -3589,6 +3606,15 @@ getOut: {}
 		}
 
 		reader.exitTag();
+	}
+
+	// Rows are saved lowest first, so a negative one after a higher one is a stray: up to v1.79, pads pressed while a
+	// mono clip's grid was blank (see InstrumentClip::getMonoYScroll()) made rows around 65,000, which wrap to about
+	// -80 in y. Moving it up like any other row out of order would make it a real note at the top of the line
+	if (stray != nullptr && yRead && y < 0 && y < *minY) {
+		*stray = true;
+		reader.match('}');
+		return Error::NONE;
 	}
 
 	y = std::max(y, (int16_t)*minY);
@@ -4170,7 +4196,8 @@ Error NoteRow::appendNoteRow(ModelStackWithNoteRow* thisModelStack, ModelStackWi
 	}
 
 	// Deal with single droning note case - but don't do this for samples in CUT or STRETCH mode
-	if (numToInsert == 1 && notes.getElement(0)->length == otherNoteRowLength) {
+	// (This row can be empty - then there's no note of ours to extend, so take the normal path)
+	if (numToInsert == 1 && notes.getNumElements() && notes.getElement(0)->length == otherNoteRowLength) {
 		Sound* sound = nullptr;
 		ParamManagerForTimeline* paramManagerNow = nullptr;
 

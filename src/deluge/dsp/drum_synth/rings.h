@@ -53,22 +53,45 @@ struct Settings {
 	uint8_t strings = 2;
 };
 
-/// The running state of one voice. Holds the strings' delay lines, so it is big (tens of KB): the Deluge allocates
-/// these separately and only for voices on this engine.
+/// What the settings come from: the Deluge's params for the knobs (as DrumControls has them)
+struct Controls {
+	int32_t structure, brightness, damping, position, bow, drive;
+	int32_t choices; ///< The model * 256, plus 1 for 4 strings a voice
+};
+
+/// The running state of one voice, about 10 KB, and apart from it the strings' delay lines, 20 KB for each two: the
+/// Deluge allocates these separately and only for voices on this engine.
 class Voice;
 
 /// Bytes a Voice needs. The caller provides the memory, aligned to 32: no constructor runs, and none needs to (reset()
 /// sets up every member), and nothing needs destroying.
 [[nodiscard]] uint32_t voiceSize();
+/// Bytes two strings' delay lines need, aligned the same. A voice wants two of those, for as long as it lives and
+/// before its first reset(): pair 0, which every string model plays, and 1, for the models at 4 strings a voice.
+[[nodiscard]] uint32_t linesSize();
+void giveLines(Voice& voice, int32_t pair, float* lines);
+[[nodiscard]] float* linesOf(const Voice& voice, int32_t pair);
+/// A render is coming up: have what it plays brought into the cache meanwhile
+void fetch(const Voice& voice);
+/// And, once that's had the time to arrive, the samples it has left from its last run
+void fetchMade(const Voice& voice);
 
 /// Sets the voice up from whatever its memory holds, silent, ready for a fresh note. Cheap: the strings' delay lines
 /// are cleared only as far as they are read, as they come to be read.
 void reset(Voice& voice);
 /// Strikes at the next render. The resonator keeps ringing from whatever it holds, as Rings does on a new strum.
 void trigger(Voice& voice);
-/// Writes n samples (n <= 64) of mono output, q31 (full scale = 1.0, soft clipped), over out. basePhaseIncrement is the
-/// note's pitch: cycles per sample * 2^32, at 44.1 kHz.
-void render(Voice& voice, const Settings& settings, uint32_t basePhaseIncrement, int32_t* out, int32_t n);
+/// Adds n samples of mono output (soft clipped to full scale) to out, times an amplitude (q31) that moves by its
+/// increment before each sample. basePhaseIncrement is the note's pitch: cycles per sample * 2^32, at 44.1 kHz. The
+/// voice works 64 samples at a time, so a change is heard within 64 samples; a voice that's just been reset starts at
+/// once. Returns whether the note is over: struck a while ago, not bowed, and died away.
+bool render(Voice& voice, const Controls& controls, uint32_t basePhaseIncrement, int32_t* out, int32_t n,
+            int32_t amplitude, int32_t amplitudeIncrement);
+/// The same where the voice has n samples worked out already, with nothing to look at but its level. False (and
+/// nothing done) if it hasn't.
+bool renderMade(Voice& voice, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement);
+/// And that instead of what's in out, not added to it
+bool putMade(Voice& voice, int32_t* out, int32_t n, int32_t amplitude, int32_t amplitudeIncrement);
 /// Output level, 1 = full scale, tracked over the last renders, for culling and ending the voice
 [[nodiscard]] float level(const Voice& voice);
 

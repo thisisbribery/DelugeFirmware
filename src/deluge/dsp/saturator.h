@@ -297,6 +297,9 @@ private:
 		const bool dcBlock = bias_ != 0.f;
 
 		Channel c = ch;
+		if (c.prevHardness < 0.f && numSamples != 0) { // just starting: nothing came before the first sample
+			c.prev = std::clamp(static_cast<float>(*buffer) * inGain_ + bias_, -kMaxInput, kMaxInput);
+		}
 		if (c.prevType != T || c.prevHardness != hardness) { // the cached antiderivative belongs to another curve
 			c.prevF = antiderivative<T>(c.prev, hardness);
 			c.prevType = T;
@@ -513,6 +516,9 @@ private:
 		float dcOut[2] = {};
 		for (int c = 0; c < C; c++) {
 			Channel& ch = *chans[c];
+			if (ch.prevHardness < 0.f && numSamples != 0) { // just starting: nothing came before the first sample
+				ch.prev = std::clamp(static_cast<float>(buffer[c]) * inGain_ + bias_, -kMaxInput, kMaxInput);
+			}
 			if (ch.prevType != T || ch.prevHardness != hardness) {
 				ch.prevF = antiderivative<T>(ch.prev, hardness);
 				ch.prevType = T;

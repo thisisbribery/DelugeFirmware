@@ -21,6 +21,7 @@
 #include "memory/general_memory_allocator.h"
 #include "modulation/params/param_set.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/engines/cpu_meter.h"
 #include "util/comparison.h"
 #include <cmath>
 #include <cstdint>
@@ -37,23 +38,22 @@ void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXTyp
 		if (modFXBuffer == nullptr) {
 			return;
 		}
-		if (!brunoChorus.started) {
+		if (!brunoChorusRunning) {
 			memset(modFXBuffer, 0, kModFXBufferSize * sizeof(StereoSample));
 			brunoChorus.reset();
+			brunoChorusRunning = true;
 		}
-		static_assert(kModFXBufferSize * sizeof(StereoSample)
-		              >= deluge::dsp::drum_synth::bruno106::Chorus::kMemoryFloats * sizeof(float));
-		brunoChorus.process(buffer, reinterpret_cast<float*>(modFXBuffer), brunoChorusMode, brunoChorusRate,
-		                    brunoChorusDepth);
+		static_assert(kModFXBufferSize == deluge::dsp::drum_synth::bruno106::ChorusFast::kLineLength);
+		brunoChorus.process(buffer, modFXBuffer, brunoChorusMode, brunoChorusRate, brunoChorusDepth);
 		*postFXVolume = multiply_32x32_rshift32(*postFXVolume, 1518500250) << 1; // Divide by sqrt(2), as the chorus
 		return;
 	}
-	if (brunoChorus.started) {
-		// BRUNO CHORUS kept floats in the shared buffer: the other mod FX would read them as samples, a loud burst
+	if (brunoChorusRunning) {
+		// The other mod FX share the buffer: start them clean
 		if (modFXBuffer != nullptr) {
 			memset(modFXBuffer, 0, kModFXBufferSize * sizeof(StereoSample));
 		}
-		brunoChorus.started = false;
+		brunoChorusRunning = false;
 	}
 	if (modFXType == ModFXType::SHIFT) {
 		if (freqShift == nullptr) {
@@ -77,6 +77,11 @@ void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXTyp
 	}
 	if (freqShift != nullptr) {
 		freqShift->started = false;
+	}
+	// The delay-based effects need modFXBuffer, which setupBuffer() leaves null if its allocation failed - then just
+	// skip the effect rather than index a null buffer. (Phaser uses its own memory; grain isn't handled here.)
+	if (modFXBuffer == nullptr && modFXType != ModFXType::PHASER && modFXType != ModFXType::GRAIN) [[unlikely]] {
+		return;
 	}
 	if (modFXType != ModFXType::NONE) {
 
@@ -317,7 +322,7 @@ StereoSample ModFXProcessor::processOnePhaserSample(StereoSample sample, int32_t
 }
 
 void ModFXProcessor::resetMemory() {
-	brunoChorus.started = false;
+	brunoChorusRunning = false;
 	if (freqShift != nullptr) {
 		freqShift->started = false;
 	}

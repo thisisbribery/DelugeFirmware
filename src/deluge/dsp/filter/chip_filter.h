@@ -20,7 +20,8 @@ namespace deluge::dsp::filter {
 /// The chip's filter. MORPH is its mode, swept: low pass, band pass, high pass, then low + high (the notch), each
 /// fading into the next as the chip's mode bits combine them. RESONANCE runs from flat to a squeal. Its op-amps
 /// saturate (the summing stage, then the band integrator), so loud input and a hot ring go gritty, not clean.
-/// Runs in float, a full sawtooth at VOLUME 10 being 2^27 = 1.
+/// Runs in whole numbers, a full sawtooth at VOLUME 10 being 2^27 = 1. The op-amps' curve is a polynomial (within
+/// half a dB of the tanh it stands for), so no sample waits on a divide.
 class ChipFilter : public Filter<ChipFilter> {
 public:
 	ChipFilter() = default;
@@ -40,27 +41,33 @@ public:
 
 	/// One channel's two integrators
 	struct State {
-		float s1; ///< Band
-		float s2; ///< Low
+		q31_t s1; ///< Band, 1 = 2^30 / 6
+		q31_t s2; ///< Low, 1 = 2^30 / 24
 	};
-	/// The coefficients, stepping across a buffer
+	/// What a run of samples needs. h is 1 / (1 + k g + g^2), k being 1 / Q
 	struct Coefs {
-		float g;          ///< tan(pi fc / fs)
-		float k;          ///< 1 / Q
-		float h;          ///< 1 / (1 + k g + g^2)
-		float lp, bp, hp; ///< The mode's mix of the three outputs
+		q31_t g;            ///< tan(pi fc / fs), 1 = 2^30
+		int32_t in;         ///< h, for the input
+		int32_t s2;         ///< h, for the low integrator
+		int32_t s1;         ///< (k + g) h, for the band one
+		int32_t lp, bp, hp; ///< The mode's mix of the three outputs
 	};
 
 private:
-	[[nodiscard]] Coefs stepFor(int32_t numSamples) const;
-	[[gnu::always_inline]] static inline float tick(float x, State& s, const Coefs& c);
+	/// Run the filter over n samples of a channel
+	void run(q31_t* sample, int32_t n, int32_t increment, State& state) const;
 
 	State l{};
 	State r{};
-	Coefs from_{}; ///< Where the last buffer ended
-	Coefs to_{};   ///< Where this one ends
-	bool primed_ = false;
+	Coefs now_{};    ///< This buffer's coefficients
+	Coefs before_{}; ///< The last one's
+	float k_ = 1.f;  ///< For lastResonance_
+	float bandGain_ = 1.f;
+	int32_t since_ = 0;   ///< Samples filtered since now_ was worked out
+	bool primed_ = false; ///< before_ holds a cutoff
+	bool moving_ = false; ///< now_ and before_ differ
 	bool cached_ = false;
+	bool lowOnly_ = true; ///< The mode is the low pass alone
 	q31_t lastFrequency_ = 0, lastResonance_ = 0, lastMorph_ = 0;
 };
 

@@ -35,6 +35,7 @@ int32_t steeper(int32_t curve) {
 
 int32_t Envelope::render(uint32_t numSamples, uint32_t attack, uint32_t decay, uint32_t sustain, uint32_t release,
                          const uint16_t* releaseTable, bool snappy) {
+	owesCurve = false; // Every stage it could be owed in works out the value again
 
 considerEnvelopeStage:
 	switch (state) {
@@ -134,7 +135,31 @@ considerEnvelopeStage:
 	return (lastValue - 1073741824) << 1; // Centre the range of the envelope around 0
 }
 
+bool Envelope::decayUnheard(uint32_t numSamples, uint32_t decay, uint32_t sustain) {
+	if (state != EnvelopeStage::DECAY) {
+		return false;
+	}
+	smoothedSustain = add_saturate(smoothedSustain, numSamples * (((int32_t)sustain - smoothedSustain) >> 9));
+	curvePos = pos;
+	owesCurve = true;
+	pos += decay * numSamples;
+	if (pos >= 8388608) {
+		setState(EnvelopeStage::SUSTAIN);
+	}
+	return true;
+}
+
+int32_t Envelope::settle() {
+	if (owesCurve) {
+		owesCurve = false;
+		lastValue =
+		    smoothedSustain + multiply_32x32_rshift32(getDecay8(curvePos, 23), 2147483647 - smoothedSustain) * 2;
+	}
+	return lastValue;
+}
+
 int32_t Envelope::noteOn(bool directlyToDecay, int32_t sustain) {
+	owesCurve = false;
 	smoothedSustain = sustain;
 	ignoredNoteOff = false;
 	pos = 0;
@@ -186,7 +211,7 @@ void Envelope::setState(EnvelopeStage newState) {
 }
 
 void Envelope::unconditionalOff() {
-	lastValuePreCurrentStage = lastValue;
+	lastValuePreCurrentStage = settle();
 	setState(EnvelopeStage::OFF);
 }
 
@@ -197,7 +222,7 @@ void Envelope::unconditionalRelease(EnvelopeStage typeOfRelease, uint32_t newFas
 	if (state != typeOfRelease) {
 		setState(typeOfRelease);
 		pos = 0;
-		lastValuePreCurrentStage = lastValue;
+		lastValuePreCurrentStage = settle();
 	}
 }
 
