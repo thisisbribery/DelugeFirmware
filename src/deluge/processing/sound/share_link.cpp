@@ -50,7 +50,7 @@ namespace deluge::share {
 namespace params = deluge::modulation::params;
 
 bool anyOwned = false;
-std::array<bool, 20> steady{};
+std::array<bool, 21> steady{};
 
 namespace {
 
@@ -71,18 +71,22 @@ constexpr int32_t kChunk = 96;
 constexpr uint32_t kChunkPeriod = kSampleRate / 333;
 constexpr int32_t kValuesAtOnce = 16;
 constexpr int32_t kMaxTracks = 64;
-// An FM-1 has four tracks: two synths of 8 voices in stereo, a lead with one channel (a sound that plays one note at a
-// time and whose voices don't pan themselves) and a 303
-constexpr int32_t kSatelliteSlots = 4;
-enum SatelliteSlot : int32_t { POLY_SLOT, POLY_B_SLOT, LEAD_SLOT, ACID_SLOT };
-constexpr std::array<uint8_t, kSatelliteSlots> kSatellitePart{BRIBE_SAT_POLY_PART, BRIBE_SAT_POLY_B_PART,
-                                                              BRIBE_SAT_LEAD_PART, BRIBE_SAT_303_PART};
+// An FM-1 has five tracks: three synths of 8 voices, a lead with one channel (a sound that plays one note at a time and
+// whose voices don't pan themselves) and a 303
+constexpr int32_t kSatelliteSlots = 5;
+enum SatelliteSlot : int32_t { POLY_SLOT, POLY_B_SLOT, POLY_C_SLOT, LEAD_SLOT, ACID_SLOT };
 /// Each one's number in its events' top bits (1 is a kit row's)
-constexpr std::array<uint8_t, kSatelliteSlots> kSatelliteEvents{0, 4, 2, 3};
+constexpr std::array<uint8_t, kSatelliteSlots> kSatelliteEvents{0, 4, 6, 2, 3};
 /// Where the FM-1's answer has the settings it plays by
-constexpr std::array<uint8_t, kSatelliteSlots> kSatelliteAnswer{1, 10, 6, 7};
-/// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 4 has 11 channels
-constexpr uint8_t kWireVersion = 4;
+constexpr std::array<uint8_t, kSatelliteSlots> kSatelliteAnswer{1, 10, 11, 6, 7};
+/// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 5 has a third poly,
+/// and we say which channels a poly comes back on
+constexpr uint8_t kWireVersion = 5;
+/// Slot::place: its first channel, and this if that's its only one. A poly whose voices don't pan themselves needs just
+/// one, so two of those share a pair. There are three pairs, the last being the second kit's if the song has one
+constexpr uint8_t kOneChannel = 8;
+/// The FM-1's oscillators for its polys: ten for each a voice has in unison, and at most 28
+constexpr int32_t kSatelliteOscs = 56;
 constexpr uint32_t kSatelliteCheckPeriod = kSampleRate / 20;
 /// How often a moving knob's value goes to it, at most: it glides from one to the next
 constexpr uint32_t kSatelliteValuePeriod = 128;
@@ -100,9 +104,10 @@ enum Message : uint8_t {
 	ROW = 6,
 	SETUP_LEAD = 7,
 	SETUP_303 = 8,
-	SETUP_B = 9
+	SETUP_B = 9,
+	SETUP_C = 10
 };
-constexpr std::array<Message, kSatelliteSlots> kSatelliteSetup{SETUP, SETUP_B, SETUP_LEAD, SETUP_303};
+constexpr std::array<Message, kSatelliteSlots> kSatelliteSetup{SETUP, SETUP_B, SETUP_C, SETUP_LEAD, SETUP_303};
 /// Events, each one's slot in the top bits (kSatelliteEvents. 1: a kit row's, its row next)
 enum Event : uint8_t {
 	TIME,
@@ -187,8 +192,9 @@ struct Slot : Values {
 	bool wantsText;
 	bool played;
 	bool heard;
+	uint8_t place; ///< Its channels (kOneChannel)
 	int32_t setupLength;
-	std::array<uint8_t, kSetupMost> setup; ///< What the FM-1 has
+	std::array<uint8_t, kSetupMost + 1> setup; ///< What the FM-1 has
 };
 
 struct Row : Values {
@@ -252,6 +258,7 @@ MIDICable* cable = nullptr;
 uint32_t pingAt = 0;
 bool pinged = false;
 bool satellite = false;                        ///< The other machine is an FM-1 that we're the host of
+int32_t kitsWanted = 0;                        ///< The song's SATELLITE kits that it can play
 bool noPlaceSynth = false, noPlaceKit = false; ///< A SATELLITE track is playing here, as the FM-1 has no place left
 uint32_t noPlaceSince = 0;
 bool saidNoPlace = false;
@@ -655,7 +662,7 @@ PLACE_SDRAM_TEXT void release(Slot& slot) {
 	countOwned();
 }
 
-PLACE_SDRAM_BSS uint8_t setup[kSetupMost];
+PLACE_SDRAM_BSS uint8_t setup[kSetupMost + 1];
 
 /// A track's knobs. Null if it has none yet, where Output::getParamManager() would freeze
 PLACE_SDRAM_TEXT ParamManagerForTimeline* knobsOf(SoundInstrument& sound) {
@@ -682,6 +689,9 @@ PLACE_SDRAM_TEXT int32_t setupFor(SoundInstrument& sound, ParamManagerForTimelin
 
 /// Sends what's in setup, if it isn't what the FM-1 has
 PLACE_SDRAM_TEXT void sendSetup(Slot& slot, int32_t length) {
+	if (&slot - slots < LEAD_SLOT) {
+		setup[length++] = slot.place;
+	}
 	const bool same = length == slot.setupLength && memcmp(&setup[1], &slot.setup[1], length - 1) == 0;
 	const bool lost = slot.loaded == 0 && slot.textSentAt != 0 && now() - slot.textSentAt >= kSampleRate;
 	if (same && !lost) {
@@ -714,26 +724,89 @@ PLACE_SDRAM_TEXT void sayFull() {
 	display->displayPopup(display->haveOLED() ? "Satellite full" : "FULL");
 }
 
-/// Whether a sound can have the lead's place: it plays one note at a time there, on one channel
-PLACE_SDRAM_TEXT bool canLead(SoundInstrument& sound, ParamManagerForTimeline* knobs) {
-	return (sound.polyphonic == PolyphonyMode::MONO || sound.polyphonic == PolyphonyMode::LEGATO)
-	       && sound.numUnison <= 4 && !needsStereo(sound, knobs);
+/// What a track the FM-1 can play needs there
+struct Wants {
+	bool acid;   ///< It's a 303
+	bool lead;   ///< The lead's place would do: it plays one note at a time there, on one channel
+	bool stereo; ///< Its voices pan themselves
+	uint8_t oscs; ///< As a poly
+};
+PLACE_SDRAM_TEXT Wants wantsOf(SoundInstrument& sound, ParamManagerForTimeline* knobs) {
+	if (sound.synthMode == SynthMode::TB303) {
+		return {.acid = true, .lead = false, .stereo = false, .oscs = 0};
+	}
+	const bool stereo = needsStereo(sound, knobs);
+	const int32_t unison = std::clamp<int32_t>(sound.numUnison, 1, kSetupUnison);
+	return {.acid = false,
+	        .lead = !stereo && (sound.polyphonic == PolyphonyMode::MONO || sound.polyphonic == PolyphonyMode::LEGATO),
+	        .stereo = stereo,
+	        .oscs = static_cast<uint8_t>(std::min<int32_t>(10, 28 / unison) * unison)};
 }
+/// Some polys: how many, their channels and their oscillators
+struct Polys {
+	int32_t count = 0, stereo = 0, oscs = 0;
+	int32_t leadOscs = 0; ///< Those of the one that has the lead's place, as a poly (add()). 0 none
+	void addPoly(bool isStereo, int32_t its) {
+		count++;
+		stereo += isStereo ? 1 : 0;
+		oscs += its;
+	}
+	/// With the lead's place too: of those it would do for, the one with the most oscillators has it
+	void add(Wants const& wants) {
+		int32_t its = wants.oscs;
+		if (wants.lead) {
+			if (its > leadOscs) {
+				std::swap(its, leadOscs);
+			}
+			if (its == 0) {
+				return;
+			}
+		}
+		addPoly(wants.stereo, its);
+	}
+	[[nodiscard]] bool fit(int32_t pairs) const {
+		return count <= LEAD_SLOT && stereo + (count - stereo + 1) / 2 <= pairs && oscs <= kSatelliteOscs;
+	}
+};
+/// Whether a poly has any of the channels in this set (a bit each)
+PLACE_SDRAM_TEXT bool anyPolyOn(uint32_t channels) {
+	for (int32_t s = 0; s < LEAD_SLOT; s++) {
+		if (slots[s].owner != nullptr
+		    && ((((slots[s].place & kOneChannel) ? 1u : 3u) << (slots[s].place & 7)) & channels) != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+constexpr uint32_t kKitBChannels = 3u << BRIBE_SAT_KIT_B_PART;
+/// Channels for a poly. 0 none are free
+PLACE_SDRAM_TEXT uint8_t freePlace(bool stereo, int32_t pairs) {
+	uint8_t found = 0;
+	for (uint8_t at = BRIBE_SAT_POLY_PART; at < BRIBE_SAT_POLY_PART + 2 * pairs; at += 2) {
+		const bool left = anyPolyOn(1u << at), right = anyPolyOn(2u << at);
+		if (!stereo && left != right) {
+			return (left ? at + 1 : at) | kOneChannel; // (beside another that takes one)
+		}
+		if (!left && !right && found == 0) {
+			found = stereo ? at : (at | kOneChannel);
+		}
+	}
+	return found;
+}
+PLACE_SDRAM_TEXT void releaseKit(KitLink& kit);
 
 /// The FM-1: gives it the song's SATELLITE tracks, in the song's order, and any change to their settings. A track keeps
 /// its place, quiet or not, until its SATELLITE is off or its sound is one the FM-1 can't play
 PLACE_SDRAM_TEXT void checkSatellite() {
 	struct Candidate {
 		SoundInstrument* sound;
-		bool acid, lead;
-	};
-	auto fits = [](Candidate const& candidate, int32_t s) {
-		return (s == ACID_SLOT) ? candidate.acid : (s == LEAD_SLOT) ? candidate.lead : !candidate.acid;
+		Wants wants;
 	};
 	std::array<Candidate, 32> candidates;
 	int32_t count = 0;
 	std::array<bool, kSatelliteSlots> kept{};
-	int32_t couldMove = -1; // A lead that has a poly's place
+	std::array<Wants, kSatelliteSlots> has{};
+	const int32_t pairs = (kitsWanted > 1 || kits[1].owner != nullptr) ? 2 : 3;
 	for (Output* output = currentSong->firstOutput;
 	     output != nullptr && count < static_cast<int32_t>(candidates.size()); output = output->next) {
 		if (output->type != OutputType::SYNTH || !output->satellite) {
@@ -745,45 +818,98 @@ PLACE_SDRAM_TEXT void checkSatellite() {
 		if (setupFor(*sound, knobs, slot) == 0) {
 			continue;
 		}
-		const bool acid = sound->synthMode == SynthMode::TB303;
-		Candidate& candidate = candidates[count];
-		candidate = {sound, acid, !acid && canLead(*sound, knobs)};
+		const Wants wants = wantsOf(*sound, knobs);
 		if (slot == nullptr) {
-			count++;
+			candidates[count++] = {sound, wants};
+			continue;
 		}
-		else if (const int32_t s = slot - slots; fits(candidate, s)) {
-			kept[s] = true;
-			couldMove = (s != LEAD_SLOT && candidate.lead) ? s : couldMove;
-		}
+		const int32_t s = slot - slots;
+		kept[s] = (s == ACID_SLOT)   ? wants.acid
+		          : (s == LEAD_SLOT) ? wants.lead && sound->numUnison <= kSetupUnison
+		                             : !wants.acid && !(wants.stereo && (slot->place & kOneChannel) != 0)
+		                                   && (pairs == 3 || (slot->place & 7) < BRIBE_SAT_KIT_B_PART);
+		has[s] = wants;
 	}
+	Polys polys; // as they are
+	Polys best;  // the same tracks and the lead, given places afresh
 	for (int32_t s = 0; s < kSatelliteSlots; s++) {
-		if (slots[s].owner != nullptr && !kept[s]) { // It's gone, or changed to something it can't play
+		if (slots[s].owner == nullptr) {
+			continue;
+		}
+		if (kept[s] && s < LEAD_SLOT) {
+			polys.addPoly(has[s].stereo, has[s].oscs);
+			kept[s] = polys.oscs <= kSatelliteOscs; // (its unison may have gone up)
+		}
+		if (!kept[s]) { // It's gone, or changed to something it can't play
 			release(slots[s]);
 			return; // Another may have its place next time
 		}
-	}
-	bool none = false;
-	for (int32_t c = 0; c < count; c++) {
-		Candidate& candidate = candidates[c];
-		int32_t free = -1;
-		for (int32_t s : {ACID_SLOT, LEAD_SLOT, POLY_SLOT, POLY_B_SLOT}) { // (the polys' last: some fit nowhere else)
-			if (free < 0 && fits(candidate, s) && slots[s].owner == nullptr) {
-				free = s;
-			}
+		if (s != ACID_SLOT) {
+			best.add(has[s]);
 		}
-		if (free < 0) {
-			if (!candidate.acid && !candidate.lead && couldMove >= 0 && slots[LEAD_SLOT].owner == nullptr) {
-				release(slots[couldMove]); // The one there can have the lead's place
+	}
+	// First who comes in, in the song's order: whoever still fits, the places given out as well as can be
+	bool none = false, acidTaken = slots[ACID_SLOT].owner != nullptr;
+	int32_t leader = -1; // The one for the lead's place, if that's free
+	int32_t coming = 0;
+	for (int32_t c = 0; c < count; c++) {
+		Wants const& wants = candidates[c].wants;
+		Polys with = best;
+		with.add(wants);
+		if (wants.acid ? acidTaken : !with.fit(pairs)) {
+			if (!wants.acid && kitsWanted < 2 && kits[1].owner != nullptr && with.fit(3)) {
+				releaseKit(kits[1]); // It's the only kit now, so it can be the first
 				return;
 			}
 			none = true;
 			continue;
 		}
+		if (wants.acid) {
+			acidTaken = true;
+		}
+		else {
+			best = with;
+			if (wants.lead && slots[LEAD_SLOT].owner == nullptr
+			    && (leader < 0 || wants.oscs > candidates[leader].wants.oscs)) {
+				leader = coming;
+			}
+		}
+		candidates[coming++] = candidates[c];
+	}
+	for (int32_t c = 0; c < coming; c++) {
+		Wants const& wants = candidates[c].wants;
+		int32_t free = POLY_SLOT;
+		uint8_t place = 0;
+		if (wants.acid) {
+			free = ACID_SLOT;
+			place = BRIBE_SAT_303_PART | kOneChannel;
+		}
+		else if (c == leader) {
+			free = LEAD_SLOT;
+			place = BRIBE_SAT_LEAD_PART | kOneChannel;
+		}
+		else {
+			polys.addPoly(wants.stereo, wants.oscs);
+			place = polys.fit(pairs) ? freePlace(wants.stereo, pairs) : 0;
+			if (place == 0) { // There's room, but not as they are now. The ones that aren't in stereo come in afresh
+				for (int32_t s = 0; s < ACID_SLOT; s++) {
+					if (slots[s].owner != nullptr && !has[s].stereo) {
+						release(slots[s]);
+					}
+				}
+				return;
+			}
+			while (slots[free].owner != nullptr) {
+				free++;
+			}
+		}
+		has[free] = wants;
 		Slot& slot = slots[free];
 		const uint8_t generation = slot.generation;
 		slot = {};
 		slot.generation = generation;
-		slot.owner = candidate.sound;
+		slot.place = place;
+		slot.owner = candidates[c].sound;
 		slot.owner->sharePlace = 1 + free;
 		slot.filling = slot.resend = true;
 		steady[free] = false;
@@ -1199,6 +1325,7 @@ PLACE_SDRAM_TEXT void checkKits() {
 		}
 	}
 	noPlaceKit = numKits > kKits;
+	kitsWanted = numKits;
 	int32_t next = 0;
 	for (int32_t k = 0; k < kKits; k++) {
 		KitLink& kit = kits[k];
@@ -1206,7 +1333,7 @@ PLACE_SDRAM_TEXT void checkKits() {
 			releaseKit(kit);
 			continue; // Another may have its place next time
 		}
-		if (kit.owner == nullptr && next < numFresh) {
+		if (kit.owner == nullptr && next < numFresh && (k == 0 || !anyPolyOn(kKitBChannels))) {
 			kit.owner = fresh[next++];
 			kit.reverbAdjust = 134217728;
 			kit.all.isRow = true;
@@ -1287,8 +1414,9 @@ PLACE_SDRAM_TEXT bool ownedSlow(Sound const* sound) {
 		return false;
 	}
 	if (satellite) {
-		const uint32_t part = kSatellitePart[slot - slots];
-		if (bribeSatPartSounding(part) != 0 || (slot < &slots[LEAD_SLOT] && bribeSatPartSounding(part + 1) != 0)) {
+		const uint32_t part = slot->place & 7;
+		if (bribeSatPartSounding(part) != 0
+		    || ((slot->place & kOneChannel) == 0 && bribeSatPartSounding(part + 1) != 0)) {
 			return true;
 		}
 	}
@@ -1479,7 +1607,7 @@ namespace {
 	lookOver(*slot, sound, paramManager);
 	flush();
 	if (satellite) {
-		int32_t const* part = bribeSatPart(kSatellitePart[slot - slots], buffer.size());
+		int32_t const* part = bribeSatPart(slot->place & 7, buffer.size());
 		if (part != nullptr) {
 			for (StereoSample& sample : buffer) { // At the level the voices have here
 				sample.l = add_saturate(sample.l, part[0]);
@@ -1516,7 +1644,7 @@ namespace {
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT bool mono(Sound const* sound) {
 	Slot const* slot = satellite ? slotOf(sound) : nullptr;
-	return slot != nullptr && slot >= &slots[LEAD_SLOT];
+	return slot != nullptr && (slot->place & kOneChannel) != 0;
 }
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT void renderMono(Sound& sound, ParamManagerForTimeline* paramManager,
@@ -1527,7 +1655,7 @@ namespace {
 	}
 	lookOver(*slot, sound, paramManager);
 	flush();
-	if (int32_t const* part = bribeSatPart(kSatellitePart[slot - slots], buffer.size())) {
+	if (int32_t const* part = bribeSatPart(slot->place & 7, buffer.size())) {
 		for (q31_t& sample : buffer) { // At the level the voices have here
 			sample = add_saturate(sample, *part);
 			part += BRIBE_SAT_STRIDE;
@@ -2008,9 +2136,8 @@ PLACE_SDRAM_TEXT void checkFull() {
 	}
 }
 
-/// Whether the FM-1 could play it, places aside. lead, acid: which places would do
-PLACE_SDRAM_TEXT bool couldPlay(Output& output, bool* lead, bool* acid) {
-	*lead = *acid = false;
+/// Whether the FM-1 could play it, places aside. wants: a synth's
+PLACE_SDRAM_TEXT bool couldPlay(Output& output, Wants& wants) {
 	if (output.type == OutputType::KIT) {
 		return kitPlayable(static_cast<Kit&>(output));
 	}
@@ -2022,8 +2149,7 @@ PLACE_SDRAM_TEXT bool couldPlay(Output& output, bool* lead, bool* acid) {
 	if (setupFor(sound, knobs, slotOf(&sound)) == 0) {
 		return false;
 	}
-	*acid = sound.synthMode == SynthMode::TB303;
-	*lead = !*acid && canLead(sound, knobs);
+	wants = wantsOf(sound, knobs);
 	return true;
 }
 
@@ -2034,8 +2160,8 @@ PLACE_SDRAM_TEXT bool satelliteOffered(Output* output) {
 	if (output->satellite) {
 		return true; // So that it can be turned off with the FM-1 away
 	}
-	bool lead, acid;
-	return satellite && linked() && couldPlay(*output, &lead, &acid);
+	Wants wants{};
+	return satellite && linked() && couldPlay(*output, wants);
 }
 
 PLACE_SDRAM_TEXT bool setSatellite(Output* output, bool on) {
@@ -2043,27 +2169,27 @@ PLACE_SDRAM_TEXT bool setSatellite(Output* output, bool on) {
 		return true;
 	}
 	if (on) {
-		bool lead, acid;
-		if (!couldPlay(*output, &lead, &acid)) {
+		Wants wants{};
+		if (!couldPlay(*output, wants)) {
 			return false;
 		}
-		int32_t kitsOn = 0, acids = 0, synths = 0, polys = 0;
+		int32_t kitsOn = 0, acids = 0;
+		Polys polys;
 		for (Output* other = currentSong->firstOutput; other != nullptr; other = other->next) {
-			if ((other != output && !other->satellite) || !couldPlay(*other, &lead, &acid)) {
+			if ((other != output && !other->satellite) || !couldPlay(*other, wants)) {
 				continue;
 			}
 			if (other->type == OutputType::KIT) {
 				kitsOn++;
 			}
-			else if (acid) {
+			else if (wants.acid) {
 				acids++;
 			}
 			else {
-				synths++;
-				polys += lead ? 0 : 1;
+				polys.add(wants);
 			}
 		}
-		if (kitsOn > kKits || acids > 1 || synths > 3 || polys > 2) { // (a lead can have a poly's place)
+		if (kitsOn > kKits || acids > 1 || !polys.fit(kitsOn > 1 ? 2 : 3)) {
 			sayFull();
 			return false;
 		}
@@ -2135,8 +2261,8 @@ PLACE_SDRAM_TEXT void routine() {
 		}
 		if (now() - checkedAt >= kSatelliteCheckPeriod) {
 			checkedAt = now();
+			checkKits(); // (first: whether there's a second says how many channels the polys have)
 			checkSatellite();
-			checkKits();
 			checkFull();
 		}
 		for (Slot& slot : slots) {
