@@ -380,6 +380,10 @@ bool tryDefer(InstrumentClip* clip, PendingNoteOn const& note) {
 	return true;
 }
 
+bool anyWaiting() {
+	return numDeferred() > 0;
+}
+
 void sendWhatCanStart() {
 	while (numDeferred() > 0 && !AudioEngine::wouldRefuseVoiceStart()) {
 		// Take it out first: starting it can end other notes (e.g. mono voice handling), which edits the queue

@@ -161,6 +161,7 @@ struct Row : Values {
 	std::array<uint32_t, 4> held;
 	uint32_t setupCount;              ///< kit.setupCount when its settings were last sent
 	bool live;                        ///< The FM-1 has it: its notes go there
+	bool lfo;                         ///< One of our LFOs is patched (as of its last render)
 	int32_t setupLength;
 	std::array<uint8_t, kSetupMost> setup;
 };
@@ -172,6 +173,8 @@ struct KitLink {
 	uint32_t lastNoteAt;
 	bool played;
 	uint8_t next;           ///< The row whose knobs go first next time
+	bool due;               ///< This render sends its rows' knobs
+	uint32_t sentAt;        ///< When they last went
 	int32_t reverbAdjust;   ///< The kit's, from its last render
 	Row rows[kKitRows];
 	Values all;             ///< Events for every row
@@ -1088,12 +1091,10 @@ PLACE_SDRAM_TEXT void kitHeard(uint8_t generation) {
 
 /// The audio routine: the rows' knobs that have moved, at most every kSatelliteValuePeriod
 PLACE_SDRAM_TEXT void syncKit() {
-	static uint32_t sentAt = 0;
-	if (now() - sentAt < kSatelliteValuePeriod || cable == nullptr
-	    || static_cast<int32_t>(cable->sendBufferSpace()) < MIDI_SEND_BUFFER_LEN_RING * 3 - kSatelliteBacklog) {
+	if (!kit.due) {
 		return;
 	}
-	sentAt = now();
+	kit.sentAt = now();
 	valuesLeft = kValuesAtOnce;
 	for (int32_t i = 0; i < kKitRows && valuesLeft > 0; i++) {
 		Row& row = kit.rows[(kit.next + i) % kKitRows];
@@ -1383,10 +1384,26 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	}
 }
 
+[[gnu::noinline]] PLACE_SDRAM_TEXT void kitBegins(Kit const* owner) {
+	if (owner == kit.owner) {
+		kit.due = now() - kit.sentAt >= kSatelliteValuePeriod && cable != nullptr
+		          && static_cast<int32_t>(cable->sendBufferSpace())
+		                 >= MIDI_SEND_BUFFER_LEN_RING * 3 - kSatelliteBacklog;
+	}
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT bool rowMayWait(SoundDrum const& sound, int32_t sideChainHitPending) {
+	Row const* row = rowOf(&sound);
+	return row != nullptr && !kit.due && rowActive(*row) && !row->lfo && sideChainHitPending == 0
+	       && sound.sidechain.status == EnvelopeStage::OFF && sound.sidechain.pendingHitStrength == 0
+	       && sound.paramLPF.p == PARAM_LPF_OFF && sound.voices().empty();
+}
+
 [[gnu::noinline]] PLACE_SDRAM_TEXT void rowRender(Sound& sound, ParamManagerForTimeline* paramManager,
                                                   int32_t postFXVolume, int32_t postReverbVolume,
-                                                  int32_t reverbSendAmount) {
+                                                  int32_t reverbSendAmount, bool lfo) {
 	if (Row* row = rowOf(&sound)) {
+		row->lfo = lfo;
 		row->params = paramManager;
 		row->levels = {postFXVolume, postReverbVolume, reverbSendAmount};
 	}

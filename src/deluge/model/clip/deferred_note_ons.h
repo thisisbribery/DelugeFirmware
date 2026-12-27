@@ -75,6 +75,9 @@ bool tryDefer(InstrumentClip* clip, PendingNoteOn const& note);
 /// Start what can start in this render. Call once per render, after the song tick and before rendering
 void sendWhatCanStart();
 
+/// Whether any are queued
+bool anyWaiting();
+
 /// The NoteRow's sequenced note has reached its end: if it's still held back, send it to its Output now, before its
 /// note-off
 void noteRowEnded(NoteRow const* noteRow);

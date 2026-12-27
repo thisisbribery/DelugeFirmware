@@ -40,6 +40,7 @@ struct TaskManager {
 
 	void ignoreForStats();
 	void setNextRunTimeforCurrentTask(Time seconds);
+	void setBackOffForCurrentTask(Time seconds);
 	void unblockTask(TaskID id);
 	void blockTask(TaskID task);
 

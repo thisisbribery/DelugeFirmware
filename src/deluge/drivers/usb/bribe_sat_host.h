@@ -24,7 +24,8 @@
 //  - 16-bit stereo (any class-compliant full-speed synth): USB input 1 (usb_audio.cpp's ring, which nothing else uses
 //    while the Deluge is a host), mixed into the outputs or into an audio track set to it
 //
-// The packets are read from the USB FIFO in the USB interrupt (D1FIFO, which the host stack never uses), into a ring.
+// The USB interrupt starts the DMA on each packet (from D1FIFO, which the host stack never uses), and the audio routine
+// unpacks them into a ring.
 // The synth's clock and ours differ by some ppm, so the audio routine reads the ring at a rate steered by how full it
 // is (4-point Hermite interpolation, a few hundred ppm at most). Pipe 2 is the iso pipe: host MIDI receive starts at
 // pipe 3 instead (r_usb_hmidi_config.h).

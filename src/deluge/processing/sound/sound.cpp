@@ -3284,7 +3284,8 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		const int32_t postReverbVolume = paramFinalValues[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL];
 		deluge::share::rowRender(*this, paramManager,
 		                         paramFinalValues[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL],
-		                         postReverbVolume, reverbSendAmount);
+		                         postReverbVolume, reverbSendAmount,
+		                         isCabled(PatchSource::LFO_GLOBAL_1) || isCabled(PatchSource::LFO_GLOBAL_2));
 		postReverbVolumeLastTime = postReverbVolume;
 		sourcesChanged = 0;
 		expressionSourcesChangedAtSynthLevel.reset();

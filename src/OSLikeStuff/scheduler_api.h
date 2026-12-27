@@ -71,6 +71,8 @@ double getSystemTime();
 /// differences to handle the wrap. Only meaningful once the task manager clock is running.
 uint32_t getSystemTicks();
 void setNextRunTimeforCurrentTask(double seconds);
+/// How long the current task waits after returning before it's called again, from now on
+void setBackOffForCurrentTask(double seconds);
 void removeTask(TaskID id);
 void boostTask(TaskID id);
 void runTask(TaskID id);

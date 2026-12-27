@@ -43,6 +43,10 @@ void setNextRunTimeforCurrentTask(double seconds) {
 	taskManager.setNextRunTimeforCurrentTask(seconds);
 }
 
+void setBackOffForCurrentTask(double seconds) {
+	taskManager.setBackOffForCurrentTask(seconds);
+}
+
 int8_t addRepeatingTask(TaskHandle task, uint8_t priority, double backOffTime, double targetTimeBetweenCalls,
                         double maxTimeBetweenCalls, const char* name, ResourceID resources) {
 	return taskManager.addRepeatingTask(task,

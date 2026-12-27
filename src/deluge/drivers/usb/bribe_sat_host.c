@@ -18,7 +18,12 @@
 #include "RZA1/usb/r_usb_basic/src/driver/inc/r_usb_extern.h"
 #include "RZA1/usb/r_usb_basic/src/driver/inc/r_usb_typedef.h"
 #include "RZA1/usb/r_usb_basic/src/hw/inc/r_usb_bitdefine.h"
+#include "OSLikeStuff/timers_interrupts/timers_interrupts.h"
+#include "RZA1/cache/cache.h"
+#include "RZA1/compiler/asm/inc/asm.h"
+#include "RZA1/cpu_specific.h"
 #include "definitions.h"
+#include "deluge/drivers/dmac/dmac.h"
 #include <arm_neon.h>
 
 #define SAT_PIPE 2u
@@ -65,7 +70,22 @@ static volatile uint32_t satLoudAt[SAT_PARTS]; // satWrite after the last packet
 static volatile uint32_t satMarkAt, satMarks; // the frame, and how many so far
 static uint32_t satMarksSeen, satRenderFrom; // satRead as this render began
 static volatile uint8_t satEverLoud;           // a bit per part: satLoudAt means something
-static volatile uint32_t satPackets, satNotReady, satZeroLength;
+static volatile uint32_t satPackets;
+
+// Packets, moved here as they come and unpacked into the ring by bribeSatFill(). The DMA moves them (USB audio's channel
+// for audio from a host, which nothing uses while we're the host): reading the FIFO a word at a time held the CPU up for
+// the whole packet, every ms. Should it ever get stuck, the CPU reads them instead from then on. Room for 64 ms of them,
+// more than the ring has
+#define SAT_QUEUE 64u
+#define SAT_QUEUE_WORDS 256u
+__attribute__((__section__(".sdram_bss"), aligned(32))) static uint32_t satQueue[SAT_QUEUE][SAT_QUEUE_WORDS];
+static uint16_t satLengths[SAT_QUEUE];           // in bytes
+static volatile uint32_t satQueued, satUnpacked; // packets ever
+static volatile uint8_t satMoving;               // the DMA has a packet
+static uint8_t satCpuReads;                      // the DMA got stuck once
+static uint32_t satMovingFor;                    // samples
+#define SAT_STUCK 441u
+#define SAT_DMA DMACn(USB_AUDIO_RX_DMA_CHANNEL)
 
 // Audio routine
 static uint8_t satPrimed;
@@ -146,12 +166,21 @@ PLACE_SDRAM_TEXT void bribeSatConfigured(struct usb_utr* ptr, uint16_t devadr, c
 
 // ---- the iso pipe ------------------------------------------------------------------------------------------------
 
+PLACE_SDRAM_TEXT static void satDmaStop(void) {
+	USB200.D1FIFOSEL &= (uint16_t)~USB_DREQE;
+	SAT_DMA.CHCTRL_n = DMAC0_CHCTRL_n_CLREN | DMAC0_CHCTRL_n_CLRRQ;
+	for (int i = 0; i < 10000 && (SAT_DMA.CHSTAT_n & (DMAC0_CHSTAT_n_EN | DMAC0_CHSTAT_n_TACT)); i++) {}
+	SAT_DMA.CHCTRL_n = DMAC0_CHCTRL_n_SWRST;
+	satMoving = 0;
+}
+
 PLACE_SDRAM_TEXT static void satPipeStop(void) {
 	bribeSatIsoOn = 0;
 	USB200.BRDYENB &= (uint16_t)~SAT_PIPE_BIT;
 	USB200.NRDYENB &= (uint16_t)~SAT_PIPE_BIT;
 	USB200.PIPE2CTR = USB_PID_NAK;
 	for (int i = 0; i < 10000 && (USB200.PIPE2CTR & USB_PBUSY); i++) {}
+	satDmaStop();
 	USB200.D1FIFOSEL = USB_MBW_32; // let go of the pipe
 	USB200.PIPE2CTR = USB_ACLRM;
 	USB200.PIPE2CTR = 0;
@@ -174,11 +203,21 @@ PLACE_SDRAM_TEXT static void satPipeStart(void) {
 
 	USB200.D1FIFOSEL = USB_MBW_32 | SAT_PIPE;
 	for (int i = 0; i < 1000 && (USB200.D1FIFOSEL & USB_CURPIPE) != SAT_PIPE; i++) {}
+	if (!satCpuReads) {
+		setDMARS(USB_AUDIO_RX_DMA_CHANNEL, 0x87); // D1FIFO's requests
+		SAT_DMA.CHITVL_n = 0;
+		SAT_DMA.CHEXT_n = 0;
+		// As usb_audio.cpp's, but a packet at a time: no end interrupt, the source fixed, 32 bits at both ends, bus cycle
+		// mode, level-detected, active high
+		SAT_DMA.CHCFG_n = (1u << 24) | (1u << 20) | (2u << 16) | (2u << 12) | (2u << 8) | (1u << 6) | (1u << 5)
+		                  | (USB_AUDIO_RX_DMA_CHANNEL & 7u);
+		USB200.D1FIFOSEL |= USB_DREQE;
+	}
 
 	satWrite = 0;
 	satPackets = 0;
-	satNotReady = 0;
-	satZeroLength = 0;
+	satQueued = 0;
+	satUnpacked = 0;
 	satPrimed = 0;
 	satPrimeFrom = 0;
 	satSamplesWaiting = 0;
@@ -193,153 +232,157 @@ PLACE_SDRAM_TEXT static void satPipeStart(void) {
 	USB200.PIPE2CTR = USB_PID_BUF;
 }
 
-// USB interrupt, BRDY for pipe 2 (status already cleared): up to two packets waiting (double buffer)
-void bribeSatIsoBrdy(void) {
-	for (int packet = 0; packet < 2; packet++) {
-		uint16_t ctr = USB200.D1FIFOCTR;
-		if (!(ctr & USB_FRDY)) {
-			if (!packet) {
-				satNotReady++;
-			}
+// With the USB interrupt off, or in it: takes the packet the DMA has finished, and starts it on the next
+static void satTakePackets(void) {
+	if (satMoving) {
+		if (SAT_DMA.CHSTAT_n & DMAC0_CHSTAT_n_EN) {
 			return;
 		}
-		uint32_t length = ctr & USB_DTLN;
-		if (!length) {
-			USB200.D1FIFOCTR = USB_BCLR; // a zero-length packet: release the buffer
-			satZeroLength++;
+		satMoving = 0;
+		satQueued++;
+		satPackets++;
+	}
+	for (int packet = 0; packet < 2; packet++) { // (double buffer)
+		const uint16_t ctr = USB200.D1FIFOCTR;
+		if (!(ctr & USB_FRDY)) {
+			return;
+		}
+		const uint32_t length = ctr & USB_DTLN;
+		if (!length || satQueued - satUnpacked >= SAT_QUEUE) {
+			USB200.D1FIFOCTR = USB_BCLR; // a zero-length packet, or no audio routine for 64 ms: release the buffer
 			continue;
 		}
-		uint32_t w = satWrite;
-		uint32_t words = length >> 2;
-		uint32_t frames = (satChannels == 2)    ? words
-		                  : (satChannels == 7)  ? length / 21u
-		                  : (satChannels == 11) ? length / 22u
-		                                        : words / 4u; // whole ones
-		uint32_t* to = &satRing[(w * satWordsPerFrame) & SAT_RING_MASK];
-		w += frames;
-		if (satChannels == 11) {
-			// 11 x 16 bits: the packet into words, then the first 7 samples back to q31 (the 4 spares: no use yet)
-			__attribute__((__section__(".sdram_bss"))) static uint32_t staged16[(SAT_MAX_PACKET + 3u) / 4u];
-			for (uint32_t n = 0; n < (length + 3u) >> 2; n++) {
-				staged16[n] = USB200.D1FIFO.UINT32;
-			}
-			const int16_t* s = (const int16_t*)staged16;
-			uint32_t any[7] = {};
-			for (uint32_t n = frames; n; n--, s += 11) {
-				for (uint32_t c = 0; c < 7u; c++) {
-					const uint32_t v = (uint32_t)((int32_t)s[c] << SAT_S16_SHIFT);
-					to[c] = v;
-					any[c] |= v;
-				}
-				to[7] = 0;
-				to += SAT_PARTS;
-				if (to == &satRing[SAT_RING_WORDS]) {
-					to = satRing;
-				}
-			}
-			for (uint32_t p = 0; p < 7u; p++) {
-				if (any[p]) {
-					satLoudAt[p] = w;
-					satEverLoud |= (uint8_t)(1u << p);
-				}
-			}
-			__asm__ volatile("" ::: "memory");
-			satWrite = w;
-			satPackets++;
-			continue;
+		const uint32_t words = (length + 3u) >> 2, slot = satQueued & (SAT_QUEUE - 1u);
+		uint32_t* to = satQueue[slot];
+		satLengths[slot] = (uint16_t)length;
+		if (!satCpuReads) {
+			SAT_DMA.CHCTRL_n = DMAC0_CHCTRL_n_SWRST; // (clears the last one's status)
+			SAT_DMA.N0SA_n = (uint32_t)&USB200.D1FIFO.UINT32;
+			SAT_DMA.N0DA_n = (uint32_t)to;
+			SAT_DMA.N0TB_n = words * 4u;
+			SAT_DMA.CHCTRL_n = DMAC0_CHCTRL_n_SETEN;
+			satMovingFor = 0;
+			satMoving = 1;
+			return;
 		}
-		if (satChannels == 7) {
-			// 7 x 24 bits: the packet into words, then each sample to the top of a q31
-			__attribute__((__section__(".sdram_bss"))) static uint32_t staged[(SAT_MAX_PACKET + 3u) / 4u];
-			for (uint32_t n = 0; n < (length + 3u) >> 2; n++) {
-				staged[n] = USB200.D1FIFO.UINT32;
-			}
-			const uint8_t* b = (const uint8_t*)staged;
-			// (a frame at a time: 21 bytes looked up into 8 words, where 255 gives a 0. The interrupt handler keeps
-			// the vector registers)
-			static const uint8_t kPick[32] = {255, 0,  1,  2,  255, 3,  4,  5,  255, 6,  7,  8,  255, 9,   10,  11,
-			                                  255, 12, 13, 14, 255, 15, 16, 17, 255, 18, 19, 20, 255, 255, 255, 255};
-			const uint8x8_t pick0 = vld1_u8(kPick), pick1 = vld1_u8(kPick + 8), pick2 = vld1_u8(kPick + 16),
-			                pick3 = vld1_u8(kPick + 24);
-			uint32x4_t anyLow = vdupq_n_u32(0), anyHigh = vdupq_n_u32(0);
-			uint32_t* const first = to;
-			for (uint32_t n = frames; n; n--, b += 21) {
-				const uint8x8x3_t in = {{vld1_u8(b), vld1_u8(b + 8), vld1_u8(b + 16)}};
-				const uint32x4_t low = vreinterpretq_u32_u8(vcombine_u8(vtbl3_u8(in, pick0), vtbl3_u8(in, pick1)));
-				const uint32x4_t high = vreinterpretq_u32_u8(vcombine_u8(vtbl3_u8(in, pick2), vtbl3_u8(in, pick3)));
-				vst1q_u32(to, low);
-				vst1q_u32(to + 4, high);
-				anyLow = vorrq_u32(anyLow, low);
-				anyHigh = vorrq_u32(anyHigh, high);
-				to += SAT_PARTS;
-				if (to == &satRing[SAT_RING_WORDS]) {
-					to = satRing;
-				}
-			}
-			uint32_t any[8];
-			vst1q_u32(any, anyLow);
-			vst1q_u32(any + 4, anyHigh);
-			if (any[6] & SAT_MARK) { // (twice a second)
-				to = first;
-				for (uint32_t n = frames; n; n--) {
-					if (to[6] & SAT_MARK) {
-						to[6] &= ~SAT_MARK;
-						satMarkAt = w - n;
-						satMarks++;
-					}
-					to += SAT_PARTS;
-					if (to == &satRing[SAT_RING_WORDS]) {
-						to = satRing;
-					}
-				}
-			}
-			any[6] &= ~SAT_MARK;
-			for (uint32_t p = 0; p < 7u; p++) {
-				if (any[p]) {
-					satLoudAt[p] = w;
-					satEverLoud |= (uint8_t)(1u << p);
-				}
-			}
-			__asm__ volatile("" ::: "memory");
-			satWrite = w;
-			satPackets++;
-			continue;
+		for (uint32_t n = 0; n < words; n++) {
+			to[n] = USB200.D1FIFO.UINT32;
 		}
-		if (satWordsPerFrame == SAT_PARTS) {
-			uint32_t any0 = 0, any1 = 0, any2 = 0, any3 = 0;
-			for (uint32_t n = frames; n; n--) {
-				any0 |= to[0] = USB200.D1FIFO.UINT32;
-				any1 |= to[1] = USB200.D1FIFO.UINT32;
-				any2 |= to[2] = USB200.D1FIFO.UINT32;
-				any3 |= to[3] = USB200.D1FIFO.UINT32;
-				to[4] = to[5] = to[6] = to[7] = 0;
-				to += SAT_PARTS;
-				if (to == &satRing[SAT_RING_WORDS]) {
-					to = satRing;
-				}
-			}
-			const uint32_t any[4] = {any0, any1, any2, any3};
-			for (uint32_t p = 0; p < 4u; p++) {
-				if (any[p]) {
-					satLoudAt[p] = w;
-					satEverLoud |= (uint8_t)(1u << p);
-				}
-			}
+		satQueued++;
+		satPackets++;
+	}
+}
+
+// USB interrupt, BRDY for pipe 2 (status already cleared)
+void bribeSatIsoBrdy(void) {
+	satTakePackets();
+}
+
+// A packet of parts, 7 x 24 bits, 11 x 16 bits (its last 4 are spares: no use yet) or 4 x 32, into the ring as q31s
+static void satUnpackParts(const uint32_t* words, uint32_t length) {
+	const uint32_t size = (satChannels == 7) ? 21u : (satChannels == 11) ? 22u : 16u;
+	const uint32_t frames = length / size; // whole ones
+	uint32_t w = satWrite;
+	uint32_t* to = &satRing[(w * SAT_PARTS) & SAT_RING_MASK];
+	uint32_t* const first = to;
+	w += frames;
+	const uint8_t* b = (const uint8_t*)words;
+	// (a frame at a time: 21 bytes looked up into 8 words, where 255 gives a 0)
+	static const uint8_t kPick[32] = {255, 0,  1,  2,  255, 3,  4,  5,  255, 6,  7,  8,  255, 9,   10,  11,
+	                                  255, 12, 13, 14, 255, 15, 16, 17, 255, 18, 19, 20, 255, 255, 255, 255};
+	const uint8x8_t pick0 = vld1_u8(kPick), pick1 = vld1_u8(kPick + 8), pick2 = vld1_u8(kPick + 16),
+	                pick3 = vld1_u8(kPick + 24);
+	uint32x4_t anyLow = vdupq_n_u32(0), anyHigh = vdupq_n_u32(0);
+	for (uint32_t n = frames; n; n--, b += size) {
+		uint32x4_t low, high;
+		if (size == 21u) {
+			const uint8x8x3_t in = {{vld1_u8(b), vld1_u8(b + 8), vld1_u8(b + 16)}};
+			low = vreinterpretq_u32_u8(vcombine_u8(vtbl3_u8(in, pick0), vtbl3_u8(in, pick1)));
+			high = vreinterpretq_u32_u8(vcombine_u8(vtbl3_u8(in, pick2), vtbl3_u8(in, pick3)));
+		}
+		else if (size == 22u) {
+			const int16x8_t in = vreinterpretq_s16_u8(vld1q_u8(b));
+			low = vreinterpretq_u32_s32(vshll_n_s16(vget_low_s16(in), SAT_S16_SHIFT));
+			high = vsetq_lane_u32(0, vreinterpretq_u32_s32(vshll_n_s16(vget_high_s16(in), SAT_S16_SHIFT)), 3);
 		}
 		else {
-			for (uint32_t n = frames; n; n--) {
-				*to++ = USB200.D1FIFO.UINT32;
-				if (to == &satRing[SAT_RING_WORDS]) {
-					to = satRing;
-				}
+			low = vreinterpretq_u32_u8(vld1q_u8(b));
+			high = vdupq_n_u32(0);
+		}
+		vst1q_u32(to, low);
+		vst1q_u32(to + 4, high);
+		anyLow = vorrq_u32(anyLow, low);
+		anyHigh = vorrq_u32(anyHigh, high);
+		to += SAT_PARTS;
+		if (to == &satRing[SAT_RING_WORDS]) {
+			to = satRing;
+		}
+	}
+	uint32_t any[8];
+	vst1q_u32(any, anyLow);
+	vst1q_u32(any + 4, anyHigh);
+	if (size == 21u && (any[6] & SAT_MARK)) { // (twice a second)
+		to = first;
+		for (uint32_t n = frames; n; n--) {
+			if (to[6] & SAT_MARK) {
+				to[6] &= ~SAT_MARK;
+				satMarkAt = w - n;
+				satMarks++;
+			}
+			to += SAT_PARTS;
+			if (to == &satRing[SAT_RING_WORDS]) {
+				to = satRing;
 			}
 		}
-		for (uint32_t n = words - frames * (satChannels == 2 ? 1u : 4u) + ((length & 3u) ? 1u : 0u); n; n--) {
-			(void)USB200.D1FIFO.UINT32; // a part frame at the end: dropped
+		any[6] &= ~SAT_MARK;
+	}
+	for (uint32_t p = 0; p < 7u; p++) {
+		if (any[p]) {
+			satLoudAt[p] = w;
+			satEverLoud |= (uint8_t)(1u << p);
 		}
-		__asm__ volatile("" ::: "memory");
-		satWrite = w;
-		satPackets++;
+	}
+	satWrite = w;
+}
+
+// Audio routine: the packets that have come since last time, into the ring
+static void satUnpack(uint32_t numFrames) {
+	// An interrupt per packet starts the DMA on it. One that came while it still had the last (the interrupt was held up)
+	// is started from here
+	ENTER_CRITICAL_SECTION();
+	satTakePackets();
+	EXIT_CRITICAL_SECTION();
+	if (satMoving) {
+		satMovingFor += numFrames;
+		if (satMovingFor > SAT_STUCK) { // 10 ms, for some 30 us of work: never seen, but then the CPU takes over
+			satCpuReads = 1;
+			const uint8_t state = satState;
+			ENTER_CRITICAL_SECTION();
+			satPipeStart();
+			satState = state;
+			EXIT_CRITICAL_SECTION();
+		}
+	}
+	const uint32_t queued = satQueued;
+	for (uint32_t n = satUnpacked; n != queued; n++) {
+		const uint32_t* packet = satQueue[n & (SAT_QUEUE - 1u)];
+		const uint32_t length = satLengths[n & (SAT_QUEUE - 1u)];
+		if (!satCpuReads) {
+			// Whatever the caches fetched of it before the DMA wrote it. (We never write there: nothing to write back)
+			L2CacheCleanInvalidateRange((uintptr_t)packet, (uintptr_t)packet + ((length + 31u) & ~31u));
+			v7_dma_inv_range((uintptr_t)packet, (uintptr_t)packet + ((length + 31u) & ~31u));
+		}
+		if (satWordsPerFrame == SAT_PARTS) {
+			satUnpackParts(packet, length);
+		}
+		else {
+			uint32_t w = satWrite;
+			for (uint32_t i = 0; i < length >> 2; i++) {
+				satRing[w++ & SAT_RING_MASK] = packet[i];
+			}
+			satWrite = w;
+		}
+		satUnpacked = n + 1u;
 	}
 }
 
@@ -584,8 +627,8 @@ int bribeSatFill(int32_t* in, uint32_t numFrames) {
 	if (state != SAT_STREAMING && state != SAT_STARTING) {
 		return 0;
 	}
+	satUnpack(numFrames);
 	uint32_t w = satWrite;
-	__asm__ volatile("" ::: "memory");
 
 	if (!satPrimed) {
 		satSamplesWaiting += numFrames;

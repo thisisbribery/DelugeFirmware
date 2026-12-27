@@ -207,6 +207,10 @@ void TaskManager::setNextRunTimeforCurrentTask(Time seconds) {
 	currentTask->schedule.maxInterval = seconds;
 }
 
+void TaskManager::setBackOffForCurrentTask(Time seconds) {
+	list[currentID].schedule.backOffPeriod = seconds;
+}
+
 void TaskManager::unblockTask(TaskID id) {
 	if (id >= 0 && id < kMaxTasks) [[likely]] {
 		auto* current_task = &list[id];

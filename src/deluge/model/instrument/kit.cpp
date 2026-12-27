@@ -584,6 +584,9 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
 	// Render Drums. Traverse backwards, in case one stops rendering (removing itself from the list) as we render it
 	std::optional<deluge::cpu_meter::Scope> rowsTimer;
 	rowsTimer.emplace(deluge::cpu_meter::sections[deluge::cpu_meter::kSecKitRows], globalEffectableBuffer.size());
+	if (deluge::share::anyOwned) [[unlikely]] {
+		deluge::share::kitBegins(this);
+	}
 	for (int32_t d = drumsWithRenderingActive.getNumElements() - 1; d >= 0; d--) {
 		Drum* thisDrum = (Drum*)drumsWithRenderingActive.getKeyAtIndex(d);
 
@@ -599,6 +602,11 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
 
 		if (ALPHA_OR_BETA_VERSION && soundDrum->skippingRendering) {
 			FREEZE_WITH_ERROR("E254");
+		}
+
+		if (soundDrum->sharePlace != 0 && deluge::share::rowMayWait(*soundDrum, sideChainHitPending)) [[unlikely]] {
+			rendered = true;
+			continue;
 		}
 
 		ParamManager* drumParamManager;

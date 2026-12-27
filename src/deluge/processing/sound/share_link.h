@@ -17,6 +17,7 @@
 #include <span>
 
 class Kit;
+class SoundDrum;
 class MIDICable;
 class Output;
 class ParamManagerForTimeline;
@@ -71,9 +72,14 @@ uint32_t satelliteParts();
 // The FM-1's kit (an FM-1 with kit channels): the plain TRIBE rows of one kit, played and mixed there
 /// A row of it is choked (SoundDrum::choke())
 void choke(Sound& sound);
-/// Sound::render() for one of its rows: its levels, as it would have used them
+/// Before a kit's rows render
+void kitBegins(Kit const* kit);
+/// Whether a row needn't render this time: it's the FM-1's, its knobs aren't being looked at in this render, and nothing
+/// of it moves by itself. Anything that has moved keeps till it next renders (at most kSatelliteValuePeriod on)
+bool rowMayWait(SoundDrum const& sound, int32_t sideChainHitPending);
+/// Sound::render() for one of its rows: its levels, as it would have used them. lfo: an LFO of ours is patched
 void rowRender(Sound& sound, ParamManagerForTimeline* params, int32_t postFXVolume, int32_t postReverbVolume,
-               int32_t reverbSendAmount);
+               int32_t reverbSendAmount, bool lfo);
 /// After the kit's rows: adds the FM-1's mix and reverb send. True if anything was added
 bool kitRender(Kit const* kit, std::span<StereoSample> buffer, int32_t* reverbBuffer, int32_t reverbAmountAdjust);
 /// A sidechain hit from a note sent to the FM-1: when its sound comes back

@@ -1647,6 +1647,22 @@ void routine_task() {
 	calledFromScheduler = true;
 	routine();
 	calledFromScheduler = false;
+
+	// Every render has a fixed cost: each track, kit row and effect is set up again, however few samples it's for. With
+	// a light load the renders used to come 11 samples apart, and that was most of the load. So leave the next one till
+	// there's room for kLeastRender. That's how far apart they come by themselves at two thirds load, so the queue for
+	// the codec gets no shorter than it did, and nothing changes above that. (Not with notes waiting to start: each
+	// render starts a few)
+	constexpr int32_t kLeastRender = 24;
+	constexpr int32_t kLeastBackOff = 8;
+	int32_t backOff = kLeastBackOff;
+	if (!DeferredNoteOns::anyWaiting()) {
+		const int32_t space =
+		    ((uint32_t)((uint32_t)getTxBufferCurrentPlace() - i2sTXBufferPos) >> (2 + NUM_MONO_OUTPUT_CHANNELS_MAGNITUDE))
+		    & (SSI_TX_BUFFER_NUM_SAMPLES - 1);
+		backOff = std::max(kLeastBackOff, kLeastRender - space);
+	}
+	setBackOffForCurrentTask(backOff / 44100.);
 }
 void routine() {
 
