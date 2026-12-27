@@ -50,6 +50,7 @@ namespace deluge::share {
 namespace params = deluge::modulation::params;
 
 bool anyOwned = false;
+std::array<bool, 20> steady{};
 
 namespace {
 
@@ -85,6 +86,8 @@ constexpr uint8_t kWireVersion = 4;
 constexpr uint32_t kSatelliteCheckPeriod = kSampleRate / 20;
 /// How often a moving knob's value goes to it, at most: it glides from one to the next
 constexpr uint32_t kSatelliteValuePeriod = 128;
+/// A track with nothing moving is looked over in full every this many of those, in case something moved unannounced
+constexpr uint32_t kFullLook = 8;
 /// SysEx bytes that may be waiting when one does. A value that waits behind older ones is a knob that lags
 constexpr int32_t kSatelliteBacklog = 48;
 
@@ -173,6 +176,8 @@ struct Slot : Values {
 	uint32_t lastNoteAt;
 	uint32_t heardAt;
 	uint32_t valuesSentAt;
+	uint8_t looks;                            ///< Counts the times it could have been looked over
+	ParamManagerForTimeline const* lastKnobs; ///< Whose values it was last sent: its clip's
 	uint32_t textSentAt;
 	std::array<uint32_t, 4> held;
 	uint8_t generation; ///< Of the preset the computer should have, 1 to 127
@@ -203,6 +208,8 @@ struct KitLink {
 	bool played;
 	uint8_t next;         ///< The row whose knobs go first next time
 	bool due;             ///< This render sends its rows' knobs
+	uint8_t looks;        ///< Counts those renders
+	Clip const* clip;     ///< The one playing at the last of them
 	uint32_t sentAt;      ///< When they last went
 	int32_t reverbAdjust; ///< The kit's, from its last render
 	Values all;           ///< Events for every row
@@ -309,6 +316,9 @@ void lookAtLink() {
 		kitHeardNow[k] =
 		    linkUp && satellite && (bribeSatPartSounding(kKitPart[k]) | bribeSatPartSounding(kKitPart[k] + 1)) != 0;
 	}
+	if (!linkUp) {
+		steady.fill(false);
+	}
 }
 
 [[gnu::always_inline]] inline bool linked() {
@@ -317,6 +327,15 @@ void lookAtLink() {
 
 /// Sound::sharePlace: a slot's number plus one, or a kit row's plus this
 constexpr uint8_t kFirstRowPlace = 1 + kSatelliteSlots;
+static_assert(steady.size() == kSatelliteSlots + kKitRows);
+
+/// Whether a track with nothing moving can be passed over this time. They take turns
+[[gnu::always_inline]] inline bool mayPass(uint32_t place, uint32_t looks) {
+	return steady[place] && (looks ^ place) % kFullLook != 0;
+}
+PLACE_SDRAM_TEXT void lookAtRows() {
+	std::fill(steady.begin() + kSatelliteSlots, steady.end(), false);
+}
 
 [[gnu::always_inline]] inline Slot* slotOf(Sound const* sound) {
 	const uint32_t s = sound->sharePlace - 1u;
@@ -473,13 +492,41 @@ bool anyMoved(Values const& slot, Sound const& sound, PatchedParamSet& patched) 
 	return moved != 0;
 }
 
+/// Whether its next clip's knobs are there already, so that the ones it has now don't count
+bool holding(Values const& slot) {
+	return slot.holdUntil != 0 && !stamped && static_cast<int32_t>(slot.holdUntil - now()) > 0;
+}
+
+[[gnu::always_inline]] inline bool& steadyOf(Values const& slot) {
+	return steady[slot.isRow ? kSatelliteSlots + slot.rowIndex : static_cast<Slot const*>(&slot) - slots];
+}
+
+/// After syncValues(): whether it all went, and nothing it looks at moves by itself
+PLACE_SDRAM_TEXT bool allSent(Values const& slot, Sound const& sound, ParamManagerForTimeline& knobs) {
+	if (!satellite || valuesLeft <= 0 || slot.resend || slot.filling || holding(slot)
+	    || sound.paramLPF.p != PARAM_LPF_OFF) {
+		return false;
+	}
+	uint32_t automated = 0;
+	for (ParamCollectionSummary const* summary : {knobs.getPatchedParamSetSummary(), knobs.getPatchCableSetSummary()}) {
+		for (uint32_t bits : summary->whichParamsAreAutomated) {
+			automated |= bits;
+		}
+	}
+	constexpr uint32_t kGlide = params::UNPATCHED_PORTAMENTO;
+	return (automated
+	        | (knobs.getUnpatchedParamSetSummary()->whichParamsAreAutomated[kGlide >> 5] >> (kGlide & 31) & 1u))
+	       == 0;
+}
+
 /// levels: a kit row's (Row::levels). fresh: a new budget of values
 PLACE_SDRAM_TEXT void syncValues(Values& slot, Sound& sound, ParamManagerForTimeline* paramManager,
                                  int32_t const* levels = nullptr, bool fresh = true) {
 	if (fresh) {
 		valuesLeft = kValuesAtOnce;
 	}
-	if (slot.holdUntil != 0 && !stamped && static_cast<int32_t>(slot.holdUntil - now()) > 0) {
+	steadyOf(slot) = false; // (whoever looks it over regularly says otherwise after)
+	if (holding(slot)) {
 		return;
 	}
 	PatchedParamSet* patched = paramManager->getPatchedParamSet();
@@ -595,6 +642,7 @@ PLACE_SDRAM_TEXT void release(Slot& slot) {
 		send(kSatelliteSetup[&slot - slots], nullptr, 0);
 	}
 	slot.owner->sharePlace = 0;
+	steadyOf(slot) = false;
 	slot.owner = nullptr;
 	slot.loaded = 0;
 	slot.held = {};
@@ -637,6 +685,7 @@ PLACE_SDRAM_TEXT void sendSetup(Slot& slot, int32_t length) {
 	if (same && !lost) {
 		return;
 	}
+	steadyOf(slot) = false;
 	flush(); // What was before it stays before it
 	setup[0] = (slot.generation % 127) + 1;
 	if (queued > 0 || !send(kSatelliteSetup[&slot - slots], setup, length)) {
@@ -735,6 +784,7 @@ PLACE_SDRAM_TEXT void checkSatellite() {
 		slot.owner = candidate.sound;
 		slot.owner->sharePlace = 1 + free;
 		slot.filling = slot.resend = true;
+		steady[free] = false;
 		anyOwned = true;
 	}
 	noPlaceSynth = none;
@@ -974,6 +1024,14 @@ PLACE_SDRAM_TEXT void syncRow(Row& row, ParamManagerForTimeline* knobs, bool fre
 	syncValues(row, *row.sound, knobs, row.levels.data(), fresh);
 }
 
+/// After syncRow(): whether nothing of it moves by itself, so that it needn't be looked at, or render
+PLACE_SDRAM_TEXT bool rowStill(Row const& row, ParamManagerForTimeline& knobs) {
+	SoundDrum const& sound = *row.sound;
+	return rowActive(row) && !row.lfo && sound.sidechain.status == EnvelopeStage::OFF
+	       && sound.sidechain.pendingHitStrength == 0 && sound.sourcesChanged == 0 && sound.voices().empty()
+	       && allSent(row, sound, knobs);
+}
+
 PLACE_SDRAM_BSS uint8_t rowMessage[kSetupMost + 1];
 
 /// A row's settings (in setup), if they aren't what the FM-1 has. length 0: it has no row there any more
@@ -981,6 +1039,7 @@ PLACE_SDRAM_TEXT bool sendRow(Row& row, int32_t length) {
 	if (length > 0 && length == row.setupLength && memcmp(&setup[1], &row.setup[1], length - 1) == 0) {
 		return true;
 	}
+	steadyOf(row) = false;
 	flush(); // What was before it stays before it
 	rowMessage[0] = row.rowIndex + ((length > 0 && row.kit != 0) ? kRowOfKitB : 0);
 	setup[0] = (rowSetups % 127) + 1;
@@ -1007,6 +1066,7 @@ PLACE_SDRAM_TEXT void dropRow(Row& row) {
 	if (row.sound == nullptr) {
 		return;
 	}
+	steadyOf(row) = false;
 	forgetEarly(kEarlyRow + row.rowIndex);
 	flush();
 	if (row.setupLength > 0) {
@@ -1095,6 +1155,7 @@ PLACE_SDRAM_TEXT void updateRows(KitLink& kit) {
 			sound->sharePlace = kFirstRowPlace + row->rowIndex;
 			row->resend = row->filling = true;
 			row->live = false;
+			steadyOf(*row) = false;
 		}
 		seen[row->rowIndex] = true;
 		if (sendRow(*row, length)) {
@@ -1103,9 +1164,10 @@ PLACE_SDRAM_TEXT void updateRows(KitLink& kit) {
 			}
 		}
 		// Its knobs, as the track's are sent from here too (it may not be rendering)
-		if (!rowActive(*row) || row->params == nullptr) {
+		if (!rowActive(*row) || (row->params == nullptr && !steadyOf(*row))) {
 			levelsOf(*row);
 			syncRow(*row, knobs);
+			steadyOf(*row) = rowStill(*row, *knobs);
 			flush();
 		}
 	}
@@ -1171,9 +1233,14 @@ PLACE_SDRAM_TEXT void syncKit(KitLink& kit) {
 	kit.sentAt = now();
 	valuesLeft = kValuesAtOnce;
 	for (int32_t i = 0; i < kKitRows && valuesLeft > 0; i++) {
-		Row& row = rows[(kit.next + i) % kKitRows];
+		const int32_t r = (kit.next + i) % kKitRows;
+		if (mayPass(kSatelliteSlots + r, kit.looks)) {
+			continue;
+		}
+		Row& row = rows[r];
 		if (row.sound != nullptr && row.kit == &kit - kits && row.params != nullptr && rowActive(row)) {
 			syncRow(row, row.params, false);
+			steadyOf(row) = rowStill(row, *row.params);
 			row.params = nullptr; // (until it renders again)
 		}
 	}
@@ -1383,15 +1450,31 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	slot->played = slot->heard = false;
 }
 
+namespace {
+/// Sends what's moved on a track's knobs, from its render
+[[gnu::always_inline]] inline void lookOver(Slot& slot, Sound const& sound, ParamManagerForTimeline* knobs) {
+	if (!timeForValues(slot)) {
+		return;
+	}
+	const uint32_t place = &slot - slots;
+	if (mayPass(place, ++slot.looks) && slot.lastKnobs == knobs && now() - slot.slowSentAt < kSlowValuePeriod
+	    && std::equal(sound.monophonicExpressionValues.begin(), sound.monophonicExpressionValues.end(),
+	                  slot.expression.begin())) {
+		return;
+	}
+	syncValues(slot, *slot.owner, knobs);
+	slot.lastKnobs = knobs;
+	steady[place] = allSent(slot, sound, *knobs);
+}
+} // namespace
+
 [[gnu::noinline]] PLACE_SDRAM_TEXT void render(Sound& sound, ParamManagerForTimeline* paramManager,
                                                std::span<StereoSample> buffer) {
 	Slot* slot = slotOf(&sound);
 	if (slot == nullptr || !isActive(*slot)) {
 		return;
 	}
-	if (timeForValues(*slot)) {
-		syncValues(*slot, *slot->owner, paramManager);
-	}
+	lookOver(*slot, sound, paramManager);
 	flush();
 	if (satellite) {
 		int32_t const* part = bribeSatPart(kSatellitePart[slot - slots], buffer.size());
@@ -1440,9 +1523,7 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	if (slot == nullptr || !isActive(*slot)) {
 		return;
 	}
-	if (timeForValues(*slot)) {
-		syncValues(*slot, *slot->owner, paramManager);
-	}
+	lookOver(*slot, sound, paramManager);
 	flush();
 	if (int32_t const* part = bribeSatPart(kSatellitePart[slot - slots], buffer.size())) {
 		for (q31_t& sample : buffer) { // At the level the voices have here
@@ -1462,16 +1543,35 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	}
 }
 
+static KitLink const* rendering = nullptr; ///< The kit whose rows are rendering
+
 [[gnu::noinline]] PLACE_SDRAM_TEXT void kitBegins(Kit const* owner) {
 	if (KitLink* link = linkOf(owner)) {
 		KitLink& kit = *link;
 		kit.due =
 		    now() - kit.sentAt >= kSatelliteValuePeriod && cable != nullptr
 		    && static_cast<int32_t>(cable->sendBufferSpace()) >= MIDI_SEND_BUFFER_LEN_RING * 3 - kSatelliteBacklog;
+		if (kit.due) {
+			kit.looks++;
+			if (Clip const* clip = owner->getActiveClip(); clip != kit.clip) { // Its rows' knobs are others now
+				kit.clip = clip;
+				lookAtRows();
+			}
+		}
+		rendering = link;
 	}
 }
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT bool rowMayWait(SoundDrum const& sound, int32_t sideChainHitPending) {
+	const uint32_t place = sound.sharePlace - 1u;
+	if (steady[place]) {
+		if (sideChainHitPending != 0 || sound.sourcesChanged != 0) {
+			steady[place] = false;
+		}
+		else if (linked() && (!rendering->due || mayPass(place, rendering->looks))) {
+			return true;
+		}
+	}
 	Row const* row = rowOf(&sound);
 	return row != nullptr && !kits[row->kit].due && rowActive(*row) && !row->lfo && sideChainHitPending == 0
 	       && sound.sidechain.status == EnvelopeStage::OFF && sound.sidechain.pendingHitStrength == 0
@@ -1494,7 +1594,10 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 	if (kit == nullptr) {
 		return false;
 	}
-	kit->reverbAdjust = reverbAmountAdjust;
+	if (kit->reverbAdjust != reverbAmountAdjust) {
+		kit->reverbAdjust = reverbAmountAdjust;
+		lookAtRows(); // Their sends go by it
+	}
 	if (!linked()) {
 		return false;
 	}

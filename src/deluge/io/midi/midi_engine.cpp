@@ -128,9 +128,9 @@ void usbSendCompleteAsHost(int32_t ip) {
 }
 
 // As host: a device has come or gone. When the cable's pulled the driver clears the send pipe, and a send still on it
-// never completes: anyUSBSendingStillHappening stayed set, and nothing went out again, to anything, until a restart. With
-// neither send pipe holding a transfer there's nothing left to wait for. (On a hub, a send the driver has left running
-// keeps its pipe, and ends by itself)
+// never completes: anyUSBSendingStillHappening stayed set, and nothing went out again, to anything, until a restart.
+// With neither send pipe holding a transfer there's nothing left to wait for. (On a hub, a send the driver has left
+// running keeps its pipe, and ends by itself)
 PLACE_SDRAM_TEXT void usbForgetLostHostSend(int32_t ip) {
 	CriticalSectionGuard guard;
 	if (!anyUSBSendingStillHappening[ip] || g_p_usb_pipe[USB_CFG_HMIDI_BULK_SEND] != nullptr

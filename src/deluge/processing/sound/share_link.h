@@ -13,6 +13,7 @@
 #pragma once
 
 #include "dsp/stereo_sample.h"
+#include <array>
 #include <cstdint>
 #include <span>
 
@@ -37,6 +38,9 @@ namespace deluge::share {
 constexpr int32_t kNumSlots = 2; ///< One per stereo input from the host
 
 extern bool anyOwned; ///< Whether any sound is picked for sharing, so that everything else costs one test
+/// By Sound::sharePlace less one: nothing of a track the FM-1 plays is moving, and it has every value. It's then left
+/// alone until moved() says so, or its turn for a full look comes
+extern std::array<bool, 20> steady;
 bool ownedSlow(Sound const* sound);
 bool activeSlow(Sound const* sound);
 bool soundingSlow(Sound const* sound);
@@ -46,6 +50,8 @@ void forgetSlow(Sound const* sound);
 inline bool active(Sound const* sound); // (in sound.h, as is sounding(): they read its sharePlace)
 /// Whether the computer has a note of this sound's down, or is still sounding one
 inline bool sounding(Sound const* sound);
+/// A knob of the sound's has moved, or its automation has changed (ParamCollection::notifyParamModifiedInSomeWay())
+inline void moved(Sound const* sound);
 /// The song's about to stop being the current one: its tracks give up their places, before its clips are deleted
 void songGoing();
 /// The sound is being deleted
@@ -72,8 +78,9 @@ void renderMono(Sound& sound, ParamManagerForTimeline* params, std::span<q31_t> 
 void choke(Sound& sound);
 /// Before a kit's rows render
 void kitBegins(Kit const* kit);
-/// Whether a row needn't render this time: it's the FM-1's, its knobs aren't being looked at in this render, and
-/// nothing of it moves by itself. Anything that has moved keeps till it next renders (at most kSatelliteValuePeriod on)
+/// Whether a row needn't render this time: it's the FM-1's, and either nothing of it has moved, or its knobs aren't
+/// being looked at in this render and nothing of it moves by itself. What has moved keeps till it next renders (at most
+/// kSatelliteValuePeriod on, or kFullLook of those if nothing said so)
 bool rowMayWait(SoundDrum const& sound, int32_t sideChainHitPending);
 /// Sound::render() for one of its rows: its levels, as it would have used them. lfo: an LFO of ours is patched
 void rowRender(Sound& sound, ParamManagerForTimeline* params, int32_t postFXVolume, int32_t postReverbVolume,

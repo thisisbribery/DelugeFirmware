@@ -566,6 +566,11 @@ inline bool active(Sound const* sound) {
 inline bool sounding(Sound const* sound) {
 	return sound->sharePlace != 0 && soundingSlow(sound);
 }
+inline void moved(Sound const* sound) {
+	if (sound->sharePlace != 0) [[unlikely]] {
+		steady[sound->sharePlace - 1] = false;
+	}
+}
 inline void forget(Sound const* sound) {
 	if (sound->sharePlace != 0) [[unlikely]] {
 		forgetSlow(sound);

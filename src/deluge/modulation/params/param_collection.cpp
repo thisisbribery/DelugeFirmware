@@ -21,6 +21,7 @@
 #include "model/model_stack.h"
 #include "modulation/automation/auto_param.h"
 #include "modulation/params/param_manager.h"
+#include "processing/sound/sound.h"
 
 ParamCollection::ParamCollection(int32_t newObjectSize, ParamCollectionSummary* summary) : objectSize(newObjectSize) {
 	for (int32_t i = 0; i < kMaxNumUnsignedIntegerstoRepAllParams; i++) { // Just do both even if we're only using one.
@@ -47,6 +48,13 @@ void ParamCollection::notifyParamModifiedInSomeWay(ModelStackWithAutoParam const
 	if (currentValueChanged || automationChanged) {
 		modelStack->paramManager->notifyParamModifiedInSomeWay(modelStack, currentValueChanged, automationChanged,
 		                                                       automatedNow);
+		if (deluge::share::anyOwned && modelStack->modControllable != nullptr) [[unlikely]] {
+			using deluge::modulation::params::Kind;
+			const Kind kind = getParamKind(); // One of these is a Sound's
+			if (kind == Kind::PATCHED || kind == Kind::UNPATCHED_SOUND || kind == Kind::PATCH_CABLE) {
+				deluge::share::moved(static_cast<Sound*>(modelStack->modControllable));
+			}
+		}
 	}
 
 	if (automationChanged && automatedNow) {
