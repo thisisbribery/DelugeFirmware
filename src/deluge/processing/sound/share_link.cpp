@@ -132,6 +132,8 @@ constexpr uint8_t kRowOfKitB = 16; ///< In a row's settings: it's the second kit
 /// a second. Until then: its margin (BRIBE_MARGIN), its half made ahead, and the stream (its ring and ours)
 constexpr int32_t kAlignGuess = 296;
 constexpr uint32_t kMarkPeriod = kSampleRate / 2;
+/// The FM-1's margin and the ring here can both be at their most (about 1900). Past this a mark was held up
+constexpr int32_t kAlignMost = 2000;
 int32_t alignMeasured = 0;
 uint32_t markSentAt = 0;
 bool markOut = false;
@@ -1628,7 +1630,7 @@ PLACE_SDRAM_TEXT void timeMark() {
 	int32_t inFrames = 0;
 	if (bribeSatMark(&inFrames) != 0 && markOut) {
 		const int32_t late = static_cast<int32_t>(now() - markSentAt) + inFrames;
-		if (late > 64 && late < 1500) {
+		if (late > 64 && late < kAlignMost) {
 			const int32_t off = late - alignMeasured;
 			alignMeasured = (alignMeasured == 0 || off > 32 || off < -32) ? late : alignMeasured + off / 4;
 		}

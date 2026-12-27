@@ -96,6 +96,7 @@ static float satFillAverage;
 static uint32_t satResyncs;
 static uint32_t satTargetFill = SAT_TARGET_LEAST;
 static uint32_t satPrimedFrames; // played since it was last primed
+static uint8_t satRanDry; // the ring did: more of a cushion once there's more to play (none comes after an unplug)
 // The parts for the render under way, resampled to our clock: by group, then frame by frame, a q31 sample of each
 __attribute__((__section__(".sdram_bss"),
                aligned(32))) static int32_t satParts[SAT_GROUPS][SSI_TX_BUFFER_NUM_SAMPLES * BRIBE_SAT_STRIDE];
@@ -227,6 +228,8 @@ PLACE_SDRAM_TEXT static void satPipeStart(void) {
 	satUnpacked = 0;
 	satPrimed = 0;
 	satPrimeFrom = 0;
+	satTargetFill = SAT_TARGET_LEAST;
+	satRanDry = 0;
 	satSamplesWaiting = 0;
 	satResyncs = 0;
 	satEverLoud = 0;
@@ -622,6 +625,12 @@ int bribeSatFill(int32_t* in, uint32_t numFrames) {
 
 	if (!satPrimed) {
 		satSamplesWaiting += numFrames;
+		if (satRanDry && w != satPrimeFrom) {
+			satRanDry = 0;
+			if (satTargetFill < SAT_TARGET_MOST) {
+				satTargetFill += SAT_TARGET_STEP;
+			}
+		}
 		if ((int32_t)(w - satPrimeFrom) < (int32_t)satTargetFill + 64) {
 			return 0;
 		}
@@ -636,8 +645,8 @@ int bribeSatFill(int32_t* in, uint32_t numFrames) {
 	if (fill < (int32_t)numFrames + 4 || fill > (int32_t)SAT_RING_FRAMES - 256) {
 		satResyncs++; // ran dry or overflowed: start again from the latest audio
 		// (not in its first second: a stream starts unevenly)
-		if (fill < (int32_t)numFrames + 4 && satPrimedFrames > 44100 && satTargetFill < SAT_TARGET_MOST) {
-			satTargetFill += SAT_TARGET_STEP;
+		if (fill < (int32_t)numFrames + 4 && satPrimedFrames > 44100) {
+			satRanDry = 1;
 		}
 		satPrimed = 0;
 		satPrimeFrom = w;
