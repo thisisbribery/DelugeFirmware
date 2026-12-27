@@ -30,7 +30,8 @@ class Sound;
 ///
 /// Or by an FM-1 with the Bribe Link firmware, on a Deluge that's the USB host ("satellite" below). It gets a track's
 /// settings (share_setup.h, which also says which engines it has) instead of its preset. It plays the tracks whose
-/// SATELLITE is on (Output::satellite): one kit, one 303 and two synths. Unplug it and they carry on here.
+/// SATELLITE is on (Output::satellite): 16 rows of one kit or two, a 303, two synths of 8 voices and a third that plays
+/// one note at a time. Unplug it and they carry on here.
 namespace deluge::share {
 
 constexpr int32_t kNumSlots = 2; ///< One per stereo input from the host
@@ -66,36 +67,34 @@ void render(Sound& sound, ParamManagerForTimeline* params, std::span<StereoSampl
 bool mono(Sound const* sound);
 void renderMono(Sound& sound, ParamManagerForTimeline* params, std::span<q31_t> buffer);
 
-/// A bit for each of the FM-1's audio parts a track's voices come in on
-uint32_t satelliteParts();
-
-// The FM-1's kit (an FM-1 with kit channels): the plain TRIBE rows of one kit, played and mixed there
+// The FM-1's kits: the drum voice rows of two, 16 in all, played and mixed there
 /// A row of it is choked (SoundDrum::choke())
 void choke(Sound& sound);
 /// Before a kit's rows render
 void kitBegins(Kit const* kit);
-/// Whether a row needn't render this time: it's the FM-1's, its knobs aren't being looked at in this render, and nothing
-/// of it moves by itself. Anything that has moved keeps till it next renders (at most kSatelliteValuePeriod on)
+/// Whether a row needn't render this time: it's the FM-1's, its knobs aren't being looked at in this render, and
+/// nothing of it moves by itself. Anything that has moved keeps till it next renders (at most kSatelliteValuePeriod on)
 bool rowMayWait(SoundDrum const& sound, int32_t sideChainHitPending);
 /// Sound::render() for one of its rows: its levels, as it would have used them. lfo: an LFO of ours is patched
 void rowRender(Sound& sound, ParamManagerForTimeline* params, int32_t postFXVolume, int32_t postReverbVolume,
                int32_t reverbSendAmount, bool lfo);
-/// After the kit's rows: adds the FM-1's mix and reverb send. True if anything was added
+/// After a kit's rows: adds the FM-1's mix of its own and the reverb send. True if it's sounding
 bool kitRender(Kit const* kit, std::span<StereoSample> buffer, int32_t* reverbBuffer, int32_t reverbAmountAdjust);
 /// A sidechain hit from a note sent to the FM-1: when its sound comes back
 void sideChainHit(int32_t level);
-/// The audio engine, before each render: the sidechain hits whose sound is back from the FM-1 now, and the notes to send
-/// it ahead (share_ahead.h)
+/// The audio engine, before each render: the sidechain hits whose sound is back from the FM-1 now, and the notes to
+/// send it ahead (share_ahead.h)
 void beforeRender(int32_t numSamples);
 /// Samples from an event to its sound coming back from the FM-1
 int32_t delay();
-/// PLAY, before anything starts: if the FM-1 plays any of the song's tracks, sends it their first notes and waits (about
-/// 11 ms) until they can sound, so that everything starts together. pos: where the song starts
+/// PLAY, before anything starts: if the FM-1 plays any of the song's tracks, sends it their first notes and waits
+/// (about 11 ms) until they can sound, so that everything starts together. pos: where the song starts
 void waitToStart(int32_t pos);
 /// Once it has started
 void started();
 
-/// SATELLITE, a synth track's or a whole kit's: whether to offer it (an FM-1's here and can play it, or it's on already)
+/// SATELLITE, a synth track's or a whole kit's: whether to offer it (an FM-1's here and can play it, or it's on
+/// already)
 bool satelliteOffered(Output* output);
 /// Turns it on or off. False, with a popup, if the FM-1 has no place left: then it stays off
 bool setSatellite(Output* output, bool on);

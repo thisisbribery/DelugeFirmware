@@ -18,9 +18,9 @@
 //
 // When the Deluge is the USB host and the device it hosts has a UAC1 audio stream to the host (isochronous IN) next to
 // its MIDI port, the Deluge selects that stream. Two kinds:
-//  - 4 channels of 32 bits: an FM-1 running the SAT firmware, a channel per part. Each part is rendered by the synth
-//    track that plays it (share_link.h); parts no track plays are mixed into USB
-//    input 1, so the FM-1's own keys are still heard
+//  - 11 channels of 16 bits: an FM-1 running the Bribe Link firmware, one or two for each track it plays and each kit
+//    (BRIBE_SAT_*_PART). Each is played by the track itself (share_link.h)
+//  - 4 channels of 32 bits: an FM-1's own firmware for this, its keys only. Heard as one, like the next
 //  - 16-bit stereo (any class-compliant full-speed synth): USB input 1 (usb_audio.cpp's ring, which nothing else uses
 //    while the Deluge is a host), mixed into the outputs or into an audio track set to it
 //
@@ -30,11 +30,17 @@
 // is (4-point Hermite interpolation, a few hundred ppm at most). Pipe 2 is the iso pipe: host MIDI receive starts at
 // pipe 3 instead (r_usb_hmidi_config.h).
 
-#define BRIBE_SAT_NUM_PARTS 4u
-// A frame of the parts as bribeSatPart() gives them: the four parts, then (7-channel streams, an FM-1 with Bribe Link kit
-// rows) a kit's left, right and reverb send, at the Deluge's own sample level, then nothing
-#define BRIBE_SAT_STRIDE 8u
-#define BRIBE_SAT_KIT_PART 4u
+// The channels of an FM-1's stream, at the Deluge's own sample level. By fours, so that a set of them with nothing
+// sounding costs nothing. (The stereo ones' right is the next)
+#define BRIBE_SAT_NUM_PARTS 11u
+#define BRIBE_SAT_LEAD_PART 0u
+#define BRIBE_SAT_303_PART 1u
+#define BRIBE_SAT_POLY_PART 2u
+#define BRIBE_SAT_POLY_B_PART 4u
+#define BRIBE_SAT_KIT_B_PART 6u
+#define BRIBE_SAT_KIT_PART 8u
+#define BRIBE_SAT_SEND_PART 10u // both kits' reverb send
+#define BRIBE_SAT_STRIDE 4u     // from a sample of a part to its next, as bribeSatPart() gives them
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,33 +59,31 @@ void bribeSatIsoBrdy(void);
 // Main loop (MIDIDeviceManager::slowRoutine)
 void bribeSatRoutine(void);
 
-// Whether a stream is running, whether it's an FM-1's four parts, and whether it has a kit's three channels too
+// Whether a stream is running, and whether it's an FM-1's parts
 int bribeSatStreaming(void);
 int bribeSatLinked(void);
-int bribeSatKitChannels(void);
 // Counts the links made since power-on (1 up; 0 before any): a new one means the synth knows nothing we sent it before
 uint32_t bribeSatEpoch(void);
-// The hosted MIDI device it is (an index into connectedUSBMIDIDevices[0]), -1 if none
+// The hosted MIDI device that FM-1 is (an index into connectedUSBMIDIDevices[0]), -1 if none
 int bribeSatMidiDevice(void);
 
 // Audio routine (usb_audio fillInputRing): fills the next numFrames of USB input 1, interleaved L/R q31 like the SSI
-// RX buffer, and of the parts. Returns 0 if it wrote nothing, and the caller fills silence
+// RX buffer, or of the parts. Returns 0 if it wrote nothing, and the caller fills silence
 int bribeSatFill(int32_t* in, uint32_t numFrames);
 // How many frames of it are held back, for the USB's unevenness: part of the delay from a note to its sound
 uint32_t bribeSatTargetFill(void);
 // Whether the FM-1 has marked a frame since last asked, and how many after the start of the render under way it plays
 int bribeSatMark(int32_t* inFrames);
-// A part's numFrames q31 samples for the render under way, BRIBE_SAT_STRIDE apart. NULL: no audio this render
+// A part's numFrames q31 samples for the render under way, BRIBE_SAT_STRIDE apart. NULL: silence
 const int32_t* bribeSatPart(uint32_t part, uint32_t numFrames);
 // After the render: the parts have been played (so an offline render never gets them)
 void bribeSatEndRender(void);
 // Whether a part's stream has anything but digital silence coming up
 int bribeSatPartSounding(uint32_t part);
-// The parts synth tracks play: kept out of USB input 1
-void bribeSatSetClaimed(uint32_t partMask);
 
 // C++ side (bribe_sat_ui.cpp)
 void bribeSatPopup(const char* text);
+void bribeSatPopupVersion(void); // the FM-1's firmware and this one don't go together
 int bribeSatMayUseUI(void);
 
 #ifdef __cplusplus

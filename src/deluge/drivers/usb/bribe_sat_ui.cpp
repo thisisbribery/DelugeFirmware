@@ -24,3 +24,7 @@ extern "C" PLACE_SDRAM_TEXT int bribeSatMayUseUI(void) {
 extern "C" PLACE_SDRAM_TEXT void bribeSatPopup(const char* text) {
 	display->displayPopup(text);
 }
+
+extern "C" PLACE_SDRAM_TEXT void bribeSatPopupVersion() {
+	display->displayPopup(display->haveOLED() ? "FM-1 firmware doesn't match" : "OLD");
+}

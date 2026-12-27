@@ -77,8 +77,7 @@ bool anyChangesToSave = false;
 
 // Gets called within UITimerManager, which may get called during SD card routine.
 void slowRoutine() {
-	bribeSatRoutine();                                    // A hosted synth's audio (bribe_sat_host.c)
-	bribeSatSetClaimed(deluge::share::satelliteParts()); // What tracks play of it isn't heard as USB input too
+	bribeSatRoutine(); // A hosted synth's audio (bribe_sat_host.c)
 	upstreamUSBMIDICable1.sendMCMsNowIfNeeded();
 	upstreamUSBMIDICable2.sendMCMsNowIfNeeded();
 	// port3 is not used for channel data

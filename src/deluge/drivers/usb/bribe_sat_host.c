@@ -13,23 +13,25 @@
 // See bribe_sat_host.h.
 
 #include "deluge/drivers/usb/bribe_sat_host.h"
+#include "OSLikeStuff/timers_interrupts/timers_interrupts.h"
+#include "RZA1/cache/cache.h"
+#include "RZA1/compiler/asm/inc/asm.h"
+#include "RZA1/cpu_specific.h"
 #include "RZA1/system/iodefine.h"
 #include "RZA1/usb/r_usb_basic/r_usb_basic_if.h"
 #include "RZA1/usb/r_usb_basic/src/driver/inc/r_usb_extern.h"
 #include "RZA1/usb/r_usb_basic/src/driver/inc/r_usb_typedef.h"
 #include "RZA1/usb/r_usb_basic/src/hw/inc/r_usb_bitdefine.h"
-#include "OSLikeStuff/timers_interrupts/timers_interrupts.h"
-#include "RZA1/cache/cache.h"
-#include "RZA1/compiler/asm/inc/asm.h"
-#include "RZA1/cpu_specific.h"
 #include "definitions.h"
 #include "deluge/drivers/dmac/dmac.h"
 #include <arm_neon.h>
 
 #define SAT_PIPE 2u
 #define SAT_PIPE_BIT (1u << SAT_PIPE)
-#define SAT_PARTS BRIBE_SAT_STRIDE // a ring frame: the 4 parts, the kit's 3 channels and a spare word
-#define SAT_RING_WORDS 16384u        // power of two: 2048 frames of parts (46 ms), 16384 of 16-bit stereo
+#define SAT_PARTS BRIBE_SAT_NUM_PARTS
+#define SAT_FRAME 16u         // a ring frame of parts, in 16-bit samples: the parts, then nothing
+#define SAT_GROUPS 3u         // the parts by fours, as they're resampled: one with nothing sounding is left out
+#define SAT_RING_WORDS 16384u // power of two: 2048 frames of parts (46 ms), 16384 of 16-bit stereo
 #define SAT_RING_MASK (SAT_RING_WORDS - 1u)
 #define SAT_RING_FRAMES (SAT_RING_WORDS / satWordsPerFrame)
 // Frames in the ring at the start of a render: 4.4 ms, and 1.5 ms more each time it runs dry, up to 8.7 ms. (A render
@@ -47,35 +49,35 @@ enum {
 	SAT_STARTING, // the pipe runs, no packet yet
 	SAT_STREAMING,
 	SAT_FAILED,
+	SAT_OTHER, // an FM-1 whose Bribe Link firmware is older than this: its tracks play here
 };
 
 // The stream we found
 static uint16_t satDevAddr;
-static uint8_t satInterface, satAlt, satEndpoint, satWordsPerFrame = 1; // 1: 16-bit stereo, SAT_PARTS: parts
-static uint8_t satChannels; // the stream's: 2, 4 (32-bit parts), 7 (24-bit parts and a kit) or 11 (16-bit, 4 spare)
-// An 11-channel stream's sample is a q31 >> this, rounded (the FM-1's usb.c UA_S16_SHIFT): -12 dBFS full scale
-#define SAT_S16_SHIFT 14
-static uint8_t satMidiDevice;                                           // which hosted MIDI device it is
+static uint8_t satInterface, satAlt, satEndpoint, satWordsPerFrame = 1; // 1: 16-bit stereo, SAT_FRAME / 2: parts
+static uint8_t satChannels;   // the stream's: 2, 4 (32 bits: an FM-1's own parts, heard as one) or SAT_PARTS (16 bits)
+static uint8_t satMidiDevice; // which hosted MIDI device it is
 static uint16_t satMaxPacket;
 static volatile uint8_t satState;
 
 // Interrupt -> audio routine
 volatile uint8_t bribeSatIsoOn;
-// A frame is 1 word, L16 | R16 << 16 (a stereo synth), or SAT_PARTS, one q31 sample of each part (an FM-1)
+// A frame is 1 word, L16 | R16 << 16 (a stereo synth), or SAT_FRAME samples of 16 bits (an FM-1's parts)
 __attribute__((__section__(".sdram_bss"), aligned(32))) static uint32_t satRing[SAT_RING_WORDS];
 static volatile uint32_t satWrite;             // frames ever written
 static volatile uint32_t satLoudAt[SAT_PARTS]; // satWrite after the last packet with sound in it, per part
-// The lowest of the last channel's 24 bits: the FM-1 sets it in the frame a MARK plays at (its usb.c UA_MARK)
-#define SAT_MARK 0x100u
+// The lowest bit of the last part's samples (BRIBE_SAT_SEND_PART): the FM-1 sets it in the frame a MARK plays at (its
+// usb.c UA_MARK), and clears it in every other
+#define SAT_MARK 1
 static volatile uint32_t satMarkAt, satMarks; // the frame, and how many so far
-static uint32_t satMarksSeen, satRenderFrom; // satRead as this render began
-static volatile uint8_t satEverLoud;           // a bit per part: satLoudAt means something
+static uint32_t satMarksSeen, satRenderFrom;  // satRead as this render began
+static volatile uint16_t satEverLoud;         // a bit per part: satLoudAt means something
 static volatile uint32_t satPackets;
 
-// Packets, moved here as they come and unpacked into the ring by bribeSatFill(). The DMA moves them (USB audio's channel
-// for audio from a host, which nothing uses while we're the host): reading the FIFO a word at a time held the CPU up for
-// the whole packet, every ms. Should it ever get stuck, the CPU reads them instead from then on. Room for 64 ms of them,
-// more than the ring has
+// Packets, moved here as they come and unpacked into the ring by bribeSatFill(). The DMA moves them (USB audio's
+// channel for audio from a host, which nothing uses while we're the host): reading the FIFO a word at a time held the
+// CPU up for the whole packet, every ms. Should it ever get stuck, the CPU reads them instead from then on. Room for 64
+// ms of them, more than the ring has
 #define SAT_QUEUE 64u
 #define SAT_QUEUE_WORDS 256u
 __attribute__((__section__(".sdram_bss"), aligned(32))) static uint32_t satQueue[SAT_QUEUE][SAT_QUEUE_WORDS];
@@ -94,10 +96,12 @@ static float satFillAverage;
 static uint32_t satResyncs;
 static uint32_t satTargetFill = SAT_TARGET_LEAST;
 static uint32_t satPrimedFrames; // played since it was last primed
-// The parts for the render under way, resampled to our clock: frame by frame, a q31 sample of each
-__attribute__((__section__(".sdram_bss"), aligned(32))) static int32_t satParts[SSI_TX_BUFFER_NUM_SAMPLES * SAT_PARTS];
+// The parts for the render under way, resampled to our clock: by group, then frame by frame, a q31 sample of each
+__attribute__((__section__(".sdram_bss"),
+               aligned(32))) static int32_t satParts[SAT_GROUPS][SSI_TX_BUFFER_NUM_SAMPLES * BRIBE_SAT_STRIDE];
+__attribute__((__section__(".sdram_bss"), aligned(32))) static float satWeight[SSI_TX_BUFFER_NUM_SAMPLES][4];
 static uint32_t satPartsFrames;
-static uint32_t satClaimed;
+static uint8_t satGroupsOn; // a bit for each that has anything in it, this render
 static volatile uint8_t satEpoch;
 
 // UI
@@ -110,8 +114,8 @@ static uint8_t satCtrlDummy[4];
 
 // ---- descriptors -------------------------------------------------------------------------------------------------
 
-// The first alternate setting of an audio streaming interface with 16-bit stereo or 4 channels of 32-bit PCM (SAT's
-// parts) and an isochronous IN endpoint
+// The first alternate setting of an audio streaming interface with 16-bit stereo, an FM-1's parts or 4 channels of
+// 32-bit PCM (its plain firmware's) and an isochronous IN endpoint
 PLACE_SDRAM_TEXT void bribeSatConfigured(struct usb_utr* ptr, uint16_t devadr, const uint8_t* cfg, int midiDeviceNum) {
 	(void)ptr;
 	if (satState != SAT_IDLE) {
@@ -138,11 +142,14 @@ PLACE_SDRAM_TEXT void bribeSatConfigured(struct usb_utr* ptr, uint16_t devadr, c
 		else if (inStreaming && d[1] == 0x24 && d[0] >= 8 && d[2] == 0x02) {
 			// FORMAT_TYPE: type I, channels, subframe size, bits
 			channels = d[4];
-			formatOk =
-			    (d[3] == 0x01
-			     && ((channels == 2 && d[5] == 2 && d[6] == 16)
-			         || (channels == BRIBE_SAT_NUM_PARTS && d[5] == 4 && d[6] == 32)
-			         || (channels == 7 && d[5] == 3 && d[6] == 24) || (channels == 11 && d[5] == 2 && d[6] == 16)));
+			formatOk = (d[3] == 0x01
+			            && ((channels == 2 && d[5] == 2 && d[6] == 16) || (channels == 4 && d[5] == 4 && d[6] == 32)
+			                || (channels == SAT_PARTS && d[5] == 2 && d[6] == 16)));
+			if (channels == 7 && d[5] == 3) { // the FM-1's stream up to fm1-sat11
+				satDevAddr = devadr;
+				satState = SAT_OTHER;
+				return;
+			}
 		}
 		else if (inStreaming && formatOk && d[1] == USB_DT_ENDPOINT && d[0] >= 7 && (d[2] & 0x80)
 		         && (d[3] & 0x03) == 0x01) {
@@ -153,7 +160,7 @@ PLACE_SDRAM_TEXT void bribeSatConfigured(struct usb_utr* ptr, uint16_t devadr, c
 				satAlt = alt;
 				satEndpoint = d[2] & 0x0F;
 				satMaxPacket = maxp;
-				satWordsPerFrame = (channels == 2) ? 1 : SAT_PARTS;
+				satWordsPerFrame = (channels == SAT_PARTS) ? SAT_FRAME / 2u : 1;
 				satChannels = channels;
 				satMidiDevice = (uint8_t)midiDeviceNum;
 				satState = SAT_FOUND;
@@ -207,8 +214,8 @@ PLACE_SDRAM_TEXT static void satPipeStart(void) {
 		setDMARS(USB_AUDIO_RX_DMA_CHANNEL, 0x87); // D1FIFO's requests
 		SAT_DMA.CHITVL_n = 0;
 		SAT_DMA.CHEXT_n = 0;
-		// As usb_audio.cpp's, but a packet at a time: no end interrupt, the source fixed, 32 bits at both ends, bus cycle
-		// mode, level-detected, active high
+		// As usb_audio.cpp's, but a packet at a time: no end interrupt, the source fixed, 32 bits at both ends, bus
+		// cycle mode, level-detected, active high
 		SAT_DMA.CHCFG_n = (1u << 24) | (1u << 20) | (2u << 16) | (2u << 12) | (2u << 8) | (1u << 6) | (1u << 5)
 		                  | (USB_AUDIO_RX_DMA_CHANNEL & 7u);
 		USB200.D1FIFOSEL |= USB_DREQE;
@@ -278,77 +285,74 @@ void bribeSatIsoBrdy(void) {
 	satTakePackets();
 }
 
-// A packet of parts, 7 x 24 bits, 11 x 16 bits (its last 4 are spares: no use yet) or 4 x 32, into the ring as q31s
+// A packet of parts into the ring. Its frames are 22 bytes, there they're 32
 static void satUnpackParts(const uint32_t* words, uint32_t length) {
-	const uint32_t size = (satChannels == 7) ? 21u : (satChannels == 11) ? 22u : 16u;
-	const uint32_t frames = length / size; // whole ones
+	const uint32_t frames = length / (SAT_PARTS * 2u); // whole ones
 	uint32_t w = satWrite;
-	uint32_t* to = &satRing[(w * SAT_PARTS) & SAT_RING_MASK];
-	uint32_t* const first = to;
+	int16_t* const ring = (int16_t*)satRing;
+	int16_t* to = &ring[(w * SAT_FRAME) & (SAT_RING_WORDS * 2u - 1u)];
+	int16_t* const first = to;
 	w += frames;
 	const uint8_t* b = (const uint8_t*)words;
-	// (a frame at a time: 21 bytes looked up into 8 words, where 255 gives a 0)
-	static const uint8_t kPick[32] = {255, 0,  1,  2,  255, 3,  4,  5,  255, 6,  7,  8,  255, 9,   10,  11,
-	                                  255, 12, 13, 14, 255, 15, 16, 17, 255, 18, 19, 20, 255, 255, 255, 255};
-	const uint8x8_t pick0 = vld1_u8(kPick), pick1 = vld1_u8(kPick + 8), pick2 = vld1_u8(kPick + 16),
-	                pick3 = vld1_u8(kPick + 24);
-	uint32x4_t anyLow = vdupq_n_u32(0), anyHigh = vdupq_n_u32(0);
-	for (uint32_t n = frames; n; n--, b += size) {
-		uint32x4_t low, high;
-		if (size == 21u) {
-			const uint8x8x3_t in = {{vld1_u8(b), vld1_u8(b + 8), vld1_u8(b + 16)}};
-			low = vreinterpretq_u32_u8(vcombine_u8(vtbl3_u8(in, pick0), vtbl3_u8(in, pick1)));
-			high = vreinterpretq_u32_u8(vcombine_u8(vtbl3_u8(in, pick2), vtbl3_u8(in, pick3)));
-		}
-		else if (size == 22u) {
-			const int16x8_t in = vreinterpretq_s16_u8(vld1q_u8(b));
-			low = vreinterpretq_u32_s32(vshll_n_s16(vget_low_s16(in), SAT_S16_SHIFT));
-			high = vsetq_lane_u32(0, vreinterpretq_u32_s32(vshll_n_s16(vget_high_s16(in), SAT_S16_SHIFT)), 3);
-		}
-		else {
-			low = vreinterpretq_u32_u8(vld1q_u8(b));
-			high = vdupq_n_u32(0);
-		}
-		vst1q_u32(to, low);
-		vst1q_u32(to + 4, high);
-		anyLow = vorrq_u32(anyLow, low);
-		anyHigh = vorrq_u32(anyHigh, high);
-		to += SAT_PARTS;
-		if (to == &satRing[SAT_RING_WORDS]) {
-			to = satRing;
+	static const uint16_t kLast[8] = {0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0, 0};
+	const int16x8_t last = vreinterpretq_s16_u16(vld1q_u16(kLast));
+	int16x8_t anyLow = vdupq_n_s16(0), anyHigh = vdupq_n_s16(0);
+	for (uint32_t n = frames; n; n--, b += SAT_PARTS * 2u) {
+		const int16x8_t low = vreinterpretq_s16_u8(vld1q_u8(b));
+		const int16x8_t high =
+		    vandq_s16(vreinterpretq_s16_u8(vld1q_u8(b + 16)), last); // (a slot is longer than any packet)
+		vst1q_s16(to, low);
+		vst1q_s16(to + 8, high);
+		anyLow = vorrq_s16(anyLow, low);
+		anyHigh = vorrq_s16(anyHigh, high);
+		to += SAT_FRAME;
+		if (to == &ring[SAT_RING_WORDS * 2u]) {
+			to = ring;
 		}
 	}
-	uint32_t any[8];
-	vst1q_u32(any, anyLow);
-	vst1q_u32(any + 4, anyHigh);
-	if (size == 21u && (any[6] & SAT_MARK)) { // (twice a second)
-		to = first;
+	int16_t any[SAT_FRAME];
+	vst1q_s16(any, anyLow);
+	vst1q_s16(any + 8, anyHigh);
+	if (any[BRIBE_SAT_SEND_PART] & SAT_MARK) { // (twice a second)
+		to = first + BRIBE_SAT_SEND_PART;
 		for (uint32_t n = frames; n; n--) {
-			if (to[6] & SAT_MARK) {
-				to[6] &= ~SAT_MARK;
+			if (*to & SAT_MARK) {
+				*to &= ~SAT_MARK;
 				satMarkAt = w - n;
 				satMarks++;
 			}
-			to += SAT_PARTS;
-			if (to == &satRing[SAT_RING_WORDS]) {
-				to = satRing;
+			to += SAT_FRAME;
+			if (to >= &ring[SAT_RING_WORDS * 2u]) {
+				to -= SAT_RING_WORDS * 2u;
 			}
 		}
-		any[6] &= ~SAT_MARK;
+		any[BRIBE_SAT_SEND_PART] &= ~SAT_MARK;
 	}
-	for (uint32_t p = 0; p < 7u; p++) {
+	for (uint32_t p = 0; p < SAT_PARTS; p++) {
 		if (any[p]) {
 			satLoudAt[p] = w;
-			satEverLoud |= (uint8_t)(1u << p);
+			satEverLoud |= (uint16_t)(1u << p);
 		}
+	}
+	satWrite = w;
+}
+
+// A packet of 4 x 32 bits: the FM-1's own keys, as one in 16-bit stereo. (Its parts have 18 dB of headroom)
+PLACE_SDRAM_TEXT static void satUnpackOwn(const uint32_t* words, uint32_t length) {
+	uint32_t w = satWrite;
+	for (uint32_t n = length / 16u; n; n--, words += 4) {
+		const int32x4_t in = vshrq_n_s32(vreinterpretq_s32_u32(vld1q_u32(words)), 2);
+		const int32x2_t two = vqadd_s32(vget_low_s32(in), vget_high_s32(in));
+		const int32_t sum = vget_lane_s32(vqshl_n_s32(vqadd_s32(two, vrev64_s32(two)), 3), 0);
+		satRing[w++ & SAT_RING_MASK] = ((uint32_t)sum >> 16) * 0x10001u;
 	}
 	satWrite = w;
 }
 
 // Audio routine: the packets that have come since last time, into the ring
 static void satUnpack(uint32_t numFrames) {
-	// An interrupt per packet starts the DMA on it. One that came while it still had the last (the interrupt was held up)
-	// is started from here
+	// An interrupt per packet starts the DMA on it. One that came while it still had the last (the interrupt was held
+	// up) is started from here
 	ENTER_CRITICAL_SECTION();
 	satTakePackets();
 	EXIT_CRITICAL_SECTION();
@@ -372,8 +376,11 @@ static void satUnpack(uint32_t numFrames) {
 			L2CacheCleanInvalidateRange((uintptr_t)packet, (uintptr_t)packet + ((length + 31u) & ~31u));
 			v7_dma_inv_range((uintptr_t)packet, (uintptr_t)packet + ((length + 31u) & ~31u));
 		}
-		if (satWordsPerFrame == SAT_PARTS) {
+		if (satChannels == SAT_PARTS) {
 			satUnpackParts(packet, length);
+		}
+		else if (satChannels == 4) {
+			satUnpackOwn(packet, length);
 		}
 		else {
 			uint32_t w = satWrite;
@@ -428,7 +435,9 @@ PLACE_SDRAM_TEXT void bribeSatDetached(uint16_t devadr) {
 	if (satState == SAT_IDLE || devadr != satDevAddr) {
 		return;
 	}
-	satPipeStop();
+	if (satState != SAT_OTHER) {
+		satPipeStop();
+	}
 	satState = SAT_IDLE;
 }
 
@@ -458,6 +467,9 @@ PLACE_SDRAM_TEXT void bribeSatRoutine(void) {
 		else if (state == SAT_FAILED) {
 			bribeSatPopup("SATE");
 		}
+		else if (state == SAT_OTHER) {
+			bribeSatPopupVersion();
+		}
 		satShownState = state;
 	}
 	if (state == SAT_STARTING && !satNoPacketsShown && satSamplesWaiting > 44100u) {
@@ -473,26 +485,20 @@ int bribeSatStreaming(void) {
 }
 
 int bribeSatLinked(void) {
-	return satState == SAT_STREAMING && satWordsPerFrame == SAT_PARTS;
-}
-int bribeSatKitChannels(void) {
-	return bribeSatLinked() && (satChannels == 7 || satChannels == 11);
+	return satState == SAT_STREAMING && satChannels == SAT_PARTS;
 }
 uint32_t bribeSatEpoch(void) {
 	return satEpoch;
 }
 int bribeSatMidiDevice(void) {
-	return (satState == SAT_IDLE) ? -1 : satMidiDevice;
-}
-void bribeSatSetClaimed(uint32_t partMask) {
-	satClaimed = partMask;
+	return bribeSatLinked() ? satMidiDevice : -1;
 }
 
 void bribeSatEndRender(void) {
 	satPartsFrames = 0;
 }
 const int32_t* bribeSatPart(uint32_t part, uint32_t numFrames) {
-	return (part < SAT_PARTS && numFrames <= satPartsFrames) ? &satParts[part] : 0;
+	return (numFrames <= satPartsFrames && ((satGroupsOn >> (part / 4u)) & 1u)) ? &satParts[part / 4u][part & 3u] : 0;
 }
 int bribeSatPartSounding(uint32_t part) {
 	// Anything but digital silence from where we're reading on (and the resampler's few frames before)
@@ -512,81 +518,65 @@ static inline void satWeights(float t, float* w) {
 	w[2] = 0.5f * t + 2.0f * t2 - 1.5f * t3;
 	w[3] = 0.5f * (t3 - t2);
 }
-static inline float32x4_t satPartsFrame(uint32_t f, uint32_t half) {
-	return vcvtq_f32_s32(vld1q_s32((const int32_t*)&satRing[(f * SAT_PARTS + half * 4u) & SAT_RING_MASK]));
+// A part's sample has the sign, 3 bits of exponent and 12 of mantissa of its size + 2^22 (the FM-1's usb.c ua_code()):
+// put where a float has them, that's what it is
+static inline float32x4_t satGroupFrame(uint32_t f, uint32_t group) {
+	const uint16_t* const from = &((const uint16_t*)satRing)[(f * SAT_FRAME + group * 4u) & (SAT_RING_WORDS * 2u - 1u)];
+	const uint32x4_t in = vshll_n_u16(vld1_u16(from), 11);
+	const uint32x4_t sign = vshlq_n_u32(vshrq_n_u32(in, 26), 31);
+	const uint32x4_t size = vaddq_u32(vbicq_u32(in, vdupq_n_u32(1u << 26)), vdupq_n_u32((127u + 22u) << 23));
+	const float32x4_t v = vsubq_f32(vreinterpretq_f32_u32(size), vdupq_n_f32(4194304.0f));
+	return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v), sign));
 }
 
-// Every part at once (four lanes, then the kit's four when the stream has them). in: the parts no track claims,
-// summed, for the USB input
-static void satFillParts(int32_t* in, uint32_t numFrames, uint64_t step) {
-	int32_t* out = &satParts[satPartsFrames * SAT_PARTS];
-	const uint32_t unclaimed = ~satClaimed & ((1u << BRIBE_SAT_NUM_PARTS) - 1u); // (never the kit's channels)
-	const uint32_t halves = (satChannels == 7 || satChannels == 11) ? 2u : 1u;
-	uint32_t r = satRead, frac = satFrac;
-	float32x4_t am1 = satPartsFrame(r - 1, 0), a0 = satPartsFrame(r, 0), a1 = satPartsFrame(r + 1, 0),
-	            a2 = satPartsFrame(r + 2, 0);
-	if (halves == 2u) {
-		float32x4_t bm1 = satPartsFrame(r - 1, 1), b0 = satPartsFrame(r, 1), b1 = satPartsFrame(r + 1, 1),
-		            b2 = satPartsFrame(r + 2, 1);
-		for (uint32_t i = 0; i < numFrames; i++) {
-			float w[4];
-			satWeights((float)frac * (1.0f / 4294967296.0f), w);
-			float32x4_t y = vmulq_n_f32(a0, w[1]), z = vmulq_n_f32(b0, w[1]);
-			y = vmlaq_n_f32(y, am1, w[0]);
-			z = vmlaq_n_f32(z, bm1, w[0]);
-			y = vmlaq_n_f32(y, a1, w[2]);
-			z = vmlaq_n_f32(z, b1, w[2]);
-			y = vmlaq_n_f32(y, a2, w[3]);
-			z = vmlaq_n_f32(z, b2, w[3]);
-			vst1q_s32(out, vcvtq_s32_f32(y)); // (saturates: Hermite can overshoot)
-			vst1q_s32(out + 4, vcvtq_s32_f32(z));
-			out += SAT_PARTS;
-			const uint64_t next = (uint64_t)frac + step;
-			frac = (uint32_t)next;
-			for (uint32_t n = (uint32_t)(next >> 32); n; n--) {
-				r++;
-				am1 = a0, a0 = a1, a1 = a2;
-				bm1 = b0, b0 = b1, b1 = b2;
-				a2 = satPartsFrame(r + 2, 0);
-				b2 = satPartsFrame(r + 2, 1);
-			}
-		}
-	}
-	else {
-		for (uint32_t i = 0; i < numFrames; i++) {
-			float w[4];
-			satWeights((float)frac * (1.0f / 4294967296.0f), w);
-			float32x4_t y = vmulq_n_f32(a0, w[1]);
-			y = vmlaq_n_f32(y, am1, w[0]);
-			y = vmlaq_n_f32(y, a1, w[2]);
-			y = vmlaq_n_f32(y, a2, w[3]);
-			vst1q_s32(out, vcvtq_s32_f32(y));
-			vst1q_s32(out + 4, vdupq_n_s32(0));
-			out += SAT_PARTS;
-			const uint64_t next = (uint64_t)frac + step;
-			frac = (uint32_t)next;
-			for (uint32_t n = (uint32_t)(next >> 32); n; n--) {
-				r++;
-				am1 = a0, a0 = a1, a1 = a2;
-				a2 = satPartsFrame(r + 2, 0);
-			}
-		}
-	}
-	satRead = r;
-	satFrac = frac;
-
-	out = &satParts[satPartsFrames * SAT_PARTS];
+// The parts, by fours: those with nothing sounding cost nothing
+static void satFillParts(uint32_t numFrames, uint64_t step) {
+	const uint32_t first = satPartsFrames;
+	uint32_t frac = satFrac;
 	for (uint32_t i = 0; i < numFrames; i++) {
-		int64_t sum = 0;
-		if (unclaimed) {
-			for (uint32_t p = 0; p < BRIBE_SAT_NUM_PARTS; p++) {
-				sum += ((unclaimed >> p) & 1u) ? out[i * SAT_PARTS + p] : 0;
-			}
-			sum *= 2; // (the parts come with 18 dB of headroom)
-			sum = (sum > INT32_MAX) ? INT32_MAX : (sum < INT32_MIN) ? INT32_MIN : sum;
-		}
-		in[2 * i] = in[2 * i + 1] = (int32_t)sum;
+		satWeights((float)frac * (1.0f / 4294967296.0f), satWeight[i]);
+		frac += (uint32_t)step; // (only the fraction, here)
 	}
+	uint32_t on = first ? satGroupsOn : 0;
+	for (uint32_t p = 0; p < SAT_PARTS; p++) {
+		if (!((on >> (p / 4u)) & 1u) && bribeSatPartSounding(p)) {
+			on |= 1u << (p / 4u);
+			for (uint32_t i = 0; i < first * BRIBE_SAT_STRIDE;
+			     i++) { // (the render's in two pieces: silent in the first)
+				satParts[p / 4u][i] = 0;
+			}
+		}
+	}
+	satGroupsOn = (uint8_t)on;
+	for (uint32_t group = 0; group < SAT_GROUPS; group++) {
+		if (!((on >> group) & 1u)) {
+			continue;
+		}
+		int32_t* out = &satParts[group][first * BRIBE_SAT_STRIDE];
+		uint32_t r = satRead;
+		frac = satFrac;
+		float32x4_t am1 = satGroupFrame(r - 1, group), a0 = satGroupFrame(r, group), a1 = satGroupFrame(r + 1, group),
+		            a2 = satGroupFrame(r + 2, group);
+		for (uint32_t i = 0; i < numFrames; i++) {
+			const float32x4_t w = vld1q_f32(satWeight[i]);
+			float32x4_t y = vmulq_lane_f32(a0, vget_low_f32(w), 1);
+			y = vmlaq_lane_f32(y, am1, vget_low_f32(w), 0);
+			y = vmlaq_lane_f32(y, a1, vget_high_f32(w), 0);
+			y = vmlaq_lane_f32(y, a2, vget_high_f32(w), 1);
+			vst1q_s32(out, vcvtq_s32_f32(y)); // (saturates: Hermite can overshoot)
+			out += BRIBE_SAT_STRIDE;
+			const uint64_t next = (uint64_t)frac + step;
+			frac = (uint32_t)next;
+			for (uint32_t n = (uint32_t)(next >> 32); n; n--) {
+				r++;
+				am1 = a0, a0 = a1, a1 = a2;
+				a2 = satGroupFrame(r + 2, group);
+			}
+		}
+	}
+	const uint64_t at = (((uint64_t)satRead << 32) | satFrac) + step * numFrames;
+	satRead = (uint32_t)(at >> 32);
+	satFrac = (uint32_t)at;
 	satPartsFrames += numFrames;
 }
 
@@ -668,14 +658,12 @@ int bribeSatFill(int32_t* in, uint32_t numFrames) {
 	}
 	const uint64_t step = 0x100000000ull + (int64_t)(ppm * 4294.967296f);
 
-	if (satWordsPerFrame == SAT_PARTS) {
-		if (satPartsFrames + numFrames > SSI_TX_BUFFER_NUM_SAMPLES) {
-			return 0; // (never: a render is at most that long)
+	if (satChannels == SAT_PARTS) {
+		if (satPartsFrames + numFrames <= SSI_TX_BUFFER_NUM_SAMPLES) { // (always: a render is at most that long)
+			satFillParts(numFrames, step);
 		}
-		satFillParts(in, numFrames, step);
+		return 0; // (the tracks have it: nothing for the USB input)
 	}
-	else {
-		satFillStereo(in, numFrames, step);
-	}
+	satFillStereo(in, numFrames, step);
 	return 1;
 }
