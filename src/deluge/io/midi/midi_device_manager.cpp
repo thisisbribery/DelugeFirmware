@@ -40,6 +40,7 @@ extern "C" {
 #include "drivers/uart/uart.h"
 
 extern uint8_t anyUSBSendingStillHappening[];
+void usbForgetLostHostSend(int32_t ip);
 }
 #pragma GCC diagnostic push
 // This is supported by GCC and other compilers should error (not warn), so turn off for this file
@@ -243,6 +244,7 @@ extern "C" void hostedDeviceConfigured(int32_t ip, int32_t midiDeviceNum) {
 	// Associate with USB port
 	ConnectedUSBMIDIDevice* connectedDevice = &connectedUSBMIDIDevices[ip][midiDeviceNum];
 
+	usbForgetLostHostSend(ip);
 	connectedDevice->setup();
 	int32_t ports = connectedDevice->maxPortConnected;
 	for (int32_t i = 0; i <= ports; i++) {
@@ -293,6 +295,7 @@ extern "C" void hostedDeviceDetached(int32_t ip, int32_t midiDeviceNum) {
 		}
 		connectedDevice->cable[i] = nullptr;
 	}
+	usbForgetLostHostSend(ip);
 	recountSmallestMPEZones();
 }
 
