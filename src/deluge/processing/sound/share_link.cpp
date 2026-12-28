@@ -15,6 +15,7 @@
 #include "drivers/usb/bribe_sat_host.h"
 #include "drivers/usb/usb_audio.h"
 #include "hid/display/display.h"
+#include "hid/display/oled.h"
 #include "io/midi/midi_device.h"
 #include "io/midi/midi_device_manager.h"
 #include "memory/general_memory_allocator.h"
@@ -36,6 +37,7 @@
 #include "processing/stem_export/stem_export.h"
 #include "storage/flash_storage.h"
 #include "storage/storage_manager.h"
+#include "util/pack.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -105,7 +107,8 @@ enum Message : uint8_t {
 	SETUP_LEAD = 7,
 	SETUP_303 = 8,
 	SETUP_B = 9,
-	SETUP_C = 10
+	SETUP_C = 10,
+	MIRROR = 11
 };
 constexpr std::array<Message, kSatelliteSlots> kSatelliteSetup{SETUP, SETUP_B, SETUP_C, SETUP_LEAD, SETUP_303};
 /// Events, each one's slot in the top bits (kSatelliteEvents. 1: a kit row's, its row next)
@@ -268,6 +271,21 @@ bool cutNotesKnown = false;
 uint32_t cutNotesFrom = 0, cutNotesAt = 0;
 bool saidCutNotes = false;
 bool otherVersion = false, saidOtherVersion = false; ///< The FM-1's firmware isn't one for this one
+// The FM-1's GLO screen: our OLED picture. A 7SEG Deluge draws one for it, as for Glass's OLED view, and its own display
+// carries on. It goes over in pieces of one USB transfer, each only once nothing else is waiting: a note never has more
+// than one in front of it
+constexpr int32_t kMirrorSize = OLED_MAIN_WIDTH_PIXELS * OLED_MAIN_HEIGHT_PIXELS / 8;
+constexpr int32_t kMirrorBlock = 8;   ///< Bytes. A piece begins at one, and has as many as fit
+constexpr int32_t kMirrorBlocks = 16; ///< In a piece, at most (working out how many fit takes time)
+constexpr int32_t kMirrorPacked = MIDI_SEND_BUFFER_LEN_INNER_SATELLITE * 3 - 10;
+constexpr uint32_t kMirrorPeriod = kSampleRate / 500;
+constexpr uint32_t kMirrorLook = kSampleRate / 100;  ///< When nothing had changed
+constexpr uint32_t kMirrorAgain = kSampleRate / 10;  ///< Then a piece goes again this often, in case one was lost
+constexpr uint32_t kMirrorWaits = kSampleRate / 100; ///< Behind moving knobs, at most: then behind only a few of them
+PLACE_SDRAM_BSS uint8_t mirrorSent[kMirrorSize];
+bool mirrorWanted = false, mirrorOn = false;
+uint32_t mirrorAt = 0, mirrorLookAt = 0;
+int32_t mirrorNext = 0; ///< The block after the last piece
 uint8_t satelliteEpoch = 0;                          ///< The link it's on (bribe_sat_host.h), 0 none
 uint32_t checkedAt = 0, syncedAt = 0, listedAt = 0;
 /// From the computer, until the main loop gets to it: the track for each slot plus one, 0 none
@@ -418,6 +436,62 @@ PLACE_SDRAM_TEXT void flush() {
 	if (queued > 0 && send(EVENTS, queue, queued)) {
 		queued = 0;
 	}
+}
+
+/// Sends the next piece of the picture that's changed
+PLACE_SDRAM_TEXT void mirror() {
+	if (!mirrorWanted || !linkUp) {
+		mirrorOn = false;
+		return;
+	}
+	const uint32_t time = now();
+	if (static_cast<int32_t>(time - mirrorLookAt) < 0) {
+		return;
+	}
+	hid::display::shadow_oled::keepAlive();
+	if (hid::display::OLED::oledCurrentImage == nullptr) {
+		return;
+	}
+	uint8_t* image = hid::display::OLED::oledCurrentImage[0];
+	if (!mirrorOn) {
+		mirrorOn = true;
+		mirrorNext = 0;
+		for (int32_t i = 0; i < kMirrorSize; i++) {
+			mirrorSent[i] = ~image[i]; // (all of it)
+		}
+		mirrorAt = time;
+		mirrorLookAt = time + kSampleRate / 20; // The picture there may be from the last time, until it's drawn
+		return;
+	}
+	const int32_t waiting = MIDI_SEND_BUFFER_LEN_RING * 3 - static_cast<int32_t>(cable->sendBufferSpace());
+	if (waiting > ((time - mirrorAt >= kMirrorWaits) ? kSatelliteBacklog : 0)) {
+		return;
+	}
+	constexpr int32_t kAll = kMirrorSize / kMirrorBlock;
+	int32_t from = mirrorNext, looked = 0;
+	while (looked < kAll && memcmp(&image[from * kMirrorBlock], &mirrorSent[from * kMirrorBlock], kMirrorBlock) == 0) {
+		from = (from + 1) % kAll;
+		looked++;
+	}
+	if (looked == kAll && time - mirrorAt < kMirrorAgain) {
+		mirrorLookAt = time + kMirrorLook;
+		return;
+	}
+	uint8_t body[1 + kMirrorPacked];
+	uint8_t* start = &image[from * kMirrorBlock];
+	int32_t blocks = 1;
+	while (blocks < kMirrorBlocks && from + blocks < kAll
+	       && pack_8to7_rle(&body[1], kMirrorPacked, start, (blocks + 1) * kMirrorBlock) > 0) {
+		blocks++;
+	}
+	body[0] = from;
+	const int32_t packed = pack_8to7_rle(&body[1], kMirrorPacked, start, blocks * kMirrorBlock);
+	if (packed > 0 && send(MIRROR, body, 1 + packed)) {
+		memcpy(&mirrorSent[from * kMirrorBlock], start, blocks * kMirrorBlock);
+		mirrorNext = (from + blocks) % kAll;
+		mirrorAt = time;
+	}
+	mirrorLookAt = time + kMirrorPeriod;
 }
 
 /// Queues an event. room: how much of the queue to leave. False if there isn't that
@@ -2217,6 +2291,7 @@ PLACE_SDRAM_TEXT void routine() {
 		satelliteEpoch = epoch;
 		satellite = epoch != 0;
 		cutNotesKnown = saidCutNotes = saidNoPlace = false;
+		mirrorWanted = mirrorOn = false;
 		otherVersion = saidOtherVersion = false;
 		noPlaceSynth = noPlaceKit = false;
 	}
@@ -2242,6 +2317,9 @@ PLACE_SDRAM_TEXT void routine() {
 		return;
 	}
 	sendText();
+	if (satellite) {
+		mirror();
+	}
 	if (now() - ranAt < kRoutinePeriod) {
 		return;
 	}
@@ -2353,6 +2431,7 @@ PLACE_SDRAM_TEXT void received(MIDICable& from, uint8_t const* data, int32_t len
 			rowsHeard(data[2]); // (then its load, its voices, further on its second core's load and the notes it's let
 			                    // go early)
 			cutNotes = data[9];
+			mirrorWanted = length > 12 && (data[12] & 1) != 0; // (it's on GLO)
 			if (!cutNotesKnown) { // (it may have been on, and counting, before this Deluge was)
 				cutNotesKnown = true;
 				cutNotesSeen = cutNotes;
