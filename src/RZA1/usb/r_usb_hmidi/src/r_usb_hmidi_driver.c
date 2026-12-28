@@ -597,6 +597,12 @@ uint16_t usb_hmidi_pipe_info(usb_utr_t* ptr, uint8_t* table, uint16_t speed, uin
                             goto pickedReceivePipe;
                     }
 
+                    // Bribe Link SAT: the iso audio pipe last, and only with SATELLITE off
+                    pipe = USB_PIPE2;
+                    if (endpointType == USB_EP_BULK && !bribeSatEnabled() && !bribeSatIsoOn
+                        && !(g_usb_hstd_use_pipe[ptr->ip] & (1 << pipe)))
+                        goto pickedReceivePipe;
+
                     // If still here, we didn't find a pipe
                     uartPrintln("no free pipe");
                     consoleTextIfAllBootedUp(l10n_get(l10n_STRING_FOR_USB_DEVICES_MAX));

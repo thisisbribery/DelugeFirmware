@@ -11,6 +11,7 @@
  */
 
 #pragma once
+#include "deluge/drivers/usb/bribe_sat_host.h"
 #include "gui/menu_item/toggle.h"
 #include "gui/ui/sound_editor.h"
 #include "model/output.h"
@@ -38,12 +39,13 @@ public:
 		(void)modControllable;
 		(void)whichThing;
 		Output const* output = getCurrentOutput();
-		return (output != nullptr && output == touched_) || deluge::share::satelliteOffered(getCurrentOutput());
+		return bribeSatEnabled() != 0
+		       && ((output != nullptr && output == touched_) || deluge::share::satelliteOffered(getCurrentOutput()));
 	}
 
 private:
-	/// The track it was last changed on (compared, never read): with the FM-1 away, turning it off mustn't take the line
-	/// away from under the cursor
+	/// The track it was last changed on (compared, never read): with the FM-1 away, turning it off mustn't take the
+	/// line away from under the cursor
 	Output* touched_ = nullptr;
 };
 

@@ -83,6 +83,7 @@ enum RuntimeFeatureSettingType : uint32_t {
 	ElektronLocks,
 	SevenSegText,
 	BootAnimation,
+	Fm1Satellite,
 	MaxElement // Keep as boundary
 };
 

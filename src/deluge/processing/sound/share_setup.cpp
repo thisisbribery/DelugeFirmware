@@ -135,9 +135,10 @@ static_assert(dsp::drum_synth::kDrumControlParams[0] == params::LOCAL_MODULATOR_
 /// voice, filters, level, pan and reverb send are the whole of it
 PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramManager) {
 	using namespace deluge::dsp::drum_synth;
-	if (isBribersaw(sound) || !hasVoices(sound, paramManager) || sound.numUnison != 1 || sound.modFXType_ != ModFXType::NONE
-	    || sound.hasBassAdjusted(paramManager) || sound.hasTrebleAdjusted(paramManager)
-	    || sound.isBitcrushingEnabled(paramManager) || sound.isSRREnabled(paramManager)) {
+	if (isBribersaw(sound) || !hasVoices(sound, paramManager) || sound.numUnison != 1
+	    || sound.modFXType_ != ModFXType::NONE || sound.hasBassAdjusted(paramManager)
+	    || sound.hasTrebleAdjusted(paramManager) || sound.isBitcrushingEnabled(paramManager)
+	    || sound.isSRREnabled(paramManager)) {
 		return false;
 	}
 	const Engine engine = sound.sources[0].drumPatch().engine();
@@ -181,9 +182,9 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 	*out++ = generation;
 	*out++ = kSetupVersion;
 	*out++ = ((patch.get(Patch::BRUNO_SAW) != 0) ? 1 : 0) | ((patch.get(Patch::BRUNO_PULSE) != 0) ? 2 : 0)
-	         | ((!saws && patch.get(Patch::SNAPPY_DECAY) != 0) ? 4 : 0) | ((sound.lpfMode == FilterMode::BRUNO106) ? 8 : 0)
-	         | (sound.hasFilters() ? 16 : 0) | ((arpOn || sound.envelopeHasSustainEver(0, paramManager)) ? 32 : 0)
-	         | (arpOn ? 64 : 0);
+	         | ((!saws && patch.get(Patch::SNAPPY_DECAY) != 0) ? 4 : 0)
+	         | ((sound.lpfMode == FilterMode::BRUNO106) ? 8 : 0) | (sound.hasFilters() ? 16 : 0)
+	         | ((arpOn || sound.envelopeHasSustainEver(0, paramManager)) ? 32 : 0) | (arpOn ? 64 : 0);
 	*out++ = sound.numUnison;
 	*out++ = std::clamp<int32_t>(sound.unisonDetune, 0, 127);
 	*out++ = std::min<int32_t>(sound.unisonStereoSpread, 127);
@@ -208,10 +209,11 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 	}
 	// A row's TRIBE voice: which, plus one, its crush and its punch
 	const bool tribeRow = row && deluge::dsp::drum_synth::isTribe(patch.engine());
-	*out++ = saws       ? kSetupBribersaw
-	         : any      ? kSetupAnyVoice
-	         : tribeRow ? static_cast<uint8_t>(util::to_underlying(deluge::dsp::drum_synth::tribeKind(patch.engine())) + 1)
-	                    : 0;
+	*out++ = saws  ? kSetupBribersaw
+	         : any ? kSetupAnyVoice
+	         : tribeRow
+	             ? static_cast<uint8_t>(util::to_underlying(deluge::dsp::drum_synth::tribeKind(patch.engine())) + 1)
+	             : 0;
 	*out++ = tribeRow ? std::min<uint8_t>(patch.get(Patch::TR_CRUSH), 127) : 0;
 	*out++ = (tribeRow && patch.get(Patch::XIA_PUNCH) != 0) ? 1 : 0;
 	uint8_t* const countAt = out++;
@@ -277,7 +279,7 @@ PLACE_SDRAM_TEXT int32_t writeRowSetup(Sound& sound, ParamManagerForTimeline* pa
 
 PLACE_SDRAM_TEXT int32_t write303Setup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation,
                                        uint8_t* out) {
-	if (sound.synthMode != SynthMode::TB303 || sound.tb303V2) { // (the FM-1 has the first 303 only)
+	if (sound.synthMode != SynthMode::TB303) {
 		return 0;
 	}
 	uint8_t* const start = out;
@@ -286,7 +288,8 @@ PLACE_SDRAM_TEXT int32_t write303Setup(Sound& sound, ParamManagerForTimeline* pa
 	*out++ = util::to_underlying(sound.tb303FilterMode);
 	*out++ = util::to_underlying(sound.tb303Muffler);
 	*out++ = util::to_underlying(sound.tb303Sweep);
-	*out++ = (sound.tb303AccentSweep ? 1 : 0) | (sound.tb303HiReso ? 2 : 0) | (sound.tb303FishRange ? 4 : 0);
+	*out++ = (sound.tb303AccentSweep ? 1 : 0) | (sound.tb303HiReso ? 2 : 0) | (sound.tb303FishRange ? 4 : 0)
+	         | (sound.tb303V2 ? 8 : 0);
 	*out++ = sound.tb303Oversampling;
 	out = put32(out, static_cast<int32_t>(sound.tb303Pitch(paramManager) * 65536.f));
 	return out - start;

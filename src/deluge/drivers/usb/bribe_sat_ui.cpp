@@ -16,6 +16,11 @@
 #include "deluge/drivers/usb/bribe_sat_host.h"
 #include "extern.h"
 #include "hid/display/display.h"
+#include "model/settings/runtime_feature_settings.h"
+
+extern "C" PLACE_SDRAM_TEXT int bribeSatEnabled(void) {
+	return runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::Fm1Satellite);
+}
 
 extern "C" PLACE_SDRAM_TEXT int bribeSatMayUseUI(void) {
 	return !sdRoutineLock && display != nullptr;

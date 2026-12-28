@@ -241,6 +241,10 @@ void RuntimeFeatureSettings::init() {
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::BootAnimation], STRING_FOR_COMMUNITY_FEATURE_BOOT_ANIMATION,
 	                  "bootAnimation", RuntimeFeatureStateToggle::On);
 
+	// Satellite: an FM-1 on the USB port can play tracks. Off, there's no sign of it, and it takes no time
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::Fm1Satellite], STRING_FOR_COMMUNITY_FEATURE_SATELLITE,
+	                  "fm1Satellite", RuntimeFeatureStateToggle::Off);
+
 	// AlternativeTapTempoBehaviour
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::AlternativeTapTempoBehaviour],
 	                  STRING_FOR_COMMUNITY_FEATURE_ALTERNATIVE_TAP_TEMPO_BEHAVIOUR, "alternativeTapTempoBehaviour",

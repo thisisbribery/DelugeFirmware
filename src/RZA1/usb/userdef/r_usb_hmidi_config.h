@@ -40,7 +40,7 @@
 #define USB_CFG_HMIDI_BULK_SEND (USB_PIPE1)
 #define USB_CFG_HMIDI_INT_SEND  (USB_PIPE6)
 
-#define USB_CFG_HMIDI_BULK_RECV_MIN (USB_PIPE3) // Bribe Link SAT: pipe 2 is the iso audio pipe (bribe_sat_host.c)
+#define USB_CFG_HMIDI_BULK_RECV_MIN (USB_PIPE3) // Bribe Link SAT: pipe 2 is the iso audio pipe, or the last taken
 #define USB_CFG_HMIDI_BULK_RECV_MAX (USB_PIPE5)
 
 #define USB_CFG_HMIDI_INT_RECV_MIN (USB_PIPE7)

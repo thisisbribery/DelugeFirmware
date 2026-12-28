@@ -35,7 +35,7 @@
 #define BRIBE_SAT_NUM_PARTS 11u
 #define BRIBE_SAT_LEAD_PART 0u
 #define BRIBE_SAT_303_PART 1u
-#define BRIBE_SAT_POLY_PART 2u  // three pairs for the polys, the last of them the second kit's if there is one
+#define BRIBE_SAT_POLY_PART 2u // three pairs for the polys, the last of them the second kit's if there is one
 #define BRIBE_SAT_KIT_B_PART 6u
 #define BRIBE_SAT_KIT_PART 8u
 #define BRIBE_SAT_SEND_PART 10u // both kits' reverb send
@@ -57,6 +57,8 @@ void bribeSatIsoBrdy(void);
 
 // Main loop (MIDIDeviceManager::slowRoutine)
 void bribeSatRoutine(void);
+// SATELLITE in the community features: off, a device's audio stream is left alone and pipe 2 is MIDI's if it needs it
+int bribeSatEnabled(void);
 
 // Whether a stream is running, and whether it's an FM-1's parts
 int bribeSatStreaming(void);

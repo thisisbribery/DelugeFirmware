@@ -1188,6 +1188,7 @@ void usb_hstd_data_end(usb_utr_t* ptr, uint16_t pipe, uint16_t status)
 
 extern usb_utr_t g_usb_midi_recv_utr[][MAX_NUM_USB_MIDI_DEVICES];
 
+extern uint16_t g_usb_hstd_use_pipe[];
 // For when data has been received, as host. Hub stuff is on PIPE9
 void usb_hstd_brdy_pipe_process_rohan_midi_and_hub(usb_utr_t* ptr, uint16_t bitsts)
 {
@@ -1204,7 +1205,9 @@ void usb_hstd_brdy_pipe_process_rohan_midi_and_hub(usb_utr_t* ptr, uint16_t bits
 #endif /* ((USB_CFG_DTC == USB_CFG_ENABLE) || (USB_CFG_DMA == USB_CFG_ENABLE)) */
 
     // ip = ptr->ip;
-    for (pipe = USB_CFG_HMIDI_BULK_RECV_MIN; pipe <= USB_PIPE9; pipe++)
+    // (pipe 2 when a MIDI device has it: r_usb_hmidi_driver.c)
+    for (pipe = (g_usb_hstd_use_pipe[USB_CFG_USE_USBIP] & (1u << USB_PIPE2)) ? USB_PIPE2 : USB_CFG_HMIDI_BULK_RECV_MIN;
+         pipe <= USB_PIPE9; pipe++)
     { // We'll just do the receive pipes we actually sometimes use for MIDI, plus PIPE9 for hubs. We could also do it by
       // USB device that we know is connected...
         if (pipe == USB_CFG_HMIDI_BULK_RECV_MAX + 1)

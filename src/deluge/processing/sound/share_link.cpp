@@ -44,6 +44,8 @@
 #include <new>
 
 extern "C" {
+#include "RZA1/usb/r_usb_basic/r_usb_basic_if.h"
+extern uint16_t g_usb_usbmode;
 extern uint8_t currentlyAccessingCard;
 }
 
@@ -81,9 +83,9 @@ enum SatelliteSlot : int32_t { POLY_SLOT, POLY_B_SLOT, POLY_C_SLOT, LEAD_SLOT, A
 constexpr std::array<uint8_t, kSatelliteSlots> kSatelliteEvents{0, 4, 6, 2, 3};
 /// Where the FM-1's answer has the settings it plays by
 constexpr std::array<uint8_t, kSatelliteSlots> kSatelliteAnswer{1, 10, 11, 6, 7};
-/// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 5 has a third poly,
-/// and we say which channels a poly comes back on
-constexpr uint8_t kWireVersion = 5;
+/// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 6 has 303 V2 and
+/// the names of the tracks, for its SEL screen
+constexpr uint8_t kWireVersion = 6;
 /// Slot::place: its first channel, and this if that's its only one. A poly whose voices don't pan themselves needs just
 /// one, so two of those share a pair. There are three pairs, the last being the second kit's if the song has one
 constexpr uint8_t kOneChannel = 8;
@@ -108,7 +110,8 @@ enum Message : uint8_t {
 	SETUP_303 = 8,
 	SETUP_B = 9,
 	SETUP_C = 10,
-	MIRROR = 11
+	MIRROR = 11,
+	NAMES = 12
 };
 constexpr std::array<Message, kSatelliteSlots> kSatelliteSetup{SETUP, SETUP_B, SETUP_C, SETUP_LEAD, SETUP_303};
 /// Events, each one's slot in the top bits (kSatelliteEvents. 1: a kit row's, its row next)
@@ -246,6 +249,7 @@ struct SideChainHit {
 	int32_t level;
 };
 std::array<SideChainHit, 16> sideChainHits{};
+bool sideChainsWait = false;         ///< There may be some
 PLACE_SDRAM_BSS uint8_t queue[1000]; ///< Events on their way
 PLACE_SDRAM_BSS uint8_t message[1100];
 int32_t textLength = 0, textSent = 0;
@@ -271,9 +275,9 @@ bool cutNotesKnown = false;
 uint32_t cutNotesFrom = 0, cutNotesAt = 0;
 bool saidCutNotes = false;
 bool otherVersion = false, saidOtherVersion = false; ///< The FM-1's firmware isn't one for this one
-// The FM-1's GLO screen: our OLED picture. A 7SEG Deluge draws one for it, as for Glass's OLED view, and its own display
-// carries on. It goes over in pieces of one USB transfer, each only once nothing else is waiting: a note never has more
-// than one in front of it
+// The FM-1's GLO screen: our OLED picture. A 7SEG Deluge draws one for it, as for Glass's OLED view, and its own
+// display carries on. It goes over in pieces of one USB transfer, each only once nothing else is waiting: a note never
+// has more than one in front of it
 constexpr int32_t kMirrorSize = OLED_MAIN_WIDTH_PIXELS * OLED_MAIN_HEIGHT_PIXELS / 8;
 constexpr int32_t kMirrorBlock = 8;   ///< Bytes. A piece begins at one, and has as many as fit
 constexpr int32_t kMirrorBlocks = 16; ///< In a piece, at most (working out how many fit takes time)
@@ -286,7 +290,26 @@ PLACE_SDRAM_BSS uint8_t mirrorSent[kMirrorSize];
 bool mirrorWanted = false, mirrorOn = false;
 uint32_t mirrorAt = 0, mirrorLookAt = 0;
 int32_t mirrorNext = 0; ///< The block after the last piece
-uint8_t satelliteEpoch = 0;                          ///< The link it's on (bribe_sat_host.h), 0 none
+// The FM-1's SEL screen: the SATELLITE tracks, a line each, those it plays first. Each message is short enough for one
+// USB transfer, and like the picture's goes once nothing else is waiting
+constexpr int32_t kMostLines = 9, kLineName = 24;
+/// What a line says of its track: its place there (a slot, or a kit's), or why it has none
+enum LineKind : uint8_t { LINE_KIT = kSatelliteSlots, LINE_NO_ROOM = LINE_KIT + kKits, LINE_CANT_PLAY };
+struct Line {
+	uint8_t kind;
+	uint8_t rows; ///< Those of a kit that it plays
+	std::array<uint8_t, kLineName> name;
+	bool operator==(Line const&) const = default;
+};
+constexpr uint8_t kLights = 127; ///< In place of a line's number: which are sounding, 7 to a byte
+constexpr uint32_t kLinesLook = kSampleRate / 10, kLineAgain = kSampleRate / 4, kLinePeriod = kSampleRate / 250;
+constexpr uint32_t kLightStays = kSampleRate / 12;
+PLACE_SDRAM_BSS std::array<Line, kMostLines> lines, linesSent;
+bool linesWanted = false, linesOn = false;
+uint8_t numLines = 0, numLinesSent = 0, nextLine = 0;
+uint16_t lightsSent = 0;
+uint32_t linesAt = 0, lineSentAt = 0;
+uint8_t satelliteEpoch = 0; ///< The link it's on (bribe_sat_host.h), 0 none
 uint32_t checkedAt = 0, syncedAt = 0, listedAt = 0;
 /// From the computer, until the main loop gets to it: the track for each slot plus one, 0 none
 uint8_t requested[kNumSlots] = {};
@@ -393,7 +416,7 @@ bool anyHeld(Slot const& slot) {
 /// The files a sound plays are on our card, so it has to play them
 PLACE_SDRAM_TEXT bool shareable(Sound const& sound) {
 	if (sound.synthMode == SynthMode::TB303) {
-		return !sound.tb303V2; // (nobody else has 303 V2 yet)
+		return satellite || !sound.tb303V2; // (the computer has the first 303 only)
 	}
 	for (Source const& source : sound.sources) {
 		switch (source.oscType) {
@@ -409,6 +432,9 @@ PLACE_SDRAM_TEXT bool shareable(Sound const& sound) {
 	}
 	return true;
 }
+
+/// couldPlay(), further on
+bool satelliteCould(Output& output);
 
 PLACE_SDRAM_TEXT uint8_t* put32(uint8_t* out, uint32_t value) {
 	for (int32_t shift = 28; shift >= 0; shift -= 7) {
@@ -438,8 +464,8 @@ PLACE_SDRAM_TEXT void flush() {
 	}
 }
 
-/// Sends the next piece of the picture that's changed
-PLACE_SDRAM_TEXT void mirror() {
+/// Sends the next piece of the picture that's changed. (Inlined, it'd be in the fast RAM with the task that calls this)
+[[gnu::noinline]] PLACE_SDRAM_TEXT void mirror() {
 	if (!mirrorWanted || !linkUp) {
 		mirrorOn = false;
 		return;
@@ -495,6 +521,128 @@ PLACE_SDRAM_TEXT void mirror() {
 }
 
 /// Queues an event. room: how much of the queue to leave. False if there isn't that
+/// The lines as they are now
+PLACE_SDRAM_TEXT void lookAtLines() {
+	numLines = 0;
+	std::array<Output*, kMostLines> left{};
+	int32_t numLeft = 0;
+	const auto add = [](Output const& output, uint8_t kind, uint8_t rowsThere) {
+		if (numLines == kMostLines) {
+			return;
+		}
+		Line& line = lines[numLines++];
+		line = {kind, rowsThere, {}};
+		char const* from = output.name.get();
+		for (int32_t i = 0; i < kLineName && from[i] != 0; i++) {
+			const auto c = static_cast<uint8_t>(from[i]);
+			line.name[i] = (c < 0x20 || c > 0x7E) ? '?' : c;
+		}
+	};
+	for (Output* output = currentSong->firstOutput; output != nullptr; output = output->next) {
+		if (!output->satellite) {
+			continue;
+		}
+		uint8_t kind = LINE_NO_ROOM, rowsThere = 0;
+		for (int32_t s = 0; s < kSatelliteSlots; s++) {
+			if (slots[s].owner == output) {
+				kind = s;
+			}
+		}
+		for (int32_t k = 0; k < kKits; k++) {
+			if (kits[k].owner == output) {
+				kind = LINE_KIT + k;
+				rowsThere =
+				    std::ranges::count_if(rows, [k](Row const& row) { return row.sound != nullptr && row.kit == k; });
+			}
+		}
+		if (kind != LINE_NO_ROOM) {
+			add(*output, kind, rowsThere);
+		}
+		else if (numLeft < kMostLines) {
+			left[numLeft++] = output;
+		}
+	}
+	for (int32_t i = 0; i < numLeft && numLines < kMostLines; i++) {
+		add(*left[i], satelliteCould(*left[i]) ? LINE_NO_ROOM : LINE_CANT_PLAY, 0);
+	}
+}
+
+/// Sends the lights if they've changed, else the next line that has
+[[gnu::noinline]] PLACE_SDRAM_TEXT void sendLines() {
+	if (!linesWanted || !linkUp) {
+		linesOn = false;
+		return;
+	}
+	const uint32_t time = now();
+	if (linesOn && time - lineSentAt < kLinePeriod) {
+		return;
+	}
+	const int32_t waiting = MIDI_SEND_BUFFER_LEN_RING * 3 - static_cast<int32_t>(cable->sendBufferSpace());
+	if (waiting > ((time - lineSentAt >= kMirrorWaits) ? kSatelliteBacklog : 0)) {
+		return;
+	}
+	const bool fresh = !linesOn;
+	if (fresh || time - linesAt >= kLinesLook) {
+		linesOn = true;
+		linesAt = time;
+		lookAtLines();
+	}
+	uint16_t lights = 0;
+	for (int32_t i = 0; i < numLines; i++) {
+		const uint8_t kind = lines[i].kind;
+		bool on = false;
+		if (kind < LINE_KIT) {
+			on = anyHeld(slots[kind]) || (slots[kind].played && time - slots[kind].lastNoteAt < kLightStays);
+		}
+		else if (kind < LINE_NO_ROOM) {
+			KitLink const& kit = kits[kind - LINE_KIT];
+			on = kit.played && time - kit.lastNoteAt < kLightStays;
+		}
+		lights |= on ? 1 << i : 0;
+	}
+	if (fresh || lights != lightsSent) {
+		const std::array<uint8_t, 3> body{kLights, static_cast<uint8_t>(lights & 127),
+		                                  static_cast<uint8_t>(lights >> 7)};
+		if (send(NAMES, body.data(), body.size())) {
+			lightsSent = lights;
+			lineSentAt = time;
+		}
+		if (fresh) {
+			numLinesSent = 255; // (all of them)
+			nextLine = 0;
+		}
+		return;
+	}
+	if (numLinesSent != numLines) {
+		linesSent.fill({255, 0, {}});
+		numLinesSent = numLines;
+		nextLine = 0;
+	}
+	const int32_t count = std::max<int32_t>(numLines, 1); // (none is a message too)
+	int32_t line = nextLine % count, looked = 0;
+	while (looked < numLines && lines[line] == linesSent[line]) {
+		line = (line + 1) % count;
+		looked++;
+	}
+	if (looked == numLines && time - lineSentAt < kLineAgain) {
+		return;
+	}
+	std::array<uint8_t, 4 + kLineName> body{static_cast<uint8_t>(line), numLines, 0, 0};
+	int32_t length = 4;
+	if (numLines != 0) {
+		body[2] = lines[line].kind;
+		body[3] = lines[line].rows;
+		for (; length < static_cast<int32_t>(body.size()) && lines[line].name[length - 4] != 0; length++) {
+			body[length] = lines[line].name[length - 4];
+		}
+	}
+	if (send(NAMES, body.data(), length)) {
+		linesSent[line] = lines[line];
+		nextLine = line + 1;
+		lineSentAt = time;
+	}
+}
+
 PLACE_SDRAM_TEXT bool push(Values const& to, Event event, uint8_t const* body, int32_t length, int32_t room = 0) {
 	if (queued + length + 14 + room > static_cast<int32_t>(sizeof(queue))) {
 		return false;
@@ -800,9 +948,9 @@ PLACE_SDRAM_TEXT void sayFull() {
 
 /// What a track the FM-1 can play needs there
 struct Wants {
-	bool acid;   ///< It's a 303
-	bool lead;   ///< The lead's place would do: it plays one note at a time there, on one channel
-	bool stereo; ///< Its voices pan themselves
+	bool acid;    ///< It's a 303
+	bool lead;    ///< The lead's place would do: it plays one note at a time there, on one channel
+	bool stereo;  ///< Its voices pan themselves
 	uint8_t oscs; ///< As a poly
 };
 PLACE_SDRAM_TEXT Wants wantsOf(SoundInstrument& sound, ParamManagerForTimeline* knobs) {
@@ -1452,11 +1600,16 @@ PLACE_SDRAM_TEXT void syncKit(KitLink& kit) {
 }
 
 PLACE_SDRAM_TEXT void fireSideChains() {
+	if (!sideChainsWait) {
+		return;
+	}
+	sideChainsWait = false;
 	for (SideChainHit& hit : sideChainHits) {
 		if (hit.level != 0 && static_cast<int32_t>(now() - hit.at) >= 0) {
 			AudioEngine::registerSideChainHit(hit.level);
 			hit.level = 0;
 		}
+		sideChainsWait = sideChainsWait || hit.level != 0;
 	}
 }
 } // namespace
@@ -2157,6 +2310,9 @@ PLACE_SDRAM_TEXT void started() {
 }
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT void beforeRender(int32_t numSamples) {
+	if (!pinged && !linkUp && !sideChainsWait) {
+		return; // Nobody there
+	}
 	lookAtLink();
 	sendAdded = false;
 	fireSideChains(); // (before the render: the audio engine forgets a hit made in one when it ends)
@@ -2171,6 +2327,7 @@ PLACE_SDRAM_TEXT void started() {
 		for (SideChainHit& hit : sideChainHits) {
 			if (hit.level == 0) {
 				hit = {now() + alignBy(), level};
+				sideChainsWait = true;
 				return;
 			}
 		}
@@ -2227,8 +2384,15 @@ PLACE_SDRAM_TEXT bool couldPlay(Output& output, Wants& wants) {
 	return true;
 }
 
+namespace {
+PLACE_SDRAM_TEXT bool satelliteCould(Output& output) {
+	Wants wants{};
+	return couldPlay(output, wants);
+}
+} // namespace
+
 PLACE_SDRAM_TEXT bool satelliteOffered(Output* output) {
-	if (output == nullptr || currentSong == nullptr) {
+	if (output == nullptr || currentSong == nullptr || bribeSatEnabled() == 0) {
 		return false;
 	}
 	if (output->satellite) {
@@ -2274,10 +2438,13 @@ PLACE_SDRAM_TEXT bool setSatellite(Output* output, bool on) {
 
 PLACE_SDRAM_TEXT void routine() {
 	static uint32_t ranAt = 0;
+	const uint8_t epoch = (bribeSatLinked() != 0) ? static_cast<uint8_t>(bribeSatEpoch()) : 0;
+	if ((epoch | satelliteEpoch) == 0 && !pinged) {
+		return; // Nobody there
+	}
 	if (currentSong == nullptr || currentlyAccessingCard != 0) {
 		return;
 	}
-	const uint8_t epoch = (bribeSatLinked() != 0) ? static_cast<uint8_t>(bribeSatEpoch()) : 0;
 	if (epoch != satelliteEpoch) {
 		// An FM-1's been plugged in or pulled out: nothing we sent before counts
 		cable = nullptr;
@@ -2291,7 +2458,7 @@ PLACE_SDRAM_TEXT void routine() {
 		satelliteEpoch = epoch;
 		satellite = epoch != 0;
 		cutNotesKnown = saidCutNotes = saidNoPlace = false;
-		mirrorWanted = mirrorOn = false;
+		mirrorWanted = mirrorOn = linesWanted = linesOn = false;
 		otherVersion = saidOtherVersion = false;
 		noPlaceSynth = noPlaceKit = false;
 	}
@@ -2319,6 +2486,7 @@ PLACE_SDRAM_TEXT void routine() {
 	sendText();
 	if (satellite) {
 		mirror();
+		sendLines();
 	}
 	if (now() - ranAt < kRoutinePeriod) {
 		return;
@@ -2420,6 +2588,9 @@ PLACE_SDRAM_TEXT void received(MIDICable& from, uint8_t const* data, int32_t len
 				return;
 			}
 		}
+		else if (g_usb_usbmode == USB_HOST) {
+			return; // An FM-1's last, as SATELLITE was turned off
+		}
 		if (!pinged || cable != &from) {
 			cable = &from;
 			listHash = 0;
@@ -2432,6 +2603,7 @@ PLACE_SDRAM_TEXT void received(MIDICable& from, uint8_t const* data, int32_t len
 			                    // go early)
 			cutNotes = data[9];
 			mirrorWanted = length > 12 && (data[12] & 1) != 0; // (it's on GLO)
+			linesWanted = length > 12 && (data[12] & 2) != 0;  // (SEL)
 			if (!cutNotesKnown) { // (it may have been on, and counting, before this Deluge was)
 				cutNotesKnown = true;
 				cutNotesSeen = cutNotes;

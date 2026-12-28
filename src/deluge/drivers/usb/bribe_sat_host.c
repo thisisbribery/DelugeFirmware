@@ -26,6 +26,8 @@
 #include "deluge/drivers/dmac/dmac.h"
 #include <arm_neon.h>
 
+extern uint16_t g_usb_hstd_use_pipe[]; // a bit for each pipe a MIDI device has
+
 #define SAT_PIPE 2u
 #define SAT_PIPE_BIT (1u << SAT_PIPE)
 #define SAT_PARTS BRIBE_SAT_NUM_PARTS
@@ -438,7 +440,7 @@ PLACE_SDRAM_TEXT void bribeSatDetached(uint16_t devadr) {
 	if (satState == SAT_IDLE || devadr != satDevAddr) {
 		return;
 	}
-	if (satState != SAT_OTHER) {
+	if (bribeSatIsoOn) { // (or the pipe may be a MIDI device's)
 		satPipeStop();
 	}
 	satState = SAT_IDLE;
@@ -448,8 +450,27 @@ PLACE_SDRAM_TEXT void bribeSatDetached(uint16_t devadr) {
 
 PLACE_SDRAM_TEXT void bribeSatRoutine(void) {
 	uint8_t state = satState;
+	if (!bribeSatEnabled()) {
+		if (state == SAT_STARTING || state == SAT_STREAMING) {
+			// Just turned off. (Found again if it's turned back on)
+			ENTER_CRITICAL_SECTION();
+			satPipeStop();
+			satState = SAT_FOUND;
+			EXIT_CRITICAL_SECTION();
+		}
+		else if (state == SAT_FAILED) {
+			satState = SAT_FOUND;
+		}
+		satShownState = SAT_IDLE;
+		return;
+	}
 	if (state == SAT_FOUND) {
-		satSendSetInterface();
+		if (g_usb_hstd_use_pipe[USB_CFG_USE_USBIP] & SAT_PIPE_BIT) {
+			satState = SAT_FAILED; // a fourth MIDI device got it while this was off
+		}
+		else {
+			satSendSetInterface();
+		}
 		state = satState;
 	}
 	else if (state == SAT_STARTING && satPackets) {
