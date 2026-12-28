@@ -34,9 +34,13 @@ constexpr uint8_t kSetupStock = 11; ///< SUBTRACTIVE, FM or RING MOD: which and 
                                     ///< settings and RETRIG PHASE, osc 2's transpose and tuning, and each modulator's
                                     ///< with its RETRIG PHASE
 constexpr int32_t kSetupStockBytes = 52;
+constexpr int32_t kSetupDx = 148; ///< After those, for each osc that's a DX7: its patch without its name, then OP switches,
+                                  ///< ENGINE MODE and RANDOM DETUNE
+constexpr int32_t kSetupDxCables[3] = {32, 19, 7}; ///< The cables that fit beside so many of them
 constexpr int32_t kSetupCables = 32;
 constexpr int32_t kSetupCable = 6;
-constexpr int32_t kSetupMost = kSetupFixed + kSetupEngine + kSetupCables * kSetupCable;
+constexpr int32_t kSetupMost = 440; ///< As much as the FM-1 reads (BRIBE_SETUP_MOST)
+static_assert(kSetupFixed + kSetupEngine + kSetupCables * kSetupCable <= kSetupMost);
 constexpr int32_t kSetupUnison = 4; ///< Its oscillators are shared between the voices
 
 /// Writes the settings, all bytes under 128. Returns how many bytes, 0 if the FM-1 can't play this sound

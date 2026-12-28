@@ -12,6 +12,7 @@
 
 #include "processing/sound/share_setup.h"
 #include "definitions_cxx.hpp"
+#include "dsp/dx/dx7note.h"
 #include "modulation/params/param_manager.h"
 #include "modulation/params/param_set.h"
 #include "modulation/patch/patch_cable_set.h"
@@ -110,6 +111,8 @@ PLACE_SDRAM_TEXT int32_t stockWave(OscType type) {
 		return 6;
 	case OscType::CHIP:
 		return 7;
+	case OscType::DX7:
+		return 8;
 	default:
 		return 127;
 	}
@@ -136,12 +139,19 @@ PLACE_SDRAM_TEXT bool isStock(Sound& sound, ParamManagerForTimeline* paramManage
 	if (sound.synthMode != SynthMode::SUBTRACTIVE && sound.synthMode != SynthMode::RINGMOD) {
 		return false;
 	}
+	int32_t dxs = 0;
 	for (int32_t s = 0; s < kNumSources; s++) {
-		if (isSourceUsed(sound, paramManager, s) && stockWave(sound.sources[s].oscType) == 127) {
+		if (!isSourceUsed(sound, paramManager, s)) {
+			continue;
+		}
+		Source const& source = sound.sources[s];
+		if (stockWave(source.oscType) == 127
+		    || (source.oscType == OscType::DX7 && (sound.synthMode == SynthMode::RINGMOD || source.dxPatch == nullptr))) {
 			return false;
 		}
+		dxs += source.oscType == OscType::DX7;
 	}
-	return true;
+	return dxs == 0 || paramManager->getPatchCableSet()->numUsablePatchCables <= kSetupDxCables[dxs];
 }
 
 /// Whether the FM-1 has everything the sound's voices use
@@ -188,6 +198,9 @@ PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramMan
 	    || sound.isSRREnabled(paramManager)) {
 		return false;
 	}
+	if (isStock(sound, paramManager) && sound.polyphonic == PolyphonyMode::POLY) {
+		return false; // (its hits ring on through each other, and a row there is one voice. A row's own is AUTO)
+	}
 	const Engine engine = sound.sources[0].drumPatch().engine();
 	if ((!isStock(sound, paramManager)
 	     && (isBruno106(engine) || isBrophet(engine) || isBroog(engine) || isBrash101(engine)))
@@ -231,6 +244,7 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 	const bool stock = !saws && isStock(sound, paramManager);
 	any = any || stock;
 	auto patch = sound.sources[0].drumPatch();
+	int32_t waves[kNumSources] = {}, dxs = 0;
 	uint8_t* const start = out;
 	*out++ = generation;
 	*out++ = kSetupVersion;
@@ -293,7 +307,9 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 		         | (sound.modulator1ToModulator0 ? 8 : 0);
 		for (int32_t s = 0; s < kNumSources; s++) {
 			Source const& source = sound.sources[s];
-			const int32_t wave = fm ? 0 : stockWave(source.oscType);
+			const bool unusedDx = source.oscType == OscType::DX7 && !isSourceUsed(sound, paramManager, s);
+			const int32_t wave = fm ? 0 : unusedDx ? 127 : stockWave(source.oscType);
+			waves[s] = wave;
 			const bool sawStack = wave == 6;
 			*out++ = wave;
 			const bool chip = wave == 7;
@@ -312,6 +328,18 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 			out = put32(out, sound.modulatorTransposers[m].getMultiplier());
 			out = put32(out, sound.modulatorRetriggerPhase[m]);
 		}
+		for (int32_t s = 0; s < kNumSources; s++) {
+			if (waves[s] == 8) {
+				DxPatch const& dx = *sound.sources[s].dxPatch;
+				for (int32_t i = 0; i < 145; i++) {
+					*out++ = dx.params[i] & 0x7F;
+				}
+				*out++ = dx.params[155] & 0x3F;
+				*out++ = dx.engineMode & 0x7F;
+				*out++ = std::clamp<int32_t>(dx.random_detune, 0, 127);
+				dxs++;
+			}
+		}
 	}
 	else if (any) {
 		for (uint8_t byte : patch.bytes()) {
@@ -320,7 +348,7 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 	}
 	int32_t count = 0;
 	PatchCableSet* cables = paramManager->getPatchCableSet();
-	for (int32_t c = 0; c < cables->numUsablePatchCables && count < kSetupCables; c++) {
+	for (int32_t c = 0; c < cables->numUsablePatchCables && count < kSetupDxCables[dxs]; c++) {
 		PatchCable const& cable = cables->patchCables[c];
 		if (cable.destinationParamDescriptor.getJustTheParam() >= params::FIRST_GLOBAL) {
 			continue; // The Deluge has those
