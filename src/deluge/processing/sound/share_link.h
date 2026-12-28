@@ -41,7 +41,7 @@ extern bool anyOwned; ///< Whether any sound is picked for sharing, so that ever
 /// By Sound::sharePlace less one: nothing of a track the FM-1 plays is moving, and it has every value. It's then left
 /// alone until moved() says so, or its turn for a full look comes
 constexpr int32_t kSatelliteSlots = 10;           ///< An FM-1's tracks
-constexpr int32_t kPlaces = kSatelliteSlots + 16; ///< They, then its kits' rows
+constexpr int32_t kPlaces = kSatelliteSlots + 32; ///< They, then its kits' rows
 extern std::array<bool, kPlaces> steady;
 bool ownedSlow(Sound const* sound);
 bool activeSlow(Sound const* sound);
@@ -75,11 +75,15 @@ void render(Sound& sound, ParamManagerForTimeline* params, std::span<StereoSampl
 bool mono(Sound const* sound);
 void renderMono(Sound& sound, ParamManagerForTimeline* params, std::span<q31_t> buffer);
 
-// The FM-1's kits: the drum voice rows of two, 16 in all, played and mixed there
+// The FM-1's kits: up to 32 drum voice rows of up to ten, played and mixed there
 /// A row of it is choked (SoundDrum::choke())
 void choke(Sound& sound);
 /// Before a kit's rows render
 void kitBegins(Kit const* kit);
+/// Whether there's nothing of a row's in the kit's own buffer: it sounds with the FM-1's other plain kits (addTogether())
+bool rowElsewhere(SoundDrum const& sound);
+/// After the song's tracks: adds the kits the FM-1 has mixed into one
+void addTogether(std::span<StereoSample> song);
 /// Whether a row needn't render this time: it's the FM-1's, and either nothing of it has moved, or its knobs aren't
 /// being looked at in this render and nothing of it moves by itself. What has moved keeps till it next renders (at most
 /// kSatelliteValuePeriod on, or kFullLook of those if nothing said so)

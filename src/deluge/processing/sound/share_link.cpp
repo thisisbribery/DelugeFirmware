@@ -77,11 +77,13 @@ constexpr uint32_t kChunkPeriod = kSampleRate / 333;
 constexpr int32_t kValuesAtOnce = 16;
 constexpr int32_t kMaxTracks = 64;
 // An FM-1 has ten tracks, each a synth or a 303, and ten channels in five pairs. A track whose voices don't pan
-// themselves needs just one, so two of those share a pair. A kit has the pair of its own number
+// themselves needs just one, so two of those share a pair. A kit takes a pair, or one between all the kits that have no
+// effects of their own (KitLink)
 constexpr int32_t kPairs = 5;
-/// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 7 has any track
-/// anywhere, and five kits
-constexpr uint8_t kWireVersion = 7;
+constexpr uint8_t kNoPair = 255;
+/// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 8 has 32 rows, ten
+/// kits, and kits that share a pair
+constexpr uint8_t kWireVersion = 8;
 /// Slot::place: its first channel, and this if that's its only one
 constexpr uint8_t kOneChannel = 16;
 /// Where the FM-1's answer has the settings that each of its tracks plays by
@@ -89,6 +91,21 @@ constexpr int32_t kAnswerTracks = 8;
 /// The FM-1's oscillators for its synths, and what each can count on: as many as this for each a voice has in unison
 constexpr int32_t kSatelliteOscs = 56;
 constexpr int32_t kPolyOscs = 4, kMonoOscs = 2, kMostOscs = 28;
+/// Its kits' rows. The first sixteen always have their memory there. The others lie over the oscillators, 4456 bytes on
+/// 1080 (its bribe_voice.cpp Shed): so many are left beside that many rows, and the other way round
+constexpr int32_t kKitRows = 32, kOwnRows = 16;
+constexpr int32_t oscsBeside(int32_t count) {
+	return (count <= kOwnRows) ? kSatelliteOscs
+	                           : std::max<int32_t>(kSatelliteOscs - ((count - kOwnRows) * 4456 + 1079) / 1080, 0);
+}
+constexpr int32_t rowsBeside(int32_t oscs) {
+	int32_t count = kKitRows;
+	while (count > kOwnRows && oscsBeside(count) < oscs) {
+		count--;
+	}
+	return count;
+}
+static_assert(oscsBeside(24) == 22 && oscsBeside(29) == 2 && rowsBeside(0) == 32 && rowsBeside(22) == 24);
 constexpr uint32_t kSatelliteCheckPeriod = kSampleRate / 20;
 /// How often a moving knob's value goes to it, at most: it glides from one to the next
 constexpr uint32_t kSatelliteValuePeriod = 128;
@@ -112,15 +129,16 @@ enum Event : uint8_t {
 	LFO_PHASE,
 	TEMPO,
 	CHOKE,
-	MARK
+	MARK,
+	PLACE ///< A kit's (its pair, 16 more if it's shared, and then its volume, done there)
 };
 constexpr uint8_t kTimeAhead = 0x40; ///< In a TIME's first byte: what follows was sent before its time
 
-// The FM-1's kits: 16 drum voice rows (share_setup.h canPlayRow()) of up to five kits, each played and mixed there with
-// its level, pan and reverb send. A kit comes back as a stereo mix, added to it before its own effects, and the reverb
-// sends of all as one. Their other rows play here, like everything the Deluge plays: never late for the FM-1
-constexpr int32_t kKits = kPairs;
-constexpr int32_t kKitRows = 16;
+// The FM-1's kits: up to 32 drum voice rows (share_setup.h canPlayRow()) of up to ten kits, each played and mixed there
+// with its level, pan and reverb send. A kit comes back as a stereo mix, added to it before its own effects, and the reverb
+// sends of all as one. Kits with no effects of their own can come back as one mix too, which goes straight into the song.
+// Their other rows play here, like everything the Deluge plays: never late for the FM-1
+constexpr int32_t kKits = 10;
 static_assert(kPlaces == kSatelliteSlots + kKitRows);
 constexpr uint8_t kKitsRows = 64; ///< Plus a kit's number, for a row's: all of that kit's
 /// Frames from an event to its sound coming back. The FM-1 marks the frame a MARK plays at, so this is measured, twice
@@ -212,10 +230,24 @@ struct KitLink {
 	uint32_t sentAt;      ///< When they last went
 	int32_t reverbAdjust; ///< The kit's, from its last render
 	Values all;           ///< Events for every row
+	uint8_t pair;         ///< Its channels, or the shared ones
+	bool together;        ///< Those are shared: its volume's done there, and addTogether() has its sound
+	bool plain;           ///< It has no effects of its own, so it could be
+	int32_t volume;       ///< The one that was last sent, if together
+	uint32_t placedAt;    ///< When that was
+	uint8_t leftPair;     ///< Its own pair till just now: what's still on its way here
+	uint32_t leftUntil;
 };
 
 PLACE_SDRAM_BSS Slot slots[kSatelliteSlots]; ///< The computer has the first kNumSlots
 PLACE_SDRAM_BSS KitLink kits[kKits];
+uint8_t togetherPair = kNoPair; ///< The channels of the kits that share, for as long as there's sound on its way
+uint32_t togetherUntil = 0;
+/// Channels someone's just left. What's still on its way in them is no sound of the next one's
+constexpr uint32_t kClears = 2300; ///< Longer than anything takes to come back (kAlignMost)
+uint32_t clearing = 0;             ///< A bit each
+std::array<uint32_t, 2 * kPairs> clearAt{};
+int32_t rowLimit = kOwnRows; ///< The rows that leave the synths their oscillators
 PLACE_SDRAM_BSS Row rows[kKitRows];                  ///< Any kit's: first come, first served
 uint32_t rowSetups = 0;                              ///< Rows' settings sent, ever
 uint32_t rowSetupsHeard = 0;                         ///< Of those, as many as the FM-1's said it has
@@ -348,7 +380,12 @@ void lookAtLink() {
 	         && (satellite ? (bribeSatLinked() != 0 && satelliteEpoch == static_cast<uint8_t>(bribeSatEpoch()))
 	                       : deluge::usb_audio::receivingFromHost());
 	for (int32_t k = 0; k < kKits; k++) {
-		kitHeardNow[k] = linkUp && satellite && (bribeSatPartSounding(2 * k) | bribeSatPartSounding(2 * k + 1)) != 0;
+		const auto sounding = [](uint8_t pair) {
+			return pair != kNoPair && (bribeSatPartSounding(2 * pair) | bribeSatPartSounding(2 * pair + 1)) != 0;
+		};
+		KitLink const& kit = kits[k];
+		kitHeardNow[k] =
+		    linkUp && satellite && kit.owner != nullptr && (sounding(kit.pair) || sounding(kit.leftPair));
 	}
 	if (!linkUp) {
 		steady.fill(false);
@@ -860,6 +897,19 @@ PLACE_SDRAM_TEXT void countOwned() {
 	anyOwned = std::ranges::any_of(kits, owned) || std::ranges::any_of(slots, owned);
 }
 
+/// Nobody's now, but not yet the next one's
+PLACE_SDRAM_TEXT void leave(uint32_t channels) {
+	clearing |= channels;
+	for (uint32_t c = 0; c < clearAt.size(); c++) {
+		if ((channels >> c & 1) != 0) {
+			clearAt[c] = now() + kClears;
+		}
+	}
+}
+[[gnu::always_inline]] inline uint32_t channelsOf(Slot const& slot) {
+	return ((slot.place & kOneChannel) ? 1u : 3u) << (slot.place & (kOneChannel - 1));
+}
+
 PLACE_SDRAM_TEXT void release(Slot& slot) {
 	if (slot.owner == nullptr) {
 		return;
@@ -870,6 +920,7 @@ PLACE_SDRAM_TEXT void release(Slot& slot) {
 		flush();
 		const uint8_t track = &slot - slots;
 		send(TRACK, &track, 1);
+		leave(channelsOf(slot));
 	}
 	slot.owner->sharePlace = 0;
 	steadyOf(slot) = false;
@@ -956,37 +1007,44 @@ struct Wants {
 	bool acid;       ///< It's a 303
 	bool stereo;     ///< Its voices pan themselves (as a kit's do)
 	uint8_t oscs;    ///< That it can count on
+	bool plain;      ///< It's a kit with no effects of its own, that can share a pair with others
 };
 PLACE_SDRAM_TEXT Wants wantsOf(SoundInstrument& sound, ParamManagerForTimeline* knobs) {
 	if (sound.synthMode == SynthMode::TB303) {
-		return {.kitRows = 0, .acid = true, .stereo = false, .oscs = 0};
+		return {.kitRows = 0, .acid = true, .stereo = false, .oscs = 0, .plain = false};
 	}
 	const bool one = sound.polyphonic == PolyphonyMode::MONO || sound.polyphonic == PolyphonyMode::LEGATO;
 	const int32_t unison = std::clamp<int32_t>(sound.numUnison, 1, kSetupUnison);
 	return {.kitRows = 0,
 	        .acid = false,
 	        .stereo = needsStereo(sound, knobs),
-	        .oscs = static_cast<uint8_t>(std::min(unison * (one ? kMonoOscs : kPolyOscs), kMostOscs))};
+	        .oscs = static_cast<uint8_t>(std::min(unison * (one ? kMonoOscs : kPolyOscs), kMostOscs)),
+	        .plain = false};
 }
 /// Some tracks and kits: what they need together
 struct Load {
-	int32_t tracks = 0, kitCount = 0, stereo = 0, oscs = 0;
-	int32_t rowsWanted = 0;
+	int32_t tracks = 0, kitCount = 0, plainKits = 0, stereo = 0, oscs = 0;
+	int32_t rowsTaken = 0;
 	bool rowless = false; ///< A kit would have no row left
 	void add(Wants const& wants) {
 		if (wants.kitRows != 0) {
 			kitCount++;
-			rowless = rowless || rowsWanted >= kKitRows;
-			rowsWanted += wants.kitRows;
+			plainKits += wants.plain ? 1 : 0;
+			const int32_t left = rowsBeside(oscs) - rowsTaken;
+			rowless = rowless || left <= 0;
+			rowsTaken += std::clamp<int32_t>(left, 0, wants.kitRows); // (its others play here)
 			return;
 		}
 		tracks++;
 		stereo += wants.stereo ? 1 : 0;
 		oscs += wants.oscs;
 	}
+	[[nodiscard]] int32_t pairs() const {
+		return kitCount - plainKits + ((plainKits != 0) ? 1 : 0) + stereo + (tracks - stereo + 1) / 2;
+	}
 	[[nodiscard]] bool fits() const {
-		return tracks <= kSatelliteSlots && kitCount + stereo + (tracks - stereo + 1) / 2 <= kPairs
-		       && oscs <= kSatelliteOscs && !rowless;
+		return tracks <= kSatelliteSlots && kitCount <= kKits && pairs() <= kPairs && oscs <= oscsBeside(rowsTaken)
+		       && !rowless;
 	}
 };
 
@@ -1236,10 +1294,11 @@ PLACE_SDRAM_TEXT bool sendRow(Row& row, int32_t length) {
 	}
 	steadyOf(row) = false;
 	flush(); // What was before it stays before it
-	setupMessage[0] = row.rowIndex + ((length > 0) ? kKitRows * row.kit : 0);
+	setupMessage[0] = row.rowIndex;
+	setupMessage[1] = row.kit;
 	setup[0] = (rowSetups % 127) + 1;
-	memcpy(&setupMessage[1], setup, length);
-	if (queued > 0 || !send(ROW, setupMessage, length + 1)) {
+	memcpy(&setupMessage[2], setup, length);
+	if (queued > 0 || !send(ROW, setupMessage, (length > 0) ? length + 2 : 1)) {
 		return false; // No room: next time
 	}
 	if (length == 0) {
@@ -1272,6 +1331,40 @@ PLACE_SDRAM_TEXT void dropRow(Row& row) {
 	row = {};
 }
 
+/// A kit to a pair, its own or the one that's shared. As loud as it was, so it can be sounding. False: no room to say so
+PLACE_SDRAM_TEXT bool placeKit(KitLink& kit, uint8_t pair, bool together, int32_t volume) {
+	uint8_t body[6];
+	body[0] = pair | (together ? 16 : 0);
+	put32(&body[1], together ? volume : 0);
+	if (!push(kit.all, PLACE, body, sizeof(body))) {
+		return false;
+	}
+	kit.volume = volume;
+	kit.placedAt = now();
+	if (kit.pair != pair || kit.together != together) {
+		if (kit.pair != kNoPair && !kit.together && kit.pair != pair) {
+			kit.leftPair = kit.pair; // (it's still listened to)
+			kit.leftUntil = now() + kClears;
+			leave(3u << (2 * kit.pair));
+		}
+		kit.pair = pair;
+		kit.together = together;
+	}
+	if (together) {
+		togetherPair = pair;
+	}
+	togetherUntil = now() + kClears;
+	return true;
+}
+
+/// What a kit's own knobs do to its sound now
+PLACE_SDRAM_TEXT bool isPlain(Kit& owner, int32_t& volume) {
+	ParamManager* knobs = owner.getParamManager(currentSong);
+	return knobs != nullptr && knobs->containsAnyMainParamCollections() && owner.onlyVolume(*knobs, volume)
+	       && owner.getOutputRecordingThis() == nullptr
+	       && !(deluge::usb_audio::routingToTrackBuses && owner.getUSBBus() != 0); // (that has only its own sound)
+}
+
 PLACE_SDRAM_TEXT void releaseKit(KitLink& kit) {
 	if (kit.owner == nullptr) {
 		return;
@@ -1285,7 +1378,11 @@ PLACE_SDRAM_TEXT void releaseKit(KitLink& kit) {
 			dropRow(row);
 		}
 	}
+	if (kit.pair != kNoPair && !kit.together) {
+		leave(3u << (2 * kit.pair));
+	}
 	kit = {};
+	kit.pair = kit.leftPair = kNoPair;
 	countOwned();
 }
 
@@ -1334,15 +1431,20 @@ PLACE_SDRAM_TEXT void updateRows(KitLink& kit) {
 			}
 			continue;
 		}
-		if (row == nullptr) {
-			for (Row& free : rows) {
-				if (free.sound == nullptr) {
-					row = &free;
-					break;
-				}
+		Row* free = nullptr;
+		if (row == nullptr || row->rowIndex >= kOwnRows) {
+			for (int32_t r = 0; r < rowLimit && free == nullptr; r++) {
+				free = (rows[r].sound == nullptr) ? &rows[r] : nullptr;
 			}
+			if (row != nullptr && free != nullptr && free < row) {
+				dropRow(*row); // It comes in lower down: what it had may be the synths' then
+				row = nullptr;
+			}
+		}
+		if (row == nullptr) {
+			row = free;
 			if (row == nullptr) {
-				continue; // Past the sixteenth: it plays here
+				continue; // There's no more room: it plays here
 			}
 			row->sound = sound;
 			row->kit = k;
@@ -1380,7 +1482,10 @@ PLACE_SDRAM_TEXT bool couldPlay(Output& output, Wants& wants) {
 		wants = {.kitRows = static_cast<uint8_t>(playableRows(static_cast<Kit&>(output), kKitRows)),
 		         .acid = false,
 		         .stereo = true,
-		         .oscs = 0};
+		         .oscs = 0,
+		         .plain = false};
+		int32_t volume;
+		wants.plain = wants.kitRows != 0 && isPlain(static_cast<Kit&>(output), volume);
 		return wants.kitRows != 0;
 	}
 	if (output.type != OutputType::SYNTH) {
@@ -1395,18 +1500,18 @@ PLACE_SDRAM_TEXT bool couldPlay(Output& output, Wants& wants) {
 	return true;
 }
 
-/// The channels that are someone's, a bit each
+/// The channels that are someone's, or were till just now, a bit each
 PLACE_SDRAM_TEXT uint32_t channelsTaken() {
-	uint32_t taken = 0;
+	uint32_t taken = clearing;
 	for (Slot const& slot : slots) {
 		if (slot.owner != nullptr) {
-			taken |= ((slot.place & kOneChannel) ? 1u : 3u) << (slot.place & (kOneChannel - 1));
+			taken |= channelsOf(slot);
 		}
 	}
-	for (int32_t k = 0; k < kKits; k++) {
-		taken |= (kits[k].owner != nullptr) ? 3u << (2 * k) : 0;
+	for (KitLink const& kit : kits) {
+		taken |= (kit.owner != nullptr && kit.pair != kNoPair) ? 3u << (2 * kit.pair) : 0;
 	}
-	return taken;
+	return taken | ((togetherPair != kNoPair) ? 3u << (2 * togetherPair) : 0);
 }
 /// Channels for a synth or a 303. -1 none are free
 PLACE_SDRAM_TEXT int32_t freePlace(bool stereo) {
@@ -1423,22 +1528,75 @@ PLACE_SDRAM_TEXT int32_t freePlace(bool stereo) {
 	}
 	return found;
 }
-/// A pair for a kit, from the other end. -1 none is free
-PLACE_SDRAM_TEXT int32_t freeKit() {
+/// A pair for a kit, from the other end. kNoPair: none is free. count: how many are
+PLACE_SDRAM_TEXT uint8_t freePair(int32_t* count = nullptr) {
 	const uint32_t taken = channelsTaken();
-	for (int32_t k = kKits - 1; k >= 0; k--) {
-		if (((taken >> (2 * k)) & 3) == 0) {
-			return k;
+	uint8_t found = kNoPair;
+	for (int32_t pair = 0; pair < kPairs; pair++) {
+		if (((taken >> (2 * pair)) & 3) == 0) {
+			found = pair;
+			if (count != nullptr) {
+				(*count)++;
+			}
 		}
 	}
-	return -1;
+	return found;
+}
+/// A kit with a pair to itself, and no need of it, to the shared one. False: there's none
+PLACE_SDRAM_TEXT bool shareOne(uint8_t pair) {
+	for (KitLink& kit : kits) {
+		int32_t volume;
+		if (kit.owner != nullptr && !kit.together && kit.leftPair == kNoPair && isPlain(*kit.owner, volume)) {
+			placeKit(kit, pair, true, volume);
+			return true;
+		}
+	}
+	return false;
+}
+/// The pair of a kit that needn't have its own is the shared one from now on, if there's none and there's such a kit
+PLACE_SDRAM_TEXT void openShared() {
+	for (KitLink& kit : kits) {
+		if (int32_t volume;
+		    togetherPair == kNoPair && kit.owner != nullptr && !kit.together && isPlain(*kit.owner, volume)) {
+			placeKit(kit, kit.pair, true, volume);
+		}
+	}
+}
+/// Whether there'll be another free pair in a moment
+PLACE_SDRAM_TEXT bool pairComing() {
+	openShared();
+	return clearing != 0 || (togetherPair != kNoPair && shareOne(togetherPair));
+}
+/// What's gone through by now: channels that have cleared, pairs a kit has left
+PLACE_SDRAM_TEXT void lookAtChannels() {
+	const auto passed = [](uint32_t at) { return static_cast<int32_t>(now() - at) >= 0; };
+	for (uint32_t c = 0; c < clearAt.size(); c++) {
+		if (passed(clearAt[c])) {
+			clearing &= ~(1u << c);
+		}
+	}
+	bool used = false;
+	for (KitLink& kit : kits) {
+		used = used || (kit.owner != nullptr && kit.together);
+		if (kit.leftPair != kNoPair && passed(kit.leftUntil)) {
+			kit.leftPair = kNoPair;
+		}
+	}
+	if (used) {
+		togetherUntil = now() + kClears;
+	}
+	else if (passed(togetherUntil)) {
+		togetherPair = kNoPair;
+	}
 }
 
 constexpr int32_t kMostComing = 32;
+constexpr uint32_t kPlaceAgain = kSampleRate / 2;
 /// Whose turn it is first next time: they had a place, or were about to get one, when places were given out afresh.
 /// (Only to compare with: they may be gone by then)
 PLACE_SDRAM_BSS std::array<Output const*, kSatelliteSlots + kMostComing> comingBack;
 int32_t numComingBack = 0;
+bool waitForAll = false; ///< And not before all the channels are clear, or they'd be scattered like before
 
 /// The FM-1: gives it the song's SATELLITE tracks, in the song's order, and any change to their settings. A track keeps
 /// its place, quiet or not, until its SATELLITE is off or its sound is one the FM-1 can't play. (Inlined, it'd be in
@@ -1450,6 +1608,7 @@ int32_t numComingBack = 0;
 	};
 	std::array<Candidate, kMostComing> candidates;
 	int32_t count = 0;
+	lookAtChannels();
 	std::array<bool, kSatelliteSlots> kept{};
 	std::array<bool, kKits> keptKits{};
 	std::array<Wants, kSatelliteSlots> has{};
@@ -1489,31 +1648,59 @@ int32_t numComingBack = 0;
 			releaseKit(kit);
 			return; // Another may have its place next time
 		}
+		int32_t volume;
+		kit.plain = isPlain(*kit.owner, volume);
 		updateRows(kit);
 		load.kitCount++;
+		load.plainKits += kit.plain ? 1 : 0;
 	}
-	load.rowsWanted = std::ranges::count_if(rows, [](Row const& row) { return row.sound != nullptr; });
+	for (Row const& row : rows) {
+		load.rowsTaken = (row.sound != nullptr) ? row.rowIndex + 1 : load.rowsTaken; // (their memory, gaps and all)
+	}
 	for (int32_t s = 0; s < kSatelliteSlots; s++) {
 		if (slots[s].owner == nullptr) {
 			continue;
 		}
 		if (kept[s]) {
 			load.add(has[s]);
-			kept[s] = load.oscs <= kSatelliteOscs; // (its unison may have gone up)
+			kept[s] = load.oscs <= oscsBeside(load.rowsTaken); // (its unison may have gone up)
 		}
 		if (!kept[s]) { // It's gone, or changed to something it can't play there
 			release(slots[s]);
 			return;
 		}
 	}
-	// Who comes in: whoever still fits, those on their way back first, then in the song's order
+	// Shared kits that have effects of their own now: a pair to themselves, or they play here
+	for (KitLink& kit : kits) {
+		if (kit.owner == nullptr || kit.plain || !kit.together) {
+			continue;
+		}
+		if (std::ranges::count_if(kits, [](KitLink const& link) { return link.owner != nullptr && link.together; })
+		    == 1) { // Nobody else's in there: it's its own from now on
+			if (placeKit(kit, kit.pair, false, 0)) {
+				togetherPair = kNoPair;
+			}
+			break;
+		}
+		const uint8_t pair = freePair();
+		if (load.pairs() > kPairs || (pair == kNoPair && !pairComing())) {
+			releaseKit(kit);
+			return;
+		}
+		if (pair != kNoPair) {
+			placeKit(kit, pair, false, 0);
+		}
+	}
+	// Who comes in: whoever still fits, those on their way back first, then in the song's order. Tracks before kits, as a
+	// kit makes do with the rows they leave it
 	std::array<uint8_t, kMostComing> order;
 	int32_t coming = 0;
 	bool none = false;
 	const auto itsBack = comingBack.begin() + numComingBack;
-	for (const bool back : {true, false}) {
+	for (const int32_t turn : {0, 1, 2, 3}) {
 		for (int32_t c = 0; c < count; c++) {
-			if ((std::find(comingBack.begin(), itsBack, candidates[c].output) != itsBack) != back) {
+			const bool back = std::find(comingBack.begin(), itsBack, candidates[c].output) != itsBack;
+			if ((back ? 0 : 2) + (candidates[c].wants.kitRows != 0 ? 1 : 0) != turn) {
 				continue;
 			}
 			Load with = load;
@@ -1526,16 +1713,38 @@ int32_t numComingBack = 0;
 			order[coming++] = c;
 		}
 	}
-	numComingBack = 0;
 	noPlace = none;
+	rowLimit = rowsBeside(load.oscs); // (with those on their way back: a kit mustn't grow into their place)
+	if (waitForAll && clearing != 0) {
+		return;
+	}
+	waitForAll = false;
+	numComingBack = 0;
 	for (int32_t i = 0; i < coming; i++) {
 		Output* output = candidates[order[i]].output;
 		Wants const& wants = candidates[order[i]].wants;
 		const bool isKit = output->type == OutputType::KIT;
-		const int32_t place = isKit ? freeKit() : freePlace(wants.stereo);
+		int32_t place = 0;
+		bool together = false;
+		if (isKit) { // The last free pair is for all the plain kits there'll be
+			int32_t pairsLeft = 0;
+			const uint8_t pair = freePair(&pairsLeft);
+			if (wants.plain && pair == kNoPair) {
+				openShared();
+			}
+			together = wants.plain && pairsLeft < 2 && (togetherPair != kNoPair || pair != kNoPair);
+			place = (together && togetherPair != kNoPair) ? togetherPair : (pair != kNoPair) ? pair : -1;
+		}
+		else {
+			place = freePlace(wants.stereo);
+		}
 		if (place < 0) { // There's room, but not as they are now. The ones that aren't in stereo come in afresh
 			for (; i < coming; i++) {
 				comingBack[numComingBack++] = candidates[order[i]].output;
+			}
+			waitForAll = true;
+			if (pairComing()) {
+				return;
 			}
 			for (int32_t s = 0; s < kSatelliteSlots; s++) {
 				if (slots[s].owner != nullptr && !has[s].stereo) {
@@ -1547,11 +1756,20 @@ int32_t numComingBack = 0;
 		}
 		anyOwned = true;
 		if (isKit) {
-			KitLink& kit = kits[place];
+			KitLink& kit =
+			    *std::ranges::find_if(kits, [](KitLink const& link) { return link.owner == nullptr; }); // (it fits)
+			kit = {};
+			kit.pair = kit.leftPair = kNoPair;
+			kit.all.isRow = true;
+			kit.all.rowIndex = kKitsRows + (&kit - kits);
+			int32_t volume = 0;
+			kit.plain = isPlain(*static_cast<Kit*>(output), volume);
+			if ((together && !kit.plain) || !placeKit(kit, place, together, volume)) {
+				kit.pair = kNoPair;
+				continue; // Next time
+			}
 			kit.owner = static_cast<Kit*>(output);
 			kit.reverbAdjust = 134217728;
-			kit.all.isRow = true;
-			kit.all.rowIndex = kKitsRows + place;
 			updateRows(kit);
 			continue;
 		}
@@ -1577,6 +1795,16 @@ int32_t numComingBack = 0;
 			if (length > 0) {
 				sendSetup(slot, length);
 			}
+		}
+	}
+	// Down to the last free pair: from now on it's the shared one, while there is one
+	int32_t pairsLeft = 0;
+	if (const uint8_t pair = freePair(&pairsLeft); pairsLeft == 1 && togetherPair == kNoPair) {
+		shareOne(pair);
+	}
+	for (KitLink& kit : kits) { // (in case one was lost: a kit in another's channels)
+		if (kit.owner != nullptr && now() - kit.placedAt >= kPlaceAgain) {
+			placeKit(kit, kit.pair, kit.together, kit.volume);
 		}
 	}
 }
@@ -1929,9 +2157,24 @@ static KitLink const* rendering = nullptr; ///< The kit whose rows are rendering
 				kit.clip = clip;
 				lookAtRows();
 			}
+			// The song's mix has it as it is, so this is where its own knobs count
+			if (int32_t volume; kit.together) {
+				if (!isPlain(*kit.owner, volume)) {
+					checkedAt = now() - kSatelliteCheckPeriod; // It needs a pair to itself, as soon as there's time
+				}
+				else if (volume != kit.volume) {
+					placeKit(kit, kit.pair, true, volume);
+				}
+			}
 		}
 		rendering = link;
 	}
+}
+
+PLACE_SDRAM_TEXT bool rowElsewhere(SoundDrum const& sound) {
+	Row const* row = rowOf(&sound);
+	return row != nullptr && kits[row->kit].together && kits[row->kit].leftPair == kNoPair && rowActive(*row)
+	       && sound.voices().empty();
 }
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT bool rowMayWait(SoundDrum const& sound, int32_t sideChainHitPending) {
@@ -1960,6 +2203,22 @@ static KitLink const* rendering = nullptr; ///< The kit whose rows are rendering
 	}
 }
 
+namespace {
+/// Adds a pair of the FM-1's channels, if there's anything in them
+PLACE_SDRAM_TEXT void addPair(uint8_t pair, std::span<StereoSample> buffer) {
+	if (pair == kNoPair) {
+		return;
+	}
+	if (int32_t const* part = bribeSatPart(2 * pair, buffer.size())) {
+		for (StereoSample& sample : buffer) {
+			sample.l = add_saturate(sample.l, part[0]);
+			sample.r = add_saturate(sample.r, part[1]);
+			part += BRIBE_SAT_STRIDE;
+		}
+	}
+}
+} // namespace
+
 [[gnu::noinline]] PLACE_SDRAM_TEXT bool kitRender(Kit const* owner, std::span<StereoSample> buffer,
                                                   int32_t* reverbBuffer, int32_t reverbAmountAdjust) {
 	KitLink* kit = linkOf(owner);
@@ -1974,15 +2233,12 @@ static KitLink const* rendering = nullptr; ///< The kit whose rows are rendering
 		return false;
 	}
 	syncKit(*kit);
-	const int32_t k = kit - kits;
-	// The FM-1's rows, mixed
-	if (int32_t const* part = bribeSatPart(2 * k, buffer.size())) {
-		for (StereoSample& sample : buffer) {
-			sample.l = add_saturate(sample.l, part[0]);
-			sample.r = add_saturate(sample.r, part[1]);
-			part += BRIBE_SAT_STRIDE;
-		}
+	// The FM-1's rows, mixed. (One that's just changed pairs: what's left in the other)
+	const bool own = !kit->together || kit->leftPair != kNoPair;
+	if (!kit->together) {
+		addPair(kit->pair, buffer);
 	}
+	addPair(kit->leftPair, buffer);
 	// Their reverb sends are all the kits' together, and so is the reverb: whichever's here first adds them
 	int32_t const* sends = bribeSatPart(BRIBE_SAT_SEND_PART, buffer.size());
 	if (sends != nullptr && reverbBuffer != nullptr && !sendAdded) {
@@ -1991,7 +2247,13 @@ static KitLink const* rendering = nullptr; ///< The kit whose rows are rendering
 			reverbBuffer[i] = add_saturate(reverbBuffer[i], sends[i * BRIBE_SAT_STRIDE]);
 		}
 	}
-	return kitHeardNow[k];
+	return own && kitHeardNow[kit - kits];
+}
+
+PLACE_SDRAM_TEXT void addTogether(std::span<StereoSample> song) {
+	if (satellite && linked()) {
+		addPair(togetherPair, song);
+	}
 }
 
 namespace {
@@ -2282,6 +2544,9 @@ PLACE_SDRAM_TEXT void lookAhead(int32_t numSamples) {
 			}
 			if (count != 0 && !justMoveOn(aheadQuiet[kSatelliteSlots + (&kit - kits)], {its.data(), count})) {
 				lookAheadKit(kit, aheadTick, due);
+				if (queued > static_cast<int32_t>(sizeof(queue)) / 2) {
+					flush(); // (and for 32 rows' at once)
+				}
 			}
 		}
 		stamped = false;
@@ -2302,6 +2567,8 @@ PLACE_SDRAM_TEXT void songGoing() {
 		hit.level = 0;
 	}
 	noPlace = false;
+	clearing = 0;
+	togetherPair = kNoPair;
 	checkedAt = now() - kSatelliteCheckPeriod; // The next song's get their places straight away
 }
 
@@ -2415,10 +2682,24 @@ PLACE_SDRAM_TEXT bool setSatellite(Output* output, bool on) {
 		if (!couldPlay(*output, wants)) {
 			return false;
 		}
-		Load load;
-		for (Output* other = currentSong->firstOutput; other != nullptr; other = other->next) {
-			if (Wants its{}; other != output && other->satellite && couldPlay(*other, its)) {
-				load.add(its);
+		Load load; // The rows they have, then the tracks, then the kits that have yet to get theirs
+		for (Row const& row : rows) {
+			load.rowsTaken = (row.sound != nullptr) ? row.rowIndex + 1 : load.rowsTaken;
+		}
+		for (const bool kitsNow : {false, true}) {
+			for (Output* other = currentSong->firstOutput; other != nullptr; other = other->next) {
+				Wants its{};
+				if (other == output || !other->satellite || (other->type == OutputType::KIT) != kitsNow
+				    || !couldPlay(*other, its)) {
+					continue;
+				}
+				if (kitsNow && linkOf(static_cast<Kit*>(other)) != nullptr) {
+					load.kitCount++;
+					load.plainKits += its.plain ? 1 : 0;
+				}
+				else {
+					load.add(its);
+				}
 			}
 		}
 		load.rowless = false; // (theirs, if one of them has none already)

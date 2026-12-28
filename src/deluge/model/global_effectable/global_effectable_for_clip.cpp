@@ -206,6 +206,32 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	reassessRenderSkippingStatus(paramManagerForClip, recording);
 }
 
+PLACE_SDRAM_TEXT bool GlobalEffectableForClip::onlyVolume(ParamManager& paramManager, int32_t& volume) {
+	UnpatchedParamSet& set = *paramManager.getUnpatchedParamSet();
+	constexpr int32_t kOff = NEGATIVE_ONE_Q31;
+	const auto stays = [&](int32_t p, int32_t at) { return !set.params[p].containsSomething(at); };
+	const int32_t adjustment =
+	    getFinalParameterValueVolume(134217728, cableToLinearParamShortcut(set.getValue(params::UNPATCHED_VOLUME)))
+	    >> kClipVolumeAdjustmentShift;
+	volume = adjustment + (adjustment >> kKitPostFXBaselineShift); // (as in renderOutput())
+	return stays(params::UNPATCHED_SATURATION, kOff) && stays(params::UNPATCHED_BASS, 0)
+	       && stays(params::UNPATCHED_TREBLE, 0) && stays(params::UNPATCHED_SAMPLE_RATE_REDUCTION, kOff)
+	       && !set.params[params::UNPATCHED_BITCRUSHING].isAutomated() && !isBitcrushingEnabled(&paramManager)
+	       && !set.params[params::UNPATCHED_LPF_FREQ].isAutomated()
+	       && set.getValue(params::UNPATCHED_LPF_FREQ) >= 2147483602 && lpfMode != FilterMode::TRANSISTOR_24DB_DRIVE
+	       && stays(params::UNPATCHED_LPF_MORPH, kOff) && stays(params::UNPATCHED_HPF_FREQ, kOff)
+	       && stays(params::UNPATCHED_HPF_MORPH, kOff) && getActiveModFXType(&paramManager) == ModFXType::NONE
+	       && !set.params[params::UNPATCHED_MOD_FX_DEPTH].isAutomated()
+	       && !set.params[params::UNPATCHED_MOD_FX_FEEDBACK].isAutomated()
+	       && !set.params[params::UNPATCHED_MOD_FX_OFFSET].isAutomated()
+	       && !set.params[params::UNPATCHED_DELAY_AMOUNT].containsSomething(kOff) && delay.repeatsUntilAbandon == 0
+	       && !set.params[params::UNPATCHED_REVERB_SEND_AMOUNT].containsSomething(kOff)
+	       && !set.params[params::UNPATCHED_PAN].containsSomething(0)
+	       && !set.params[params::UNPATCHED_SIDECHAIN_VOLUME].containsSomething(kOff)
+	       && !set.params[params::UNPATCHED_COMPRESSOR_THRESHOLD].isAutomated()
+	       && set.getValue(params::UNPATCHED_COMPRESSOR_THRESHOLD) <= 0 && !stutterer.isStuttering(this);
+}
+
 void GlobalEffectableForClip::tickParamAutomation(ModelStackWithTimelineCounter* modelStack,
                                                   ParamManager* paramManagerForClip, size_t numSamples,
                                                   bool isClipActive) {

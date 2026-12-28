@@ -604,9 +604,13 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
 			FREEZE_WITH_ERROR("E254");
 		}
 
-		if (soundDrum->sharePlace != 0 && deluge::share::rowMayWait(*soundDrum, sideChainHitPending)) [[unlikely]] {
-			rendered = true;
-			continue;
+		bool elsewhere = false;
+		if (soundDrum->sharePlace != 0) [[unlikely]] {
+			elsewhere = deluge::share::rowElsewhere(*soundDrum);
+			if (deluge::share::rowMayWait(*soundDrum, sideChainHitPending)) {
+				rendered = rendered || !elsewhere;
+				continue;
+			}
 		}
 
 		ParamManager* drumParamManager;
@@ -636,7 +640,7 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
 		soundDrum->render(modelStackWithThreeMainThings, globalEffectableBuffer, reverbBuffer, sideChainHitPending,
 		                  reverbAmountAdjust, shouldLimitDelayFeedback, pitchAdjust,
 		                  nullptr); // According to our volume, we tell Drums to send less reverb
-		rendered = true;
+		rendered = rendered || !elsewhere;
 	}
 	if (deluge::share::anyOwned) [[unlikely]] {
 		rendered = deluge::share::kitRender(this, globalEffectableBuffer, reverbBuffer, reverbAmountAdjust)

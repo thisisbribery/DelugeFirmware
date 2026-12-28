@@ -35,6 +35,9 @@ public:
 	GlobalEffectableForClip();
 
 	int32_t getSidechainVolumeAmountAsPatchCableDepth(ParamManager* paramManager);
+	/// Whether renderOutput() does nothing to a kit's sound but its volume, now or by automation. volume: what it
+	/// multiplies by, 2^27 being 1
+	bool onlyVolume(ParamManager& paramManager, int32_t& volume);
 	void modButtonAction(uint8_t whichModButton, bool on, ParamManagerForTimeline* paramManager) final;
 	bool modEncoderButtonAction(uint8_t whichModEncoder, bool on, ModelStackWithThreeMainThings* modelStack) final;
 	virtual Output* toOutput() = 0;
