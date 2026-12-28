@@ -81,9 +81,9 @@ constexpr int32_t kMaxTracks = 64;
 // effects of their own (KitLink)
 constexpr int32_t kPairs = 5;
 constexpr uint8_t kNoPair = 255;
-/// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 8 has 32 rows, ten
-/// kits, and kits that share a pair
-constexpr uint8_t kWireVersion = 8;
+/// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 9 has the Deluge's
+/// own synths, saturation and all eight of a voice's unison
+constexpr uint8_t kWireVersion = 9;
 /// Slot::place: its first channel, and this if that's its only one
 constexpr uint8_t kOneChannel = 16;
 /// Where the FM-1's answer has the settings that each of its tracks plays by
@@ -779,10 +779,10 @@ PLACE_SDRAM_TEXT bool allSent(Values const& slot, Sound const& sound, ParamManag
 			automated |= bits;
 		}
 	}
-	constexpr uint32_t kGlide = params::UNPATCHED_PORTAMENTO;
-	return (automated
-	        | (knobs.getUnpatchedParamSetSummary()->whichParamsAreAutomated[kGlide >> 5] >> (kGlide & 31) & 1u))
-	       == 0;
+	for (int32_t p : {(int32_t)params::UNPATCHED_PORTAMENTO, (int32_t)params::UNPATCHED_SATURATION}) {
+		automated |= knobs.getUnpatchedParamSetSummary()->whichParamsAreAutomated[p >> 5] >> (p & 31) & 1u;
+	}
+	return automated == 0;
 }
 
 /// levels: a kit row's (Row::levels). fresh: a new budget of values
@@ -818,10 +818,10 @@ PLACE_SDRAM_TEXT void syncValues(Values& slot, Sound& sound, ParamManagerForTime
 		push1(PATCHED, p, patchedValue(p), slot.patched[p]);
 	}
 	UnpatchedParamSet* unpatched = paramManager->getUnpatchedParamSet();
-	// (the FM-1's voices only have a use for the portamento)
-	const int32_t firstUnpatched = satellite ? static_cast<int32_t>(params::UNPATCHED_PORTAMENTO) : 0;
-	const int32_t endUnpatched = satellite ? firstUnpatched + 1 : static_cast<int32_t>(params::UNPATCHED_SOUND_MAX_NUM);
-	for (int32_t p = firstUnpatched; p < endUnpatched; p++) {
+	for (int32_t p = 0; p < params::UNPATCHED_SOUND_MAX_NUM; p++) {
+		if (satellite && p != params::UNPATCHED_PORTAMENTO && p != params::UNPATCHED_SATURATION) {
+			continue; // (the FM-1's voices have no use for the others)
+		}
 		AutoParam& param = unpatched->params[p];
 		push1(UNPATCHED, p,
 		      (slot.aheadLength != 0 && param.isAutomated()) ? ahead::valueAt(param, slot.aheadPos, slot.aheadLength)

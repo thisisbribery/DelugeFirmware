@@ -39,9 +39,10 @@ constexpr int32_t kSetupDx = 148; ///< After those, for each osc that's a DX7: i
 constexpr int32_t kSetupDxCables[3] = {32, 19, 7}; ///< The cables that fit beside so many of them
 constexpr int32_t kSetupCables = 32;
 constexpr int32_t kSetupCable = 6;
+constexpr int32_t kSetupDriveCables = 3; ///< ... and beside saturation: so many fewer
 constexpr int32_t kSetupMost = 440; ///< As much as the FM-1 reads (BRIBE_SETUP_MOST)
 static_assert(kSetupFixed + kSetupEngine + kSetupCables * kSetupCable <= kSetupMost);
-constexpr int32_t kSetupUnison = 4; ///< Its oscillators are shared between the voices
+constexpr int32_t kSetupUnison = 8; ///< Its oscillators are shared between the voices
 
 /// Writes the settings, all bytes under 128. Returns how many bytes, 0 if the FM-1 can't play this sound
 /// any: BRUNO106 too on the way every engine has (it has the HPF and FEEDBACK), as a track that's been there stays

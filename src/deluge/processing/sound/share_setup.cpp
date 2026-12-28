@@ -38,7 +38,7 @@ static_assert(params::LOCAL_OSC_A_VOLUME == 0 && params::LOCAL_VOLUME == 2 && pa
               && params::LOCAL_OSC_A_PITCH_ADJUST == 29 && params::LOCAL_LFO_LOCAL_FREQ_1 == 34
               && params::LOCAL_ENV_0_ATTACK == 36 && params::LOCAL_ENV_0_DECAY == 40
               && params::LOCAL_ENV_0_RELEASE == 44 && params::FIRST_GLOBAL == 48 && params::GLOBAL_LFO_FREQ_1 == 55
-              && params::UNPATCHED_PORTAMENTO == 30);
+              && params::UNPATCHED_PORTAMENTO == 30 && params::UNPATCHED_SATURATION == 13);
 static_assert(util::to_underlying(PatchSource::LFO_GLOBAL_1) == 0 && util::to_underlying(PatchSource::SIDECHAIN) == 2
               && util::to_underlying(PatchSource::ENVELOPE_0) == 3 && util::to_underlying(PatchSource::LFO_LOCAL_1) == 7
               && util::to_underlying(PatchSource::X) == 9 && util::to_underlying(PatchSource::VELOCITY) == 12
@@ -156,9 +156,6 @@ PLACE_SDRAM_TEXT bool isStock(Sound& sound, ParamManagerForTimeline* paramManage
 
 /// Whether the FM-1 has everything the sound's voices use
 PLACE_SDRAM_TEXT bool hasVoices(Sound& sound, ParamManagerForTimeline* paramManager) {
-	if (sound.saturation.drive != 0) {
-		return false;
-	}
 	if (!isStock(sound, paramManager)) {
 		if (sound.synthMode != SynthMode::SUBTRACTIVE || sound.sources[0].oscType != OscType::DRUM_SYNTH
 		    || !hasEngine(sound.sources[0].drumPatch().engine())) {
@@ -170,7 +167,9 @@ PLACE_SDRAM_TEXT bool hasVoices(Sound& sound, ParamManagerForTimeline* paramMana
 			}
 		}
 	}
-	return hasCables(paramManager);
+	return hasCables(paramManager)
+	       && (sound.saturation.drive == 0.f
+	           || paramManager->getPatchCableSet()->numUsablePatchCables + kSetupDriveCables <= kSetupCables);
 }
 
 // The FM-1's engines read their knobs from these params, in this order (kDrumParams in bribe_voice.cpp)
@@ -283,7 +282,9 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 	             ? static_cast<uint8_t>(util::to_underlying(deluge::dsp::drum_synth::tribeKind(patch.engine())) + 1)
 	             : 0;
 	*out++ = tribeRow ? std::min<uint8_t>(patch.get(Patch::TR_CRUSH), 127) : 0;
-	*out++ = (tribeRow && patch.get(Patch::XIA_PUNCH) != 0) ? 1 : 0;
+	static_assert(util::to_underlying(dsp::SaturationType::NUM_TYPES) <= 7);
+	*out++ = ((tribeRow && patch.get(Patch::XIA_PUNCH) != 0) ? 1 : 0)
+	         | ((sound.saturation.drive != 0.f) ? (util::to_underlying(sound.saturation.type) + 1) << 1 : 0);
 	uint8_t* const countAt = out++;
 	*out++ = util::to_underlying(sound.lpfMode);
 	*out++ = util::to_underlying(sound.hpfMode);
@@ -347,8 +348,9 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 		}
 	}
 	int32_t count = 0;
+	const int32_t most = kSetupDxCables[dxs] - ((sound.saturation.drive != 0.f) ? kSetupDriveCables : 0);
 	PatchCableSet* cables = paramManager->getPatchCableSet();
-	for (int32_t c = 0; c < cables->numUsablePatchCables && count < kSetupDxCables[dxs]; c++) {
+	for (int32_t c = 0; c < cables->numUsablePatchCables && count < most; c++) {
 		PatchCable const& cable = cables->patchCables[c];
 		if (cable.destinationParamDescriptor.getJustTheParam() >= params::FIRST_GLOBAL) {
 			continue; // The Deluge has those
@@ -368,7 +370,7 @@ PLACE_SDRAM_TEXT int32_t writeSetup(Sound& sound, ParamManagerForTimeline* param
 		return 0;
 	}
 	PatchedParamSet* patched = paramManager->getPatchedParamSet();
-	any = any || isStock(sound, paramManager) || !deluge::dsp::drum_synth::isBruno106(sound.sources[0].drumPatch().engine())
+	any = any || sound.saturation.drive != 0.f || isStock(sound, paramManager) || !deluge::dsp::drum_synth::isBruno106(sound.sources[0].drumPatch().engine())
 	      || (sound.lpfMode != FilterMode::BRUNO106 && sound.lpfMode != FilterMode::OFF)
 	      || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ);
 	for (int32_t p : {params::LOCAL_VOICE_FEEDBACK, params::LOCAL_HPF_FREQ, params::LOCAL_HPF_MORPH}) {
