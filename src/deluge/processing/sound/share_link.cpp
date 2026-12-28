@@ -14,6 +14,7 @@
 #include "definitions_cxx.hpp"
 #include "drivers/usb/bribe_sat_host.h"
 #include "drivers/usb/usb_audio.h"
+#include "gui/ui/ui.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
 #include "io/midi/midi_device.h"
@@ -2341,6 +2342,9 @@ PLACE_SDRAM_TEXT void checkFull() {
 	if (!noPlaceSynth && !noPlaceKit) {
 		noPlaceSince = now();
 		saidNoPlace = false;
+	}
+	else if (UI* ui = getCurrentUI(); ui != nullptr && ui->getUIType() == UIType::CONTEXT_MENU) {
+		noPlaceSince = now(); // The picker plays what it's on: once it's picked
 	}
 	else if (!saidNoPlace && now() - noPlaceSince >= kSettle) { // (not while one's making way for another)
 		saidNoPlace = true;
