@@ -1461,6 +1461,9 @@ PLACE_SDRAM_TEXT void updateRows(KitLink& kit) {
 				row->live = true;
 			}
 		}
+		else if (row->setupLength == 0) {
+			continue; // No room for its settings yet, and without them its knobs would be lost there
+		}
 		// Its knobs, as the track's are sent from here too (it may not be rendering)
 		if (!rowActive(*row) || (row->params == nullptr && !steadyOf(*row))) {
 			levelsOf(*row);
