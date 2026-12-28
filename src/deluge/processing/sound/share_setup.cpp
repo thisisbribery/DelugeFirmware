@@ -65,7 +65,7 @@ PLACE_SDRAM_TEXT bool hasEngine(deluge::dsp::drum_synth::Engine engine) {
 	using namespace deluge::dsp::drum_synth;
 	return isBruno106(engine) || isBrophet(engine) || isBroog(engine) || isBrash101(engine) || isTribe(engine)
 	       || isCyc(engine) || isXia(engine) || engine == Engine::DRUM || engine == Engine::SNARE
-	       || engine == Engine::METAL || engine == Engine::GIN || engine == Engine::ULTRAKIK;
+	       || engine == Engine::METAL || engine == Engine::GIN || engine == Engine::ULTRAKIK || isRings(engine);
 }
 
 /// Whether it has the cables of a sound it plays
@@ -161,6 +161,9 @@ PLACE_SDRAM_TEXT bool hasVoices(Sound& sound, ParamManagerForTimeline* paramMana
 		    || !hasEngine(sound.sources[0].drumPatch().engine())) {
 			return false;
 		}
+		if (sound.numUnison != 1 && dsp::drum_synth::isRings(sound.sources[0].drumPatch().engine())) {
+			return false; // (a resonator a voice there)
+		}
 		for (int32_t p : {params::LOCAL_OSC_B_VOLUME, params::LOCAL_NOISE_VOLUME, params::LOCAL_FOLD}) {
 			if (isUp(paramManager, p)) {
 				return false;
@@ -202,7 +205,7 @@ PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramMan
 	}
 	const Engine engine = sound.sources[0].drumPatch().engine();
 	if ((!isStock(sound, paramManager)
-	     && (isBruno106(engine) || isBrophet(engine) || isBroog(engine) || isBrash101(engine)))
+	     && (isBruno106(engine) || isBrophet(engine) || isBroog(engine) || isBrash101(engine) || isRings(engine)))
 	    || (sound.lpfMode >= FilterMode::BROPHET && sound.lpfMode <= FilterMode::BRASH101
 	        && sound.lpfMode != FilterMode::CHIP)) {
 		return false; // (the synths and their filters are on its other core)

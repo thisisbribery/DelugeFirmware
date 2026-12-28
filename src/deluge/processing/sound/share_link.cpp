@@ -82,8 +82,8 @@ constexpr int32_t kMaxTracks = 64;
 constexpr int32_t kPairs = 5;
 constexpr uint8_t kNoPair = 255;
 /// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 9 has the Deluge's
-/// own synths, saturation and all eight of a voice's unison
-constexpr uint8_t kWireVersion = 9;
+/// own synths, saturation and all eight of a voice's unison, 10 BRIBERING
+constexpr uint8_t kWireVersion = 10;
 /// Slot::place: its first channel, and this if that's its only one
 constexpr uint8_t kOneChannel = 16;
 /// Where the FM-1's answer has the settings that each of its tracks plays by
@@ -1014,11 +1014,21 @@ PLACE_SDRAM_TEXT Wants wantsOf(SoundInstrument& sound, ParamManagerForTimeline* 
 		return {.kitRows = 0, .acid = true, .stereo = false, .oscs = 0, .plain = false};
 	}
 	const bool one = sound.polyphonic == PolyphonyMode::MONO || sound.polyphonic == PolyphonyMode::LEGATO;
-	const int32_t unison = std::clamp<int32_t>(sound.numUnison, 1, kSetupUnison);
+	int32_t each = std::clamp<int32_t>(sound.numUnison, 1, kSetupUnison);
+	if (sound.synthMode == SynthMode::SUBTRACTIVE && sound.sources[0].oscType == OscType::DRUM_SYNTH) {
+		using namespace deluge::dsp::drum_synth;
+		auto patch = sound.sources[0].drumPatch();
+		if (isRings(patch.engine())) { // Its strings lie over so many (ringsOscs() there)
+			const auto model = static_cast<rings::Model>(patch.get(Patch::RINGS_MODEL));
+			each = (model == rings::Model::MODAL || model == rings::Model::FM) ? 1
+			       : (patch.get(Patch::RINGS_POLY) != 0 && model != rings::Model::STRING) ? 8
+			                                                                             : 6;
+		}
+	}
 	return {.kitRows = 0,
 	        .acid = false,
 	        .stereo = needsStereo(sound, knobs),
-	        .oscs = static_cast<uint8_t>(std::min(unison * (one ? kMonoOscs : kPolyOscs), kMostOscs)),
+	        .oscs = static_cast<uint8_t>(std::min(each * (one ? kMonoOscs : kPolyOscs), kMostOscs)),
 	        .plain = false};
 }
 /// Some tracks and kits: what they need together
