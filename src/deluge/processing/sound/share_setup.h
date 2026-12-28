@@ -15,6 +15,7 @@
 #include <cstdint>
 
 class ParamManagerForTimeline;
+class PatchCableSet;
 class Sound;
 
 /// What an FM-1 running the Bribe Link firmware needs to play a sound's voices, its knobs aside. It can't read a preset
@@ -42,6 +43,7 @@ constexpr int32_t kSetupCable = 6;
 constexpr int32_t kSetupDriveCables = 3; ///< ... and beside saturation: so many fewer
 constexpr int32_t kSetupMost = 440; ///< As much as the FM-1 reads (BRIBE_SETUP_MOST)
 static_assert(kSetupFixed + kSetupEngine + kSetupCables * kSetupCable <= kSetupMost);
+constexpr uint8_t kSetupSentLfo = 7; ///< A global LFO's wave: it's sent as it moves (sentSources())
 constexpr int32_t kSetupUnison = 8; ///< Its oscillators are shared between the voices
 
 /// Writes the settings, all bytes under 128. Returns how many bytes, 0 if the FM-1 can't play this sound
@@ -50,6 +52,9 @@ int32_t writeSetup(Sound& sound, ParamManagerForTimeline* paramManager, bool arp
                    bool any);
 /// The 303's
 int32_t write303Setup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation, uint8_t* out);
+/// Which of the sources that a sound's voices share are worked out here and sent as they move, a bit each in PatchSource's
+/// order: a global LFO whose rate has a cable, and the sidechain, where a voice hears it
+uint32_t sentSources(PatchCableSet const& cables);
 /// Whether its voices pan themselves, so that it needs two channels
 bool needsStereo(Sound& sound, ParamManagerForTimeline* paramManager);
 /// A kit row's, for a row on a drum engine it has, with no effects of its own: bytes 37 to 39 are its TRIBE voice

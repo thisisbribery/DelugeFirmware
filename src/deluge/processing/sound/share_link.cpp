@@ -164,7 +164,7 @@ struct Values {
 	std::array<int32_t, params::kNumParams> patched;
 	std::array<int32_t, params::UNPATCHED_SOUND_MAX_NUM> unpatched;
 	std::array<int32_t, kMaxNumPatchCables> cables;
-	std::array<int32_t, kNumExpressionDimensions + 2> expression; ///< Then the two bend ranges
+	std::array<int32_t, kNumExpressionDimensions + 2 + 3> expression; ///< Then the two bend ranges, and sentSources()
 	std::array<uint32_t, 2> lfoPhase;
 	uint64_t tempo;
 	/// Where the song will be when what's sent now sounds, in the row or clip, for the knobs' automation
@@ -773,6 +773,12 @@ PLACE_SDRAM_TEXT bool allSent(Values const& slot, Sound const& sound, ParamManag
 	    || sound.paramLPF.p != PARAM_LPF_OFF) {
 		return false;
 	}
+	if (const uint32_t sent = sentSources(*knobs.getPatchCableSet())) [[unlikely]] {
+		if ((sent & 3) != 0 || sound.sidechain.status != EnvelopeStage::OFF
+		    || sound.sidechain.pendingHitStrength != 0) {
+			return false; // (a source that moves by itself)
+		}
+	}
 	uint32_t automated = 0;
 	for (ParamCollectionSummary const* summary : {knobs.getPatchedParamSetSummary(), knobs.getPatchCableSetSummary()}) {
 		for (uint32_t bits : summary->whichParamsAreAutomated) {
@@ -846,6 +852,14 @@ PLACE_SDRAM_TEXT void syncValues(Values& slot, Sound& sound, ParamManagerForTime
 	uint8_t const* bendRanges = (expression != nullptr) ? expression->bendRanges : FlashStorage::defaultBendRange;
 	for (int32_t i = 0; i < 2; i++) {
 		push1(EXPRESSION, kNumExpressionDimensions + i, bendRanges[i], slot.expression[kNumExpressionDimensions + i]);
+	}
+	if (const uint32_t sent = satellite ? sentSources(*cables) : 0) [[unlikely]] {
+		for (int32_t i = 0; i < 3; i++) {
+			if ((sent >> i & 1u) != 0) {
+				const int32_t id = kNumExpressionDimensions + 2 + i;
+				push1(EXPRESSION, id, sound.globalSourceValues[i], slot.expression[id]);
+			}
+		}
 	}
 	if (slot.resend || now() - slot.slowSentAt >= kSlowValuePeriod) {
 		slot.slowSentAt = now();

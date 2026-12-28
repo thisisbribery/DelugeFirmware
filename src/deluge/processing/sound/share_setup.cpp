@@ -74,15 +74,8 @@ PLACE_SDRAM_TEXT bool hasCables(ParamManagerForTimeline* paramManager) {
 	int32_t count = 0;
 	for (int32_t c = 0; c < cables->numUsablePatchCables; c++) {
 		PatchCable const& cable = cables->patchCables[c];
-		const int32_t to = cable.destinationParamDescriptor.getJustTheParam();
-		if (to == params::GLOBAL_LFO_FREQ_1 || to == params::GLOBAL_LFO_FREQ_2) {
-			return false;
-		}
-		if (to < params::FIRST_GLOBAL) {
+		if (cable.destinationParamDescriptor.getJustTheParam() < params::FIRST_GLOBAL) {
 			count++;
-			if (cable.from == PatchSource::SIDECHAIN) {
-				return false;
-			}
 		}
 	}
 	return count <= kSetupCables;
@@ -235,6 +228,16 @@ PLACE_SDRAM_TEXT bool needsStereo(Sound& sound, ParamManagerForTimeline* paramMa
 	       || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN);
 }
 
+PLACE_SDRAM_TEXT uint32_t sentSources(PatchCableSet const& cables) {
+	uint32_t from = 0;
+	for (int32_t c = 0; c < cables.numUsablePatchCables; c++) {
+		const int32_t to = cables.patchCables[c].destinationParamDescriptor.getJustTheParam();
+		from |= (to == params::GLOBAL_LFO_FREQ_1) ? 1u : (to == params::GLOBAL_LFO_FREQ_2) ? 2u : 0u;
+	}
+	from |= 1u << util::to_underlying(PatchSource::SIDECHAIN);
+	return from & cables.sourcesPatchedToAnything[GLOBALITY_LOCAL];
+}
+
 namespace {
 /// The settings: the same for a track and a kit row, but a row's TRIBE voice
 PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramManager, bool arpOn, uint8_t generation,
@@ -266,8 +269,10 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 	out = put32(out, sound.sources[0].fineTuner.getMultiplier());
 	out = put32(out, sound.fineTuner.getMultiplier());
 	out = put32(out, sound.volumeNeutralValueForUnison);
-	for (LFOConfig const& lfo : sound.lfoConfig) {
-		*out++ = util::to_underlying(lfo.waveType) & 0x7F;
+	const uint32_t sent = sentSources(*paramManager->getPatchCableSet());
+	for (int32_t i = 0; i < LFO_COUNT; i++) {
+		const bool sentHere = (i == LFO1_ID && (sent & 1) != 0) || (i == LFO3_ID && (sent & 2) != 0);
+		*out++ = sentHere ? kSetupSentLfo : util::to_underlying(sound.lfoConfig[i].waveType) & 0x7F;
 	}
 	for (LFOConfig const& lfo : sound.lfoConfig) {
 		const int32_t type = (lfo.syncType == SYNC_TYPE_TRIPLET) ? 1 : (lfo.syncType == SYNC_TYPE_DOTTED) ? 2 : 0;
