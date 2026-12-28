@@ -131,7 +131,7 @@ size_t typeOf(SoundInstrument* synth) {
 		    : dx        ? type.dx
 		                : (!type.dx && !type.rings && !type.brophet && !type.bruno106 && !type.broog && !type.bribersaw
                     && !type.chip && !type.brash101 && type.mode == synth->getSynthMode()
-                    && type.wavetable == wavetable)) {
+                    && type.tb303V2 == (synth->isTb303() && synth->tb303V2) && type.wavetable == wavetable)) {
 			return i;
 		}
 	}
@@ -230,6 +230,7 @@ bool previewSynthInit(size_t type) {
 		synth->modKnobs[7][1].paramDescriptor.setToHaveParamOnly(params::LOCAL_OSC_A_WAVE_INDEX);
 	}
 	if (synthType.mode == SynthMode::TB303) {
+		synth->setTb303V2(synthType.tb303V2);
 		synth->setSynthMode(SynthMode::TB303, currentSong);
 		if (synth->isTb303()) {
 			synth->setupTb303Defaults(&clip->paramManager);
@@ -291,13 +292,13 @@ char const* SynthInstrumentMenu::getTitle() {
 std::span<char const*> SynthInstrumentMenu::getOptions() {
 	static std::array<char const*, kSynthInstruments.size()> options;
 	for (size_t i = 0; i < kSynthInstruments.size(); i++) {
-		options[i] = l10n::get(kSynthInstruments[i].name);
+		options[i] = l10n::get(kSynthInstruments[synth_instruments::kSynthPickerOrder[i]].name);
 	}
 	return {options.data(), options.size()};
 }
 
 bool SynthInstrumentMenu::isCurrentOptionAvailable() {
-	return typeAvailable(currentOption);
+	return typeAvailable(currentType());
 }
 
 bool SynthInstrumentMenu::setupAndCheckAvailability() {
@@ -307,13 +308,14 @@ bool SynthInstrumentMenu::setupAndCheckAvailability() {
 	}
 	pickerHomeType = -1;
 	// No synth on the track yet: start on the default synth type (Defaults > Synth instrument)
-	const size_t defaultType = (FlashStorage::defaultSynthInstrument < synth_instruments::kNumDefaultSynthInstruments)
-	                               ? FlashStorage::defaultSynthInstrument
-	                               : 0;
+	// The setting is 1 + the type (0: Off)
+	const uint8_t setting = FlashStorage::defaultSynthInstrument;
+	const size_t defaultType =
+	    (setting >= 1 && setting <= synth_instruments::kNumDefaultSynthInstruments) ? setting - 1 : 0;
 	switch (getCurrentOutputType()) {
 	case OutputType::SYNTH:
 		setupFor(typeOf(static_cast<SoundInstrument*>(getCurrentOutput())));
-		pickerHomeType = currentOption;
+		pickerHomeType = static_cast<int32_t>(currentType());
 		break;
 	case OutputType::KIT: {
 		// As stock: a kit clip only turns into a synth clip while it has no notes or sounds
@@ -335,13 +337,15 @@ bool SynthInstrumentMenu::setupAndCheckAvailability() {
 	// A track with its own synth plays it until the picker moves; any other starts on an init synth straight away,
 	// so the audition pads have a synth to play
 	if (pickerHomeType < 0) {
-		previewSynthInit(currentOption);
+		previewSynthInit(currentType());
 	}
 	return true;
 }
 
 void SynthInstrumentMenu::setupFor(size_t type) {
-	currentOption = (type < kSynthInstruments.size() && typeAvailable(type)) ? static_cast<int32_t>(type) : 0;
+	currentOption = (type < kSynthInstruments.size() && typeAvailable(type))
+	                    ? static_cast<int32_t>(synth_instruments::pickerPlaceOf(type))
+	                    : 0;
 	scrollPos = currentOption;
 }
 
@@ -353,7 +357,7 @@ ActionResult SynthInstrumentMenu::buttonAction(deluge::hid::Button b, bool on, b
 			int32_t next = currentOption;
 			do {
 				next = (next + 1) % numOptions;
-			} while (next != currentOption && !typeAvailable(next));
+			} while (next != currentOption && !typeAvailable(synth_instruments::kSynthPickerOrder[next]));
 			if (inCardRoutine) {
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
@@ -361,7 +365,7 @@ ActionResult SynthInstrumentMenu::buttonAction(deluge::hid::Button b, bool on, b
 			currentOption = next;
 			scrollPos = currentOption;
 			if (moved) {
-				showSynthType(currentOption);
+				showSynthType(currentType());
 			}
 			// After the swap: a loading message mustn't leave the type's name covered
 			if (display->haveOLED()) {
@@ -392,7 +396,7 @@ void SynthInstrumentMenu::selectEncoderAction(int8_t offset) {
 	const int32_t before = currentOption;
 	ContextMenu::selectEncoderAction(offset);
 	if (currentOption != before) {
-		showSynthType(currentOption);
+		showSynthType(currentType());
 		if (display->haveOLED()) {
 			renderUIsForOled();
 		}
@@ -411,7 +415,7 @@ bool SynthInstrumentMenu::getGreyoutColsAndRows(uint32_t* cols, uint32_t* rows) 
 }
 
 bool SynthInstrumentMenu::acceptCurrentOption() {
-	const size_t typeIndex = currentOption;
+	const size_t typeIndex = currentType();
 	const SynthInstrument& type = kSynthInstruments[typeIndex];
 	display->setNextTransitionDirection(-1);
 	close();

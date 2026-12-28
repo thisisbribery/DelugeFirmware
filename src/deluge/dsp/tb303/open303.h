@@ -72,8 +72,8 @@ constexpr int32_t kLength = 1 << kLengthMagnitude;
 constexpr int32_t kNumTables = 12;
 enum Wave : uint8_t { SAW, SQUARE };
 /// Builds the tables, and the filters' that go with them, the first time (takes a few milliseconds). Call it from
-/// outside the audio routine.
-void ensureBuilt();
+/// outside the audio routine. squares: 303 V2's squares too.
+void ensureBuilt(bool squares = false);
 bool built();
 } // namespace wavetables
 
@@ -112,6 +112,20 @@ struct Controls {
 
 	/// How many times over the oscillator, filter and drive run per output sample: 2 or 1 (Open303 ran 4)
 	int32_t oversampling = 2;
+
+	/// 303 V2: the same voice with the 303's own output coupling, accent circuit (on SweepSpeed::NORMAL) and square,
+	/// after measurements and circuit figures published by the digix0x project, and level made up as the cutoff
+	/// closes, an idea from op1-workshop's BLOT. Ours throughout: none of their code or data.
+	bool v2 = false;
+};
+
+/// The filters after the ladder: columns of what 1.0 in a state or an input adds to four outputs, and to the states
+struct OutputFilters {
+	std::array<std::array<float, 4>, 4> stateToOut, inToOut, stateToState, inToState;
+	std::array<float, 4> stateToOut1; ///< And the same for one sample
+	float inToOut1;
+	std::array<std::array<float, 4>, 4> stateToState1;
+	std::array<float, 4> inToState1;
 };
 
 /// Drive and the muffler. The coefficients and gains are in whole numbers, but for the gains in and out.
@@ -119,6 +133,8 @@ struct ShaperSetup {
 	bool driven = false;
 	bool muffled = false;
 	bool hard = false;
+	bool coupled = false;                           ///< 303 V2: the output coupling goes in front of it
+	int32_t couplingLow = 0, biteLow = 0, bite = 0; ///< Its two lowpasses, and how much of the second there is
 	float limit = 1.2f;                             ///< The muffler's, which its numbers are in units of
 	int32_t driveLow = 0, tone = 0, mufflerLow = 0; ///< Lowpasses
 	int32_t biasOut = 0;                            ///< The offset in drive's clipper, as it comes out
@@ -128,6 +144,7 @@ struct ShaperSetup {
 };
 struct ShaperState {
 	int32_t lowIn = 0, lowOut = 0, tone = 0, muffler = 0;
+	int32_t coupling = 0, bite = 0;
 };
 
 class Open303 {
@@ -245,6 +262,9 @@ private:
 	void calculateEnvModScalerAndOffset();
 	void setDrive(float drive);
 	void setBass(bool fish);
+	/// 303 V2's output coupling, for the resonance and whether the shaper has it
+	void setCoupling();
+	const OutputFilters& outputFiltersNow() const;
 	float noteToFrequency(int32_t note) const;
 
 	Controls controls;
@@ -310,6 +330,14 @@ private:
 	float sweepKickNow = 2.f; // FAST / SLOW sweep: how high this accent charges it
 	float fmLast = 0.f;       // The VCA's last output, for the filter FM
 	bool fishBass = false;    // The input highpasses are set for the FISH range
+
+	// 303 V2
+	OutputFilters couplingFilters{}; ///< Its output's, as the resonance has them
+	float accentReach = 0.f;         ///< How far the accent goes into the sweep circuit
+	float sweepThrough = 0.f;        ///< How much of it passes the circuit's capacitor by
+	float sweepCharge = 0.f;         ///< The capacitor's rates, per sample
+	float sweepDrain = 0.f;
+	float makeUp = 1.f; ///< The level put back as the cutoff knob closes
 
 	// The envelopes' next four samples, for coefficients these were worked out from
 	float mainPowerOf = 0.f;

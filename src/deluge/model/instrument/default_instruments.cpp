@@ -111,6 +111,9 @@ Instrument* blankSynth(Song* song, const SynthInstrument& instrument) {
 	synth->name.set(&name);
 	synth->dirPath.set(instrument.folder);
 	synth->setupAsBlankSynth(&paramManager, instrument.dx);
+	if (instrument.tb303V2) {
+		synth->setTb303V2(true);
+	}
 	if (instrument.mode != synth->getSynthMode()) {
 		synth->setSynthMode(instrument.mode, song);
 	}

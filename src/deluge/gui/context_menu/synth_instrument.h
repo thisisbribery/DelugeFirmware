@@ -48,6 +48,10 @@ public:
 	ActionResult padAction(int32_t x, int32_t y, int32_t velocity) override;
 	bool getGreyoutColsAndRows(uint32_t* cols, uint32_t* rows) override;
 	deluge::hid::Button getAcceptButton() override { return deluge::hid::button::SYNTH; }
+
+private:
+	/// The type the cursor is on: the options are in synth_instruments::kSynthPickerOrder
+	size_t currentType() const { return synth_instruments::kSynthPickerOrder[currentOption]; }
 };
 
 /// The categories inside a synth type's folder (BASS, LEAD, PAD, MISC; BROPHET's are Pro-53's files, BNK1 to BNK8),

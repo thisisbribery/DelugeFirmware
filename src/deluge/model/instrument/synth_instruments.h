@@ -54,12 +54,14 @@ struct SynthInstrument {
 	bool chip = false;
 	/// BRASH101 (the SH-101 style voice in SYNTH MODE). As BROPHET: its presets are the way in.
 	bool brash101 = false;
+	/// 303 V2: the 303 (its mode is TB303) on its engine's second voice
+	bool tb303V2 = false;
 };
 
 // BROPHET goes after DX7, and BRUNO106 after BROPHET, so the types saved before them (Defaults > Synth instrument) keep
 // their numbers. DX7 only shows
 // with its setting on, so it usually comes straight after BRINGS.
-inline constexpr std::array<SynthInstrument, 14> kSynthInstruments{{
+inline constexpr std::array<SynthInstrument, 15> kSynthInstruments{{
     {l10n::String::STRING_FOR_SYNTH_TYPE_SUBT, "SYNTHS/SUBT", SynthMode::SUBTRACTIVE, false, false, false, false,
      false},
     {l10n::String::STRING_FOR_SYNTH_TYPE_FM, "SYNTHS/FM", SynthMode::FM, false, false, false, false, false},
@@ -87,11 +89,60 @@ inline constexpr std::array<SynthInstrument, 14> kSynthInstruments{{
     // BRASH101: after CHIP, so the types saved before it keep their numbers
     {l10n::String::STRING_FOR_SYNTH_TYPE_BRASH101, "SYNTHS/BRASH101", SynthMode::SUBTRACTIVE, false, false, false,
      false, false, false, false, false, false, true},
+    // 303 V2: after BRASH101, so the types saved before it keep their numbers
+    {l10n::String::STRING_FOR_SYNTH_TYPE_303_V2, "SYNTHS/303 V2", SynthMode::TB303, false, false, false, false, false,
+     false, false, false, false, false, true},
     {l10n::String::STRING_FOR_SYNTH_TYPE_INIT, "SYNTHS", SynthMode::SUBTRACTIVE, false, false, false, false, true},
 }};
 
 /// The ones a new track can start as (Settings > Defaults): all but INIT, which is last
 inline constexpr size_t kNumDefaultSynthInstruments = kSynthInstruments.size() - 1;
+
+/// 303 V2's place in kSynthInstruments (the size if it isn't there)
+constexpr size_t tb303V2Type() {
+	size_t type = 0;
+	while (type < kSynthInstruments.size() && !kSynthInstruments[type].tb303V2) {
+		type++;
+	}
+	return type;
+}
+
+/// The order the types are offered in (SHIFT + SYNTH, Defaults > Synth instrument): kSynthInstruments' own, but with
+/// 303 V2 just before the 303. Only what's on screen: Defaults saves a type's place in kSynthInstruments.
+inline constexpr auto kSynthPickerOrder = [] {
+	std::array<uint8_t, kSynthInstruments.size()> order{};
+	size_t place = 0;
+	for (size_t type = 0; type < kSynthInstruments.size(); type++) {
+		if (kSynthInstruments[type].tb303V2) {
+			continue;
+		}
+		if (kSynthInstruments[type].mode == SynthMode::TB303) {
+			order[place++] = tb303V2Type();
+		}
+		order[place++] = type;
+	}
+	return order;
+}();
+
+/// Where a type is in the order offered
+constexpr size_t pickerPlaceOf(size_t type) {
+	size_t place = 0;
+	while (place < kSynthPickerOrder.size() - 1 && kSynthPickerOrder[place] != type) {
+		place++;
+	}
+	return place;
+}
+
+// Every type is offered once, 303 V2 straight before the 303, and INIT still last
+static_assert([] {
+	for (size_t type = 0; type < kSynthInstruments.size(); type++) {
+		if (kSynthPickerOrder[pickerPlaceOf(type)] != type) {
+			return false;
+		}
+	}
+	return kSynthInstruments[kSynthPickerOrder[pickerPlaceOf(tb303V2Type()) + 1]].mode == SynthMode::TB303
+	       && kSynthInstruments[kSynthPickerOrder.back()].init;
+}());
 
 /// The category folders inside each type's folder, in the order SHIFT + SYNTH offers them (LEAD first). label, if set,
 /// is shown instead of the name string (the same on OLED and 7SEG, which scrolls it).

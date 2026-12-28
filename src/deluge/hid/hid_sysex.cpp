@@ -240,7 +240,11 @@ uint8_t engineCode(Sound* sound) {
 	}
 }
 
+/// Which of its kind an engine is: BRIBERING's model, or 1 for 303 V2 (Glass before v66 ignores it on a 303)
 uint8_t engineSubCode(Sound* sound) {
+	if (sound != nullptr && sound->isTb303()) {
+		return sound->tb303V2 ? 1 : 0;
+	}
 	if (sound == nullptr || sound->sources[0].oscType != OscType::DRUM_SYNTH) {
 		return 0;
 	}
@@ -3559,8 +3563,8 @@ int32_t readDrumPanel(Sound* sound, ParamManagerForTimeline* params, uint8_t kin
 
 /// After a panel's controls: the voice (TRIBE: kick, snare, clap, tom, rim, hat, cymbal, cowbell; CYC: kik, snr, metal,
 /// perc, tone, chord, vtg snr, clap; LXR: kick / tom, snare, cymbal / hat; XIA: DXIA 0, DIIA 1; BRIBERING: its model;
-/// others 0), then the kit's rows that get this panel: how many, which one is being edited (127: none), and each one's
-/// note row index and name (a synth sends none), then a name (DX7: the voice's; others empty).
+/// 303: 1 for 303 V2; others 0), then the kit's rows that get this panel: how many, which one is being edited (127:
+/// none), and each one's note row index and name (a synth sends none), then a name (DX7: the voice's; others empty).
 int32_t putDrumPanelExtras(uint8_t* out, Sound* sound, uint8_t kind) {
 	using Engine = deluge::dsp::drum_synth::Engine;
 	const Engine engine = sound->sources[0].drumPatch().engine();
@@ -3570,6 +3574,7 @@ int32_t putDrumPanelExtras(uint8_t* out, Sound* sound, uint8_t kind) {
 	           : kind == 6  ? static_cast<int32_t>(engine)
 	           : kind == 9  ? (engine == Engine::IIA ? 1 : 0)
 	           : kind == 10 ? std::min<int32_t>(sound->sources[0].drumPatch().get(DP::RINGS_MODEL), 4)
+	           : kind == 11 ? (sound->tb303V2 ? 1 : 0)
 	                        : 0;
 	const int32_t countAt = i++;
 	const int32_t selectedAt = i++;

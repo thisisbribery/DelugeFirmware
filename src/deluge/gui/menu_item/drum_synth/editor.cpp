@@ -278,7 +278,7 @@ std::string_view Editor::getTitle() const {
 		return l10n::getView(STRING_FOR_DRUM_SYNTH);
 	}
 	if (sound->isTb303()) {
-		return l10n::getView(STRING_FOR_TB303);
+		return l10n::getView(sound->tb303V2 ? STRING_FOR_TB303_V2 : STRING_FOR_TB303);
 	}
 	if (sound->sources[0].oscType != OscType::DRUM_SYNTH) {
 		return l10n::getView(bribeOscType(sound) == OscType::CHIP ? STRING_FOR_CHIP : STRING_FOR_BRIBERSAW);
