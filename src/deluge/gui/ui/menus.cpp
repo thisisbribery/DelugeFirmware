@@ -1822,6 +1822,7 @@ PLACE_SDRAM_BSS drum_synth::BroogDecaySwitch broogDecaySwMenu{STRING_FOR_BROOG_D
 PLACE_SDRAM_BSS KitGateOut kitGateOutMenu{STRING_FOR_KIT_GATE_OUT};
 PLACE_SDRAM_BSS LinkClips linkClipsMenu{STRING_FOR_LINK_CLIPS};
 PLACE_SDRAM_BSS Satellite satelliteMenu{STRING_FOR_SATELLITE};
+PLACE_SDRAM_BSS SatelliteOut satelliteOutMenu{STRING_FOR_SATELLITE_OUT};
 PLACE_SDRAM_BSS LinkClipsRow linkClipsRowMenu{STRING_FOR_LINK_CLIPS};
 PLACE_SDRAM_BSS KitRowGate kitRowGateMenu{STRING_FOR_ROW_GATE};
 // Items the current engine doesn't use hide themselves
@@ -2916,6 +2917,7 @@ PLACE_SDRAM_BSS Submenu soundEditorRootMenu{
         &soundMasterMenu,
         &tb303Menu,
         &satelliteMenu,
+        &satelliteOutMenu,
         &arpMenu,
         &randomizerMenu,
         &audioCompMenu,
@@ -2958,6 +2960,7 @@ PLACE_SDRAM_BSS Submenu soundEditorRootMenuDrum{
         &soundEditorRootDrumActionsMenu,
         &soundMasterMenu,
         &satelliteMenu, // The whole kit's
+        &satelliteOutMenu,
         &arpMenu,
         &randomizerMenu,
         &audioCompMenu,
@@ -3308,6 +3311,7 @@ PLACE_SDRAM_BSS menu_item::Submenu soundEditorRootMenuKitGlobalFX{
     {
         &kitGateOutMenu,
         &satelliteMenu,
+        &satelliteOutMenu,
         &kitGlobalFXActionsMenu,
         &kitClipMasterMenu,
         &kitArpMenu,

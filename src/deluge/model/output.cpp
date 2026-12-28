@@ -286,6 +286,9 @@ bool Output::writeDataToFile(Serializer& writer, Clip* clipForSavingOutputOnly, 
 		if (satellite) {
 			writer.writeAttribute("satellite", 1);
 		}
+		if (satelliteOut != 0) {
+			writer.writeAttribute("satelliteOut", satelliteOut);
+		}
 
 		if (clipInstances.getNumElements()) {
 			writer.insertCommaIfNeeded();
@@ -385,6 +388,11 @@ bool Output::readTagFromFile(Deserializer& reader, char const* tagName) {
 
 	else if (!strcmp(tagName, "satellite")) {
 		satellite = reader.readTagOrAttributeValueInt() != 0;
+	}
+
+	else if (!strcmp(tagName, "satelliteOut")) {
+		const int32_t out = reader.readTagOrAttributeValueInt();
+		satelliteOut = (out >= 0 && out <= 3) ? out : 0;
 	}
 
 	else if (!strcmp(tagName, "colour")) {

@@ -82,8 +82,8 @@ constexpr int32_t kMaxTracks = 64;
 constexpr int32_t kPairs = 5;
 constexpr uint8_t kNoPair = 255;
 /// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 9 has the Deluge's
-/// own synths, saturation and all eight of a voice's unison, 10 BRIBERING
-constexpr uint8_t kWireVersion = 10;
+/// own synths, saturation and all eight of a voice's unison, 10 BRIBERING, 11 its own outputs and a 303's saturation
+constexpr uint8_t kWireVersion = 11;
 /// Slot::place: its first channel, and this if that's its only one
 constexpr uint8_t kOneChannel = 16;
 /// Where the FM-1's answer has the settings that each of its tracks plays by
@@ -130,14 +130,16 @@ enum Event : uint8_t {
 	TEMPO,
 	CHOKE,
 	MARK,
-	PLACE ///< A kit's (its pair, 16 more if it's shared, and then its volume, done there)
+	PLACE, ///< A kit's (its pair, 16 more if it's shared, and then its volume, done there)
+	JACK, ///< A track's or a kit's: where it comes out there (Jack). It counts as soon as it's there, whatever the time
+	ALIGN ///< (a JACK to it, of no track: alignBy())
 };
 constexpr uint8_t kTimeAhead = 0x40; ///< In a TIME's first byte: what follows was sent before its time
 
 // The FM-1's kits: up to 32 drum voice rows (share_setup.h canPlayRow()) of up to ten kits, each played and mixed there
-// with its level, pan and reverb send. A kit comes back as a stereo mix, added to it before its own effects, and the reverb
-// sends of all as one. Kits with no effects of their own can come back as one mix too, which goes straight into the song.
-// Their other rows play here, like everything the Deluge plays: never late for the FM-1
+// with its level, pan and reverb send. A kit comes back as a stereo mix, added to it before its own effects, and the
+// reverb sends of all as one. Kits with no effects of their own can come back as one mix too, which goes straight into
+// the song. Their other rows play here, like everything the Deluge plays: never late for the FM-1
 constexpr int32_t kKits = 10;
 static_assert(kPlaces == kSatelliteSlots + kKitRows);
 constexpr uint8_t kKitsRows = 64; ///< Plus a kit's number, for a row's: all of that kit's
@@ -185,6 +187,19 @@ constexpr int32_t kMostEarly = 256;
 constexpr int32_t kEarlySlack = 256;   ///< A note due this much later is another one
 constexpr int32_t kEarlyOverdue = 128; ///< Past due by this, the sequencer isn't going to play it
 
+/// Output::satelliteOut: a track on the FM-1's own output. It's in the stream as ever, from where the FM-1 plays it
+/// too, as late as we do (its bribe_voice.cpp Jack), and we leave it out of our mix
+struct Jack {
+	bool told;                    ///< It's been sent where this track goes, since the track came to its place
+	bool away;                    ///< Our last render left it out
+	uint8_t route, hpf;           ///< As sent
+	std::array<int32_t, 2> level; ///< As sent, and then as our last render had it. 1 is 2^17
+	std::array<int32_t, 2> levelNow;
+	uint8_t hpfNow;
+	uint32_t sentAt;
+};
+constexpr uint32_t kJackAgain = kSampleRate / 2; ///< In case one was lost
+
 struct Slot : Values {
 	SoundInstrument* owner;
 	uint32_t hash;
@@ -202,6 +217,7 @@ struct Slot : Values {
 	bool heard;
 	uint8_t place; ///< Its channels (kOneChannel)
 	bool acid;     ///< It came in as a 303
+	Jack jack;
 	int32_t setupLength;
 	std::array<uint8_t, kSetupMost> setup; ///< What the FM-1 has
 };
@@ -237,6 +253,7 @@ struct KitLink {
 	uint32_t placedAt;    ///< When that was
 	uint8_t leftPair;     ///< Its own pair till just now: what's still on its way here
 	uint32_t leftUntil;
+	Jack jack;
 };
 
 PLACE_SDRAM_BSS Slot slots[kSatelliteSlots]; ///< The computer has the first kNumSlots
@@ -247,7 +264,7 @@ uint32_t togetherUntil = 0;
 constexpr uint32_t kClears = 2300; ///< Longer than anything takes to come back (kAlignMost)
 uint32_t clearing = 0;             ///< A bit each
 std::array<uint32_t, 2 * kPairs> clearAt{};
-int32_t rowLimit = kOwnRows; ///< The rows that leave the synths their oscillators
+int32_t rowLimit = kOwnRows;                         ///< The rows that leave the synths their oscillators
 PLACE_SDRAM_BSS Row rows[kKitRows];                  ///< Any kit's: first come, first served
 uint32_t rowSetups = 0;                              ///< Rows' settings sent, ever
 uint32_t rowSetupsHeard = 0;                         ///< Of those, as many as the FM-1's said it has
@@ -312,7 +329,7 @@ constexpr int32_t kMostLines = 12, kLineName = 24;
 /// What a line says of its track: what the FM-1 plays it as, or why it doesn't
 enum LineKind : uint8_t { LINE_POLY, LINE_MONO, LINE_303, LINE_KIT, LINE_NO_ROOM, LINE_CANT_PLAY };
 struct Line {
-	uint8_t kind;
+	uint8_t kind; ///< LineKind, and 8 x Output::satelliteOut
 	uint8_t rows; ///< Those of a kit that it plays
 	uint8_t at;   ///< Its slot, or its kit's number
 	std::array<uint8_t, kLineName> name;
@@ -384,8 +401,7 @@ void lookAtLink() {
 			return pair != kNoPair && (bribeSatPartSounding(2 * pair) | bribeSatPartSounding(2 * pair + 1)) != 0;
 		};
 		KitLink const& kit = kits[k];
-		kitHeardNow[k] =
-		    linkUp && satellite && kit.owner != nullptr && (sounding(kit.pair) || sounding(kit.leftPair));
+		kitHeardNow[k] = linkUp && satellite && kit.owner != nullptr && (sounding(kit.pair) || sounding(kit.leftPair));
 	}
 	if (!linkUp) {
 		steady.fill(false);
@@ -582,7 +598,7 @@ PLACE_SDRAM_TEXT void lookAtLines() {
 			}
 		}
 		if (kind != LINE_NO_ROOM) {
-			add(*output, kind, rowsThere, at);
+			add(*output, kind | (output->satelliteOut << 3), rowsThere, at);
 		}
 		else if (numLeft < kMostLines) {
 			left[numLeft++] = output;
@@ -615,7 +631,7 @@ PLACE_SDRAM_TEXT void lookAtLines() {
 	}
 	uint16_t lights = 0;
 	for (int32_t i = 0; i < numLines; i++) {
-		const uint8_t kind = lines[i].kind, at = lines[i].at;
+		const uint8_t kind = lines[i].kind & 7, at = lines[i].at;
 		bool on = false;
 		if (kind < LINE_KIT) {
 			on = anyHeld(slots[at]) || (slots[at].played && time - slots[at].lastNoteAt < kLightStays);
@@ -690,6 +706,10 @@ PLACE_SDRAM_TEXT bool push(Values const& to, Event event, uint8_t const* body, i
 	}
 	if (event == MARK) { // (nobody's)
 		queue[queued++] = event;
+	}
+	else if (event == ALIGN) {
+		queue[queued++] = JACK | kOfTrack;
+		queue[queued++] = 127;
 	}
 	else if (to.isRow) {
 		queue[queued++] = event | kOfRow;
@@ -924,12 +944,97 @@ PLACE_SDRAM_TEXT void leave(uint32_t channels) {
 	return ((slot.place & kOneChannel) ? 1u : 3u) << (slot.place & (kOneChannel - 1));
 }
 
+// --- The FM-1's own output
+// ---------------------------------------------------------------------------------------------------
+
+/// Sends where a track or kit comes out, and its levels if that's there. soon: a level that's moved, from a render
+PLACE_SDRAM_TEXT void sendJack(Values const& to, Jack& jack, uint8_t route) {
+	const bool elsewhereNow = !jack.told || route != jack.route;
+	if (!elsewhereNow) {
+		if (route == 0) {
+			return;
+		}
+		const uint32_t since = now() - jack.sentAt;
+		const bool same = jack.level == jack.levelNow && jack.hpf == jack.hpfNow;
+		if (since < (same ? kJackAgain : kSatelliteValuePeriod) || cable == nullptr
+		    || static_cast<int32_t>(cable->sendBufferSpace()) < MIDI_SEND_BUFFER_LEN_RING * 3 - kSatelliteBacklog) {
+			return;
+		}
+	}
+	std::array<uint8_t, 7> body{};
+	const auto put = [&body](int32_t at, int32_t value) {
+		body[at] = value >> 14 & 127;
+		body[at + 1] = value >> 7 & 127;
+		body[at + 2] = value & 127;
+	};
+	if (route != 0 && elsewhereNow) {
+		put(1, alignBy());
+		push(to, ALIGN, body.data(), body.size());
+	}
+	body[0] = route | jack.hpfNow << 2;
+	put(1, route != 0 ? jack.levelNow[0] : 0);
+	put(4, route != 0 ? jack.levelNow[1] : 0);
+	if (!push(to, JACK, body.data(), body.size())) {
+		return;
+	}
+	jack.told = true;
+	jack.route = route;
+	jack.hpf = jack.hpfNow;
+	jack.level = jack.levelNow;
+	jack.sentAt = now();
+}
+
+/// A track gives up its place: the next one there says its own
+PLACE_SDRAM_TEXT void leaveJack(Values const& to, Jack& jack) {
+	if (jack.route != 0) {
+		sendJack(to, jack, 0);
+	}
+	jack = {};
+}
+
+/// Whether our mix is to be without it. An audio track that listens to it needs it here
+[[gnu::always_inline]] inline bool leftOut(Jack const& jack, Output& owner) {
+	return jack.route != 0 && owner.getOutputRecordingThis() == nullptr;
+}
+
+/// The volume a track ends up with here, for a side. pan: its amplitude, of 2^30
+int32_t jackLevel(int32_t postFXVolume, int32_t postReverbVolume, int32_t pan) {
+	const int32_t volume = multiply_32x32_rshift32(postReverbVolume, postFXVolume) << 5;
+	return std::clamp<int32_t>(multiply_32x32_rshift32(volume, pan) >> 8, 0, (1 << 21) - 1);
+}
+
+/// Its two levels. mono: it goes to one side only, so its pan is nothing there
+PLACE_SDRAM_TEXT void setLevels(Jack& jack, uint8_t route, int32_t postFXVolume, int32_t postReverbVolume,
+                                int32_t pan) {
+	int32_t l, r;
+	if (route != 1 || !shouldDoPanning(pan, &l, &r)) {
+		l = r = 1 << 30;
+	}
+	jack.levelNow = {jackLevel(postFXVolume, postReverbVolume, l), jackLevel(postFXVolume, postReverbVolume, r)};
+}
+
+/// How much of the FM-1's sound to add in this render, from and to, when a track moves out or in. 1 is 2^15
+struct Fade {
+	int32_t at, step;
+};
+Fade fadeOf(bool was, bool is, int32_t n) {
+	return {was ? 0 : 1 << 30, (was == is) ? 0 : ((is ? -1 : 1) << 30) / n};
+}
+[[gnu::always_inline]] inline int32_t faded(int32_t sample, Fade& fade) {
+	const int32_t level = fade.at;
+	fade.at += fade.step;
+	return multiply_32x32_rshift32(sample, level) << 2;
+}
+
 PLACE_SDRAM_TEXT void release(Slot& slot) {
 	if (slot.owner == nullptr) {
 		return;
 	}
 	forgetEarly(&slot - slots);
 	push(slot, ALL_OFF, nullptr, 0);
+	if (satellite) {
+		leaveJack(slot, slot.jack);
+	}
 	if (satellite) {
 		flush();
 		const uint8_t track = &slot - slots;
@@ -1034,9 +1139,9 @@ PLACE_SDRAM_TEXT Wants wantsOf(SoundInstrument& sound, ParamManagerForTimeline* 
 		auto patch = sound.sources[0].drumPatch();
 		if (isRings(patch.engine())) { // Its strings lie over so many (ringsOscs() there)
 			const auto model = static_cast<rings::Model>(patch.get(Patch::RINGS_MODEL));
-			each = (model == rings::Model::MODAL || model == rings::Model::FM) ? 1
+			each = (model == rings::Model::MODAL || model == rings::Model::FM)            ? 1
 			       : (patch.get(Patch::RINGS_POLY) != 0 && model != rings::Model::STRING) ? 8
-			                                                                             : 6;
+			                                                                              : 6;
 		}
 	}
 	return {.kitRows = 0,
@@ -1355,7 +1460,8 @@ PLACE_SDRAM_TEXT void dropRow(Row& row) {
 	row = {};
 }
 
-/// A kit to a pair, its own or the one that's shared. As loud as it was, so it can be sounding. False: no room to say so
+/// A kit to a pair, its own or the one that's shared. As loud as it was, so it can be sounding. False: no room to say
+/// so
 PLACE_SDRAM_TEXT bool placeKit(KitLink& kit, uint8_t pair, bool together, int32_t volume) {
 	uint8_t body[6];
 	body[0] = pair | (together ? 16 : 0);
@@ -1385,7 +1491,7 @@ PLACE_SDRAM_TEXT bool placeKit(KitLink& kit, uint8_t pair, bool together, int32_
 PLACE_SDRAM_TEXT bool isPlain(Kit& owner, int32_t& volume) {
 	ParamManager* knobs = owner.getParamManager(currentSong);
 	return knobs != nullptr && knobs->containsAnyMainParamCollections() && owner.onlyVolume(*knobs, volume)
-	       && owner.getOutputRecordingThis() == nullptr
+	       && owner.getOutputRecordingThis() == nullptr && owner.satelliteOut == 0
 	       && !(deluge::usb_audio::routingToTrackBuses && owner.getUSBBus() != 0); // (that has only its own sound)
 }
 
@@ -1394,6 +1500,7 @@ PLACE_SDRAM_TEXT void releaseKit(KitLink& kit) {
 		return;
 	}
 	push(kit.all, ALL_OFF, nullptr, 0);
+	leaveJack(kit.all, kit.jack);
 	flush();
 	send(ROW, &kit.all.rowIndex, 1);
 	for (Row& row : rows) {
@@ -1718,8 +1825,8 @@ bool waitForAll = false; ///< And not before all the channels are clear, or they
 			placeKit(kit, pair, false, 0);
 		}
 	}
-	// Who comes in: whoever still fits, those on their way back first, then in the song's order. Tracks before kits, as a
-	// kit makes do with the rows they leave it
+	// Who comes in: whoever still fits, those on their way back first, then in the song's order. Tracks before kits, as
+	// a kit makes do with the rows they leave it
 	std::array<uint8_t, kMostComing> order;
 	int32_t coming = 0;
 	bool none = false;
@@ -1829,7 +1936,15 @@ bool waitForAll = false; ///< And not before all the channels are clear, or they
 	if (const uint8_t pair = freePair(&pairsLeft); pairsLeft == 1 && togetherPair == kNoPair) {
 		shareOne(pair);
 	}
+	for (Slot& slot : slots) { // (a track that isn't rendering says it here)
+		if (slot.owner != nullptr) {
+			sendJack(slot, slot.jack, slot.owner->satelliteOut);
+		}
+	}
 	for (KitLink& kit : kits) { // (in case one was lost: a kit in another's channels)
+		if (kit.owner != nullptr) {
+			sendJack(kit.all, kit.jack, kit.together ? 0 : kit.owner->satelliteOut);
+		}
 		if (kit.owner != nullptr && now() - kit.placedAt >= kPlaceAgain) {
 			placeKit(kit, kit.pair, kit.together, kit.volume);
 		}
@@ -2105,7 +2220,18 @@ namespace {
 	flush();
 	if (satellite) {
 		int32_t const* part = bribeSatPart(slot->place & (kOneChannel - 1), buffer.size());
-		if (part != nullptr) {
+		const bool out = leftOut(slot->jack, *slot->owner), was = std::exchange(slot->jack.away, out);
+		if (out && was) {}
+		else if (part != nullptr && out != was) {
+			Fade fade = fadeOf(was, out, buffer.size());
+			for (StereoSample& sample : buffer) {
+				Fade left = fade;
+				sample.l = add_saturate(sample.l, faded(part[0], left));
+				sample.r = add_saturate(sample.r, faded(part[1], fade));
+				part += BRIBE_SAT_STRIDE;
+			}
+		}
+		else if (part != nullptr) {
 			for (StereoSample& sample : buffer) { // At the level the voices have here
 				sample.l = add_saturate(sample.l, part[0]);
 				sample.r = add_saturate(sample.r, part[1]);
@@ -2152,12 +2278,64 @@ namespace {
 	}
 	lookOver(*slot, sound, paramManager);
 	flush();
+	const bool out = leftOut(slot->jack, *slot->owner), was = std::exchange(slot->jack.away, out);
+	if (out && was) {
+		return;
+	}
 	if (int32_t const* part = bribeSatPart(slot->place & (kOneChannel - 1), buffer.size())) {
+		if (out != was) {
+			Fade fade = fadeOf(was, out, buffer.size());
+			for (q31_t& sample : buffer) {
+				sample = add_saturate(sample, faded(*part, fade));
+				part += BRIBE_SAT_STRIDE;
+			}
+			return;
+		}
 		for (q31_t& sample : buffer) { // At the level the voices have here
 			sample = add_saturate(sample, *part);
 			part += BRIBE_SAT_STRIDE;
 		}
 	}
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT bool elsewhere(Sound const* sound) {
+	Slot const* slot = satellite ? slotOf(sound) : nullptr;
+	return slot != nullptr && slot->jack.away && isActive(*slot) && leftOut(slot->jack, *slot->owner);
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void renderElsewhere(Sound& sound, ParamManagerForTimeline* paramManager) {
+	lookOver(*slotOf(&sound), sound, paramManager);
+	flush();
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void jackLevels(Sound& sound, int32_t postFXVolume, int32_t postReverbVolume,
+                                                   int32_t pan, uint8_t hpf) {
+	Slot* slot = satellite ? slotOf(&sound) : nullptr;
+	if (slot == nullptr) {
+		return;
+	}
+	const uint8_t route = slot->owner->satelliteOut;
+	if (route == 0 && slot->jack.route == 0) {
+		return;
+	}
+	// (one in stereo has its pan already)
+	setLevels(slot->jack, route, postFXVolume, postReverbVolume, (slot->place & kOneChannel) != 0 ? pan : 0);
+	slot->jack.hpfNow = hpf;
+	sendJack(*slot, slot->jack, route);
+	flush();
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT bool kitOnJack(Kit const* owner) {
+	KitLink const* kit = linkOf(owner);
+	return kit != nullptr && !kit->together && (owner->satelliteOut | kit->jack.route) != 0 && linked();
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void kitJackLevels(Kit const* owner, int32_t postFXVolume, int32_t postReverbVolume,
+                                                      int32_t pan) {
+	KitLink& kit = *linkOf(owner);
+	setLevels(kit.jack, owner->satelliteOut, postFXVolume, postReverbVolume, pan);
+	sendJack(kit.all, kit.jack, owner->satelliteOut);
+	flush();
 }
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT void choke(Sound& sound) {
@@ -2200,8 +2378,8 @@ static KitLink const* rendering = nullptr; ///< The kit whose rows are rendering
 
 PLACE_SDRAM_TEXT bool rowElsewhere(SoundDrum const& sound) {
 	Row const* row = rowOf(&sound);
-	return row != nullptr && kits[row->kit].together && kits[row->kit].leftPair == kNoPair && rowActive(*row)
-	       && sound.voices().empty();
+	return row != nullptr && (kits[row->kit].together || kits[row->kit].jack.away) && kits[row->kit].leftPair == kNoPair
+	       && rowActive(*row) && sound.voices().empty();
 }
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT bool rowMayWait(SoundDrum const& sound, int32_t sideChainHitPending) {
@@ -2226,14 +2404,25 @@ PLACE_SDRAM_TEXT bool rowElsewhere(SoundDrum const& sound) {
 	if (Row* row = rowOf(&sound)) {
 		row->lfo = lfo;
 		row->params = paramManager;
-		row->levels = {postFXVolume, postReverbVolume, reverbSendAmount};
+		row->levels = {postFXVolume, postReverbVolume, (kits[row->kit].reverbAdjust != 0) ? reverbSendAmount : 0};
 	}
 }
 
 namespace {
 /// Adds a pair of the FM-1's channels, if there's anything in them
-PLACE_SDRAM_TEXT void addPair(uint8_t pair, std::span<StereoSample> buffer) {
-	if (pair == kNoPair) {
+PLACE_SDRAM_TEXT void addPair(uint8_t pair, std::span<StereoSample> buffer, Fade fade = {1 << 30, 0}) {
+	if (pair == kNoPair || (fade.at | fade.step) == 0) {
+		return;
+	}
+	if (fade.step != 0) {
+		if (int32_t const* part = bribeSatPart(2 * pair, buffer.size())) {
+			for (StereoSample& sample : buffer) {
+				Fade left = fade;
+				sample.l = add_saturate(sample.l, faded(part[0], left));
+				sample.r = add_saturate(sample.r, faded(part[1], fade));
+				part += BRIBE_SAT_STRIDE;
+			}
+		}
 		return;
 	}
 	if (int32_t const* part = bribeSatPart(2 * pair, buffer.size())) {
@@ -2252,6 +2441,9 @@ PLACE_SDRAM_TEXT void addPair(uint8_t pair, std::span<StereoSample> buffer) {
 	if (kit == nullptr) {
 		return false;
 	}
+	if (kit->owner->satelliteOut != 0) {
+		reverbAmountAdjust = 0; // (the reverb's ours)
+	}
 	if (kit->reverbAdjust != reverbAmountAdjust) {
 		kit->reverbAdjust = reverbAmountAdjust;
 		lookAtRows(); // Their sends go by it
@@ -2261,9 +2453,10 @@ PLACE_SDRAM_TEXT void addPair(uint8_t pair, std::span<StereoSample> buffer) {
 	}
 	syncKit(*kit);
 	// The FM-1's rows, mixed. (One that's just changed pairs: what's left in the other)
-	const bool own = !kit->together || kit->leftPair != kNoPair;
+	const bool out = !kit->together && leftOut(kit->jack, *kit->owner), was = std::exchange(kit->jack.away, out);
+	const bool own = (!kit->together && !(out && was)) || kit->leftPair != kNoPair;
 	if (!kit->together) {
-		addPair(kit->pair, buffer);
+		addPair(kit->pair, buffer, fadeOf(was, out, buffer.size()));
 	}
 	addPair(kit->leftPair, buffer);
 	// Their reverb sends are all the kits' together, and so is the reverb: whichever's here first adds them
@@ -2296,6 +2489,14 @@ PLACE_SDRAM_TEXT void timeMark() {
 		markOut = false;
 	}
 	if (now() - markSentAt >= kMarkPeriod && linked()) {
+		if (std::ranges::any_of(slots, [](Slot const& slot) { return slot.jack.route != 0; })
+		    || std::ranges::any_of(kits, [](KitLink const& kit) { return kit.jack.route != 0; })) {
+			const int32_t align = alignBy();
+			const std::array<uint8_t, 7> body{0, static_cast<uint8_t>(align >> 14 & 127),
+			                                  static_cast<uint8_t>(align >> 7 & 127),
+			                                  static_cast<uint8_t>(align & 127)};
+			push(slots[0], ALIGN, body.data(), body.size(), 100);
+		}
 		if (push(slots[0], MARK, nullptr, 0, 100)) {
 			markSentAt = now();
 			markOut = true;

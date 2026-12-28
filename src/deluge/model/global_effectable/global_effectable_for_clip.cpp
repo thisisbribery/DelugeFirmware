@@ -16,9 +16,9 @@
  */
 
 #include "model/global_effectable/global_effectable_for_clip.h"
-#include "dsp/block_ops.h"
 #include "definitions.h"
 #include "definitions_cxx.hpp"
+#include "dsp/block_ops.h"
 #include "dsp/granular/GranularProcessor.h"
 #include "dsp/stereo_sample.h"
 #include "gui/l10n/l10n.h"
@@ -29,6 +29,7 @@
 #include "model/global_effectable/output_stage_gain.h"
 #include "model/sample/sample_recorder.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/sound/share_link.h"
 #include <limits>
 #include <string.h>
 // #include <algorithm>
@@ -95,11 +96,43 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	const bool recording =
 	    recorder != nullptr && recorder->status < RecorderStatus::FINISHED_CAPTURING_BUT_STILL_WRITING;
 	bool resumed = false;
+	// The sidechain's
+	const auto postReverbVolumeNow = [&] {
+		int32_t volume = paramNeutralValues[params::GLOBAL_VOLUME_POST_REVERB_SEND];
+		if (unpatchedParams->getValue(params::UNPATCHED_SIDECHAIN_VOLUME) != std::numeric_limits<q31_t>::min()) {
+			if (sideChainHitPending != 0) {
+				sidechain.registerHit(sideChainHitPending);
+			}
+			int32_t sidechainOutput =
+			    sidechain.render(output.size(), unpatchedParams->getValue(params::UNPATCHED_SIDECHAIN_SHAPE));
+
+			int32_t positivePatchedValue =
+			    multiply_32x32_rshift32(sidechainOutput, getSidechainVolumeAmountAsPatchCableDepth(paramManagerForClip))
+			    + 536870912;
+
+			// This is tied to getParamNeutralValue(params::GLOBAL_VOLUME_POST_REVERB_SEND) returning 134217728
+			volume = (positivePatchedValue >> 15) * (positivePatchedValue >> 16);
+		}
+		return volume;
+	};
+	// A kit that comes out of the FM-1's own jack: its volume and pan are put on there
+	const bool onJack = outputType == OutputType::KIT && deluge::share::anyOwned
+	                    && deluge::share::kitOnJack(static_cast<Kit const*>(this));
+	const auto sendJackLevels = [&](int32_t postReverbVolume) {
+		const int32_t raised = volumeAdjustment + (volumeAdjustment >> kKitPostFXBaselineShift);
+		// (with its filters' own gain, which is there when they're off too)
+		deluge::share::kitJackLevels(static_cast<Kit const*>(this),
+		                             multiply_32x32_rshift32(raised, kFilterSetGainAdjust) << 1, postReverbVolume,
+		                             unpatchedParams->getValue(params::UNPATCHED_PAN) >> 1);
+	};
 	if (skippingRendering) {
 		if (!renderedNow && !recording) {
 			// Still nothing coming in and no tails: the chain would only turn silence into silence
 			renderedLastTime = false;
 			compressor.gainReduction = 0;
+			if (onJack) [[unlikely]] {
+				sendJackLevels(postReverbVolumeNow());
+			}
 			tickParamAutomation(modelStack, paramManagerForClip, output.size(), isClipActive);
 			return;
 		}
@@ -124,21 +157,9 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	int32_t pan = unpatchedParams->getValue(params::UNPATCHED_PAN) >> 1;
 
 	// Render sidechain
-	int32_t sidechainVolumeParam = unpatchedParams->getValue(params::UNPATCHED_SIDECHAIN_VOLUME);
-	int32_t postReverbVolume = paramNeutralValues[params::GLOBAL_VOLUME_POST_REVERB_SEND];
-	if (sidechainVolumeParam != std::numeric_limits<q31_t>::min()) {
-		if (sideChainHitPending != 0) {
-			sidechain.registerHit(sideChainHitPending);
-		}
-		int32_t sidechainOutput =
-		    sidechain.render(output.size(), unpatchedParams->getValue(params::UNPATCHED_SIDECHAIN_SHAPE));
-
-		int32_t positivePatchedValue =
-		    multiply_32x32_rshift32(sidechainOutput, getSidechainVolumeAmountAsPatchCableDepth(paramManagerForClip))
-		    + 536870912;
-
-		// This is tied to getParamNeutralValue(params::GLOBAL_VOLUME_POST_REVERB_SEND) returning 134217728
-		postReverbVolume = (positivePatchedValue >> 15) * (positivePatchedValue >> 16);
+	const int32_t postReverbVolume = postReverbVolumeNow();
+	if (onJack) [[unlikely]] {
+		sendJackLevels(postReverbVolume);
 	}
 	if (resumed) {
 		postReverbVolumeLastTime = postReverbVolume; // Its last value is from before skipping: don't ramp from it
@@ -163,7 +184,8 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 		}
 	}
 	else {
-		if (saturatorChannels[0].prevHardness >= 0.f) [[unlikely]] { // It was on: don't let it come back in from an old sample
+		if (saturatorChannels[0].prevHardness >= 0.f)
+		    [[unlikely]] { // It was on: don't let it come back in from an old sample
 			saturatorChannels.fill({});
 		}
 	}

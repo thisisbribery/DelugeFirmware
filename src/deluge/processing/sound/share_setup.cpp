@@ -139,7 +139,8 @@ PLACE_SDRAM_TEXT bool isStock(Sound& sound, ParamManagerForTimeline* paramManage
 		}
 		Source const& source = sound.sources[s];
 		if (stockWave(source.oscType) == 127
-		    || (source.oscType == OscType::DX7 && (sound.synthMode == SynthMode::RINGMOD || source.dxPatch == nullptr))) {
+		    || (source.oscType == OscType::DX7
+		        && (sound.synthMode == SynthMode::RINGMOD || source.dxPatch == nullptr))) {
 			return false;
 		}
 		dxs += source.oscType == OscType::DX7;
@@ -187,10 +188,9 @@ static_assert(dsp::drum_synth::kDrumControlParams[0] == params::LOCAL_MODULATOR_
 /// voice, filters, level, pan and reverb send are the whole of it
 PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramManager) {
 	using namespace deluge::dsp::drum_synth;
-	if (!hasVoices(sound, paramManager) || sound.numUnison != 1
-	    || sound.modFXType_ != ModFXType::NONE || sound.hasBassAdjusted(paramManager)
-	    || sound.hasTrebleAdjusted(paramManager) || sound.isBitcrushingEnabled(paramManager)
-	    || sound.isSRREnabled(paramManager)) {
+	if (!hasVoices(sound, paramManager) || sound.numUnison != 1 || sound.modFXType_ != ModFXType::NONE
+	    || sound.hasBassAdjusted(paramManager) || sound.hasTrebleAdjusted(paramManager)
+	    || sound.isBitcrushingEnabled(paramManager) || sound.isSRREnabled(paramManager)) {
 		return false;
 	}
 	if (isStock(sound, paramManager) && sound.polyphonic == PolyphonyMode::POLY) {
@@ -312,8 +312,10 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 	}
 	else if (stock) {
 		const bool fm = sound.synthMode == SynthMode::FM;
-		*out++ = (fm ? 1 : sound.synthMode == SynthMode::RINGMOD ? 2 : 0) | (sound.oscillatorSync ? 4 : 0)
-		         | (sound.modulator1ToModulator0 ? 8 : 0);
+		*out++ = (fm                                      ? 1
+		          : sound.synthMode == SynthMode::RINGMOD ? 2
+		                                                  : 0)
+		         | (sound.oscillatorSync ? 4 : 0) | (sound.modulator1ToModulator0 ? 8 : 0);
 		for (int32_t s = 0; s < kNumSources; s++) {
 			Source const& source = sound.sources[s];
 			const bool unusedDx = source.oscType == OscType::DX7 && !isSourceUsed(sound, paramManager, s);
@@ -326,7 +328,9 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 			         : chip   ? source.chipModel | (source.chipVolSteps << 3)
 			                  : 0;
 			*out++ = sawStack ? std::min<uint8_t>(source.bsWidth, 127) : chip ? source.chipMacro : 0;
-			*out++ = sawStack ? std::min<uint8_t>(source.bsSub, 127) : chip ? std::min<uint8_t>(source.chipSpeed, 127) : 0;
+			*out++ = sawStack ? std::min<uint8_t>(source.bsSub, 127)
+			         : chip   ? std::min<uint8_t>(source.chipSpeed, 127)
+			                  : 0;
 			*out++ = sawStack ? source.bsSubSquare : 0;
 			out = put32(out, sound.oscRetriggerPhase[s]);
 		}
@@ -378,7 +382,8 @@ PLACE_SDRAM_TEXT int32_t writeSetup(Sound& sound, ParamManagerForTimeline* param
 		return 0;
 	}
 	PatchedParamSet* patched = paramManager->getPatchedParamSet();
-	any = any || sound.saturation.drive != 0.f || isStock(sound, paramManager) || !deluge::dsp::drum_synth::isBruno106(sound.sources[0].drumPatch().engine())
+	any = any || sound.saturation.drive != 0.f || isStock(sound, paramManager)
+	      || !deluge::dsp::drum_synth::isBruno106(sound.sources[0].drumPatch().engine())
 	      || (sound.lpfMode != FilterMode::BRUNO106 && sound.lpfMode != FilterMode::OFF)
 	      || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ);
 	for (int32_t p : {params::LOCAL_VOICE_FEEDBACK, params::LOCAL_HPF_FREQ, params::LOCAL_HPF_MORPH}) {
@@ -411,6 +416,7 @@ PLACE_SDRAM_TEXT int32_t write303Setup(Sound& sound, ParamManagerForTimeline* pa
 	         | (sound.tb303V2 ? 8 : 0);
 	*out++ = sound.tb303Oversampling;
 	out = put32(out, static_cast<int32_t>(sound.tb303Pitch(paramManager) * 65536.f));
+	*out++ = (sound.saturation.drive != 0.f) ? util::to_underlying(sound.saturation.type) + 1 : 0;
 	return out - start;
 }
 

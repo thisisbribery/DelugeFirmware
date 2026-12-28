@@ -2809,8 +2809,8 @@ void Sound::reassessRenderSkippingStatus(ModelStackWithSoundFlags* modelStack, b
 	// A note still waiting for a voice doesn't need us rendering: DeferredNoteOns starts it, and the new voice takes us
 	// out of render-skipping
 	bool skippingStatusNow =
-	    (voices_.empty() && !tb303Sounding() && !deluge::share::sounding(this)
-	     && (delay.repeatsUntilAbandon == 0u) && !stutterer.isStuttering(this)
+	    (voices_.empty() && !tb303Sounding() && !deluge::share::sounding(this) && (delay.repeatsUntilAbandon == 0u)
+	     && !stutterer.isStuttering(this)
 	     && ((arpSettings == nullptr) || !getArp()->hasAnyInputNotesActive() || arpSettings->mode == ArpMode::OFF));
 
 	if (skippingStatusNow != skippingRendering) {
@@ -3285,7 +3285,8 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	// A row of the FM-1's kit (share_link.h): the voice, level, pan and reverb send are there, and the kit adds the
 	// mix. Only its levels are wanted here. (Voices from before it went there finish here first)
 	if (deluge::share::anyOwned && voices_.empty() && isDrum() && deluge::share::active(this)) [[unlikely]] {
-		const int32_t postReverbVolume = paramFinalValues[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL];
+		const int32_t postReverbVolume =
+		    paramFinalValues[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL];
 		deluge::share::rowRender(*this, paramManager,
 		                         paramFinalValues[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL],
 		                         postReverbVolume, reverbSendAmount,
@@ -3365,15 +3366,38 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	uint32_t timePerTickInverse = playbackHandler.getTimePerInternalTickInverse(true);
 	// The 303 renders mono, in place of the voices
 	bool renderingTb303 = synthMode == SynthMode::TB303 && tb303Sounding();
-	bool anyVoicesActive =
-	    !voices_.empty() || renderingTb303 || (shared && deluge::share::sounding(this));
-	delay.setupWorkingState(delayWorkingState, timePerTickInverse, anyVoicesActive);
+	bool anyVoicesActive = !voices_.empty() || renderingTb303 || (shared && deluge::share::sounding(this));
+	// (one that comes out of the FM-1's own jack: the effects here have only what's ours of it)
+	const bool elsewhere = shared && deluge::share::elsewhere(this);
+	const bool heardHere = anyVoicesActive && (!elsewhere || !voices_.empty() || renderingTb303);
+	if (shared) [[unlikely]] {
+		deluge::share::jackLevels(*this, paramFinalValues[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL],
+		                          paramFinalValues[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL],
+		                          paramManager->getPatchedParamSet()->getValue(params::LOCAL_PAN) >> 1,
+		                          static_cast<uint8_t>(brunoHpfNow(paramManager)));
+	}
+	delay.setupWorkingState(delayWorkingState, timePerTickInverse, heardHere);
+	if (elsewhere && !heardHere && !delayWorkingState.doDelay && modFXType_ != ModFXType::GRAIN && recorder == nullptr
+	    && !stutterer.isStuttering(this)) [[unlikely]] {
+		// Nothing of it is for this output
+		deluge::share::renderElsewhere(*this, paramManager);
+		if (EngineFxState* fx = engineFx_.get()) {
+			fx->brunoHpf.idle();
+		}
+		postReverbVolumeLastTime = paramFinalValues[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL];
+		sourcesChanged = 0;
+		expressionSourcesChangedAtSynthLevel.reset();
+		if (!anyVoicesActive) {
+			reassessRenderSkippingStatus(modelStackWithSoundFlags);
+		}
+		doParamLPF(output.size(), modelStackWithSoundFlags);
+		return;
+	}
 	delayWorkingState.analog_saturation = 8;
 
 	// Render each voice into a local buffer here
 	const bool sharedMono = shared && deluge::share::mono(this); // (an FM-1's, on one channel: panned here)
-	bool voice_rendered_in_stereo =
-	    !renderingTb303 && !sharedMono && renderingVoicesInStereo(modelStackWithSoundFlags);
+	bool voice_rendered_in_stereo = !renderingTb303 && !sharedMono && renderingVoicesInStereo(modelStackWithSoundFlags);
 
 	memset(sound_memory, 0, output.size() * sizeof(q31_t) * (voice_rendered_in_stereo ? 2 : 1));
 
@@ -3429,9 +3453,6 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 
 		if (sharedMono) [[unlikely]] {
 			deluge::share::renderMono(*this, paramManager, sound_mono);
-			if (synthMode == SynthMode::TB303) {
-				saturateEngine(sound_mono);
-			}
 		}
 
 		// We know that nothing's patched to pan, so can read it in this very basic way.
@@ -3519,7 +3540,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 
 	processSRRAndBitcrushing(sound_stereo, &postFXVolume, paramManager);
 	processFX(sound_stereo, modFXType_, modFXRate, modFXDepth, delayWorkingState, &postFXVolume, paramManager,
-	          anyVoicesActive, reverbSendAmount >> 1);
+	          heardHere, reverbSendAmount >> 1);
 	processStutter(sound_stereo, paramManager);
 
 	// The analogue Bribe engines come out 4 to 6 dB over the stock synth with everything up, so they'd clip the codec

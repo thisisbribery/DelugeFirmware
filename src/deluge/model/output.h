@@ -95,9 +95,12 @@ public:
 
 	/// LINK: a knob or menu change in one of this track's clips moves the same setting in all its clips (Bribeluge)
 	bool linkClips = false;
-	/// SATELLITE: an FM-1 that's plugged in plays this track, if it can and has a place for it (Bribeluge, share_link.h).
-	/// Set through deluge::share::setSatellite(), but for loading and swapping presets
+	/// SATELLITE: an FM-1 that's plugged in plays this track, if it can and has a place for it (Bribeluge,
+	/// share_link.h). Set through deluge::share::setSatellite(), but for loading and swapping presets
 	bool satellite = false;
+	/// While the FM-1 plays it, where it comes out: 0 our main outs, else the FM-1's own jack, both sides (1), left (2,
+	/// "out 3") or right (3, "out 4")
+	uint8_t satelliteOut = 0;
 
 	String name; // Contains the display name as the user sees it.
 	             // E.g. on numeric Deluge, SYNT000 will be just "0". Definitely no leading zeros, so not "000".

@@ -75,12 +75,24 @@ void render(Sound& sound, ParamManagerForTimeline* params, std::span<StereoSampl
 bool mono(Sound const* sound);
 void renderMono(Sound& sound, ParamManagerForTimeline* params, std::span<q31_t> buffer);
 
+// Output::satelliteOut: tracks that come out of the FM-1's own jack. Its voices, volume and pan do; our effects can't
+/// Whether nothing the FM-1 plays of this sound is for our own mix
+bool elsewhere(Sound const* sound);
+/// For one that's elsewhere(), in place of render() or renderMono(): sends what's changed on its knobs
+void renderElsewhere(Sound& sound, ParamManagerForTimeline* params);
+/// Its volume, as it'd have it here, its pan and BRUNO106's HPF, which the FM-1 puts on it then
+void jackLevels(Sound& sound, int32_t postFXVolume, int32_t postReverbVolume, int32_t pan, uint8_t hpf);
+/// Whether a kit has to work out its volume for that, and the volume
+bool kitOnJack(Kit const* kit);
+void kitJackLevels(Kit const* kit, int32_t postFXVolume, int32_t postReverbVolume, int32_t pan);
+
 // The FM-1's kits: up to 32 drum voice rows of up to ten, played and mixed there
 /// A row of it is choked (SoundDrum::choke())
 void choke(Sound& sound);
 /// Before a kit's rows render
 void kitBegins(Kit const* kit);
-/// Whether there's nothing of a row's in the kit's own buffer: it sounds with the FM-1's other plain kits (addTogether())
+/// Whether there's nothing of a row's in the kit's own buffer: it sounds with the FM-1's other plain kits
+/// (addTogether())
 bool rowElsewhere(SoundDrum const& sound);
 /// After the song's tracks: adds the kits the FM-1 has mixed into one
 void addTogether(std::span<StereoSample> song);
