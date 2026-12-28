@@ -20,6 +20,10 @@
 #include "gui/ui_timer_manager.h"
 #include "string.h"
 
+namespace deluge::hid::display {
+void putDot(uint8_t* destination, uint8_t drawDot); // seven_segment.cpp
+}
+
 NumericLayerScrollingText::NumericLayerScrollingText(uint8_t fixedDot_) : NumericLayer(fixedDot_) {
 	currentDirection = 1;
 	currentPos = 0;
@@ -51,6 +55,7 @@ void NumericLayerScrollingText::render(uint8_t* returnSegments) {
 			returnSegments[i] = 0;
 		}
 	}
+	deluge::hid::display::putDot(returnSegments, fixedDot); // stays where it is while the text moves
 }
 
 bool NumericLayerScrollingText::callBack() {

@@ -1650,7 +1650,7 @@ void SoundEditor::showShortcutName(int32_t x, int32_t y) {
 	const size_t length = std::min(title.size(), sizeof(name) - 1);
 	memcpy(name, title.data(), length);
 	name[length] = 0;
-	display->setScrollingText(name, 0, 400);
+	display->setScrollingText(name, 0, 400, -1, getCurrentMenuItem()->shouldDrawDotOnName());
 	namedShortcutX = x;
 	namedShortcutY = y;
 }

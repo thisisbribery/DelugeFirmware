@@ -124,6 +124,8 @@ uint8_t letterSegments[] = {
     0x6D,
 };
 
+void putDot(uint8_t* destination, uint8_t drawDot);
+
 void SevenSegment::setTopLayer(NumericLayer* newTopLayer) {
 	newTopLayer->next = topLayer;
 	topLayer = newTopLayer;
@@ -300,7 +302,7 @@ void SevenSegment::blinkThenScroll(std::string_view flashText, std::string_view 
 		setText(flashText, false, drawDot, blinkWhenShort);
 		return;
 	}
-	auto* scrolling = new (layerSpace) NumericLayerScrollingText(255);
+	auto* scrolling = new (layerSpace) NumericLayerScrollingText(drawDot);
 	HIDSysex::companionCopyText(scrolling->companionText, scrollText, scrolling->companionString);
 	scrolling->length = encodeText(scrollText, scrolling->text, false, {}, false);
 
@@ -322,8 +324,11 @@ void SevenSegment::blinkThenScroll(std::string_view flashText, std::string_view 
 		return;
 	}
 
-	// Blink the short name first, so it reads at once like a stock menu name (with its dot)
-	setText(flashText, false, drawDot, true);
+	// Blink the short name first, so it reads at once like a stock menu name. Its dot (it's on) doesn't blink: it stays
+	// lit through the flashes and the scroll
+	uint8_t steadyDot[kNumericDisplayLength] = {0};
+	putDot(steadyDot, drawDot);
+	setText(flashText, false, drawDot, true, steadyDot);
 
 	NumericLayer* blinking = topLayer;
 	while (blinking && blinking->next) {
@@ -441,19 +446,6 @@ void putDot(uint8_t* destination, uint8_t drawDot) {
 		for (int32_t i = 0; i < kNumericDisplayLength; i++) {
 			if ((drawDot >> (kNumericDisplayLength - 1 - i)) & 1) {
 				destination[i] |= 128;
-			}
-		}
-	}
-}
-
-void clearDot(uint8_t* destination, uint8_t drawDot) {
-	if (drawDot < kNumericDisplayLength) {
-		destination[drawDot] &= ~128;
-	}
-	else if ((drawDot & 0b11110000) == 0b10000000) {
-		for (int32_t i = 0; i < kNumericDisplayLength; i++) {
-			if ((drawDot >> (kNumericDisplayLength - 1 - i)) & 1) {
-				destination[i] &= ~128;
 			}
 		}
 	}
@@ -764,13 +756,6 @@ void SevenSegment::render() {
 	layer->render(segments.data());
 	lastDisplay_ = segments;
 
-	// In most cases dots are already encoded, but if we have scrolling
-	// text with dots in fixed screen positions, we need to put them in
-	// here, and take them out afterwards.
-	if (layer->fixedDot != 255) {
-		putDot(segments.data(), layer->fixedDot);
-	}
-
 	if (have_oled_screen) {
 		OLED::renderEmulated7Seg(segments);
 	}
@@ -779,10 +764,6 @@ void SevenSegment::render() {
 	}
 	shadow_oled::markDirty();
 	HIDSysex::sendDisplayIfChanged();
-
-	if (layer->fixedDot != 255) {
-		clearDot(segments.data(), layer->fixedDot);
-	}
 }
 
 // Call this to make the loading animation happen
