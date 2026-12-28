@@ -40,7 +40,7 @@ public:
 		Kind kind;
 		::SynthMode mode;
 		dsp::drum_synth::Engine engine;
-		uint8_t variant; ///< DXIA / DIIA variant
+		uint8_t variant; ///< DXIA / DIIA variant, or 1 for 303 V2
 		l10n::String name;
 	};
 
@@ -57,7 +57,7 @@ public:
 			                          && (!dsp::drum_synth::isRings(e.engine)
 			                              || e.variant == source.drumPatch().get(dsp::drum_synth::Patch::RINGS_MODEL)))
 			                   : (sound.synthMode == ::SynthMode::TB303)
-			                       ? e.kind == Entry::Kind::TB303
+			                       ? (e.kind == Entry::Kind::TB303 && e.variant == (sound.tb303V2 ? 1 : 0))
 			                       : (e.kind == Entry::Kind::MODE && e.mode == sound.synthMode);
 			if (match) {
 				this->setValue(static_cast<int32_t>(i));
@@ -77,6 +77,8 @@ public:
 			break;
 		case Entry::Kind::TB303:
 			drum_synth::leaveDrumSynth();
+			// Between the two 303s only the voice changes: every knob, switch and the line stay
+			sound.setTb303V2(e.variant == 1);
 			setSynthMode(::SynthMode::TB303);
 			break;
 		case Entry::Kind::MODE: {
@@ -106,6 +108,16 @@ public:
 		return options;
 	}
 
+	/// OLED's column cuts a name to four letters, which would call both 303s "303"
+	void getShortOption(StringBuf& opt) override {
+		Sound* sound = soundEditor.currentSound;
+		if (sound->isTb303() && sound->tb303V2) {
+			opt.append("303V2");
+			return;
+		}
+		Selection::getShortOption(opt);
+	}
+
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		// DX7 sounds have their own engine menu
 		Sound* sound = static_cast<Sound*>(modControllable);
@@ -125,6 +137,7 @@ public:
 		    {K::MODE, ::SynthMode::RINGMOD, Engine::DRUM, 0, STRING_FOR_RINGMOD},
 		};
 		if (!kitRow) {
+			list.push_back({K::TB303, ::SynthMode::TB303, Engine::DRUM, 1, STRING_FOR_TB303_V2});
 			list.push_back({K::TB303, ::SynthMode::TB303, Engine::DRUM, 0, STRING_FOR_TB303});
 		}
 		// RINGS, one entry per model. Moving between them keeps the knobs, as Rings' model button does.

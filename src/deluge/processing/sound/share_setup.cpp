@@ -277,7 +277,7 @@ PLACE_SDRAM_TEXT int32_t writeRowSetup(Sound& sound, ParamManagerForTimeline* pa
 
 PLACE_SDRAM_TEXT int32_t write303Setup(Sound& sound, ParamManagerForTimeline* paramManager, uint8_t generation,
                                        uint8_t* out) {
-	if (sound.synthMode != SynthMode::TB303) {
+	if (sound.synthMode != SynthMode::TB303 || sound.tb303V2) { // (the FM-1 has the first 303 only)
 		return 0;
 	}
 	uint8_t* const start = out;

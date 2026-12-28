@@ -4149,7 +4149,13 @@ int32_t InstrumentClip::getGateLength(Note* note) const {
 	if (monoGatePercent >= 100 || !isMono() || isMonoSlide(note->getLift())) {
 		return note->length;
 	}
-	return std::max<int32_t>(1, (int64_t)note->length * monoGatePercent / 100);
+	// 303 V2: the gap is a part of the last step, as a 303's gate falls partway through it, so a tied note holds
+	int32_t gated = note->length;
+	if (output->type == OutputType::SYNTH && static_cast<SoundInstrument*>(output)->isTb303()
+	    && static_cast<SoundInstrument*>(output)->tb303V2) {
+		gated = std::min<int32_t>(gated, currentSong->getSixteenthNoteLength());
+	}
+	return std::max<int32_t>(1, note->length - gated + (int64_t)gated * monoGatePercent / 100);
 }
 
 bool InstrumentClip::deferMonoSlideOff(NoteRow* noteRow, int32_t noteRowId, int32_t noteCode) {

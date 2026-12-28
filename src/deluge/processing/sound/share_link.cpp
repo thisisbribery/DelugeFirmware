@@ -393,7 +393,7 @@ bool anyHeld(Slot const& slot) {
 /// The files a sound plays are on our card, so it has to play them
 PLACE_SDRAM_TEXT bool shareable(Sound const& sound) {
 	if (sound.synthMode == SynthMode::TB303) {
-		return true;
+		return !sound.tb303V2; // (nobody else has 303 V2 yet)
 	}
 	for (Source const& source : sound.sources) {
 		switch (source.oscType) {

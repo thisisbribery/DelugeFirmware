@@ -29,3 +29,9 @@ From v1.19, **SETTINGS > DEFAULTS > UI > CLIP TYPE > SYNTH INSTRUMENT** (**SYNT*
 In the **SHIFT + SYNTH** picker, each type's category list (LEAD, BASS, PAD, MISC...) starts with **INIT**: the sound the audition pads play while that type is highlighted, the engine as it starts up. Highlight **INIT** to hear it (on the track's own type, the track's own synth plays until then), and press **SELECT** or **SYNTH** to keep it. It's named after the type, numbered from 1 (**BRUNO106_1**, then **BRUNO106_2** if that name is taken on the card or in the song), and saves into the type's folder. A `SYNTHS/INIT/<TYPE>.XML` on the card replaces the built-in one, highlighted and kept alike. The cursor opens on a category as before, so **SELECT, SELECT** still goes straight to the presets.
 
 BRIBERSAW's and CHIP's INIT get the gold knobs their presets have: SHAPE and portamento on the Custom 1 pair, SHIFT (SYNC on CHIP) and DETUNE (WAVE on CHIP) on Custom 2 / Custom 3.
+
+## 303 V2 (v1.81)
+
+A second voice for the 303, beside the first: the same knobs, pads, menus and Shikaka Piranha, with accents that build on each other and spill into the next notes, thinner bass and more squeal as **Resonance** goes up, a square that changes shape with the pitch, a short accent decay that doesn't follow **Decay**, and some of the level made up as the cutoff closes. It's listed just before the 303 in **SHIFT + SYNTH**, **SYNTH MODE** and **SYNTH INSTRUMENT**, and its presets are in `SYNTHS/303 V2`. In **SYNTH MODE**, moving between the two keeps every knob, switch and note.
+
+The sound saves as a 303 with `tb303V2="1"`, so firmware without V2 plays it as the 303. The 303 itself, and every song saved with it, is unchanged. The order on screen is `kSynthPickerOrder`; the default synth instrument saves a type's place in `kSynthInstruments`, so new types go at the end of that table.

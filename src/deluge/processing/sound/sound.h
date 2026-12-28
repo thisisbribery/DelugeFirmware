@@ -121,6 +121,9 @@ constexpr int32_t kTb303TrackingParam = deluge::modulation::params::LOCAL_OSC_A_
 constexpr int32_t kTb303FilterFmParam = deluge::modulation::params::LOCAL_OSC_B_PHASE_WIDTH;
 // The Devil Fish range's cutoff knob, in Hz: lower than the 303's, and up to 5 kHz
 constexpr float kTb303FishCutoffMin = 100.f;
+// 303 V2: an accented note's filter decay with ACC DECAY centred, and a fresh one's slide, in ms
+constexpr float kTb303V2AccentDecay = 71.f;
+constexpr float kTb303V2Slide = 22.f;
 constexpr float kTb303FishCutoffMax = 5000.f;
 
 class Sound : public ModControllableAudio, public virtual Voiced {
@@ -450,6 +453,11 @@ public:
 	bool tb303FishRange = false;
 	// How many times over the 303 runs per output sample: 4 (Open303's, and every 303 saved before), 2 or 1
 	uint8_t tb303Oversampling = 2;
+	/// 303 V2: the same knobs and switches on the engine's second voice. Set it with setTb303V2(), which makes what it
+	/// needs, before the synth mode if it isn't a 303 yet.
+	bool tb303V2 = false;
+	/// Call from outside the audio routine
+	void setTb303V2(bool v2);
 	/// The Devil Fish's 303 params, put back to their defaults (leaving 303 mode, so a soft attack doesn't become
 	/// noise)
 	static void clearTb303FishParams(ParamManager* paramManager);
@@ -496,6 +504,7 @@ private:
 			int32_t cutoffKnob, decayKnob, accentDecayKnob, slideKnob, ampDecayKnob, softAttackKnob;
 			float cutoff, decay, accentDecay, slideTime, ampDecay, ampSustain, softAttack;
 			bool fishRange;
+			bool v2;
 			bool valid = false;
 		} tb303Mapping;
 		/// The soft ceiling on the analogue Bribe engines (dsp/soft_ceiling.h), and on what their compressor puts back

@@ -23,6 +23,8 @@ add_dependencies(deluge deluge_menus)
 # image past a certain size (checked at the end of the linker script). The UI timer runs on every pass of the main loop, so it isn't.
 file(GLOB_RECURSE deluge_gui_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/gui/*.cpp)
 list(FILTER deluge_gui_SOURCES EXCLUDE REGEX .*/ui_timer_manager.cpp)
+# What Glass is sent, too: big, and no sound in it
+list(APPEND deluge_gui_SOURCES ${CMAKE_CURRENT_LIST_DIR}/hid/hid_sysex.cpp)
 set_source_files_properties(${deluge_gui_SOURCES} TARGET_DIRECTORY deluge PROPERTIES COMPILE_OPTIONS "-Os")
 # Linked last: of a function in a header (the reverbs, AutoParam...) the linker keeps the first copy it meets, and that has
 # to be one built for speed.

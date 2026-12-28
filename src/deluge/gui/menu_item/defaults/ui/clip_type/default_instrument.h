@@ -37,17 +37,25 @@ public:
 	}
 };
 
-/// Which of the SHIFT + SYNTH instruments a new synth track starts as, or Off (stock). Option n is instrument n - 1.
+/// Which of the SHIFT + SYNTH instruments a new synth track starts as, or Off (stock). Option n is the picker's n - 1th
+/// (kSynthPickerOrder); the setting saved is 1 + the type's place in kSynthInstruments.
 class DefaultSynthInstrument final : public Selection {
 public:
 	using Selection::Selection;
-	void readCurrentValue() override { this->setValue(FlashStorage::defaultSynthInstrument); }
-	void writeCurrentValue() override { FlashStorage::defaultSynthInstrument = this->getValue(); }
+	void readCurrentValue() override {
+		const uint8_t setting = FlashStorage::defaultSynthInstrument;
+		this->setValue(setting == 0 ? 0 : 1 + static_cast<int32_t>(synth_instruments::pickerPlaceOf(setting - 1)));
+	}
+	void writeCurrentValue() override {
+		const int32_t option = this->getValue();
+		FlashStorage::defaultSynthInstrument = option == 0 ? 0 : 1 + synth_instruments::kSynthPickerOrder[option - 1];
+	}
 	deluge::vector<std::string_view> getOptions(OptType optType) override {
 		(void)optType;
 		deluge::vector<std::string_view> options{l10n::getView(l10n::String::STRING_FOR_OFF)};
 		for (size_t i = 0; i < synth_instruments::kNumDefaultSynthInstruments; i++) {
-			options.push_back(l10n::getView(synth_instruments::kSynthInstruments[i].name));
+			options.push_back(
+			    l10n::getView(synth_instruments::kSynthInstruments[synth_instruments::kSynthPickerOrder[i]].name));
 		}
 		return options;
 	}

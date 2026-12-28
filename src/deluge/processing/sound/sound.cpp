@@ -1805,6 +1805,10 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 		tb303Oversampling = (oversampling >= 2) ? 2 : 1; // test1's 4x plays at 2x
 		reader.exitTag("tb303Oversample");
 	}
+	else if (!strcmp(tagName, "tb303V2")) {
+		setTb303V2(reader.readTagOrAttributeValueInt() != 0);
+		reader.exitTag("tb303V2");
+	}
 
 	else if (!strcmp(tagName, "polyphonic")) {
 		polyphonic = stringToPolyphonyMode(reader.readTagOrAttributeValue());
@@ -4156,8 +4160,15 @@ void Sound::setSynthMode(SynthMode value, Song* song) {
 	setupPatchingForAllParamManagers(song);
 }
 
+void Sound::setTb303V2(bool v2) {
+	if (v2) {
+		deluge::dsp::tb303::wavetables::ensureBuilt(true);
+	}
+	tb303V2 = v2;
+}
+
 bool Sound::ensureTb303() {
-	deluge::dsp::tb303::wavetables::ensureBuilt();
+	deluge::dsp::tb303::wavetables::ensureBuilt(tb303V2);
 	if (!tb303_) {
 		try {
 			tb303_ = std::make_unique<deluge::dsp::tb303::Open303>();
@@ -4215,6 +4226,15 @@ void Sound::setupTb303Defaults(ParamManager* paramManager) {
 	set(kTb303SlideParam, tb303ExpKnobPosition(60.f, kTb303SlideMin, kTb303SlideMax));
 	set(kTb303DriveParam, 0.f);
 	set(kTb303AmpDecayParam, 0.5f);
+	if (tb303V2) {
+		// Snappier: the filter lower, more envelope over a shorter decay, and the 303's own slide
+		set(params::LOCAL_LPF_FREQ, tb303ExpKnobPosition(400.f, kTb303CutoffMin, kTb303CutoffMax));
+		set(params::LOCAL_LPF_RESONANCE, 0.7f);
+		set(kTb303EnvModParam, 0.55f);
+		set(kTb303DecayParam, tb303DecayPosition(170.f));
+		set(kTb303AccentParam, 0.7f);
+		set(kTb303SlideParam, tb303ExpKnobPosition(kTb303V2Slide, kTb303SlideMin, kTb303SlideMax));
+	}
 	tb303FilterMode = deluge::dsp::tb303::FilterMode::DIRT;
 	// The Devil Fish's, all on the stock 303
 	clearTb303FishParams(paramManager);
@@ -4265,7 +4285,7 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 	    static_cast<int32_t>(tb303FilterMode) | static_cast<int32_t>(tb303Muffler) << 4
 	        | static_cast<int32_t>(tb303Sweep) << 8 | static_cast<int32_t>(tb303AccentSweep) << 12
 	        | static_cast<int32_t>(tb303HiReso) << 13 | static_cast<int32_t>(tb303FishRange) << 14
-	        | static_cast<int32_t>(tb303Oversampling) << 16};
+	        | static_cast<int32_t>(tb303Oversampling) << 16 | static_cast<int32_t>(tb303V2) << 18};
 	if (tb303_->moved(raw)) [[unlikely]] {
 		updateTb303Controls(patchedParams, sceneShift);
 	}
@@ -4298,12 +4318,15 @@ void Sound::updateTb303Controls(PatchedParamSet* patchedParams, int32_t sceneShi
 		map.cutoffKnob = cutoffValue;
 		map.fishRange = tb303FishRange;
 	}
-	if (remap || decayValue != map.decayKnob || accentDecayValue != map.accentDecayKnob) [[unlikely]] {
+	if (remap || decayValue != map.decayKnob || accentDecayValue != map.accentDecayKnob || tb303V2 != map.v2)
+	    [[unlikely]] {
 		map.decay = tb303Decay(tb303Knob(patchedParams, kTb303DecayParam));
-		// The Devil Fish. Accent decay: the 303's half of Decay at the knob's centre, an eighth of that to 8 times it.
-		map.accentDecay =
-		    std::clamp(0.5f * map.decay * std::exp2(6.f * (tb303Knob(patchedParams, kTb303AccentDecayParam) - 0.5f)),
-		               10.f, 3000.f);
+		// The Devil Fish. Accent decay: the 303's half of Decay at the knob's centre (on a V2 a fixed time, wherever
+		// Decay is), an eighth of that to 8 times it.
+		map.accentDecay = std::clamp((tb303V2 ? kTb303V2AccentDecay : 0.5f * map.decay)
+		                                 * std::exp2(6.f * (tb303Knob(patchedParams, kTb303AccentDecayParam) - 0.5f)),
+		                             10.f, 3000.f);
+		map.v2 = tb303V2;
 		map.decayKnob = decayValue;
 		map.accentDecayKnob = accentDecayValue;
 	}
@@ -4351,6 +4374,7 @@ void Sound::updateTb303Controls(PatchedParamSet* patchedParams, int32_t sceneShi
 	controls.hiResonance = tb303HiReso;
 	controls.fishRange = tb303FishRange;
 	controls.oversampling = tb303Oversampling;
+	controls.v2 = tb303V2;
 	tb303_->setControls(controls);
 	const float scenePitch = (float)sceneShift * (12.f / 536870912.f);
 	tb303_->setPitchOffset((float)transpose + (float)cents * 0.01f + scenePitch);
@@ -5655,6 +5679,10 @@ void Sound::writeToFile(Serializer& writer, bool savingSong, ParamManager* param
 		writer.writeAttribute("tb303HiReso", tb303HiReso ? 1 : 0);
 		writer.writeAttribute("tb303Shik", tb303FishRange ? 1 : 0);
 		writer.writeAttribute("tb303Oversample", tb303Oversampling);
+		// Only on a V2, so every 303 saves as before. Firmware without V2 plays its file as a 303.
+		if (tb303V2) {
+			writer.writeAttribute("tb303V2", 1);
+		}
 	}
 
 	if (transpose != 0) {
