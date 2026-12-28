@@ -21,7 +21,7 @@ class Sound;
 /// as the computer does, so it gets the settings its engines use. fmini-1's bribe_voice.cpp reads this
 namespace deluge::share {
 
-constexpr uint8_t kSetupVersion = 3; ///< 3: GIN, ULTRAKIK, DXIA and DIIA too
+constexpr uint8_t kSetupVersion = 4; ///< 4: the Deluge's own synths too (SUBTRACTIVE, FM, RING MOD)
 constexpr int32_t kSetupFixed = 45;
 constexpr int32_t kSetupEngine = 96; ///< More than an engine's settings (drum_synth::Patch::NUM_PARAMS)
 constexpr int32_t kSetupVoiceAt = 37; ///< Which of the FM-1's ways plays it: 0 BRUNO106's own, 1 to 8 a TRIBE row's, 9 any
@@ -30,6 +30,10 @@ constexpr uint8_t kSetupBribersaw = 10; ///< Oscs, not an engine. Instead of an 
                                         ///< 1 and 2 each DENSITY (0: osc 2 isn't one), WIDTH, SUB, SUB SHAPE and RETRIG
                                         ///< PHASE, then osc 2's transpose and tuning
 constexpr int32_t kSetupSaws = 25;
+constexpr uint8_t kSetupStock = 11; ///< SUBTRACTIVE, FM or RING MOD: which and its flags, each osc's type, BRIBERSAW
+                                    ///< settings and RETRIG PHASE, osc 2's transpose and tuning, and each modulator's
+                                    ///< with its RETRIG PHASE
+constexpr int32_t kSetupStockBytes = 52;
 constexpr int32_t kSetupCables = 32;
 constexpr int32_t kSetupCable = 6;
 constexpr int32_t kSetupMost = kSetupFixed + kSetupEngine + kSetupCables * kSetupCable;

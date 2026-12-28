@@ -87,30 +87,75 @@ PLACE_SDRAM_TEXT bool hasCables(ParamManagerForTimeline* paramManager) {
 	return count <= kSetupCables;
 }
 
-/// Osc 1 is a BRIBERSAW. Osc 2 may be another
-PLACE_SDRAM_TEXT bool isBribersaw(Sound const& sound) {
-	return sound.synthMode == SynthMode::SUBTRACTIVE && sound.sources[0].oscType == OscType::BRIBERSAW;
+PLACE_SDRAM_TEXT bool isUp(ParamManagerForTimeline* paramManager, int32_t param) {
+	return paramManager->getPatchedParamSet()->params[param].containsSomething(kOff);
+}
+
+/// The FM-1's number for an oscillator (fm1::Wave and StockSet there), or 127
+PLACE_SDRAM_TEXT int32_t stockWave(OscType type) {
+	switch (type) {
+	case OscType::SINE:
+		return 0;
+	case OscType::TRIANGLE:
+		return 1;
+	case OscType::SQUARE:
+		return 2;
+	case OscType::ANALOG_SQUARE:
+		return 3;
+	case OscType::SAW:
+		return 4;
+	case OscType::ANALOG_SAW_2:
+		return 5;
+	case OscType::BRIBERSAW:
+		return 6;
+	default:
+		return 127;
+	}
+}
+
+/// Whether an oscillator is heard, or needed for the other's sync
+PLACE_SDRAM_TEXT bool isSourceUsed(Sound& sound, ParamManagerForTimeline* paramManager, int32_t s) {
+	return sound.synthMode == SynthMode::RINGMOD || isUp(paramManager, params::LOCAL_OSC_A_VOLUME + s)
+	       || (s == 0 && sound.oscillatorSync && isUp(paramManager, params::LOCAL_OSC_B_VOLUME));
+}
+
+/// One or two BRIBERSAWs and nothing else, which the FM-1 has a quicker way for
+PLACE_SDRAM_TEXT bool isOnlyBribersaw(Sound& sound, ParamManagerForTimeline* paramManager) {
+	return sound.synthMode == SynthMode::SUBTRACTIVE && sound.sources[0].oscType == OscType::BRIBERSAW
+	       && !isUp(paramManager, params::LOCAL_NOISE_VOLUME) && !isUp(paramManager, params::LOCAL_FOLD)
+	       && (sound.sources[1].oscType == OscType::BRIBERSAW || !isUp(paramManager, params::LOCAL_OSC_B_VOLUME));
+}
+
+/// SUBTRACTIVE, FM and RING MOD on oscillators the FM-1 has
+PLACE_SDRAM_TEXT bool isStock(Sound& sound, ParamManagerForTimeline* paramManager) {
+	if (sound.synthMode == SynthMode::FM) {
+		return true;
+	}
+	if (sound.synthMode != SynthMode::SUBTRACTIVE && sound.synthMode != SynthMode::RINGMOD) {
+		return false;
+	}
+	for (int32_t s = 0; s < kNumSources; s++) {
+		if (isSourceUsed(sound, paramManager, s) && stockWave(sound.sources[s].oscType) == 127) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /// Whether the FM-1 has everything the sound's voices use
 PLACE_SDRAM_TEXT bool hasVoices(Sound& sound, ParamManagerForTimeline* paramManager) {
-	const bool saws = isBribersaw(sound);
-	if (!saws
-	    && (sound.synthMode != SynthMode::SUBTRACTIVE || sound.sources[0].oscType != OscType::DRUM_SYNTH
-	        || !hasEngine(sound.sources[0].drumPatch().engine()))) {
-		return false;
-	}
 	if (sound.saturation.drive != 0 || sound.lpfMode == FilterMode::CHIP) {
 		return false;
 	}
-	PatchedParamSet* patched = paramManager->getPatchedParamSet();
-	if (!(saws && sound.sources[1].oscType == OscType::BRIBERSAW)
-	    && patched->params[params::LOCAL_OSC_B_VOLUME].containsSomething(kOff)) {
-		return false;
-	}
-	for (int32_t p : {params::LOCAL_NOISE_VOLUME, params::LOCAL_FOLD}) {
-		if (patched->params[p].containsSomething(kOff)) {
+	if (!isStock(sound, paramManager)) {
+		if (sound.synthMode != SynthMode::SUBTRACTIVE || sound.sources[0].oscType != OscType::DRUM_SYNTH
+		    || !hasEngine(sound.sources[0].drumPatch().engine())) {
 			return false;
+		}
+		for (int32_t p : {params::LOCAL_OSC_B_VOLUME, params::LOCAL_NOISE_VOLUME, params::LOCAL_FOLD}) {
+			if (isUp(paramManager, p)) {
+				return false;
+			}
 		}
 	}
 	return hasCables(paramManager);
@@ -135,14 +180,15 @@ static_assert(dsp::drum_synth::kDrumControlParams[0] == params::LOCAL_MODULATOR_
 /// voice, filters, level, pan and reverb send are the whole of it
 PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramManager) {
 	using namespace deluge::dsp::drum_synth;
-	if (isBribersaw(sound) || !hasVoices(sound, paramManager) || sound.numUnison != 1
+	if (!hasVoices(sound, paramManager) || sound.numUnison != 1
 	    || sound.modFXType_ != ModFXType::NONE || sound.hasBassAdjusted(paramManager)
 	    || sound.hasTrebleAdjusted(paramManager) || sound.isBitcrushingEnabled(paramManager)
 	    || sound.isSRREnabled(paramManager)) {
 		return false;
 	}
 	const Engine engine = sound.sources[0].drumPatch().engine();
-	if (isBruno106(engine) || isBrophet(engine) || isBroog(engine) || isBrash101(engine)
+	if ((!isStock(sound, paramManager)
+	     && (isBruno106(engine) || isBrophet(engine) || isBroog(engine) || isBrash101(engine)))
 	    || (sound.lpfMode >= FilterMode::BROPHET && sound.lpfMode <= FilterMode::BRASH101)) {
 		return false; // (the synths and their filters are on its other core)
 	}
@@ -159,11 +205,13 @@ PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramMan
 }
 
 PLACE_SDRAM_TEXT bool needsStereo(Sound& sound, ParamManagerForTimeline* paramManager) {
-	if (isBribersaw(sound)
-	    && (sound.sources[0].bsWidth != 0
-	        || (sound.sources[1].oscType == OscType::BRIBERSAW && sound.sources[1].bsWidth != 0
-	            && paramManager->getPatchedParamSet()->params[params::LOCAL_OSC_B_VOLUME].containsSomething(kOff)))) {
-		return true;
+	if (sound.synthMode == SynthMode::SUBTRACTIVE) {
+		for (int32_t s = 0; s < kNumSources; s++) {
+			if (sound.sources[s].oscType == OscType::BRIBERSAW && sound.sources[s].bsWidth != 0
+			    && (s == 0 || isUp(paramManager, params::LOCAL_OSC_B_VOLUME))) {
+				return true;
+			}
+		}
 	}
 	return sound.voiceSpreadActive() || (sound.unisonStereoSpread != 0 && sound.numUnison > 1)
 	       || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN);
@@ -175,14 +223,16 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
                                   uint8_t* out, bool row, bool any) {
 	using deluge::dsp::drum_synth::Patch;
 	static_assert(Patch::NUM_PARAMS <= kSetupEngine);
-	static_assert(kSetupSaws <= kSetupEngine);
-	const bool saws = isBribersaw(sound);
+	static_assert(kSetupSaws <= kSetupEngine && kSetupStockBytes <= kSetupEngine);
+	const bool saws = !row && isOnlyBribersaw(sound, paramManager);
+	const bool stock = !saws && isStock(sound, paramManager);
+	any = any || stock;
 	auto patch = sound.sources[0].drumPatch();
 	uint8_t* const start = out;
 	*out++ = generation;
 	*out++ = kSetupVersion;
 	*out++ = ((patch.get(Patch::BRUNO_SAW) != 0) ? 1 : 0) | ((patch.get(Patch::BRUNO_PULSE) != 0) ? 2 : 0)
-	         | ((!saws && patch.get(Patch::SNAPPY_DECAY) != 0) ? 4 : 0)
+	         | ((!saws && !stock && patch.get(Patch::SNAPPY_DECAY) != 0) ? 4 : 0)
 	         | ((sound.lpfMode == FilterMode::BRUNO106) ? 8 : 0) | (sound.hasFilters() ? 16 : 0)
 	         | ((arpOn || sound.envelopeHasSustainEver(0, paramManager)) ? 32 : 0) | (arpOn ? 64 : 0);
 	*out++ = sound.numUnison;
@@ -208,9 +258,10 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 		*out++ = 0;
 	}
 	// A row's TRIBE voice: which, plus one, its crush and its punch
-	const bool tribeRow = row && deluge::dsp::drum_synth::isTribe(patch.engine());
-	*out++ = saws  ? kSetupBribersaw
-	         : any ? kSetupAnyVoice
+	const bool tribeRow = row && !stock && deluge::dsp::drum_synth::isTribe(patch.engine());
+	*out++ = saws    ? kSetupBribersaw
+	         : stock ? kSetupStock
+	         : any   ? kSetupAnyVoice
 	         : tribeRow
 	             ? static_cast<uint8_t>(util::to_underlying(deluge::dsp::drum_synth::tribeKind(patch.engine())) + 1)
 	             : 0;
@@ -220,7 +271,7 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 	*out++ = util::to_underlying(sound.lpfMode);
 	*out++ = util::to_underlying(sound.hpfMode);
 	*out++ = util::to_underlying(sound.filterRoute);
-	*out++ = saws ? kSetupSaws : any ? static_cast<uint8_t>(Patch::NUM_PARAMS) : 0;
+	*out++ = saws ? kSetupSaws : stock ? kSetupStockBytes : any ? static_cast<uint8_t>(Patch::NUM_PARAMS) : 0;
 	if (saws) {
 		for (int32_t s = 0; s < kNumSources; s++) {
 			Source const& source = sound.sources[s];
@@ -232,6 +283,29 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 		}
 		out = put14(out, sound.sources[1].transpose);
 		out = put32(out, sound.sources[1].fineTuner.getMultiplier());
+	}
+	else if (stock) {
+		const bool fm = sound.synthMode == SynthMode::FM;
+		*out++ = (fm ? 1 : sound.synthMode == SynthMode::RINGMOD ? 2 : 0) | (sound.oscillatorSync ? 4 : 0)
+		         | (sound.modulator1ToModulator0 ? 8 : 0);
+		for (int32_t s = 0; s < kNumSources; s++) {
+			Source const& source = sound.sources[s];
+			const int32_t wave = fm ? 0 : stockWave(source.oscType);
+			const bool sawStack = wave == 6;
+			*out++ = wave;
+			*out++ = sawStack ? std::clamp<int32_t>(source.bsDensity, 1, 9) : 0;
+			*out++ = sawStack ? std::min<uint8_t>(source.bsWidth, 127) : 0;
+			*out++ = sawStack ? std::min<uint8_t>(source.bsSub, 127) : 0;
+			*out++ = sawStack ? source.bsSubSquare : 0;
+			out = put32(out, sound.oscRetriggerPhase[s]);
+		}
+		out = put14(out, sound.sources[1].transpose);
+		out = put32(out, sound.sources[1].fineTuner.getMultiplier());
+		for (int32_t m = 0; m < kNumModulators; m++) {
+			out = put14(out, sound.modulatorTranspose[m]);
+			out = put32(out, sound.modulatorTransposers[m].getMultiplier());
+			out = put32(out, sound.modulatorRetriggerPhase[m]);
+		}
 	}
 	else if (any) {
 		for (uint8_t byte : patch.bytes()) {
@@ -260,7 +334,7 @@ PLACE_SDRAM_TEXT int32_t writeSetup(Sound& sound, ParamManagerForTimeline* param
 		return 0;
 	}
 	PatchedParamSet* patched = paramManager->getPatchedParamSet();
-	any = any || isBribersaw(sound) || !deluge::dsp::drum_synth::isBruno106(sound.sources[0].drumPatch().engine())
+	any = any || isStock(sound, paramManager) || !deluge::dsp::drum_synth::isBruno106(sound.sources[0].drumPatch().engine())
 	      || (sound.lpfMode != FilterMode::BRUNO106 && sound.lpfMode != FilterMode::OFF)
 	      || paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ);
 	for (int32_t p : {params::LOCAL_VOICE_FEEDBACK, params::LOCAL_HPF_FREQ, params::LOCAL_HPF_MORPH}) {
@@ -273,7 +347,8 @@ PLACE_SDRAM_TEXT int32_t writeRowSetup(Sound& sound, ParamManagerForTimeline* pa
                                        uint8_t* out) {
 	return canPlayRow(sound, paramManager)
 	           ? writeAny(sound, paramManager, false, generation, out, true,
-	                      !deluge::dsp::drum_synth::isTribe(sound.sources[0].drumPatch().engine()))
+	                      isStock(sound, paramManager)
+	                          || !deluge::dsp::drum_synth::isTribe(sound.sources[0].drumPatch().engine()))
 	           : 0;
 }
 
