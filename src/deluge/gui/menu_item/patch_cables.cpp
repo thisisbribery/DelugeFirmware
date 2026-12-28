@@ -20,9 +20,7 @@ void PatchCables::beginSession(MenuItem* navigatedBackwardFrom) {
 		currentValue = savedVal;
 	}
 
-	if (display->haveOLED()) {
-		scrollPos = std::max((int32_t)0, currentValue - 1);
-	}
+	scrollPos = std::max((int32_t)0, currentValue - 1);
 
 	readValueAgain();
 }
@@ -124,10 +122,8 @@ void PatchCables::selectEncoderAction(int32_t offset) {
 
 	currentValue = newValue;
 
-	if (display->haveOLED()) {
-		int32_t max = std::max<int32_t>(0, set->numPatchCables - kOLEDMenuNumOptionsVisible);
-		scrollPos = std::clamp<int32_t>(newValue - 1, 0, max);
-	}
+	int32_t max = std::max<int32_t>(0, set->numPatchCables - kOLEDMenuNumOptionsVisible);
+	scrollPos = std::clamp<int32_t>(newValue - 1, 0, max);
 
 	readValueAgain(); // redraw
 }
