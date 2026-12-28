@@ -6295,6 +6295,8 @@ void Sound::prepareForHibernation() {
 void Sound::wontBeRenderedForAWhile() {
 	ModControllableAudio::wontBeRenderedForAWhile();
 
+	// An FM-1's place first: its sound is still on the way back for a moment, which counts as sounding (E322 below)
+	deluge::share::forget(this);
 	killAllVoices(); // Can't remember if this is always necessary, but it is when this is called from
 	                 // Instrumentclip::detachFromInstrument()
 
