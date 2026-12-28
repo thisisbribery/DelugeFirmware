@@ -108,6 +108,8 @@ PLACE_SDRAM_TEXT int32_t stockWave(OscType type) {
 		return 5;
 	case OscType::BRIBERSAW:
 		return 6;
+	case OscType::CHIP:
+		return 7;
 	default:
 		return 127;
 	}
@@ -144,7 +146,7 @@ PLACE_SDRAM_TEXT bool isStock(Sound& sound, ParamManagerForTimeline* paramManage
 
 /// Whether the FM-1 has everything the sound's voices use
 PLACE_SDRAM_TEXT bool hasVoices(Sound& sound, ParamManagerForTimeline* paramManager) {
-	if (sound.saturation.drive != 0 || sound.lpfMode == FilterMode::CHIP) {
+	if (sound.saturation.drive != 0) {
 		return false;
 	}
 	if (!isStock(sound, paramManager)) {
@@ -189,7 +191,8 @@ PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramMan
 	const Engine engine = sound.sources[0].drumPatch().engine();
 	if ((!isStock(sound, paramManager)
 	     && (isBruno106(engine) || isBrophet(engine) || isBroog(engine) || isBrash101(engine)))
-	    || (sound.lpfMode >= FilterMode::BROPHET && sound.lpfMode <= FilterMode::BRASH101)) {
+	    || (sound.lpfMode >= FilterMode::BROPHET && sound.lpfMode <= FilterMode::BRASH101
+	        && sound.lpfMode != FilterMode::CHIP)) {
 		return false; // (the synths and their filters are on its other core)
 	}
 	ArpeggiatorSettings const* arp = sound.getArpSettings();
@@ -293,9 +296,12 @@ PLACE_SDRAM_TEXT int32_t writeAny(Sound& sound, ParamManagerForTimeline* paramMa
 			const int32_t wave = fm ? 0 : stockWave(source.oscType);
 			const bool sawStack = wave == 6;
 			*out++ = wave;
-			*out++ = sawStack ? std::clamp<int32_t>(source.bsDensity, 1, 9) : 0;
-			*out++ = sawStack ? std::min<uint8_t>(source.bsWidth, 127) : 0;
-			*out++ = sawStack ? std::min<uint8_t>(source.bsSub, 127) : 0;
+			const bool chip = wave == 7;
+			*out++ = sawStack ? std::clamp<int32_t>(source.bsDensity, 1, 9)
+			         : chip   ? source.chipModel | (source.chipVolSteps << 3)
+			                  : 0;
+			*out++ = sawStack ? std::min<uint8_t>(source.bsWidth, 127) : chip ? source.chipMacro : 0;
+			*out++ = sawStack ? std::min<uint8_t>(source.bsSub, 127) : chip ? std::min<uint8_t>(source.chipSpeed, 127) : 0;
 			*out++ = sawStack ? source.bsSubSquare : 0;
 			out = put32(out, sound.oscRetriggerPhase[s]);
 		}
