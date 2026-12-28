@@ -31,8 +31,8 @@ class Sound;
 ///
 /// Or by an FM-1 with the Bribe Link firmware, on a Deluge that's the USB host ("satellite" below). It gets a track's
 /// settings (share_setup.h, which also says which engines it has) instead of its preset. It plays the tracks whose
-/// SATELLITE is on (Output::satellite): 16 rows of one kit or two, a 303, three synths of 8 voices and a fourth that plays
-/// one note at a time. Unplug it and they carry on here.
+/// SATELLITE is on (Output::satellite): any synths, 303s and kits, until its channels, rows or voices run out. Unplug
+/// it and they carry on here.
 namespace deluge::share {
 
 constexpr int32_t kNumSlots = 2; ///< One per stereo input from the host
@@ -40,7 +40,9 @@ constexpr int32_t kNumSlots = 2; ///< One per stereo input from the host
 extern bool anyOwned; ///< Whether any sound is picked for sharing, so that everything else costs one test
 /// By Sound::sharePlace less one: nothing of a track the FM-1 plays is moving, and it has every value. It's then left
 /// alone until moved() says so, or its turn for a full look comes
-extern std::array<bool, 21> steady;
+constexpr int32_t kSatelliteSlots = 10;           ///< An FM-1's tracks
+constexpr int32_t kPlaces = kSatelliteSlots + 16; ///< They, then its kits' rows
+extern std::array<bool, kPlaces> steady;
 bool ownedSlow(Sound const* sound);
 bool activeSlow(Sound const* sound);
 bool soundingSlow(Sound const* sound);

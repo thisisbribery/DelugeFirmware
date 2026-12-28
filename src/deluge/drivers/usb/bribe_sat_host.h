@@ -19,7 +19,7 @@
 // When the Deluge is the USB host and the device it hosts has a UAC1 audio stream to the host (isochronous IN) next to
 // its MIDI port, the Deluge selects that stream. Two kinds:
 //  - 11 channels of 16 bits: an FM-1 running the Bribe Link firmware, one or two for each track it plays and each kit
-//    (BRIBE_SAT_*_PART). Each is played by the track itself (share_link.h)
+//    (share_link.cpp says which). Each is played by the track itself (share_link.h)
 //  - 4 channels of 32 bits: an FM-1's own firmware for this, its keys only. Heard as one, like the next
 //  - 16-bit stereo (any class-compliant full-speed synth): USB input 1 (usb_audio.cpp's ring, which nothing else uses
 //    while the Deluge is a host), mixed into the outputs or into an audio track set to it
@@ -33,12 +33,7 @@
 // The channels of an FM-1's stream, at the Deluge's own sample level. By fours, so that a set of them with nothing
 // sounding costs nothing. (The stereo ones' right is the next)
 #define BRIBE_SAT_NUM_PARTS 11u
-#define BRIBE_SAT_LEAD_PART 0u
-#define BRIBE_SAT_303_PART 1u
-#define BRIBE_SAT_POLY_PART 2u // three pairs for the polys, the last of them the second kit's if there is one
-#define BRIBE_SAT_KIT_B_PART 6u
-#define BRIBE_SAT_KIT_PART 8u
-#define BRIBE_SAT_SEND_PART 10u // both kits' reverb send
+#define BRIBE_SAT_SEND_PART 10u // every kit's reverb send. Before it, five pairs for whatever it plays
 #define BRIBE_SAT_STRIDE 4u     // from a sample of a part to its next, as bribeSatPart() gives them
 
 #ifdef __cplusplus
