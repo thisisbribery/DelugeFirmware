@@ -1,0 +1,85 @@
+---
+title: FM-1 Satellite
+---
+
+import { Aside, Badge } from "@astrojs/starlight/components"
+
+<Badge text="Bribeluge v1.81" variant="tip" />
+
+An M-VAVE FM-1 running the BribeFM1 firmware can play synth and kit tracks for the Deluge. The Deluge sends it the
+notes and settings over USB, the FM-1 makes the sound, and the sound comes back over the same cable into the Deluge's
+mix. The tracks are ordinary Deluge tracks: pads, shortcuts, gold knobs, automation and song files all work as usual.
+
+It's a community project, not affiliated with M-VAVE or Synthstrom Audible.
+
+## What you need
+
+- An FM-1 with the BribeFM1 firmware made for this version of Bribeluge. The two are made as a pair: with another
+  version the Deluge shows `FM-1 firmware doesn't match` (`OLD` on 7SEG) and plays everything itself.
+- A USB cable from the FM-1 to the Deluge's USB port. That port is then in use, so there's no USB audio or Glass while
+  the FM-1 is connected.
+
+## Setting it up
+
+1. Turn on `SETTINGS > COMMUNITY FEATURES > FM-1 SATELLITE` (`FEAT > SATL` on 7SEG). It's off by default, and while
+   it's off none of the menu entries below are there.
+2. Open a synth or kit track's clip, press "SELECT" for its sound menu and turn to `SATELLITE` (`SATL`), after
+   `MASTER`. Press "SELECT" to turn it on. For a kit it's one switch for the whole kit.
+3. Optional: `SATELLITE OUT` (`OUT`) comes right after it, and is only there while the track's `SATELLITE` is on.
+
+| `SATELLITE OUT` | 7SEG   | Where the track comes out            |
+| --------------- | ------ | ------------------------------------ |
+| `MAIN OUTS`     | `MAIN` | The Deluge's outputs (default)       |
+| `FM-1 STEREO`   | `3-4`  | The FM-1's output, in stereo         |
+| `FM-1 OUT 3`    | `OUT3` | The left side of the FM-1's output   |
+| `FM-1 OUT 4`    | `OUT4` | The right side of the FM-1's output  |
+
+Both settings are saved with the song. Without an FM-1 connected, the song plays on the Deluge as normal.
+
+## What the FM-1 plays
+
+- Every synth type that doesn't use samples: subtractive, FM, ring mod, DX7, CHIP, the 303s, and Bribeluge's own synths
+  and drum engines.
+- For each voice: oscillators, envelopes, LFOs, filters and saturation. For a track, kit row or whole kit it can also do
+  bitcrushing, bass and treble, and the compressor.
+
+These stay on the Deluge:
+
+- Samples, wavetables and audio inputs. A kit can mix sample rows with rows the FM-1 plays.
+- Delay, reverb, mod FX and stutter. They work on satellite tracks as usual, except on tracks sent to the FM-1's own
+  output, which don't get them.
+- The compressor of a track that has mod FX or delay on, as it comes after them.
+
+## When it's full
+
+There's no fixed number of tracks. The FM-1 takes tracks until it runs out of voices (30 synth voices, less for the
+heavier synths), kit rows or audio channels. `SATELLITE FULL` (`FULL`) means a track didn't fit, and it plays on the
+Deluge.
+
+If the FM-1 gets close to its CPU limit, it gives effects back to the Deluge first. Past that it lets the oldest notes
+go. Turn `SATELLITE` off on a track to give the FM-1 room.
+
+If the cable is pulled, notes that were sounding on the FM-1 stop, and the next ones play on the Deluge. Plug it back in
+and the FM-1 takes its tracks again.
+
+<Aside type="caution">
+  Unplugged, the Deluge has to play the whole song by itself. A song that needs the FM-1 may be too much for it.
+</Aside>
+
+## Timing
+
+The trip to the FM-1 and back takes about 11 ms. Sequenced notes are sent early to make up for it, so they're in time
+with the rest of the song. Playback starts about 11 ms after you press "PLAY".
+
+Some notes can't be sent early, and sound about 11 ms late:
+
+- notes you play by hand
+- arpeggiated notes, and notes with a probability
+- clips playing in reverse or ping-pong, and kit rows with automated volume, pan or reverb
+- everything on the FM-1 while the Deluge follows an external clock
+
+## The FM-1's screen
+
+- `HOME`: how busy the FM-1 is. At 100 it starts letting notes go.
+- `SEL`: the tracks it's playing.
+- `GLO`: the Deluge's screen as on an OLED Deluge, on 7SEG models too.
