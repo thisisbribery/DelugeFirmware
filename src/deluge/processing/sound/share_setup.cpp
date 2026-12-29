@@ -184,13 +184,11 @@ static_assert(dsp::drum_synth::kDrumControlParams[0] == params::LOCAL_MODULATOR_
 
 } // namespace
 
-/// Whether the FM-1 can play a kit row: a drum voice it has, with no effects of its own after its filters, so that its
-/// voice, filters, level, pan and reverb send are the whole of it
+/// Whether the FM-1 can play a kit row: a drum voice it has, whose own effects are ones it has too (share_fx.h: crush,
+/// EQ and the compressor), so that all of it's done there
 PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramManager) {
 	using namespace deluge::dsp::drum_synth;
-	if (!hasVoices(sound, paramManager) || sound.numUnison != 1 || sound.modFXType_ != ModFXType::NONE
-	    || sound.hasBassAdjusted(paramManager) || sound.hasTrebleAdjusted(paramManager)
-	    || sound.isBitcrushingEnabled(paramManager) || sound.isSRREnabled(paramManager)) {
+	if (!hasVoices(sound, paramManager) || sound.numUnison != 1 || sound.modFXType_ != ModFXType::NONE) {
 		return false;
 	}
 	if (isStock(sound, paramManager) && sound.polyphonic == PolyphonyMode::POLY) {
@@ -205,9 +203,6 @@ PLACE_SDRAM_TEXT bool canPlayRow(Sound& sound, ParamManagerForTimeline* paramMan
 	}
 	ArpeggiatorSettings const* arp = sound.getArpSettings();
 	if (arp != nullptr && arp->mode != ArpMode::OFF) {
-		return false;
-	}
-	if (paramManager->getUnpatchedParamSet()->params[params::UNPATCHED_COMPRESSOR_THRESHOLD].containsSomething(0)) {
 		return false;
 	}
 	PatchedParamSet* patched = paramManager->getPatchedParamSet();

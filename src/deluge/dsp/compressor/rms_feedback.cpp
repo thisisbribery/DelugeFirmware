@@ -57,6 +57,20 @@ void RMSFeedbackCompressor::renderVolNeutral(std::span<StereoSample> buffer, q31
 	render(buffer, 1 << 27, 1 << 27, finalVolume >> 3, ott);
 }
 constexpr uint8_t saturationAmount = 3;
+PLACE_SDRAM_TEXT void RMSFeedbackCompressor::resume(StereoSample first, deluge::dsp::BrOtt* ott) {
+	if (ott != nullptr && ottRanLastTime_) {
+		ott->resume(first);
+	}
+	if (onLastTime) { // (the saturation's last sample had the volume on it)
+		lastSaturationTanHWorkingValue[0] =
+		    (uint32_t)lshiftAndSaturateUnknown(multiply_32x32_rshift32(first.l, currentVolumeL) << 4, saturationAmount)
+		    + 2147483648u;
+		lastSaturationTanHWorkingValue[1] =
+		    (uint32_t)lshiftAndSaturateUnknown(multiply_32x32_rshift32(first.r, currentVolumeR) << 4, saturationAmount)
+		    + 2147483648u;
+	}
+}
+
 void RMSFeedbackCompressor::render(std::span<StereoSample> buffer, q31_t volAdjustL, q31_t volAdjustR,
                                    q31_t finalVolume, deluge::dsp::BrOtt* ott) {
 	// BR-OTT: its three bands replace everything below (BLEND mixed into them, the volume CLASSIC would put on with no

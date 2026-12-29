@@ -48,6 +48,11 @@ public:
 		ottRanLastTime_ = false;
 	}
 
+	/// Before renderVolNeutral(): carries on in the middle of a sound that's been compressed elsewhere for a while
+	void resume(StereoSample first, deluge::dsp::BrOtt* ott);
+	/// Where CLASSIC is: its reduction, its makeup and the level it follows
+	[[nodiscard]] std::array<float, 3> getState() const { return {state, er, rms}; }
+
 	/// CLASSIC, or BR-OTT (Bribeluge): three bands, upward and downward, on the same controls. BR-OTT's state lives
 	/// with the owner's other optional effect state (ModControllableAudio::getBrOtt()) and is handed to render(), so
 	/// the compressor itself doesn't grow: every kit row carries one

@@ -34,6 +34,7 @@
 
 #include "dsp/stereo_sample.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -90,6 +91,18 @@ public:
 	static constexpr int32_t kSubSamples = 16;
 
 	void reset() { *this = BrOtt{}; }
+	/// Its bands' levels, as it follows them
+	[[nodiscard]] std::array<float, 3> getState() const { return {envelope_[0], envelope_[1], envelope_[2]}; }
+
+	/// Carries on in the middle of a sound it hasn't heard the last of, as if that had been at its first sample all
+	/// along
+	void resume(StereoSample first) {
+		const float in[2] = {static_cast<float>(first.l), static_cast<float>(first.r)};
+		for (int32_t c = 0; c < 2; c++) {
+			lpA_[c] = lpA_[c + 2] = lpB_[c + 2] = upperLast_[c] = 0.f;
+			lpB_[c] = lowLast_[c] = inLast_[c] = in[c];
+		}
+	}
 
 	/// Process the buffer in place, the volume included, soft clipped at full scale after it. Returns the deepest
 	/// downward gain reduction in the block, in dB (0 or more)

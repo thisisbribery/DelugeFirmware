@@ -1197,7 +1197,8 @@ Delay::State GlobalEffectable::createDelayWorkingState(ParamManager& paramManage
 
 void GlobalEffectable::processFXForGlobalEffectable(std::span<StereoSample> buffer, int32_t* postFXVolume,
                                                     ParamManager* paramManager, const Delay::State& delayWorkingState,
-                                                    bool anySoundComingIn, q31_t verbAmount) {
+                                                    bool anySoundComingIn, q31_t verbAmount,
+                                                    deluge::share::FxPart const* part) {
 	UnpatchedParamSet* unpatchedParams = paramManager->getUnpatchedParamSet();
 
 	int32_t modFXRate = conversions.modFXRate(unpatchedParams->getValue(params::UNPATCHED_MOD_FX_RATE), [](int32_t v) {
@@ -1243,7 +1244,7 @@ void GlobalEffectable::processFXForGlobalEffectable(std::span<StereoSample> buff
 	}
 
 	processFX(buffer, modFXTypeNow, modFXRate, modFXDepth, delayWorkingState, postFXVolume, paramManager,
-	          anySoundComingIn, verbAmount);
+	          anySoundComingIn, verbAmount, part);
 }
 
 namespace modfx {

@@ -17,10 +17,10 @@
 
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "ModFXProcessor.h"
-#include "dsp/block_ops.h"
 #include "definitions_cxx.hpp"
 #include "deluge/dsp/granular/GranularProcessor.h"
 #include "deluge/model/settings/runtime_feature_settings.h"
+#include "dsp/block_ops.h"
 #include "dsp/stereo_sample.h"
 #include "dsp/timestretch/chop_stretch.h"
 #include "gui/l10n/l10n.h"
@@ -41,6 +41,8 @@
 #include "modulation/knob.h"
 #include "modulation/params/param_set.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/sound/share_fx.h"
+#include "processing/sound/share_link.h"
 #include "processing/sound/sound.h"
 #include "storage/storage_manager.h"
 #include <algorithm>
@@ -187,7 +189,8 @@ bool ModControllableAudio::hasTrebleAdjusted(ParamManager* paramManager) {
 
 void ModControllableAudio::processFX(std::span<StereoSample> buffer, ModFXType modFXType, int32_t modFXRate,
                                      int32_t modFXDepth, const Delay::State& delayWorkingState, int32_t* postFXVolume,
-                                     ParamManager* paramManager, bool anySoundComingIn, q31_t reverbSendAmount) {
+                                     ParamManager* paramManager, bool anySoundComingIn, q31_t reverbSendAmount,
+                                     deluge::share::FxPart const* part) {
 
 	UnpatchedParamSet* unpatchedParams = paramManager->getUnpatchedParamSet();
 
@@ -222,9 +225,21 @@ void ModControllableAudio::processFX(std::span<StereoSample> buffer, ModFXType m
 			trebleFreq = getExp(700000000, (unpatchedParams->getValue(params::UNPATCHED_TREBLE_FREQ) >> 5) * 6);
 		}
 
-		for (StereoSample& sample : buffer) {
+		std::span<StereoSample> toDo = buffer;
+		if (part != nullptr) [[unlikely]] {
+			toDo = part->left(deluge::share::FXS_EQ);
+			if (part->returns(deluge::share::FXS_EQ) && !toDo.empty()) {
+				withoutTrebleL = bassOnlyL = toDo[0].l;
+				withoutTrebleR = bassOnlyR = toDo[0].r;
+			}
+		}
+		for (StereoSample& sample : toDo) {
 			doEQ(thisDoBass, thisDoTreble, &sample.l, &sample.r, bassAmount, trebleAmount);
 		}
+	}
+
+	if (part != nullptr) [[unlikely]] {
+		part->add(deluge::share::FXS_EQ);
 	}
 
 	// Delay ----------------------------------------------------------------------------------
@@ -315,8 +330,8 @@ void ModControllableAudio::addMonoWithVolume(std::span<const q31_t> mono, std::s
 	int32_t leftStep = 0;
 	int32_t rightStep = 0;
 	if (postReverbVolume != postReverbVolumeLastTime) {
-		const auto step =
-		    static_cast<int32_t>(static_cast<double>(postReverbVolume - postReverbVolumeLastTime) / static_cast<double>(n));
+		const auto step = static_cast<int32_t>(static_cast<double>(postReverbVolume - postReverbVolumeLastTime)
+		                                       / static_cast<double>(n));
 		leftStep = rightStep = multiply_32x32_rshift32(postFXVolume, step) << 5;
 	}
 	if (sidePan != nullptr) {

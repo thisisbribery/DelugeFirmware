@@ -291,6 +291,12 @@ public:
 		return isBruno ? brunoHpfSetting(paramManager) : deluge::dsp::drum_synth::bruno106::Hpf::FLAT;
 	}
 	[[nodiscard]] deluge::dsp::drum_synth::bruno106::Hpf brunoHpfSetting(ParamManager* paramManager) const;
+	/// Whether it's one of the analogue Bribe engines, which are rounded off before they'd clip the codec
+	[[nodiscard]] bool hasCeiling() const;
+	/// The rest of render(), after the voices, for one that the FM-1 does effects of (share_link.h FxPart)
+	void renderApart(ModelStackWithSoundFlags* modelStack, deluge::share::FxPart const& part,
+	                 std::span<StereoSample> output, int32_t* reverbBuffer, int32_t reverbSendAmount,
+	                 Delay::State const& delayWorkingState, bool heardHere, SampleRecorder* recorder);
 
 	void sampleZoneChanged(MarkerType markerType, int32_t s, ModelStackWithSoundFlags* modelStack);
 	void setNumUnison(int32_t newNum, ModelStackWithSoundFlags* modelStack);

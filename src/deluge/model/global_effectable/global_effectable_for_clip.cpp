@@ -29,6 +29,7 @@
 #include "model/global_effectable/output_stage_gain.h"
 #include "model/sample/sample_recorder.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/sound/share_fx.h"
 #include "processing/sound/share_link.h"
 #include <limits>
 #include <string.h>
@@ -125,11 +126,42 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 		                             multiply_32x32_rshift32(raised, kFilterSetGainAdjust) << 1, postReverbVolume,
 		                             unpatchedParams->getValue(params::UNPATCHED_PAN) >> 1);
 	};
+	// The effects of a kit that the FM-1 does: its part comes in after them
+	deluge::share::FxPart part{.sound = nullptr,
+	                           .kit = nullptr,
+	                           .split = {},
+	                           .buffer = global_effectable_audio,
+	                           .sidePan = nullptr,
+	                           .ours = true};
+	const bool fxThere = outputType == OutputType::KIT && deluge::share::anyOwned
+	                     && deluge::share::kitHasFx(static_cast<Kit const*>(this));
+	if (fxThere) [[unlikely]] {
+		part.kit = static_cast<Kit const*>(this);
+		part.split = deluge::share::kitSplit(part.kit, part.ours);
+	}
+	const bool apart = part.split.any();
+	const auto left = [&](uint8_t stage) { return apart ? part.left(stage) : global_effectable_audio; };
+	const auto comesIn = [&](uint8_t stage) {
+		if (apart) [[unlikely]] {
+			part.add(stage);
+		}
+	};
+	const auto sendVolumes = [&](int32_t postFX, int32_t postReverb) __attribute__((noinline, section(".sdram_text"))) {
+		deluge::share::kitVolumes(
+		    part.kit, postFX, postReverb,
+		    getFinalParameterValueVolume(reverbAmountAdjust, cableToLinearParamShortcut(unpatchedParams->getValue(
+		                                                         params::UNPATCHED_REVERB_SEND_AMOUNT))),
+		    unpatchedParams->getValue(params::UNPATCHED_PAN) >> 1);
+	};
 	if (skippingRendering) {
 		if (!renderedNow && !recording) {
 			// Still nothing coming in and no tails: the chain would only turn silence into silence
 			renderedLastTime = false;
 			compressor.gainReduction = 0;
+			if (fxThere) [[unlikely]] {
+				setupFilterSetConfig(&volumePostFX, paramManagerForClip);
+				sendVolumes(volumePostFX, postReverbVolumeNow());
+			}
 			if (onJack) [[unlikely]] {
 				sendJackLevels(postReverbVolumeNow());
 			}
@@ -158,6 +190,9 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 
 	// Render sidechain
 	const int32_t postReverbVolume = postReverbVolumeNow();
+	if (fxThere) [[unlikely]] {
+		sendVolumes(volumePostFX, postReverbVolume);
+	}
 	if (onJack) [[unlikely]] {
 		sendJackLevels(postReverbVolume);
 	}
@@ -168,19 +203,23 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	const q31_t compThreshold = unpatchedParams->getValue(params::UNPATCHED_COMPRESSOR_THRESHOLD);
 	compressor.setThreshold(compThreshold);
 
+	comesIn(0);
 	// Render saturation
 	if (saturation.drive != 0.f) {
 		if (saturation.type == deluge::dsp::SaturationType::CLASSIC) {
 			int32_t shiftAmount = getShiftAmountForSaturation();
-			for (StereoSample& sample : global_effectable_audio) {
+			for (StereoSample& sample : left(deluge::share::FXS_DRIVE)) {
 				sample.l = saturate(sample.l, &lastSaturationTanHWorkingValue[0], shiftAmount);
 				sample.r = saturate(sample.r, &lastSaturationTanHWorkingValue[1], shiftAmount);
 			}
 		}
 		else {
-			getSaturator(deluge::dsp::Saturator::kClipUnit)
-			    .processStereo(reinterpret_cast<int32_t*>(global_effectable_audio.data()),
-			                   global_effectable_audio.size(), saturatorChannels[0], saturatorChannels[1]);
+			const std::span<StereoSample> toDo = left(deluge::share::FXS_DRIVE);
+			if (!toDo.empty()) {
+				getSaturator(deluge::dsp::Saturator::kClipUnit)
+				    .processStereo(reinterpret_cast<int32_t*>(toDo.data()), toDo.size(), saturatorChannels[0],
+				                   saturatorChannels[1]);
+			}
 		}
 	}
 	else {
@@ -192,15 +231,27 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 
 	if (renderedLastTime) {
 		// Render filters
-		processFilters(global_effectable_audio);
+		if (const std::span<StereoSample> toDo = left(deluge::share::FXS_FILTERS); !toDo.empty()) {
+			processFilters(toDo);
+		}
 
 		// Render FX
-		processSRRAndBitcrushing(global_effectable_audio, &volumePostFX, paramManagerForClip,
-		                         deluge::dsp::Crusher::kClipUnit);
+		if (!apart) [[likely]] {
+			processSRRAndBitcrushing(global_effectable_audio, &volumePostFX, paramManagerForClip,
+			                         deluge::dsp::Crusher::kClipUnit);
+		}
+		else {
+			if (const std::span<StereoSample> toDo = part.left(deluge::share::FXS_CRUSH); !toDo.empty()) {
+				int32_t itsOwn = volumePostFX;
+				processSRRAndBitcrushing(toDo, &itsOwn, paramManagerForClip, deluge::dsp::Crusher::kClipUnit);
+			}
+			volumePostFX = deluge::share::crushedVolume(*this, {paramManagerForClip, 0, 0}, volumePostFX);
+		}
 	}
+	comesIn(deluge::share::FXS_CRUSH);
 
 	processFXForGlobalEffectable(global_effectable_audio, &volumePostFX, paramManagerForClip, delayWorkingState,
-	                             renderedLastTime, reverbSendAmount);
+	                             renderedLastTime, reverbSendAmount, apart ? &part : nullptr);
 	processStutter(global_effectable_audio, paramManagerForClip, deluge::dsp::Crusher::kClipUnit);
 	// record before pan/compression/volume to keep volumes consistent
 	if (recorder != nullptr && recorder->status < RecorderStatus::FINISHED_CAPTURING_BUT_STILL_WRITING) {
@@ -208,14 +259,27 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 		recorder->feedAudio(global_effectable_audio, true, recorder->recordingOwnClip ? 3 : 2);
 	}
 
-	processReverbSendAndVolume(global_effectable_audio, reverbBuffer, volumePostFX, postReverbVolume, reverbSendAmount,
-	                           pan, true);
+	const std::span<StereoSample> toLevel = left(deluge::share::FXS_LEVEL);
+	if (!toLevel.empty()) [[likely]] {
+		processReverbSendAndVolume(toLevel, reverbBuffer + (toLevel.data() - global_effectable_audio.data()),
+		                           volumePostFX, postReverbVolume, reverbSendAmount, pan, true);
+	}
 
-	if (compThreshold > 0) {
-		compressor.renderVolNeutral(global_effectable_audio, volumePostFX, getBrOtt());
+	if (compThreshold <= 0) {
+		compressor.reset();
+	}
+	else if (!toLevel.empty()) {
+		if (apart && part.returns(deluge::share::FXS_LEVEL)) [[unlikely]] {
+			compressor.resume(toLevel[0], getBrOtt());
+		}
+		compressor.renderVolNeutral(toLevel, volumePostFX, getBrOtt());
 	}
 	else {
-		compressor.reset();
+		compressor.gainReduction = 0;
+	}
+	comesIn(deluge::share::FXS_LEVEL);
+	if (part.split.joins) [[unlikely]] {
+		part.join();
 	}
 
 	// Add the global effectable data to the output
@@ -228,6 +292,13 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	reassessRenderSkippingStatus(paramManagerForClip, recording);
 }
 
+PLACE_SDRAM_TEXT bool GlobalEffectableForClip::noModFX(ParamManager& paramManager) {
+	auto& set = paramManager.getUnpatchedParamSet()->params;
+	return getActiveModFXType(&paramManager) == ModFXType::NONE && !set[params::UNPATCHED_MOD_FX_DEPTH].isAutomated()
+	       && !set[params::UNPATCHED_MOD_FX_FEEDBACK].isAutomated()
+	       && !set[params::UNPATCHED_MOD_FX_OFFSET].isAutomated();
+}
+
 PLACE_SDRAM_TEXT bool GlobalEffectableForClip::onlyVolume(ParamManager& paramManager, int32_t& volume) {
 	UnpatchedParamSet& set = *paramManager.getUnpatchedParamSet();
 	constexpr int32_t kOff = NEGATIVE_ONE_Q31;
@@ -235,17 +306,15 @@ PLACE_SDRAM_TEXT bool GlobalEffectableForClip::onlyVolume(ParamManager& paramMan
 	const int32_t adjustment =
 	    getFinalParameterValueVolume(134217728, cableToLinearParamShortcut(set.getValue(params::UNPATCHED_VOLUME)))
 	    >> kClipVolumeAdjustmentShift;
-	volume = adjustment + (adjustment >> kKitPostFXBaselineShift); // (as in renderOutput())
+	// (as in renderOutput(): its filters' own gain is there when they're off too)
+	volume = multiply_32x32_rshift32(adjustment + (adjustment >> kKitPostFXBaselineShift), kFilterSetGainAdjust) << 1;
 	return stays(params::UNPATCHED_SATURATION, kOff) && stays(params::UNPATCHED_BASS, 0)
 	       && stays(params::UNPATCHED_TREBLE, 0) && stays(params::UNPATCHED_SAMPLE_RATE_REDUCTION, kOff)
 	       && !set.params[params::UNPATCHED_BITCRUSHING].isAutomated() && !isBitcrushingEnabled(&paramManager)
 	       && !set.params[params::UNPATCHED_LPF_FREQ].isAutomated()
 	       && set.getValue(params::UNPATCHED_LPF_FREQ) >= 2147483602 && lpfMode != FilterMode::TRANSISTOR_24DB_DRIVE
 	       && stays(params::UNPATCHED_LPF_MORPH, kOff) && stays(params::UNPATCHED_HPF_FREQ, kOff)
-	       && stays(params::UNPATCHED_HPF_MORPH, kOff) && getActiveModFXType(&paramManager) == ModFXType::NONE
-	       && !set.params[params::UNPATCHED_MOD_FX_DEPTH].isAutomated()
-	       && !set.params[params::UNPATCHED_MOD_FX_FEEDBACK].isAutomated()
-	       && !set.params[params::UNPATCHED_MOD_FX_OFFSET].isAutomated()
+	       && stays(params::UNPATCHED_HPF_MORPH, kOff) && noModFX(paramManager)
 	       && !set.params[params::UNPATCHED_DELAY_AMOUNT].containsSomething(kOff) && delay.repeatsUntilAbandon == 0
 	       && !set.params[params::UNPATCHED_REVERB_SEND_AMOUNT].containsSomething(kOff)
 	       && !set.params[params::UNPATCHED_PAN].containsSomething(0)

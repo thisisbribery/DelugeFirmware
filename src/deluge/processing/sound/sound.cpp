@@ -60,6 +60,7 @@
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/sample_slices.h"
+#include "processing/sound/share_fx.h"
 #include "processing/sound/share_link.h"
 #include "processing/sound/sound_instrument.h"
 #include "storage/audio/audio_file_manager.h"
@@ -3371,10 +3372,11 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	const bool elsewhere = shared && deluge::share::elsewhere(this);
 	const bool heardHere = anyVoicesActive && (!elsewhere || !voices_.empty() || renderingTb303);
 	if (shared) [[unlikely]] {
-		deluge::share::jackLevels(*this, paramFinalValues[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL],
+		deluge::share::jackLevels(*this, *paramManager,
+		                          paramFinalValues[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL],
 		                          paramFinalValues[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL],
 		                          paramManager->getPatchedParamSet()->getValue(params::LOCAL_PAN) >> 1,
-		                          static_cast<uint8_t>(brunoHpfNow(paramManager)));
+		                          static_cast<uint8_t>(brunoHpfNow(paramManager)), reverbAmountAdjust);
 	}
 	delay.setupWorkingState(delayWorkingState, timePerTickInverse, heardHere);
 	if (elsewhere && !heardHere && !delayWorkingState.doDelay && modFXType_ != ModFXType::GRAIN && recorder == nullptr
@@ -3397,6 +3399,9 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 
 	// Render each voice into a local buffer here
 	const bool sharedMono = shared && deluge::share::mono(this); // (an FM-1's, on one channel: panned here)
+	// (one that has done some of its effects too: it comes in after those, further on)
+	const deluge::share::FxSplit split = shared ? deluge::share::fxSplit(this) : deluge::share::FxSplit{};
+	const bool playedHere = !voices_.empty() || renderingTb303;
 	bool voice_rendered_in_stereo = !renderingTb303 && !sharedMono && renderingVoicesInStereo(modelStackWithSoundFlags);
 
 	memset(sound_memory, 0, output.size() * sizeof(q31_t) * (voice_rendered_in_stereo ? 2 : 1));
@@ -3451,7 +3456,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		}
 		std::erase_if(voices_, [](const ActiveVoice& voice) { return voice->shouldBeDeleted(); });
 
-		if (sharedMono) [[unlikely]] {
+		if (sharedMono && !split.any()) [[unlikely]] {
 			deluge::share::renderMono(*this, paramManager, sound_mono);
 		}
 
@@ -3462,7 +3467,8 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		sidePan[0] = amplitudeL;
 		sidePan[1] = amplitudeR;
 		straightFromMono =
-		    !voice_rendered_in_stereo && (!shared || sharedMono) && !(doPanning && reverbSendAmount != 0)
+		    !voice_rendered_in_stereo && (!shared || (sharedMono && !split.any()))
+		    && !(doPanning && reverbSendAmount != 0)
 		    && mayGoStraightFromMono(paramManager, delayWorkingState.doDelay, recorder != nullptr, doPanning);
 
 		// If just rendered in mono, double that up to stereo now
@@ -3503,6 +3509,17 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		}
 	}
 
+	if (split.any()) [[unlikely]] {
+		renderApart(modelStackWithSoundFlags,
+		            {.sound = this,
+		             .kit = nullptr,
+		             .split = split,
+		             .buffer = sound_stereo,
+		             .sidePan = doPanning ? sidePan : nullptr,
+		             .ours = playedHere},
+		            output, reverbBuffer, reverbSendAmount, delayWorkingState, heardHere, recorder);
+		return;
+	}
 	if (shared && !sharedMono) [[unlikely]] {
 		deluge::share::render(*this, paramManager, sound_stereo);
 	}
@@ -3551,7 +3568,7 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		namespace ds = deluge::dsp::drum_synth;
 		const ds::Engine engine = sources[0].drumPatch().engine();
 		ceiling = ds::isBruno106(engine) || ds::isBrash101(engine) || ds::isBrophet(engine) || ds::isBroog(engine);
-		if (ceiling) {
+		if (ceiling) { // (and as hasCeiling())
 			const int32_t volume =
 			    multiply_32x32_rshift32(std::max(postReverbVolume, postReverbVolumeLastTime), postFXVolume) << 5;
 			const float clip = deluge::dsp::soft_ceiling::fullScale * 134217728.f
@@ -3616,6 +3633,106 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	}
 
 	doParamLPF(output.size(), modelStackWithSoundFlags);
+}
+
+PLACE_SDRAM_TEXT bool Sound::hasCeiling() const {
+	namespace ds = deluge::dsp::drum_synth;
+	if (isDrum() || sources[0].oscType != OscType::DRUM_SYNTH) {
+		return false;
+	}
+	const ds::Engine engine = sources[0].drumPatch().engine();
+	return ds::isBruno106(engine) || ds::isBrash101(engine) || ds::isBrophet(engine) || ds::isBroog(engine);
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void
+Sound::renderApart(ModelStackWithSoundFlags* modelStack, deluge::share::FxPart const& part,
+                   std::span<StereoSample> output, int32_t* reverbBuffer, int32_t reverbSendAmount,
+                   Delay::State const& delayWorkingState, bool heardHere, SampleRecorder* recorder) {
+	using namespace deluge::share;
+	namespace ds = deluge::dsp::drum_synth;
+	auto* paramManager = static_cast<ParamManagerForTimeline*>(modelStack->paramManager);
+	std::span<StereoSample> buffer = part.buffer;
+	partBegins(*this, paramManager);
+	part.add(0);
+
+	int32_t postFXVolume = paramFinalValues[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL];
+	const int32_t postReverbVolume = paramFinalValues[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL];
+	if (postReverbVolumeLastTime == -1) {
+		postReverbVolumeLastTime = postReverbVolume;
+	}
+	// BRUNO106's HPF and the crush
+	EngineFxState* engineFx = engineFx_.get();
+	if (std::span<StereoSample> left = part.left(FXS_CRUSH); !left.empty()) {
+		if (const ds::bruno106::Hpf hpf = brunoHpfNow(paramManager);
+		    hpf != ds::bruno106::Hpf::FLAT && engineFx != nullptr) {
+			engineFx->brunoHpf.process(left, hpf);
+		}
+		int32_t itsOwn = postFXVolume;
+		processSRRAndBitcrushing(left, &itsOwn, paramManager);
+	}
+	else if (engineFx != nullptr) {
+		engineFx->brunoHpf.idle();
+	}
+	postFXVolume = crushedVolume(*this, {paramManager, 0, 0}, postFXVolume); // (CLASSIC's)
+	part.add(FXS_CRUSH);
+
+	processFX(buffer, modFXType_, paramFinalValues[params::GLOBAL_MOD_FX_RATE - params::FIRST_GLOBAL],
+	          paramFinalValues[params::GLOBAL_MOD_FX_DEPTH - params::FIRST_GLOBAL], delayWorkingState, &postFXVolume,
+	          paramManager, heardHere, reverbSendAmount >> 1, &part);
+	processStutter(buffer, paramManager);
+
+	// The ceiling, the volumes and the compressor, as in render()
+	const q31_t threshold = paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_COMPRESSOR_THRESHOLD);
+	compressor.setThreshold(threshold);
+	if (threshold <= 0) {
+		compressor.reset();
+	}
+	if (std::span<StereoSample> left = part.left(FXS_LEVEL); !left.empty()) {
+		const bool ceiling = hasCeiling();
+		if (ceiling) {
+			const int32_t volume =
+			    multiply_32x32_rshift32(std::max(postReverbVolume, postReverbVolumeLastTime), postFXVolume) << 5;
+			const float clip = deluge::dsp::soft_ceiling::fullScale * 134217728.f
+			                   / static_cast<float>(std::max<int32_t>(volume, 1 << 10));
+			(void)deluge::dsp::soft_ceiling::process(left, clip, (engineFx != nullptr) ? &engineFx->ceiling : nullptr);
+		}
+		processReverbSendAndVolume(left, reverbBuffer + (left.data() - buffer.data()), postFXVolume, postReverbVolume,
+		                           reverbSendAmount, 0, true);
+		if (threshold > 0) {
+			if (part.returns(FXS_LEVEL)) {
+				compressor.resume(left[0], getBrOtt());
+			}
+			compressor.renderVolNeutral(left, postFXVolume, getBrOtt());
+			if (ceiling) {
+				(void)deluge::dsp::soft_ceiling::process(left, deluge::dsp::soft_ceiling::fullScale,
+				                                         (engineFx != nullptr) ? &engineFx->compressedCeiling
+				                                                               : nullptr);
+			}
+		}
+	}
+	else {
+		compressor.gainReduction = 0;
+	}
+	part.add(FXS_LEVEL);
+	if (part.split.joins) {
+		part.join();
+	}
+
+	if (recorder != nullptr && recorder->status < RecorderStatus::FINISHED_CAPTURING_BUT_STILL_WRITING) {
+		recorder->feedAudio(buffer, true, 2);
+	}
+	deluge::dsp::block_ops::add(buffer.data(), output.data(), static_cast<int32_t>(output.size()));
+
+	postReverbVolumeLastTime = postReverbVolume;
+	sourcesChanged = 0;
+	expressionSourcesChangedAtSynthLevel.reset();
+	for (Source& source : sources) {
+		source.dxPatchChanged = false;
+	}
+	if (!delay.repeatsUntilAbandon || startSkippingRenderingAtTime) {
+		reassessRenderSkippingStatus(modelStack);
+	}
+	doParamLPF(output.size(), modelStack);
 }
 
 /// Whether everything render() does to its samples after the voices, but for the volume, reverb send and pan, is off

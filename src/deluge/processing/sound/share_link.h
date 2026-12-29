@@ -81,10 +81,49 @@ bool elsewhere(Sound const* sound);
 /// For one that's elsewhere(), in place of render() or renderMono(): sends what's changed on its knobs
 void renderElsewhere(Sound& sound, ParamManagerForTimeline* params);
 /// Its volume, as it'd have it here, its pan and BRUNO106's HPF, which the FM-1 puts on it then
-void jackLevels(Sound& sound, int32_t postFXVolume, int32_t postReverbVolume, int32_t pan, uint8_t hpf);
+void jackLevels(Sound& sound, ParamManagerForTimeline& params, int32_t postFXVolume, int32_t postReverbVolume,
+                int32_t pan, uint8_t hpf, int32_t reverbAmountAdjust);
 /// Whether a kit has to work out its volume for that, and the volume
 bool kitOnJack(Kit const* kit);
 void kitJackLevels(Kit const* kit, int32_t postFXVolume, int32_t postReverbVolume, int32_t pan);
+
+// Effects that the FM-1 does (share_fx.h): crush, EQ and the compressor of a track or a whole kit, and a kit's
+// saturation and filters. (A row's are all its business.) Its part then comes in after the last stage that it has done
+/// Which stages (FxStage) those are, in the frames of this render before `at`, and from it on
+struct FxSplit {
+	uint8_t was = 0, is = 0;
+	int32_t at = 0;
+	bool joins = false; ///< Some are changing hands, or have just now: FxPart::join() has something to do
+	[[nodiscard]] bool any() const { return joins || (was | is) != 0; }
+};
+FxSplit fxSplit(Sound const* sound);
+/// ours: whether any of the kit's rows sounded here, in this render
+FxSplit kitSplit(Kit const* kit, bool& ours);
+
+/// A track or a kit with any, on its way through its effects here
+struct FxPart {
+	Sound const* sound;
+	Kit const* kit; ///< (one or the other)
+	FxSplit split;
+	std::span<StereoSample> buffer;
+	int32_t const* sidePan; ///< For a track on one channel: its pan. Null: it's in the middle
+	bool ours;              ///< There's something in the buffer that was played here, which goes through every stage
+	/// The frames that have yet to go through a stage here
+	[[nodiscard]] std::span<StereoSample> left(uint8_t stage) const;
+	/// A stage is done here again from left()'s first frame, in the middle of a sound: what it remembers is from long
+	/// ago
+	[[nodiscard]] bool returns(uint8_t stage) const { return !ours && (split.was & ~split.is & stage) != 0; }
+	/// Adds the FM-1's part, for the frames where this stage is the last it has done (0: it's done none)
+	void add(uint8_t stage) const;
+	/// After the last stage: where stages change hands, what comes after it starts from where the sound was. A stage
+	/// that's taken over in the middle of a note can't know all of what the other had heard of it
+	void join() const;
+};
+/// Before a track's FxPart, in place of render() or renderMono(): sends what's changed on its knobs
+void partBegins(Sound& sound, ParamManagerForTimeline* params);
+/// Whether the FM-1 has any effects of a kit's, and what it does to its volume, for its compressor
+bool kitHasFx(Kit const* kit);
+void kitVolumes(Kit const* kit, int32_t postFXVolume, int32_t postReverbVolume, int32_t reverbSendAmount, int32_t pan);
 
 // The FM-1's kits: up to 32 drum voice rows of up to ten, played and mixed there
 /// A row of it is choked (SoundDrum::choke())
@@ -94,8 +133,8 @@ void kitBegins(Kit const* kit);
 /// Whether there's nothing of a row's in the kit's own buffer: it sounds with the FM-1's other plain kits
 /// (addTogether())
 bool rowElsewhere(SoundDrum const& sound);
-/// After the song's tracks: adds the kits the FM-1 has mixed into one
-void addTogether(std::span<StereoSample> song);
+/// After the song's tracks: adds the kits the FM-1 has mixed into one, and any reverb sends that haven't been yet
+void addTogether(std::span<StereoSample> song, int32_t* reverbBuffer);
 /// Whether a row needn't render this time: it's the FM-1's, and either nothing of it has moved, or its knobs aren't
 /// being looked at in this render and nothing of it moves by itself. What has moved keeps till it next renders (at most
 /// kSatelliteValuePeriod on, or kFullLook of those if nothing said so)

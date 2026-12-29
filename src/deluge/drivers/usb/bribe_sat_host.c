@@ -104,6 +104,11 @@ __attribute__((__section__(".sdram_bss"),
                aligned(32))) static int32_t satParts[SAT_GROUPS][SSI_TX_BUFFER_NUM_SAMPLES * BRIBE_SAT_STRIDE];
 __attribute__((__section__(".sdram_bss"), aligned(32))) static float satWeight[SSI_TX_BUFFER_NUM_SAMPLES][4];
 static uint32_t satPartsFrames;
+// Where they were read from, in the one or two pieces that render came in (bribeSatJoin())
+static struct {
+	uint32_t from, read, frac;
+	uint64_t step;
+} satPieces[2];
 static uint8_t satGroupsOn; // a bit for each that has anything in it, this render
 static volatile uint8_t satEpoch;
 
@@ -557,6 +562,13 @@ static inline float32x4_t satGroupFrame(uint32_t f, uint32_t group) {
 static void satFillParts(uint32_t numFrames, uint64_t step) {
 	const uint32_t first = satPartsFrames;
 	uint32_t frac = satFrac;
+	satPieces[first ? 1 : 0].from = first;
+	satPieces[first ? 1 : 0].read = satRead;
+	satPieces[first ? 1 : 0].frac = frac;
+	satPieces[first ? 1 : 0].step = step;
+	if (!first) {
+		satPieces[1].from = SSI_TX_BUFFER_NUM_SAMPLES;
+	}
 	for (uint32_t i = 0; i < numFrames; i++) {
 		satWeights((float)frac * (1.0f / 4294967296.0f), satWeight[i]);
 		frac += (uint32_t)step; // (only the fraction, here)
@@ -631,6 +643,60 @@ int bribeSatMark(int32_t* inFrames) {
 	satMarksSeen = marks;
 	*inFrames = (int32_t)(satMarkAt - satRenderFrom);
 	return satPrimed;
+}
+// One sample, as satGroupFrame() has it
+PLACE_SDRAM_TEXT static float satPartSample(uint32_t f, uint32_t part) {
+	const uint32_t in = ((const uint16_t*)satRing)[(f * SAT_FRAME + part) & (SAT_RING_WORDS * 2u - 1u)];
+	const union {
+		uint32_t bits;
+		float value;
+	} size = {((in & 0x7FFFu) << 11) + ((127u + 22u) << 23)};
+	return (in >> 15) ? 4194304.0f - size.value : size.value - 4194304.0f;
+}
+PLACE_SDRAM_TEXT uint32_t bribeSatJoin(uint32_t parts, uint32_t numFrames) {
+	const uint32_t mark = satMarkAt;
+	if (numFrames > satPartsFrames) {
+		return numFrames;
+	}
+	for (uint32_t p = 0; p < 2; p++) {
+		const uint32_t end = p ? numFrames : (satPieces[1].from < numFrames ? satPieces[1].from : numFrames);
+		// (a frame here is a frame there, all but: it starts looking a little before)
+		const int32_t near = (int32_t)(mark - satPieces[p].read) - 4;
+		for (uint32_t i = satPieces[p].from + (near > 0 ? (uint32_t)near : 0u); i < end; i++) {
+			const uint64_t at =
+			    (((uint64_t)satPieces[p].read << 32) | satPieces[p].frac) + satPieces[p].step * (i - satPieces[p].from);
+			const uint32_t r = (uint32_t)(at >> 32);
+			const int32_t past = (int32_t)(r - mark); // 0 or more: from the mark on
+			if (past > 0) {
+				return i;
+			}
+			if (past >= -2) { // one of the four it's made of is from the other side
+				float w[4];
+				satWeights((float)(uint32_t)at * (1.0f / 4294967296.0f), w);
+				for (uint32_t part = 0; part < SAT_PARTS; part++) {
+					if (!((parts >> part) & 1u) || !((satGroupsOn >> (part / 4u)) & 1u)) {
+						continue;
+					}
+					const float a0 = satPartSample(r, part);
+					float am1 = satPartSample(r - 1, part), a1 = satPartSample(r + 1, part);
+					float a2 = satPartSample(r + 2, part);
+					if (past == 0) {
+						am1 = a0 + (a0 - a1);
+					}
+					else {
+						a1 = (past == -1) ? a0 + (a0 - am1) : a1;
+						a2 = a1 + (a1 - a0);
+					}
+					const float y = w[0] * am1 + w[1] * a0 + w[2] * a1 + w[3] * a2;
+					satParts[part / 4u][i * BRIBE_SAT_STRIDE + (part & 3u)] = (int32_t)y; // (saturates)
+				}
+			}
+			if (past == 0) {
+				return i;
+			}
+		}
+	}
+	return numFrames;
 }
 uint32_t bribeSatTargetFill(void) {
 	return satTargetFill;

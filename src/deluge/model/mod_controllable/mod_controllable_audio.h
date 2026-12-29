@@ -37,6 +37,9 @@
 #include "modulation/params/param_set.h"
 #include "modulation/sidechain/sidechain.h"
 
+namespace deluge::share {
+struct FxPart;
+}
 class Clip;
 class Knob;
 class MIDICable;
@@ -198,7 +201,7 @@ public:
 protected:
 	void processFX(std::span<StereoSample> buffer, ModFXType modFXType, int32_t modFXRate, int32_t modFXDepth,
 	               const Delay::State& delayWorkingState, int32_t* postFXVolume, ParamManager* paramManager,
-	               bool anySoundComingIn, q31_t reverbSendAmount);
+	               bool anySoundComingIn, q31_t reverbSendAmount, deluge::share::FxPart const* part = nullptr);
 	void switchDelayPingPong();
 	void switchDelayAnalog();
 	void switchDelaySyncType();

@@ -66,6 +66,10 @@ int bribeSatMidiDevice(void);
 // Audio routine (usb_audio fillInputRing): fills the next numFrames of USB input 1, interleaved L/R q31 like the SSI
 // RX buffer, or of the parts. Returns 0 if it wrote nothing, and the caller fills silence
 int bribeSatFill(int32_t* in, uint32_t numFrames);
+// The first of this render's frames that's from the last marked one on (numFrames: none is; bribeSatMark() says when
+// there's been one). What these parts (a bit each) have is of another kind from there, so the frames about it are made
+// again, each only of what's on its own side
+uint32_t bribeSatJoin(uint32_t parts, uint32_t numFrames);
 // How many frames of it are held back, for the USB's unevenness: part of the delay from a note to its sound
 uint32_t bribeSatTargetFill(void);
 // Whether the FM-1 has marked a frame since last asked, and how many after the start of the render under way it plays

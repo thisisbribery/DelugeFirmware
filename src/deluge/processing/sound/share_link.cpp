@@ -32,6 +32,7 @@
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/sound/share_ahead.h"
+#include "processing/sound/share_fx.h"
 #include "processing/sound/share_setup.h"
 #include "processing/sound/sound_drum.h"
 #include "processing/sound/sound_instrument.h"
@@ -82,8 +83,9 @@ constexpr int32_t kMaxTracks = 64;
 constexpr int32_t kPairs = 5;
 constexpr uint8_t kNoPair = 255;
 /// The version of what goes over the cable, the FM-1's fourth byte (its bribe.h BRIBE_WIRE_VERSION): 9 has the Deluge's
-/// own synths, saturation and all eight of a voice's unison, 10 BRIBERING, 11 its own outputs and a 303's saturation
-constexpr uint8_t kWireVersion = 11;
+/// own synths, saturation and all eight of a voice's unison, 10 BRIBERING, 11 its own outputs and a 303's saturation,
+/// 12 effects (share_fx.h)
+constexpr uint8_t kWireVersion = 12;
 /// Slot::place: its first channel, and this if that's its only one
 constexpr uint8_t kOneChannel = 16;
 /// Where the FM-1's answer has the settings that each of its tracks plays by
@@ -132,7 +134,8 @@ enum Event : uint8_t {
 	MARK,
 	PLACE, ///< A kit's (its pair, 16 more if it's shared, and then its volume, done there)
 	JACK, ///< A track's or a kit's: where it comes out there (Jack). It counts as soon as it's there, whatever the time
-	ALIGN ///< (a JACK to it, of no track: alignBy())
+	FX,   ///< A track's, a row's or a kit's: which of its effect chains, a word of it (FxWord), and what that is now
+	ALIGN = 32 ///< (a JACK to it, of no track: alignBy())
 };
 constexpr uint8_t kTimeAhead = 0x40; ///< In a TIME's first byte: what follows was sent before its time
 
@@ -172,6 +175,38 @@ struct Values {
 	/// Where the song will be when what's sent now sounds, in the row or clip, for the knobs' automation
 	int32_t aheadPos, aheadLength; ///< (length 0: as it is now)
 	uint32_t holdUntil;            ///< Its next clip's knobs are there already: till then this one's don't count. 0 no
+	uint8_t chain;                 ///< Its effects there: which of chains, plus one. 0 none
+	uint8_t own;  ///< The stages of a track's or a kit's that are done there, in what's coming in now (a row's all are)
+	uint8_t want; ///< The ones that should be
+	uint32_t wantSince;
+};
+
+/// One of the FM-1's effect chains: what it has been sent of its words
+struct Chain {
+	bool taken;
+	bool synced;    ///< It has them all, as they were when last looked at
+	bool level;     ///< The words for the volumes too
+	uint8_t memory; ///< A kit's saturation and filters: which of its few memories for them (kNoMemory)
+	uint32_t at;    ///< Since when it's been taken, or free
+	FxWords sent;
+	CrushMemo memo;
+};
+constexpr uint8_t kNoMemory = 255;
+constexpr uint32_t kChainRests = kSampleRate / 10;    ///< Before it's another's: the last one's tails may still use it
+constexpr uint32_t kChainSettles = kSampleRate / 100; ///< From its words to the first stage that's its
+constexpr uint32_t kSwapWaits = kSampleRate * 3 / 2;  ///< For a quiet moment, at most
+constexpr uint32_t kSwapBackWaits = kSampleRate / 4;  ///< ... and for going back, as the FM-1's full
+constexpr uint32_t kSwapAgain = kSampleRate / 7;      ///< Its mark should be back long before
+constexpr uint32_t kChainIdle = kSampleRate;          ///< With nothing on, it's still the same one's for this long
+/// Stages change hands one track at a time: the FM-1 marks the first frame that they're (not) done in
+struct Swap {
+	Values* whose; ///< Null: none is
+	uint8_t to;
+	bool marked; ///< It's on its way in
+	bool here;   ///< It's in this render, at this frame
+	int32_t at;
+	uint32_t sentAt;
+	uint32_t channels; ///< Its own: a bit each
 };
 
 /// A note sent before its time, until the sequencer gets to it
@@ -218,6 +253,9 @@ struct Slot : Values {
 	uint8_t place; ///< Its channels (kOneChannel)
 	bool acid;     ///< It came in as a 303
 	Jack jack;
+	int32_t reverbAdjust; ///< The song's, from its last render
+	bool jackWas, jackIs; ///< In this render, whether our mix is without it, at its start and its end (partBegins())
+	uint32_t duckedAt;    ///< When its sidechain last did anything
 	int32_t setupLength;
 	std::array<uint8_t, kSetupMost> setup; ///< What the FM-1 has
 };
@@ -254,6 +292,10 @@ struct KitLink {
 	uint8_t leftPair;     ///< Its own pair till just now: what's still on its way here
 	uint32_t leftUntil;
 	Jack jack;
+	/// Its post-FX volume with its filters' gain, its post-reverb-send volume, its reverb send and its pan, last render
+	std::array<int32_t, 4> levels;
+	bool jackWas, jackIs;
+	bool ours; ///< In this render, some of its rows are played here
 };
 
 PLACE_SDRAM_BSS Slot slots[kSatelliteSlots]; ///< The computer has the first kNumSlots
@@ -270,6 +312,24 @@ uint32_t rowSetups = 0;                              ///< Rows' settings sent, e
 uint32_t rowSetupsHeard = 0;                         ///< Of those, as many as the FM-1's said it has
 bool sendAdded = false;                              ///< This render has the kits' reverb send already
 PLACE_SDRAM_BSS std::array<Early, kMostEarly> early; ///< In the order they were sent
+PLACE_SDRAM_BSS std::array<Chain, kChains> chains;
+Swap swap{};
+/// What's left between the sound before the last of those and after it, on its way to nothing (FxPart::join())
+constexpr int32_t kSlide = 256;
+struct Slide {
+	Values const* whose;
+	std::array<StereoSample, 2> last; ///< What its last render ended with
+	float l, r;
+	int32_t left; ///< Frames
+};
+PLACE_SDRAM_BSS Slide slide;
+/// Those whose effects are done here for now, as the FM-1 was full
+struct Held {
+	void const* who;
+	uint32_t until;
+};
+std::array<Held, 12> heldBack{};
+std::array<uint8_t, 2> coreLoad{}; ///< The FM-1's cores', %
 int32_t numEarly = 0;
 int64_t aheadTick = 0; ///< The last one looked at
 bool aheadRunning = false;
@@ -787,6 +847,184 @@ bool holding(Values const& slot) {
 	return steady[slot.isRow ? kSatelliteSlots + slot.rowIndex : static_cast<Slot const*>(&slot) - slots];
 }
 
+// --- Effects done there (share_fx.h)
+// ---------------------------------------------------------------------------------------------------
+
+PLACE_SDRAM_TEXT bool pushFx(Values const& to, int32_t word, uint32_t value) {
+	uint8_t body[7] = {static_cast<uint8_t>(to.chain - 1), static_cast<uint8_t>(word)};
+	put32(&body[2], value);
+	return push(to, FX, body, sizeof(body), 100);
+}
+
+PLACE_SDRAM_TEXT bool anyChain() {
+	return std::ranges::any_of(chains,
+	                           [](Chain const& chain) { return !chain.taken && now() - chain.at >= kChainRests; });
+}
+PLACE_SDRAM_TEXT void leaveChain(Values& whose) {
+	if (whose.chain != 0) {
+		flush();
+		pushFx(whose, FX_FLAGS, 0);
+		Chain& chain = chains[whose.chain - 1];
+		chain = {};
+		chain.at = now();
+	}
+	if (swap.whose == &whose) {
+		swap = {};
+	}
+	whose.chain = whose.own = whose.want = 0;
+}
+
+/// The one that's been free longest. False: there's none
+PLACE_SDRAM_TEXT bool takeChain(Values& whose, bool kit = false) {
+	Chain* found = nullptr;
+	for (Chain& chain : chains) {
+		const uint32_t rested = now() - chain.at;
+		if (!chain.taken && rested >= kChainRests && (found == nullptr || rested > now() - found->at)) {
+			found = &chain;
+		}
+	}
+	if (found == nullptr) {
+		return false;
+	}
+	uint8_t memory = kNoMemory;
+	for (int32_t m = 0; kit && m < kKitChains && memory == kNoMemory; m++) {
+		if (std::ranges::none_of(chains, [m](Chain const& chain) { return chain.taken && chain.memory == m; })) {
+			memory = m;
+		}
+	}
+	*found = {.taken = true, .synced = false, .level = false, .memory = memory, .at = now(), .sent = {}, .memo = {}};
+	whose.chain = found - chains.data() + 1;
+	whose.own = whose.want = 0;
+	whose.wantSince = now();
+	return true;
+}
+
+/// Sends the words that have moved, and only once those are all there its flags, by which it goes
+PLACE_SDRAM_TEXT void sendFx(Values& whose, FxWords const& words) {
+	Chain& chain = chains[whose.chain - 1];
+	chain.synced = false;
+	for (int32_t w = 1; w <= static_cast<int32_t>(words.size()); w++) {
+		const int32_t word = w % words.size(); // (FX_FLAGS last)
+		if (words[word] == chain.sent[word]) {
+			continue;
+		}
+		if (valuesLeft <= 0 || !pushFx(whose, word, words[word])) {
+			valuesLeft = 0;
+			return; // Next time
+		}
+		chain.sent[word] = words[word];
+		valuesLeft--;
+	}
+	chain.synced = true;
+}
+
+/// A sound's post-FX volume, post-reverb-send volume and reverb send as Sound::render() has them. Looking ahead, an
+/// automated one is the one the song will have there: patched as it would be, by the sources as they are now
+PLACE_SDRAM_TEXT std::array<int32_t, 3> volumesOf(Values const& of, Sound& sound, ParamManagerForTimeline& knobs,
+                                                  int32_t reverbAdjust) {
+	std::array<AutoParam*, 3> moving;
+	std::array<int32_t, 3> valueNow;
+	int32_t numMoving = 0;
+	if (of.aheadLength != 0) {
+		PatchedParamSet* set = knobs.getPatchedParamSet();
+		for (int32_t p :
+		     {params::GLOBAL_VOLUME_POST_FX, params::GLOBAL_VOLUME_POST_REVERB_SEND, params::GLOBAL_REVERB_AMOUNT}) {
+			if (set->params[p].isAutomated()) {
+				moving[numMoving++] = &set->params[p];
+			}
+		}
+	}
+	const auto finalNow = sound.paramFinalValues;
+	for (int32_t i = 0; i < numMoving; i++) {
+		valueNow[i] = moving[i]->currentValue;
+		moving[i]->currentValue = ahead::valueAt(*moving[i], of.aheadPos, of.aheadLength);
+	}
+	if (numMoving != 0) {
+		sound.patcher.performInitialPatching(sound, knobs);
+	}
+	int32_t const* final = &sound.paramFinalValues[0];
+	const std::array<int32_t, 3> volumes = {
+	    crushedVolume(sound, {&knobs, of.aheadPos, of.aheadLength},
+	                  final[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL]),
+	    final[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL],
+	    multiply_32x32_rshift32_rounded(reverbAdjust, final[params::GLOBAL_REVERB_AMOUNT - params::FIRST_GLOBAL]) << 5};
+	if (numMoving != 0) {
+		sound.paramFinalValues = finalNow;
+		for (int32_t i = 0; i < numMoving; i++) {
+			moving[i]->currentValue = valueNow[i];
+		}
+	}
+	return volumes;
+}
+
+/// Whether our mix is to be without it. An audio track that listens to it needs it here
+[[gnu::always_inline]] inline bool leftOut(Jack const& jack, Output& owner) {
+	return jack.route != 0 && owner.getOutputRecordingThis() == nullptr;
+}
+
+/// The pan of what's levelled there. The Deluge is mono while only its speaker plays, but not the FM-1's jack
+int32_t panThere(bool left, int32_t pan) {
+	return (AudioEngine::renderInStereo || left) ? pan : 0;
+}
+
+/// The words of a track's or a row's
+PLACE_SDRAM_TEXT void syncFx(Values& whose, Sound& sound, ParamManagerForTimeline& knobs) {
+	Chain& chain = chains[whose.chain - 1];
+	FxWords words = chain.sent;
+	writeFx(sound, {&knobs, whose.aheadPos, whose.aheadLength}, false, chain.memo, words);
+	words[FX_FLAGS] |= static_cast<uint32_t>(sound.brunoHpfNow(&knobs));
+	if (!whose.isRow) {
+		auto const& slot = static_cast<Slot const&>(whose);
+		words[FX_FLAGS] |= sound.hasCeiling() ? FXF_CEILING : 0;
+		if (chain.level) {
+			const bool left = leftOut(slot.jack, *slot.owner); // (its reverb send too, before it's first heard)
+			const auto volumes = volumesOf(whose, sound, knobs, left ? 0 : slot.reverbAdjust);
+			const bool one = (slot.place & kOneChannel) != 0; // (or its voices are panned)
+			writeFxLevels(volumes[0], volumes[1], volumes[2],
+			              one ? panThere(left, knobs.getPatchedParamSet()->getValue(params::LOCAL_PAN) >> 1) : 0, one,
+			              words);
+		}
+	}
+	sendFx(whose, words);
+}
+
+/// A kit's
+PLACE_SDRAM_TEXT void syncKitFx(KitLink& kit) {
+	ParamManager* params = kit.owner->getParamManager(currentSong);
+	if (kit.all.chain == 0 || params == nullptr || !params->containsAnyMainParamCollections()) {
+		return;
+	}
+	Chain& chain = chains[kit.all.chain - 1];
+	const FxKnobs knobs{params, kit.all.aheadPos, kit.all.aheadLength};
+	FxWords words = chain.sent;
+	writeFx(*kit.owner, knobs, true, chain.memo, words);
+	if (chain.memory != kNoMemory) {
+		writeKitFx(*kit.owner, knobs, words);
+		words[FX_FLAGS] |= static_cast<uint32_t>(chain.memory) << 28;
+	}
+	else {
+		words[FX_FLAGS] |= static_cast<uint32_t>(FilterMode::OFF) << 15 | static_cast<uint32_t>(FilterMode::OFF) << 20;
+	}
+	if (chain.level) {
+		const bool left = !kit.together && leftOut(kit.jack, *kit.owner);
+		writeFxLevels(crushedVolume(*kit.owner, knobs, kit.levels[0]), kit.levels[1], left ? 0 : kit.levels[2],
+		              panThere(left, kit.levels[3]), false, words);
+	}
+	sendFx(kit.all, words);
+}
+
+/// Whether a knob of its effects there moves by itself
+PLACE_SDRAM_TEXT bool fxMoves(ParamManagerForTimeline& knobs) {
+	uint32_t const* automated = &knobs.getUnpatchedParamSetSummary()->whichParamsAreAutomated[0];
+	uint32_t any = 0;
+	for (int32_t p : {params::UNPATCHED_BASS, params::UNPATCHED_TREBLE, params::UNPATCHED_BASS_FREQ,
+	                  params::UNPATCHED_TREBLE_FREQ, params::UNPATCHED_SAMPLE_RATE_REDUCTION,
+	                  params::UNPATCHED_BITCRUSHING, params::UNPATCHED_COMPRESSOR_THRESHOLD}) {
+		any |= automated[p >> 5] >> (p & 31) & 1u;
+	}
+	return any != 0;
+}
+
 /// After syncValues(): whether it all went, and nothing it looks at moves by itself
 PLACE_SDRAM_TEXT bool allSent(Values const& slot, Sound const& sound, ParamManagerForTimeline& knobs) {
 	if (!satellite || valuesLeft <= 0 || slot.resend || slot.filling || holding(slot)
@@ -808,7 +1046,7 @@ PLACE_SDRAM_TEXT bool allSent(Values const& slot, Sound const& sound, ParamManag
 	for (int32_t p : {(int32_t)params::UNPATCHED_PORTAMENTO, (int32_t)params::UNPATCHED_SATURATION}) {
 		automated |= knobs.getUnpatchedParamSetSummary()->whichParamsAreAutomated[p >> 5] >> (p & 31) & 1u;
 	}
-	return automated == 0;
+	return automated == 0 && (slot.chain == 0 || (chains[slot.chain - 1].synced && !fxMoves(knobs)));
 }
 
 /// levels: a kit row's (Row::levels). fresh: a new budget of values
@@ -899,6 +1137,9 @@ PLACE_SDRAM_TEXT void syncValues(Values& slot, Sound& sound, ParamManagerForTime
 				slot.tempo = tempo;
 			}
 		}
+	}
+	if (slot.chain != 0) {
+		syncFx(slot, sound, *paramManager);
 	}
 	slot.resend = false;
 	if (valuesLeft > 0) {
@@ -992,11 +1233,6 @@ PLACE_SDRAM_TEXT void leaveJack(Values const& to, Jack& jack) {
 	jack = {};
 }
 
-/// Whether our mix is to be without it. An audio track that listens to it needs it here
-[[gnu::always_inline]] inline bool leftOut(Jack const& jack, Output& owner) {
-	return jack.route != 0 && owner.getOutputRecordingThis() == nullptr;
-}
-
 /// The volume a track ends up with here, for a side. pan: its amplitude, of 2^30
 int32_t jackLevel(int32_t postFXVolume, int32_t postReverbVolume, int32_t pan) {
 	const int32_t volume = multiply_32x32_rshift32(postReverbVolume, postFXVolume) << 5;
@@ -1034,6 +1270,7 @@ PLACE_SDRAM_TEXT void release(Slot& slot) {
 	push(slot, ALL_OFF, nullptr, 0);
 	if (satellite) {
 		leaveJack(slot, slot.jack);
+		leaveChain(slot);
 	}
 	if (satellite) {
 		flush();
@@ -1366,43 +1603,283 @@ PLACE_SDRAM_TEXT ParamManagerForTimeline* rowKnobs(Kit& owner, SoundDrum& drum) 
 	    currentSong->getBackedUpParamManagerPreferablyWithClip(static_cast<ModControllableAudio*>(&drum), nullptr));
 }
 
-/// A row's levels as Sound::render() has them, from the main loop
-PLACE_SDRAM_TEXT void levelsOf(Row& row) {
-	int32_t const* final = &row.sound->paramFinalValues[0];
-	row.levels[0] = final[params::GLOBAL_VOLUME_POST_FX - params::FIRST_GLOBAL];
-	row.levels[1] = final[params::GLOBAL_VOLUME_POST_REVERB_SEND - params::FIRST_GLOBAL];
-	row.levels[2] = multiply_32x32_rshift32_rounded(kits[row.kit].reverbAdjust,
-	                                                final[params::GLOBAL_REVERB_AMOUNT - params::FIRST_GLOBAL])
-	                << 5;
+/// Held back since the FM-1 was full
+PLACE_SDRAM_TEXT bool isHeldBack(void const* who) {
+	return std::ranges::any_of(
+	    heldBack, [who](Held const& held) { return held.who == who && static_cast<int32_t>(held.until - now()) > 0; });
+}
+PLACE_SDRAM_TEXT void holdBack(void const* who) {
+	constexpr uint32_t kHold = kSampleRate * 10;
+	Held* oldest = std::ranges::min_element(heldBack, {}, [](Held const& held) {
+		return static_cast<int32_t>(held.until - now()); // (long past, or never)
+	});
+	*oldest = {who, now() + kHold};
 }
 
-/// A row's knobs, with the levels it has. Looking ahead, an automated level is the one the song will have there:
-/// patched as it would be, by the sources as they are now
+/// Which stages the FM-1 may do of a track's or a kit's, and which of those have anything to do
+struct Stages {
+	uint8_t may, useful;
+};
+/// All up to the last of these. first: the ones a kit has before
+PLACE_SDRAM_TEXT uint8_t upTo(uint8_t stages, uint8_t first) {
+	return ((stages & FXS_LEVEL) != 0)             ? first | FXS_CRUSH | FXS_EQ | FXS_LEVEL
+	       : ((stages & FXS_EQ) != 0)              ? first | FXS_CRUSH | FXS_EQ
+	       : ((stages & (FXS_CRUSH | first)) != 0) ? first | FXS_CRUSH
+	                                               : 0;
+}
+
+/// Whether nothing moves a track's volume but its knob, and it has no delay: those come between the EQ and the
+/// compressor, or follow what's played here
+PLACE_SDRAM_TEXT bool volumeIsStill(Slot const& slot, ParamManagerForTimeline& knobs) {
+	SoundInstrument& sound = *slot.owner;
+	if (sound.delay.repeatsUntilAbandon != 0
+	    || knobs.getPatchedParamSet()->params[params::GLOBAL_DELAY_FEEDBACK].containsSomething(NEGATIVE_ONE_Q31)) {
+		return false;
+	}
+	PatchCableSet const& cables = *knobs.getPatchCableSet();
+	for (int32_t c = 0; c < cables.numUsablePatchCables; c++) {
+		PatchCable const& cable = cables.patchCables[c];
+		const int32_t to = cable.destinationParamDescriptor.getJustTheParam();
+		if (to != params::GLOBAL_VOLUME_POST_FX && to != params::GLOBAL_VOLUME_POST_REVERB_SEND
+		    && to != params::GLOBAL_REVERB_AMOUNT && to != params::GLOBAL_DELAY_FEEDBACK) {
+			continue;
+		}
+		if (cable.from != PatchSource::SIDECHAIN || to == params::GLOBAL_DELAY_FEEDBACK
+		    || (slot.duckedAt != 0 && now() - slot.duckedAt < kSampleRate * 5)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+PLACE_SDRAM_TEXT Stages trackStages(Slot const& slot, ParamManagerForTimeline& knobs) {
+	SoundInstrument& sound = *slot.owner;
+	const bool recorded = sound.getOutputRecordingThis() != nullptr;
+	const bool jack = sound.satelliteOut != 0 && slot.jack.route != 0 && !recorded; // (nothing of ours is heard there)
+	uint8_t may = FXS_CRUSH;
+	if (sound.modFXType_ == ModFXType::NONE || jack) {
+		may |= FXS_EQ;
+		may |= (jack || volumeIsStill(slot, knobs)) ? FXS_LEVEL : 0;
+	}
+	return {may, upTo(may & fxParts(sound, knobs, false), 0)};
+}
+
+/// Whether all that a kit can sound is played there
+PLACE_SDRAM_TEXT bool allThere(KitLink const& kit) {
+	for (Drum* drum = kit.owner->firstDrum; drum != nullptr; drum = drum->next) {
+		if (drum->type != DrumType::SOUND) {
+			continue;
+		}
+		auto* sound = static_cast<SoundDrum*>(drum);
+		if (Row const* row = rowOf(sound); row != nullptr && row->live) {
+			if (!sound->voices().empty()) {
+				return false; // (some of it's still here)
+			}
+			continue;
+		}
+		ParamManagerForTimeline* knobs = rowKnobs(*kit.owner, *sound);
+		if (knobs != nullptr && knobs->containsAnyMainParamCollections()
+		    && (sound->isSourceActiveEver(0, knobs) || sound->isSourceActiveEver(1, knobs))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+PLACE_SDRAM_TEXT Stages kitStages(KitLink const& kit) {
+	Kit& owner = *kit.owner;
+	ParamManager* knobs = owner.getParamManager(currentSong);
+	if (kit.together || kit.pair == kNoPair || knobs == nullptr || !knobs->containsAnyMainParamCollections()
+	    || !allThere(kit)) {
+		return {0, 0};
+	}
+	const uint8_t parts = fxParts(owner, *knobs, true);
+	constexpr uint8_t kFront = FXS_DRIVE | FXS_FILTERS;
+	const bool front = kit.all.chain == 0 || chains[kit.all.chain - 1].memory != kNoMemory;
+	if (!front && (parts & kFront) != 0) {
+		return {0, 0}; // (they come first)
+	}
+	auto& set = knobs->getUnpatchedParamSet()->params;
+	const bool recorded = owner.getOutputRecordingThis() != nullptr;
+	const bool jack = owner.satelliteOut != 0 && kit.jack.route != 0 && !recorded;
+	uint8_t may = FXS_CRUSH | (front ? kFront : 0);
+	if (jack || owner.noModFX(*knobs)) {
+		may |= FXS_EQ;
+		if (jack
+		    || (!recorded && owner.delay.repeatsUntilAbandon == 0
+		        && !set[params::UNPATCHED_DELAY_AMOUNT].containsSomething(NEGATIVE_ONE_Q31)
+		        && !set[params::UNPATCHED_SIDECHAIN_VOLUME].containsSomething(NEGATIVE_ONE_Q31))) {
+			may |= FXS_LEVEL;
+		}
+	}
+	return {may, upTo(may & parts, front ? kFront : 0)};
+}
+
+/// Asks for the frame its stages change hands at
+PLACE_SDRAM_TEXT void sendSwap(Values& whose, uint8_t to, uint32_t channels) {
+	if (pushFx(whose, FX_OWN, to)) {
+		flush();
+		chains[whose.chain - 1].sent[FX_OWN] = to;
+		swap = {
+		    .whose = &whose, .to = to, .marked = false, .here = false, .at = 0, .sentAt = now(), .channels = channels};
+	}
+}
+
+/// Main loop: a track or a kit gets its effects done there, or back here
+PLACE_SDRAM_TEXT void tendFx(Values& whose, ModControllableAudio& of, Stages stages, uint32_t channels, bool sounds,
+                             bool kit) {
+	if (whose.chain == 0) {
+		// (one that's been given back waits a while, and so do all while it's near full)
+		if (stages.useful != 0 && !isHeldBack(&of) && std::max(coreLoad[0], coreLoad[1]) < 65) {
+			takeChain(whose, kit);
+		}
+		return;
+	}
+	Chain& chain = chains[whose.chain - 1];
+	const bool held = isHeldBack(&of);
+	if (held) {
+		stages.useful = 0;
+	}
+	// It keeps what it has for as long as that's right and of use
+	const bool right = (whose.own & ~stages.may) == 0;
+	if (stages.useful != 0) {
+		chain.at = now(); // (since when it's of no use)
+	}
+	const bool idle = now() - chain.at >= kChainIdle;
+	const uint8_t to =
+	    (right && !held && !idle && whose.own != 0 && (stages.useful & ~whose.own) == 0) ? whose.own : stages.useful;
+	if (to != whose.want) {
+		whose.want = to;
+		whose.wantSince = now();
+	}
+	if (const bool level = ((whose.own | whose.want) & FXS_LEVEL) != 0; level != chain.level) {
+		chain.level = level;
+		chain.synced = false;
+	}
+	if (whose.own == whose.want) {
+		if (whose.own == 0 && idle) {
+			leaveChain(whose);
+		}
+		return;
+	}
+	if (swap.whose != nullptr || markOut) {
+		return; // (one at a time)
+	}
+	if (right) {
+		if (!chain.synced || now() - whose.wantSince < kChainSettles
+		    || (sounds && now() - whose.wantSince < (whose.want != 0 ? kSwapWaits : kSwapBackWaits))) {
+			return;
+		}
+	}
+	if ((whose.want & ~whose.own & FXS_LEVEL) != 0) { // Its compressor carries on from where ours is
+		std::array<float, 3> at = of.compressor.getState();
+		if (deluge::dsp::BrOtt const* ott = of.getBrOtt()) {
+			at = ott->getState();
+		}
+		for (int32_t i = 0; i < 3; i++) {
+			if (!pushFx(whose, FX_SEED + i, std::bit_cast<uint32_t>(at[i]))) {
+				return;
+			}
+			chain.sent[FX_SEED + i] = std::bit_cast<uint32_t>(at[i]);
+		}
+	}
+	sendSwap(whose, whose.want, channels);
+}
+
+/// Every one of them. (After checkSatellite(), which gives out the places)
+PLACE_SDRAM_TEXT void tendAllFx() {
+	const auto sounding = [](uint32_t part) { return bribeSatPartSounding(part) != 0; };
+	for (Slot& slot : slots) {
+		if (slot.owner == nullptr || slot.loaded == 0 || slot.filling
+		    || stutterer.isStuttering(static_cast<ModControllableAudio*>(slot.owner))) {
+			continue; // (a stutter repeats what it has: that mustn't change)
+		}
+		ParamManagerForTimeline* knobs = knobsOf(*slot.owner);
+		if (knobs == nullptr || !knobs->containsAnyMainParamCollections()) {
+			continue;
+		}
+		const uint32_t part = slot.place & (kOneChannel - 1);
+		tendFx(slot, *slot.owner, trackStages(slot, *knobs), channelsOf(slot),
+		       sounding(part) || ((slot.place & kOneChannel) == 0 && sounding(part + 1)), false);
+		steadyOf(slot) = steadyOf(slot) && (slot.chain == 0 || chains[slot.chain - 1].synced);
+	}
+	for (KitLink& kit : kits) {
+		if (kit.owner != nullptr && !stutterer.isStuttering(static_cast<ModControllableAudio*>(kit.owner))) {
+			tendFx(kit.all, *kit.owner, kitStages(kit), (kit.pair < kPairs) ? 3u << (2 * kit.pair) : 0,
+			       kitHeardNow[&kit - kits], true);
+		}
+	}
+	// Full: the effects go back before it has to let notes go, one at a time, the dearest first. (Not the ones on its
+	// own output, which has them from nowhere else)
+	static uint32_t gaveBackAt = 0;
+	if (std::max(coreLoad[0], coreLoad[1]) < 80 || now() - gaveBackAt < kSampleRate / 2) {
+		return;
+	}
+	Values* most = nullptr;
+	void const* whose = nullptr;
+	int32_t cost = 0;
+	const auto look = [&](Values& one, ModControllableAudio const& of, bool jack, bool two) {
+		if (one.own == 0 || one.want == 0 || jack || isHeldBack(&of)) {
+			return;
+		}
+		const uint32_t flags = chains[one.chain - 1].sent[FX_FLAGS];
+		int32_t its = ((flags & (FXF_CRUSH | FXF_DECIMATE)) != 0 ? 4 : 0)
+		              + ((flags & (FXF_BASS | FXF_TREBLE)) != 0 ? 1 : 0)
+		              + ((flags & FXF_COMP) != 0 ? ((flags & FXF_OTT) != 0 ? 10 : 4) : 0) + (two ? 1 : 0);
+		if ((one.own & FXS_FILTERS) != 0) { // (its rows are all on one core for them, too)
+			its += 10 + ((flags >> 12 & 7) != 0 ? 20 : 0);
+		}
+		if (its > cost) {
+			cost = its, most = &one, whose = &of;
+		}
+	};
+	for (Slot& slot : slots) {
+		if (slot.owner != nullptr && slot.chain != 0) {
+			look(slot, *slot.owner, slot.jack.route != 0, (slot.place & kOneChannel) == 0);
+		}
+	}
+	for (KitLink& kit : kits) {
+		if (kit.owner != nullptr && kit.all.chain != 0) {
+			look(kit.all, *kit.owner, kit.jack.route != 0, true);
+		}
+	}
+	if (most == nullptr) { // Then rows that have some, which play here for a while
+		for (Row& row : rows) {
+			if (row.sound != nullptr && row.chain != 0 && kits[row.kit].jack.route == 0
+			    && !isHeldBack(static_cast<ModControllableAudio*>(row.sound))) {
+				whose = static_cast<ModControllableAudio*>(row.sound);
+				break;
+			}
+		}
+	}
+	if (whose != nullptr) {
+		holdBack(whose);
+		gaveBackAt = now();
+	}
+}
+
+/// In this render, whose stages of its effects are whose (partBegins())
+PLACE_SDRAM_TEXT FxSplit splitOf(Values const& whose) {
+	const bool now = swap.here && swap.whose == &whose;
+	return {whose.own, now ? swap.to : whose.own, now ? swap.at : 0,
+	        swap.whose == &whose || (slide.whose == &whose && slide.left > 0)};
+}
+
+/// A row's levels as Sound::render() has them, from the main loop
+PLACE_SDRAM_TEXT void levelsOf(Row& row, ParamManagerForTimeline& knobs) {
+	row.levels = volumesOf(row, *row.sound, knobs, kits[row.kit].reverbAdjust);
+}
+
+/// A row's knobs, with the levels it has, or will have where we're looking
 PLACE_SDRAM_TEXT void syncRow(Row& row, ParamManagerForTimeline* knobs, bool fresh = true) {
-	std::array<AutoParam*, 3> moving;
-	int32_t numMoving = 0;
 	if (row.aheadLength != 0) {
 		PatchedParamSet* set = knobs->getPatchedParamSet();
 		for (int32_t p :
 		     {params::GLOBAL_VOLUME_POST_FX, params::GLOBAL_VOLUME_POST_REVERB_SEND, params::GLOBAL_REVERB_AMOUNT}) {
 			if (set->params[p].isAutomated()) {
-				moving[numMoving++] = &set->params[p];
+				levelsOf(row, *knobs);
+				break;
 			}
-		}
-	}
-	if (numMoving != 0) {
-		Sound& sound = *row.sound;
-		const auto finalNow = sound.paramFinalValues;
-		std::array<int32_t, 3> valueNow;
-		for (int32_t i = 0; i < numMoving; i++) {
-			valueNow[i] = moving[i]->currentValue;
-			moving[i]->currentValue = ahead::valueAt(*moving[i], row.aheadPos, row.aheadLength);
-		}
-		sound.patcher.performInitialPatching(sound, *knobs);
-		levelsOf(row);
-		sound.paramFinalValues = finalNow;
-		for (int32_t i = 0; i < numMoving; i++) {
-			moving[i]->currentValue = valueNow[i];
 		}
 	}
 	syncValues(row, *row.sound, knobs, row.levels.data(), fresh);
@@ -1456,6 +1933,10 @@ PLACE_SDRAM_TEXT void dropRow(Row& row) {
 		sendRow(row,
 		        0); // (it lets the row's notes go and keeps their tails: the next hit here takes over without a gap)
 	}
+	if (row.chain != 0) { // (which go through its effects, and it lets go of those itself)
+		chains[row.chain - 1] = {};
+		chains[row.chain - 1].at = now();
+	}
 	row.sound->sharePlace = 0;
 	row = {};
 }
@@ -1492,6 +1973,7 @@ PLACE_SDRAM_TEXT bool isPlain(Kit& owner, int32_t& volume) {
 	ParamManager* knobs = owner.getParamManager(currentSong);
 	return knobs != nullptr && knobs->containsAnyMainParamCollections() && owner.onlyVolume(*knobs, volume)
 	       && owner.getOutputRecordingThis() == nullptr && owner.satelliteOut == 0
+	       && (linkOf(&owner) == nullptr || linkOf(&owner)->all.chain == 0)        // (they've yet to come back)
 	       && !(deluge::usb_audio::routingToTrackBuses && owner.getUSBBus() != 0); // (that has only its own sound)
 }
 
@@ -1501,6 +1983,7 @@ PLACE_SDRAM_TEXT void releaseKit(KitLink& kit) {
 	}
 	push(kit.all, ALL_OFF, nullptr, 0);
 	leaveJack(kit.all, kit.jack);
+	leaveChain(kit.all);
 	flush();
 	send(ROW, &kit.all.rowIndex, 1);
 	for (Row& row : rows) {
@@ -1553,9 +2036,15 @@ PLACE_SDRAM_TEXT void updateRows(KitLink& kit) {
 		}
 		auto* sound = static_cast<SoundDrum*>(drum);
 		ParamManagerForTimeline* knobs = rowKnobs(owner, *sound);
-		const int32_t length =
+		int32_t length =
 		    (knobs != nullptr && knobs->containsAnyMainParamCollections()) ? writeRowSetup(*sound, knobs, 0, setup) : 0;
 		Row* row = rowOf(sound);
+		const bool fx = length != 0 && fxParts(*sound, *knobs, false) != 0;
+		if (fx
+		    && (isHeldBack(static_cast<ModControllableAudio*>(sound))
+		        || ((row == nullptr || row->chain == 0) && !anyChain()))) {
+			length = 0; // There's no room for its effects, so it plays here
+		}
 		if (length == 0) {
 			if (row != nullptr) {
 				dropRow(*row);
@@ -1587,8 +2076,18 @@ PLACE_SDRAM_TEXT void updateRows(KitLink& kit) {
 			steadyOf(*row) = false;
 		}
 		seen[row->rowIndex] = true;
+		if (fx) {
+			row->wantSince = now();
+			if (row->chain == 0 && takeChain(*row)) {
+				steadyOf(*row) = false;
+			}
+		}
+		else if (row->chain != 0 && now() - row->wantSince >= kChainIdle) {
+			leaveChain(*row);
+		}
 		if (sendRow(*row, length)) {
-			if (!row->live && !row->filling && rowSetupsHeard >= row->setupCount) {
+			if (!row->live && !row->filling && rowSetupsHeard >= row->setupCount
+			    && (row->chain == 0 || chains[row->chain - 1].synced)) {
 				row->live = true;
 			}
 		}
@@ -1597,7 +2096,7 @@ PLACE_SDRAM_TEXT void updateRows(KitLink& kit) {
 		}
 		// Its knobs, as the track's are sent from here too (it may not be rendering)
 		if (!rowActive(*row) || (row->params == nullptr && !steadyOf(*row))) {
-			levelsOf(*row);
+			levelsOf(*row, *knobs);
 			syncRow(*row, knobs);
 			steadyOf(*row) = rowStill(*row, *knobs);
 			flush();
@@ -1918,6 +2417,8 @@ bool waitForAll = false; ///< And not before all the channels are clear, or they
 		slot.generation = generation;
 		slot.place = place;
 		slot.acid = wants.acid;
+		slot.reverbAdjust = 134217728;
+		slot.duckedAt = now() | 1u;
 		slot.owner = static_cast<SoundInstrument*>(output);
 		slot.owner->sharePlace = 1 + free;
 		slot.filling = slot.resend = true;
@@ -1966,6 +2467,7 @@ PLACE_SDRAM_TEXT void syncKit(KitLink& kit) {
 	}
 	kit.sentAt = now();
 	valuesLeft = kValuesAtOnce;
+	syncKitFx(kit);
 	for (int32_t i = 0; i < kKitRows && valuesLeft > 0; i++) {
 		const int32_t r = (kit.next + i) % kKitRows;
 		if (mayPass(kSatelliteSlots + r, kit.looks)) {
@@ -2066,7 +2568,7 @@ PLACE_SDRAM_TEXT void forgetSlow(Sound const* sound) {
 			return;
 		}
 		// Its knobs first: it may not have been rendering
-		levelsOf(*row);
+		levelsOf(*row, *paramManager);
 		syncRow(*row, paramManager);
 		const uint8_t body[3] = {static_cast<uint8_t>(note),
 		                         static_cast<uint8_t>(std::clamp<int32_t>(velocity, 0, 127)),
@@ -2308,19 +2810,175 @@ namespace {
 	flush();
 }
 
-[[gnu::noinline]] PLACE_SDRAM_TEXT void jackLevels(Sound& sound, int32_t postFXVolume, int32_t postReverbVolume,
-                                                   int32_t pan, uint8_t hpf) {
+namespace {
+/// A volume of 1 in each: what jackLevel() makes 1 of
+constexpr int32_t kUnity = 1 << 27;
+/// Where, in a sound's stages, what's been through these comes in: after the last of them (0: before any)
+constexpr uint8_t placeOf(uint8_t done) {
+	return ((done & FXS_LEVEL) != 0)   ? FXS_LEVEL
+	       : ((done & FXS_EQ) != 0)    ? FXS_EQ
+	       : ((done & FXS_CRUSH) != 0) ? FXS_CRUSH
+	                                   : 0;
+}
+} // namespace
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT FxSplit fxSplit(Sound const* sound) {
+	Slot const* slot = satellite ? slotOf(sound) : nullptr;
+	return (slot != nullptr && slot->chain != 0 && isActive(*slot)) ? splitOf(*slot) : FxSplit{};
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT FxSplit kitSplit(Kit const* owner, bool& ours) {
+	KitLink const* kit = satellite ? linkOf(owner) : nullptr;
+	const FxSplit split = (kit != nullptr && kit->all.chain != 0 && linked()) ? splitOf(kit->all) : FxSplit{};
+	ours = !split.any() || kit->ours;
+	return split;
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void partBegins(Sound& sound, ParamManagerForTimeline* paramManager) {
+	Slot& slot = *slotOf(&sound);
+	lookOver(slot, sound, paramManager);
+	flush();
+	slot.jackIs = leftOut(slot.jack, *slot.owner);
+	slot.jackWas = std::exchange(slot.jack.away, slot.jackIs);
+}
+
+PLACE_SDRAM_TEXT std::span<StereoSample> FxPart::left(uint8_t stage) const {
+	if (ours) {
+		return buffer;
+	}
+	const size_t from = ((split.was & stage) != 0) ? std::min<size_t>(split.at, buffer.size()) : 0;
+	const size_t to = ((split.is & stage) != 0) ? std::min<size_t>(split.at, buffer.size()) : buffer.size();
+	return (from < to) ? buffer.subspan(from, to - from) : std::span<StereoSample>{};
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void FxPart::add(uint8_t stage) const {
+	const size_t at = std::min<size_t>(split.at, buffer.size());
+	const size_t from = (placeOf(split.was) == stage) ? 0 : at;
+	const size_t to = (placeOf(split.is) == stage) ? buffer.size() : at;
+	if (from >= to) {
+		return;
+	}
+	Slot const* slot = (sound != nullptr) ? slotOf(sound) : nullptr;
+	KitLink const* link = (kit != nullptr) ? linkOf(kit) : nullptr;
+	if (slot == nullptr && link == nullptr) {
+		return;
+	}
+	const bool was = (slot != nullptr) ? slot->jackWas : link->jackWas;
+	const bool is = (slot != nullptr) ? slot->jackIs : link->jackIs;
+	if (was && is) {
+		return; // (it comes out there)
+	}
+	const bool one = slot != nullptr && (slot->place & kOneChannel) != 0;
+	int32_t const* in =
+	    bribeSatPart((slot != nullptr) ? slot->place & (kOneChannel - 1) : 2 * link->pair, buffer.size());
+	if (in == nullptr) {
+		return;
+	}
+	in += from * BRIBE_SAT_STRIDE;
+	Fade fade = fadeOf(was, is, buffer.size());
+	fade.at += fade.step * static_cast<int32_t>(from);
+	for (StereoSample& sample : buffer.subspan(from, to - from)) {
+		int32_t l = in[0], r = one ? in[0] : in[1];
+		if (one && sidePan != nullptr) {
+			l = multiply_32x32_rshift32(l, sidePan[0]) << 2;
+			r = multiply_32x32_rshift32(r, sidePan[1]) << 2;
+		}
+		if (was != is) {
+			Fade left = fade;
+			l = faded(l, left);
+			r = faded(r, fade);
+		}
+		sample.l = add_saturate(sample.l, l);
+		sample.r = add_saturate(sample.r, r);
+		in += BRIBE_SAT_STRIDE;
+	}
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void FxPart::join() const {
+	Slot const* slot = (sound != nullptr) ? slotOf(sound) : nullptr;
+	KitLink const* link = (kit != nullptr) ? linkOf(kit) : nullptr;
+	if ((slot == nullptr && link == nullptr) || buffer.size() < 2) {
+		return;
+	}
+	Values const* whose = (slot != nullptr) ? static_cast<Values const*>(slot) : &link->all;
+	size_t i = 0;
+	if (swap.whose == whose) {
+		if (swap.here) {
+			i = std::min<size_t>(swap.at, buffer.size() - 1);
+			const bool known = slide.whose == whose;
+			const StereoSample before = (i > 0) ? buffer[i - 1] : known ? slide.last[1] : buffer[0];
+			const StereoSample last = (i > 1) ? buffer[i - 2] : !known ? before : slide.last[i];
+			const StereoSample now = buffer[i];
+			const StereoSample next = (i + 1 < buffer.size()) ? buffer[i + 1] : now;
+			// As far as it's out of line with the steps on either side of it
+			const auto jump = [](int32_t last, int32_t before, int32_t now, int32_t next) {
+				const auto a = static_cast<float>(before) - static_cast<float>(last);
+				const auto b = static_cast<float>(next) - static_cast<float>(now);
+				const auto step = static_cast<float>(before) - static_cast<float>(now);
+				const float natural = std::max(std::abs(a), std::abs(b));
+				const float over = std::max(std::abs(step) - natural, 0.f);
+				return (step < 0.f) ? -over : over;
+			};
+			slide.l = jump(last.l, before.l, now.l, next.l);
+			slide.r = jump(last.r, before.r, now.r, next.r);
+			slide.left = (slide.l != 0.f || slide.r != 0.f) ? kSlide : 0;
+		}
+		else {
+			slide.left = 0;
+		}
+		slide.whose = whose;
+		slide.last = {buffer[buffer.size() - 2], buffer[buffer.size() - 1]};
+		if (!swap.here) {
+			return;
+		}
+	}
+	else if (slide.whose != whose) {
+		return;
+	}
+	for (; i < buffer.size() && slide.left > 0; i++, slide.left--) {
+		const float at = static_cast<float>(slide.left) * (1.f / kSlide);
+		const float much = at * at * (3.f - 2.f * at);
+		buffer[i].l = add_saturate(buffer[i].l, static_cast<int32_t>(slide.l * much));
+		buffer[i].r = add_saturate(buffer[i].r, static_cast<int32_t>(slide.r * much));
+	}
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void kitVolumes(Kit const* owner, int32_t postFXVolume, int32_t postReverbVolume,
+                                                   int32_t reverbSendAmount, int32_t pan) {
+	if (KitLink* kit = linkOf(owner)) {
+		kit->levels = {postFXVolume, postReverbVolume, reverbSendAmount, pan};
+	}
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT bool kitHasFx(Kit const* owner) {
+	KitLink const* kit = linkOf(owner);
+	return kit != nullptr && kit->all.chain != 0;
+}
+
+[[gnu::noinline]] PLACE_SDRAM_TEXT void jackLevels(Sound& sound, ParamManagerForTimeline& params, int32_t postFXVolume,
+                                                   int32_t postReverbVolume, int32_t pan, uint8_t hpf,
+                                                   int32_t reverbAmountAdjust) {
 	Slot* slot = satellite ? slotOf(&sound) : nullptr;
 	if (slot == nullptr) {
 		return;
+	}
+	slot->reverbAdjust = reverbAmountAdjust;
+	if (sound.sidechain.status != EnvelopeStage::OFF) {
+		slot->duckedAt = now() | 1u;
 	}
 	const uint8_t route = slot->owner->satelliteOut;
 	if (route == 0 && slot->jack.route == 0) {
 		return;
 	}
+	if ((slot->own & FXS_LEVEL) != 0) { // (what it does itself, it isn't to do again)
+		postFXVolume = postReverbVolume = kUnity;
+	}
+	else if ((slot->own & FXS_CRUSH) != 0) {
+		postFXVolume = crushedVolume(sound, {&params, 0, 0}, postFXVolume);
+	}
 	// (one in stereo has its pan already)
 	setLevels(slot->jack, route, postFXVolume, postReverbVolume, (slot->place & kOneChannel) != 0 ? pan : 0);
-	slot->jack.hpfNow = hpf;
+	slot->jack.hpfNow = ((slot->own & FXS_CRUSH) != 0) ? 0 : hpf;
 	sendJack(*slot, slot->jack, route);
 	flush();
 }
@@ -2333,6 +2991,13 @@ namespace {
 [[gnu::noinline]] PLACE_SDRAM_TEXT void kitJackLevels(Kit const* owner, int32_t postFXVolume, int32_t postReverbVolume,
                                                       int32_t pan) {
 	KitLink& kit = *linkOf(owner);
+	if ((kit.all.own & FXS_LEVEL) != 0) {
+		postFXVolume = postReverbVolume = kUnity;
+		pan = 0;
+	}
+	else if (ParamManager* params = kit.owner->getParamManager(currentSong); kit.all.own != 0 && params != nullptr) {
+		postFXVolume = crushedVolume(*kit.owner, {params, 0, 0}, kit.levels[0]);
+	}
 	setLevels(kit.jack, owner->satelliteOut, postFXVolume, postReverbVolume, pan);
 	sendJack(kit.all, kit.jack, owner->satelliteOut);
 	flush();
@@ -2404,7 +3069,8 @@ PLACE_SDRAM_TEXT bool rowElsewhere(SoundDrum const& sound) {
 	if (Row* row = rowOf(&sound)) {
 		row->lfo = lfo;
 		row->params = paramManager;
-		row->levels = {postFXVolume, postReverbVolume, (kits[row->kit].reverbAdjust != 0) ? reverbSendAmount : 0};
+		row->levels = {crushedVolume(sound, {paramManager, row->aheadPos, row->aheadLength}, postFXVolume),
+		               postReverbVolume, (kits[row->kit].reverbAdjust != 0) ? reverbSendAmount : 0};
 	}
 }
 
@@ -2433,6 +3099,23 @@ PLACE_SDRAM_TEXT void addPair(uint8_t pair, std::span<StereoSample> buffer, Fade
 		}
 	}
 }
+/// Everything's reverb sends there are one channel, so they're added once
+PLACE_SDRAM_TEXT void addSends(int32_t* reverbBuffer, size_t numSamples) {
+	int32_t const* sends = bribeSatPart(BRIBE_SAT_SEND_PART, numSamples);
+	if (sends == nullptr || reverbBuffer == nullptr || sendAdded) {
+		return;
+	}
+	sendAdded = true;
+	int32_t any = 0;
+	for (size_t i = 0; i < numSamples; i++) {
+		const int32_t send = sends[i * BRIBE_SAT_STRIDE];
+		any |= send;
+		reverbBuffer[i] = add_saturate(reverbBuffer[i], send);
+	}
+	if (any != 0) {
+		AudioEngine::timeThereWasLastSomeReverb = AudioEngine::audioSampleTimer;
+	}
+}
 } // namespace
 
 [[gnu::noinline]] PLACE_SDRAM_TEXT bool kitRender(Kit const* owner, std::span<StereoSample> buffer,
@@ -2455,23 +3138,22 @@ PLACE_SDRAM_TEXT void addPair(uint8_t pair, std::span<StereoSample> buffer, Fade
 	// The FM-1's rows, mixed. (One that's just changed pairs: what's left in the other)
 	const bool out = !kit->together && leftOut(kit->jack, *kit->owner), was = std::exchange(kit->jack.away, out);
 	const bool own = (!kit->together && !(out && was)) || kit->leftPair != kNoPair;
-	if (!kit->together) {
+	if (kit->all.chain != 0 && splitOf(kit->all).any()) { // (then it comes in where its effects there leave off)
+		kit->jackWas = was, kit->jackIs = out;
+		kit->ours = std::ranges::any_of(buffer, [](StereoSample const& sample) { return (sample.l | sample.r) != 0; });
+	}
+	else if (!kit->together) {
 		addPair(kit->pair, buffer, fadeOf(was, out, buffer.size()));
 	}
 	addPair(kit->leftPair, buffer);
 	// Their reverb sends are all the kits' together, and so is the reverb: whichever's here first adds them
-	int32_t const* sends = bribeSatPart(BRIBE_SAT_SEND_PART, buffer.size());
-	if (sends != nullptr && reverbBuffer != nullptr && !sendAdded) {
-		sendAdded = true;
-		for (size_t i = 0; i < buffer.size(); i++) {
-			reverbBuffer[i] = add_saturate(reverbBuffer[i], sends[i * BRIBE_SAT_STRIDE]);
-		}
-	}
+	addSends(reverbBuffer, buffer.size());
 	return own && kitHeardNow[kit - kits];
 }
 
-PLACE_SDRAM_TEXT void addTogether(std::span<StereoSample> song) {
+PLACE_SDRAM_TEXT void addTogether(std::span<StereoSample> song, int32_t* reverbBuffer) {
 	if (satellite && linked()) {
+		addSends(reverbBuffer, song.size()); // (a track's, with no kits)
 		addPair(togetherPair, song);
 	}
 }
@@ -2480,7 +3162,15 @@ namespace {
 /// The delay from a note to its sound, from the mark that's come back
 PLACE_SDRAM_TEXT void timeMark() {
 	int32_t inFrames = 0;
-	if (bribeSatMark(&inFrames) != 0 && markOut) {
+	const bool marked = bribeSatMark(&inFrames) != 0;
+	if (swap.whose != nullptr) {
+		swap.marked = swap.marked || marked;
+		if (!swap.marked && now() - swap.sentAt >= kSwapAgain && linked()) {
+			sendSwap(*swap.whose, swap.to, swap.channels); // (it marks each)
+		}
+		return;
+	}
+	if (marked && markOut) {
 		const int32_t late = static_cast<int32_t>(now() - markSentAt) + inFrames;
 		if (late > 64 && late < kAlignMost) {
 			const int32_t off = late - alignMeasured;
@@ -2637,6 +3327,7 @@ PLACE_SDRAM_TEXT void lookAheadKit(KitLink& kit, int64_t tick, uint32_t due) {
 	for (Row& row : rows) {
 		row.aheadLength = (row.kit == k) ? 0 : row.aheadLength;
 	}
+	kit.all.aheadLength = 0;
 	if (!can) {
 		return;
 	}
@@ -2650,6 +3341,7 @@ PLACE_SDRAM_TEXT void lookAheadKit(KitLink& kit, int64_t tick, uint32_t due) {
 		return (row != nullptr && rowActive(*row) && plain(&sound->arpSettings)) ? row : nullptr;
 	};
 	if (!place.incoming) {
+		setPlace(kit.all, {place.pos, place.clip->loopLength, 0});
 		for (int32_t i = 0; i < place.clip->noteRows.getNumElements(); i++) {
 			NoteRow& noteRow = *place.clip->noteRows.getElement(i);
 			ahead::RowPlace at;
@@ -2662,6 +3354,10 @@ PLACE_SDRAM_TEXT void lookAheadKit(KitLink& kit, int64_t tick, uint32_t due) {
 	int32_t quietTicks;
 	const int32_t count = ahead::notesAt(place, notes, quietTicks);
 	quiet = quietTicks;
+	if (count != 0 && kit.all.chain != 0) {
+		valuesLeft = kValuesAtOnce;
+		syncKitFx(kit);
+	}
 	constexpr auto code = static_cast<uint8_t>(kNoteForDrum);
 	for (int32_t n = 0; n < count; n++) {
 		Row* row = rowFor(*notes[n].row);
@@ -2696,7 +3392,7 @@ PLACE_SDRAM_TEXT void lookAheadKit(KitLink& kit, int64_t tick, uint32_t due) {
 				}
 			}
 		}
-		levelsOf(*row);
+		levelsOf(*row, *knobs);
 		syncRow(*row, knobs);
 		row->holdUntil = place.incoming ? (due + kEarlyOverdue) | 1u : 0;
 		char memory[MODEL_STACK_MAX_SIZE];
@@ -2732,6 +3428,9 @@ PLACE_SDRAM_TEXT void lookAhead(int32_t numSamples) {
 			for (Row& row : rows) {
 				row.aheadLength = 0, row.holdUntil = 0;
 			}
+			for (KitLink& kit : kits) {
+				kit.all.aheadLength = 0;
+			}
 		}
 		aheadRunning = false;
 		return;
@@ -2763,14 +3462,15 @@ PLACE_SDRAM_TEXT void lookAhead(int32_t numSamples) {
 			}
 		}
 		for (KitLink& kit : kits) {
-			std::array<Values*, kKitRows> its;
+			std::array<Values*, kKitRows + 1> its;
 			size_t count = 0;
 			for (Row& row : rows) {
 				if (row.sound != nullptr && row.kit == &kit - kits) {
 					its[count++] = &row;
 				}
 			}
-			if (count != 0 && !justMoveOn(aheadQuiet[kSatelliteSlots + (&kit - kits)], {its.data(), count})) {
+			its[count] = &kit.all;
+			if (count != 0 && !justMoveOn(aheadQuiet[kSatelliteSlots + (&kit - kits)], {its.data(), count + 1})) {
 				lookAheadKit(kit, aheadTick, due);
 				if (queued > static_cast<int32_t>(sizeof(queue)) / 2) {
 					flush(); // (and for 32 rows' at once)
@@ -2828,9 +3528,17 @@ PLACE_SDRAM_TEXT void started() {
 	}
 	lookAtLink();
 	sendAdded = false;
+	if (swap.here) { // (the last render was the one)
+		swap.whose->own = swap.to;
+		swap = {};
+	}
 	fireSideChains(); // (before the render: the audio engine forgets a hit made in one when it ends)
 	if (anyOwned && satellite) {
 		timeMark();
+		if (swap.marked) {
+			swap.at = static_cast<int32_t>(bribeSatJoin(swap.channels, numSamples));
+			swap.here = swap.at < numSamples;
+		}
 		lookAhead(numSamples);
 	}
 }
@@ -2941,7 +3649,7 @@ PLACE_SDRAM_TEXT bool setSatellite(Output* output, bool on) {
 	return true;
 }
 
-PLACE_SDRAM_TEXT void routine() {
+PLACE_SDRAM_TEXT __attribute__((noinline)) void routine() {
 	static uint32_t ranAt = 0;
 	const uint8_t epoch = (bribeSatLinked() != 0) ? static_cast<uint8_t>(bribeSatEpoch()) : 0;
 	if ((epoch | satelliteEpoch) == 0 && !pinged) {
@@ -3013,6 +3721,7 @@ PLACE_SDRAM_TEXT void routine() {
 		if (now() - checkedAt >= kSatelliteCheckPeriod) {
 			checkedAt = now();
 			checkSatellite();
+			tendAllFx();
 			checkFull();
 		}
 		for (Slot& slot : slots) {
@@ -3105,6 +3814,7 @@ PLACE_SDRAM_TEXT void received(MIDICable& from, uint8_t const* data, int32_t len
 		if (satellite) {
 			rowsHeard(data[2]); // (then its version, its load, its second core's, and the notes it's let go early)
 			cutNotes = data[6];
+			coreLoad = {data[4], data[5]};
 			mirrorWanted = data[7] == 1; // (it's on GLO)
 			linesWanted = data[7] == 2;  // (SEL)
 			if (!cutNotesKnown) {        // (it may have been on, and counting, before this Deluge was)
