@@ -168,8 +168,8 @@ PLACE_SDRAM_TEXT Place sessionPlace(Output& output, int64_t swungTick) {
 	place.pos = at % clip->loopLength;
 	place.repeat = clip->repeatCount + at / clip->loopLength;
 	// As InstrumentClip::processCurrentPos() has it, for iterance
-	place.ending = launching && clip->armState == ArmState::ON_NORMAL
-	               && launchAt - swungTick <= clip->loopLength - place.pos;
+	place.ending =
+	    launching && clip->armState == ArmState::ON_NORMAL && launchAt - swungTick <= clip->loopLength - place.pos;
 	return place;
 }
 
@@ -238,7 +238,7 @@ PLACE_SDRAM_TEXT bool rowPlaceAt(Place const& place, NoteRow const& row, RowPlac
 	return true;
 }
 
-PLACE_SDRAM_TEXT PLACE_SDRAM_TEXT int32_t notesAt(Place const& place, std::array<Note, kMostNotes>& notes, int32_t& quiet) {
+PLACE_SDRAM_TEXT int32_t notesAt(Place const& place, std::array<Note, kMostNotes>& notes, int32_t& quiet) {
 	InstrumentClip& clip = *place.clip;
 	const bool isKit = clip.output->type == OutputType::KIT;
 	const bool mono = !isKit && clip.isMono();
@@ -275,7 +275,8 @@ PLACE_SDRAM_TEXT PLACE_SDRAM_TEXT int32_t notesAt(Place const& place, std::array
 		};
 		if (next < numNotes) {
 			::Note* coming = row.notes.getElement(next);
-			soon((coming->pos != at.pos) ? coming->pos - at.pos : std::min(clip.getGateLength(coming), int32_t{1} << 20));
+			soon((coming->pos != at.pos) ? coming->pos - at.pos
+			                             : std::min(clip.getGateLength(coming), int32_t{1} << 20));
 			if (coming->pos == at.pos && next + 1 < numNotes) {
 				soon(row.notes.getElement(next + 1)->pos - at.pos);
 			}
@@ -290,7 +291,8 @@ PLACE_SDRAM_TEXT PLACE_SDRAM_TEXT int32_t notesAt(Place const& place, std::array
 		}
 		if (endsIn == 0) {
 			const Note off = {&row, codeOf(ends), 0, false};
-			if (mono && InstrumentClip::isMonoSlide(ends->getLift()) && numSlides < static_cast<int32_t>(slides.size())) {
+			if (mono && InstrumentClip::isMonoSlide(ends->getLift())
+			    && numSlides < static_cast<int32_t>(slides.size())) {
 				slides[numSlides++] = off;
 			}
 			else if (count < kMostNotes) {

@@ -1657,9 +1657,9 @@ void routine_task() {
 	constexpr int32_t kLeastBackOff = 8;
 	int32_t backOff = kLeastBackOff;
 	if (!DeferredNoteOns::anyWaiting()) {
-		const int32_t space =
-		    ((uint32_t)((uint32_t)getTxBufferCurrentPlace() - i2sTXBufferPos) >> (2 + NUM_MONO_OUTPUT_CHANNELS_MAGNITUDE))
-		    & (SSI_TX_BUFFER_NUM_SAMPLES - 1);
+		const int32_t space = ((uint32_t)((uint32_t)getTxBufferCurrentPlace() - i2sTXBufferPos)
+		                       >> (2 + NUM_MONO_OUTPUT_CHANNELS_MAGNITUDE))
+		                      & (SSI_TX_BUFFER_NUM_SAMPLES - 1);
 		backOff = std::max(kLeastBackOff, kLeastRender - space);
 	}
 	setBackOffForCurrentTask(backOff / 44100.);

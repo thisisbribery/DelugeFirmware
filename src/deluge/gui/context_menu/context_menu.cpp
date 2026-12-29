@@ -79,8 +79,8 @@ void ContextMenu::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) 
 	int32_t textPixelY = windowMinY + 18;
 	int32_t actualCurrentOption = currentOption;
 
-	// The selected option is always one of the two lines. A fast turn moves it by several at once, and a 7SEG unit (which has
-	// this picture for Glass and the FM-1) moves it without scrolling
+	// The selected option is always one of the two lines. A fast turn moves it by several at once, and a 7SEG unit
+	// (which has this picture for Glass and the FM-1) moves it without scrolling
 	if (actualCurrentOption < scrollPos) {
 		scrollPos = actualCurrentOption;
 	}

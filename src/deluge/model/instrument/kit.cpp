@@ -44,10 +44,10 @@
 #include "playback/mode/session.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/engines/cpu_meter.h"
+#include "processing/sound/share_link.h"
 #include "processing/sound/sound_drum.h"
 #include "processing/stem_export/stem_export.h"
 #include "storage/audio/audio_file_manager.h"
-#include "processing/sound/share_link.h"
 #include "storage/storage_manager.h"
 #include <cstring>
 #include <optional>
@@ -643,8 +643,7 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
 		rendered = rendered || !elsewhere;
 	}
 	if (deluge::share::anyOwned) [[unlikely]] {
-		rendered = deluge::share::kitRender(this, globalEffectableBuffer, reverbBuffer, reverbAmountAdjust)
-		           || rendered;
+		rendered = deluge::share::kitRender(this, globalEffectableBuffer, reverbBuffer, reverbAmountAdjust) || rendered;
 	}
 
 	rowsTimer.reset();

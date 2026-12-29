@@ -1207,7 +1207,7 @@ void usb_hstd_brdy_pipe_process_rohan_midi_and_hub(usb_utr_t* ptr, uint16_t bits
     // ip = ptr->ip;
     // (pipe 2 when a MIDI device has it: r_usb_hmidi_driver.c)
     for (pipe = (g_usb_hstd_use_pipe[USB_CFG_USE_USBIP] & (1u << USB_PIPE2)) ? USB_PIPE2 : USB_CFG_HMIDI_BULK_RECV_MIN;
-         pipe <= USB_PIPE9; pipe++)
+        pipe <= USB_PIPE9; pipe++)
     { // We'll just do the receive pipes we actually sometimes use for MIDI, plus PIPE9 for hubs. We could also do it by
       // USB device that we know is connected...
         if (pipe == USB_CFG_HMIDI_BULK_RECV_MAX + 1)

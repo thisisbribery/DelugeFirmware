@@ -27,7 +27,8 @@ namespace deluge::share::ahead {
 
 /// Whether anything can be foreseen now: playing, on our own clock, past the count-in
 bool possible();
-/// PLAY has been pressed, and the song starts when its first notes can sound on the FM-1 too (share_link.h waitToStart())
+/// PLAY has been pressed, and the song starts when its first notes can sound on the FM-1 too (share_link.h
+/// waitToStart())
 struct Start {
 	bool waiting = false;
 	uint32_t at = 0; ///< As AudioEngine::audioSampleTimer
@@ -70,7 +71,6 @@ constexpr int32_t kMostNotes = 48;
 /// The notes that stop and start at that place, in the order the sequencer has them. Those that depend on chance are
 /// left out. quiet: how many ticks from there none can, kMostQuiet at most
 int32_t notesAt(Place const& place, std::array<Note, kMostNotes>& notes, int32_t& quiet);
-
 
 /// A setting's automation at a place in its row or clip
 int32_t valueAt(AutoParam& param, int32_t pos, int32_t length);
