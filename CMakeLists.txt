@@ -312,6 +312,7 @@ target_link_options(deluge PUBLIC
 add_custom_command(TARGET deluge
     POST_BUILD
         COMMAND ${CMAKE_OBJCOPY} -O binary -S $<TARGET_FILE:deluge> ${BIN_FILE}
+        COMMAND ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/pack_image.py $<TARGET_FILE:deluge> ${BIN_FILE}
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         COMMENT "Objcopying deluge to firmware ${BIN_FILE}"
         BYPRODUCTS ${BIN_FILE})

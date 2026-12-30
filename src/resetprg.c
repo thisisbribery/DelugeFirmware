@@ -61,6 +61,7 @@
 #include "RZA1/uart/sio_char.h" // IWYU pragma: keep false positive, needed for R_INTC_Init
 #include "definitions.h"        // IWYU pragma: keep false positive, needed for memory limits
 #include "deluge/deluge.h"
+#include "image_unpack.h"
 #include <string.h> //memset
 
 #if defined(__thumb2__) || (defined(__thumb__) && defined(__ARM_ARCH_6M__))
@@ -197,10 +198,19 @@ void resetprg(void) {
 	const uint32_t SDRAM_SIZE = EXTERNAL_MEMORY_END - EXTERNAL_MEMORY_BEGIN;
 	memset((void*)EXTERNAL_MEMORY_BEGIN, 0, SDRAM_SIZE);
 
-	relocateSDRAMSection(&__reloc_sections_start__, &__reloc_sections_end__, &__reloc_sections_load);
-	relocateSDRAMSection(&__sdram_text_start, &__sdram_text_end, &__sdram_text_load);
-	relocateSDRAMSection(&__sdram_data_start, &__sdram_data_end, &__sdram_data_load);
-	relocateSDRAMSection(&__sdram_rodata_start, &__sdram_rodata_end, &__sdram_rodata_load);
+	// Bribes: the released .bin has all of this packed (scripts/pack_image.py). An .elf loaded directly has it plain.
+	uint8_t* const sdramImage = (uint8_t*)&__sdram_text_start;
+	struct PackedImage const* const packed = (struct PackedImage const*)&__sdram_text_load;
+	if (imageUnpack(packed, sdramImage, (uint32_t)((uint8_t*)&__reloc_sections_end__ - sdramImage))) {
+		// Clear it in internal ram, as below: the heap goes there
+		memset((void*)packed, 0, sizeof(struct PackedImage) + packed->packedSize);
+	}
+	else {
+		relocateSDRAMSection(&__reloc_sections_start__, &__reloc_sections_end__, &__reloc_sections_load);
+		relocateSDRAMSection(&__sdram_text_start, &__sdram_text_end, &__sdram_text_load);
+		relocateSDRAMSection(&__sdram_data_start, &__sdram_data_end, &__sdram_data_load);
+		relocateSDRAMSection(&__sdram_rodata_start, &__sdram_rodata_end, &__sdram_rodata_load);
+	}
 
 	// Relocated instructions were written through the data cache. Make them
 	// visible to instruction fetch before constructors can call UI methods.

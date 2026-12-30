@@ -463,10 +463,11 @@ SECTIONS
 	end = .;
 	_end = .;
 
-	/* The boot loader copies everything up to here before it starts us. No image that ended a step higher (0x202FDFD0)
-	 * has started on a Deluge: light-synths test 9 flashed, then hung on "DONE" at every power on. The emulator doesn't
-	 * run the boot loader, so it can't catch this. */
-	ASSERT(end <= 0x202EDFD1, "Image too big: the boot loader can't start it")
+	/* The boot loader copies everything up to here before it starts us, and its own stack ends at 0x202F0000: an image
+	 * that ends past 0x202EDFD1 flashes, then hangs on "DONE". scripts/pack_image.py packs the SDRAM sections in the
+	 * .bin, writes its real end over this one and checks it. Here: only the part that can't be packed. (Past 0x202F8000
+	 * the plain .elf can no longer be started directly, only the packed .bin.) */
+	ASSERT(__heap_start <= 0x202E0000, "On-chip code and data too big")
 
 	/* EVERYTHING PLACED AFTER END SECTION WILL NOT BE COPIED TO RAM!!!!! */
 	
