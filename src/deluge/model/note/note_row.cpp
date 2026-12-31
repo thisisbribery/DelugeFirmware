@@ -734,7 +734,7 @@ int32_t NoteRow::getDefaultFill(ModelStackWithNoteRow* modelStack) {
 // If you supply an Action, it'll add an individual ConsequenceNoteExistenceChange. Or, you can supply NULL and do
 // something else yourself. Returns distanceToNextNote, or 0 on fail.
 int32_t NoteRow::attemptNoteAdd(int32_t pos, int32_t length, int32_t velocity, int32_t probability, Iterance iterance,
-                                int32_t fill, ModelStackWithNoteRow* modelStack, Action* action) {
+                                int32_t fill, ModelStackWithNoteRow* modelStack, Action* action, int32_t lift) {
 
 	int32_t loopLength = modelStack->getLoopLength();
 
@@ -788,7 +788,7 @@ int32_t NoteRow::attemptNoteAdd(int32_t pos, int32_t length, int32_t velocity, i
 	newNote->pos = pos;
 	newNote->setLength(length);
 	newNote->setVelocity(velocity);
-	newNote->setLift(kDefaultLiftValue);
+	newNote->setLift(lift);
 	newNote->setProbability(probability);
 	newNote->setIterance(iterance);
 	newNote->setFill(fill);
@@ -4103,6 +4103,7 @@ bool NoteRow::doesProbabilityExist(int32_t apartFromPos, int32_t probability, in
 bool NoteRow::paste(ModelStackWithNoteRow* modelStack, CopiedNoteRow* copiedNoteRow, float scaleFactor,
                     int32_t screenEndPos, Action* action) {
 
+	auto* clip = static_cast<InstrumentClip*>(modelStack->getTimelineCounter());
 	int32_t minPos = 0;
 	int32_t effectiveLength = modelStack->getLoopLength();
 	int32_t maxPos = std::min(screenEndPos, effectiveLength);
@@ -4133,9 +4134,16 @@ bool NoteRow::paste(ModelStackWithNoteRow* modelStack, CopiedNoteRow* copiedNote
 		newLength = std::max(newLength, (int32_t)1);
 		newLength = std::min(newLength, maxPos - newPos);
 
+		// The lift holds a mono step's octave and slide. A release velocity recorded in another clip isn't one of
+		// those, so on a mono clip it mustn't be read as an octave or slide.
+		int32_t lift = noteSource->lift;
+		if (clip->isMono() && !InstrumentClip::isMonoLift(lift)) {
+			lift = kDefaultLiftValue;
+		}
+
 		// Prevents pasting of overlapping notes, which leads to sequentialTest Error "E319"
 		attemptNoteAdd(newPos, newLength, noteSource->velocity, noteSource->probability, noteSource->iterance,
-		               noteSource->fill, modelStack, nullptr);
+		               noteSource->fill, modelStack, nullptr, lift);
 
 		minPos = newPos + newLength;
 	}

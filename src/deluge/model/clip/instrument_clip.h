@@ -184,6 +184,8 @@ public:
 	static int32_t getMonoLift(int32_t octave, bool slide) {
 		return kDefaultLiftValue + octave + (slide ? kMonoSlideLift : 0);
 	}
+	/// Whether a lift is one the mono sequencer writes, rather than a recorded release velocity
+	static bool isMonoLift(int32_t lift) { return lift == getMonoLift(getMonoOctave(lift), isMonoSlide(lift)); }
 	static constexpr int32_t kMonoSlideLift = 32;
 	/// A mono note at this velocity or more is accented: the 303 accents it (Open303::noteOn), the pads show it
 	static constexpr int32_t kMonoAccentVelocity = 100;
