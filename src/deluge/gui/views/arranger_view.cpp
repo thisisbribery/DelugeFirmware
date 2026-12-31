@@ -40,6 +40,7 @@
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
 #include "hid/encoders.h"
+#include "hid/glass_buttons.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
 #include "hid/matrix/matrix_driver.h"
@@ -426,7 +427,10 @@ doActualSimpleChange:
 	}
 
 	else if (b == KEYBOARD) {
-		if (on && currentUIMode == UI_MODE_NONE) {
+		if (on && currentUIMode == UI_MODE_NONE && deluge::glass_buttons::mixerGesture()) {
+			// LEVEL/PAN held: Glass's mixer
+		}
+		else if (on && currentUIMode == UI_MODE_NONE) {
 			performanceView.timeKeyboardShortcutPress = AudioEngine::audioSampleTimer;
 			changeRootUI(&performanceView);
 		}
@@ -1852,6 +1856,64 @@ void ArrangerView::openClipInstance(Output* output, ClipInstance* clipInstance) 
 	xPressed = std::clamp<int32_t>(getSquareFromPos(clipInstance->pos), 0, kDisplayWidth - 1);
 	rememberInteractionWithClipInstance(y, clipInstance);
 	transitionToClipView(clipInstance);
+}
+
+void ArrangerView::toggleMute(Output* output) {
+	if (output->soloingInArrangementMode) {
+		toggleSolo(output); // As the pad: a soloing track's mute ends the solo
+		return;
+	}
+	const bool anySoloing = currentSong->getAnyOutputsSoloingInArrangement();
+	if (output->mutedInArrangementMode) {
+		output->mutedInArrangementMode = false;
+		if (arrangement.hasPlaybackActive() && !anySoloing) {
+			outputActivated(output);
+		}
+	}
+	else {
+		if (!anySoloing) {
+			outputDeactivated(output);
+		}
+		output->mutedInArrangementMode = true;
+	}
+	uiNeedsRendering(this, 0, 0xFFFFFFFF);
+	mustRedrawTickSquares = true;
+}
+
+void ArrangerView::toggleSolo(Output* output) {
+	const bool playing = arrangement.hasPlaybackActive();
+	if (!output->soloingInArrangementMode) {
+		const bool anySoloing = currentSong->getAnyOutputsSoloingInArrangement();
+		if (playing && (anySoloing || output->mutedInArrangementMode)) {
+			outputActivated(output);
+		}
+		if (!anySoloing) {
+			for (Output* other = currentSong->firstOutput; other != nullptr; other = other->next) {
+				if (other != output && !other->mutedInArrangementMode) {
+					outputDeactivated(other);
+				}
+			}
+		}
+		currentSong->anyOutputsSoloingInArrangement = true;
+		output->soloingInArrangementMode = true;
+	}
+	else {
+		output->soloingInArrangementMode = false;
+		currentSong->reassessWhetherAnyOutputsSoloingInArrangement();
+		const bool anySoloing = currentSong->getAnyOutputsSoloingInArrangement();
+		if (anySoloing || output->mutedInArrangementMode) {
+			outputDeactivated(output);
+		}
+		if (playing && !anySoloing) {
+			for (Output* other = currentSong->firstOutput; other != nullptr; other = other->next) {
+				if (other != output && !other->mutedInArrangementMode) {
+					outputActivated(other);
+				}
+			}
+		}
+	}
+	uiNeedsRendering(this, 0, 0xFFFFFFFF);
+	mustRedrawTickSquares = true;
 }
 
 /// enter clip view

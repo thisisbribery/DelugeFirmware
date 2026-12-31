@@ -65,6 +65,15 @@ struct Suspend {
 	Suspend& operator=(Suspend const&) = delete;
 };
 
+/// While one exists (Glass's mixer moving a track's level, pan, filter or sends), a move of a clip's own settings goes
+/// to the track's other clips even if it isn't linked. Values only: automation still follows the LINK switch
+struct WholeTrack {
+	WholeTrack();
+	~WholeTrack();
+	WholeTrack(WholeTrack const&) = delete;
+	WholeTrack& operator=(WholeTrack const&) = delete;
+};
+
 /// AFFECT ENTIRE went down or up (Buttons, before the UI sees it)
 void affectEntireButton(bool on);
 

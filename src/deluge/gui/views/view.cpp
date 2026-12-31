@@ -1931,6 +1931,14 @@ static const uint32_t modButtonUIModes[] = {UI_MODE_AUDITIONING,
                                             UI_MODE_LOADING_SONG_UNESSENTIAL_SAMPLES_ARMED,
                                             0};
 
+void View::undoVUMeterToggle() {
+	if (vuMeterToggledByPress) {
+		vuMeterToggledByPress = false;
+		displayVUMeter = !displayVUMeter;
+		uiNeedsRendering(getRootUI(), 0);
+	}
+}
+
 void View::modButtonAction(uint8_t whichButton, bool on) {
 	RootUI* rootUI = getRootUI();
 
@@ -1944,6 +1952,10 @@ void View::modButtonAction(uint8_t whichButton, bool on) {
 
 	clearModEncoderCenterHolds();
 
+	if (on) {
+		vuMeterToggledByPress = false;
+	}
+
 	if (activeModControllableModelStack.modControllable) {
 		if (on) {
 			if (isUIModeWithinRange(modButtonUIModes) || (rootUI == &performanceView)) {
@@ -1956,6 +1968,7 @@ void View::modButtonAction(uint8_t whichButton, bool on) {
 						// toggle displaying VU Meter on / off
 						if (whichButton == 0) {
 							displayVUMeter = !displayVUMeter;
+							vuMeterToggledByPress = true;
 						}
 					}
 					// refresh sidebar if VU meter previously rendered is still showing

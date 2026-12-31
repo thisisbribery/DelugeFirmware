@@ -130,6 +130,9 @@ public:
 
 	/// Glass: enter that clip instance's clip, as a short press on it would
 	void openClipInstance(Output* output, ClipInstance* clipInstance);
+	/// What a track's mute pad does, with and without soloing (Glass's mixer)
+	void toggleMute(Output* output);
+	void toggleSolo(Output* output);
 
 	void requestRendering(UI* ui, uint32_t whichMainRows = 0xFFFFFFFF, uint32_t whichSideRows = 0xFFFFFFFF);
 

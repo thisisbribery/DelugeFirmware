@@ -29,17 +29,20 @@
 #include "gui/views/audio_clip_view.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
+#include "gui/views/link_clips.h"
 #include "gui/views/performance_view.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "gui/waveform/waveform_basic_navigator.h"
 #include "gui/waveform/waveform_render_data.h"
 #include "gui/waveform/waveform_renderer.h"
+#include "hid/bribes_version.h"
 #include "hid/button.h"
 #include "hid/buttons.h"
 #include "hid/display/oled.h"
 #include "hid/display/seven_segment.h"
 #include "hid/encoders.h"
+#include "hid/glass_buttons.h"
 #include "io/midi/midi_device.h"
 #include "io/midi/midi_engine.h"
 #include "io/midi/sysex.h"
@@ -50,19 +53,24 @@
 #include "model/clip/instrument_clip.h"
 #include "model/drum/drum.h"
 #include "model/instrument/kit.h"
+#include "model/instrument/midi_instrument.h"
 #include "model/note/note_row.h"
 #include "model/output.h"
 #include "model/sample/sample.h"
 #include "model/sample/sample_cache.h"
 #include "model/sample/sample_holder_for_voice.h"
+#include "model/song/clip_iterators.h"
 #include "model/song/song.h"
 #include "model/sync.h"
 #include "model/voice/voice.h"
 #include "model/voice/voice_sample.h"
+#include "modulation/midi/midi_param.h"
+#include "modulation/midi/midi_param_collection.h"
 #include "modulation/patch/patch_cable_set.h"
 #include "playback/mode/arrangement.h"
 #include "playback/mode/session.h"
 #include "playback/playback_handler.h"
+#include "processing/audio_output.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/engines/cpu_meter.h"
 #include "processing/sound/bribe_schema.h"
@@ -161,7 +169,13 @@ constexpr int32_t kBrowserNameMax = 24;
 /// SVF-N (then OFF); osc types up to BRIBERSAW, CHIP, then SAMPLE DX7 DRUM_SYNTH INPUT_L INPUT_R INPUT_STEREO.
 /// Raise it when a list Glass numbers changes order.
 constexpr uint8_t kFeaturesHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x5D};
-constexpr uint8_t kFeatureLevel = 1;
+/// Level 3: takes the button row (host 33), sends SHOW MIXER (0x60), and the Bribeluge version (three numbers) after
+/// the level here. Level 4: puts CCs on a MIDI track's gold knobs (hosts 34, 35). (2 and 3 were test builds.)
+constexpr uint8_t kFeatureLevel = 4;
+
+/// SHOW MIXER (0x60), when LEVEL/PAN + KEYBOARD asks for it: version, 1 open the mixer page or 0 close it
+constexpr uint8_t kShowMixerHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x60};
+int32_t pendingShowMixer = -1;
 bool featuresSent = false;
 
 // Engine codes: a drum_synth::Engine number (0 up, append-only, saved with sounds), or one of these
@@ -273,7 +287,7 @@ int32_t putName(uint8_t* out, char const* name) {
 	if (name != nullptr) {
 		while (n < kStateNameMax && name[n] != '\0') {
 			const char c = name[n];
-			out[1 + n] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+			out[1 + n] = (c >= 0x20 && c <= 0x7E) ? c : c == '\n' ? ' ' : '?';
 			n++;
 		}
 	}
@@ -286,7 +300,7 @@ int32_t putText(uint8_t* out, std::string_view text) {
 	int32_t n = 0;
 	for (; n < kTextMax && n < static_cast<int32_t>(text.size()) && text[n] != '\0'; n++) {
 		const char c = text[n];
-		out[1 + n] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+		out[1 + n] = (c >= 0x20 && c <= 0x7E) ? c : c == '\n' ? ' ' : '?';
 	}
 	out[0] = n;
 	return n + 1;
@@ -381,7 +395,7 @@ int32_t putEnglish(uint8_t* out, char const* text, int32_t max) {
 	int32_t n = 0;
 	for (; n < max && n < static_cast<int32_t>(english.size()); n++) {
 		const char c = english[n];
-		out[1 + n] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+		out[1 + n] = (c >= 0x20 && c <= 0x7E) ? c : c == '\n' ? ' ' : '?';
 	}
 	out[0] = n;
 	return n + 1;
@@ -558,9 +572,162 @@ int32_t updateBrowser() {
 	return 1;
 }
 
+// ---- LOCK: Glass stays on one track (and kit row) while the hardware goes elsewhere ----
+// MIRROR (no lock) is the default: Glass shows and edits what the Deluge is on. Host 03 20 01 <hi> <lo> <row> locks
+// to the track at that OUTPUTS index (row = its kit row index, 127 = the kit's selected one); 03 20 00 unlocks, and a
+// new subscription (03 00) does too. From then on STATE, KIT_ROWS, PARAMS, GOLD, PANEL, SOUND, KIT_SAMPLES and every
+// Glass edit go to that track's clip: the one the hardware is in if it's on that track, else its active clip, else
+// its first clip. The 7SEG/OLED mirror and TEXT stay the hardware's. Anything that opens a screen on the Deluge
+// (shortcut pads, settings, sample markers) is refused while Glass shows another sound than the hardware edits.
+// LOCK (0x5E) reports it: version, locked, OUTPUTS index (2 bytes), row (127 = none), dropped (1 = the firmware let
+// go: the track or row went away, or the song changed). Sent on every subscription and when it changes.
+constexpr uint8_t kLockHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x5E};
+Output* lockOutput = nullptr; ///< The locked track, nullptr = MIRROR
+Drum* lockDrum = nullptr;     ///< On a locked kit: the row Glass shows (nullptr = the kit's selected row)
+Song* lockSong = nullptr;     ///< The song the lock was made in: a new song drops it, its outputs are gone
+bool lockDropped = false;     ///< The firmware let go of the lock; reported once in LOCK
+uint8_t lastLock[6];
+int32_t lastLockLen = 0;
+
+PLACE_SDRAM_TEXT void dropLock() {
+	lockOutput = nullptr;
+	lockDrum = nullptr;
+	lockSong = nullptr;
+	lockDropped = true;
+}
+
+/// Index of a track in the song's output list, or -1 if it isn't there
+PLACE_SDRAM_TEXT int32_t outputIndexOf(Output* output) {
+	int32_t n = 0;
+	for (Output* o = currentSong != nullptr ? currentSong->firstOutput : nullptr; o != nullptr; o = o->next, n++) {
+		if (o == output) {
+			return n;
+		}
+	}
+	return -1;
+}
+
+/// The locked track, checked against the song every time (deleted tracks, clip type changes and song loads)
+PLACE_SDRAM_TEXT Output* lockedOutput() {
+	if (lockOutput != nullptr && (currentSong == nullptr || currentSong != lockSong || outputIndexOf(lockOutput) < 0)) {
+		dropLock();
+	}
+	return lockOutput;
+}
+
+/// The clip Glass shows and edits: the hardware's, or when locked the locked track's
+PLACE_SDRAM_TEXT Clip* glassClip() {
+	if (currentSong == nullptr) {
+		return nullptr;
+	}
+	Output* locked = lockedOutput();
+	if (locked == nullptr) {
+		return currentSong->getCurrentClip();
+	}
+	Clip* current = currentSong->getCurrentClip();
+	if (current != nullptr && current->output == locked) {
+		return current;
+	}
+	Clip* clip = locked->getActiveClip();
+	if (clip == nullptr) {
+		clip = currentSong->getClipWithOutput(locked);
+	}
+	if (clip == nullptr) {
+		dropLock();
+		return current;
+	}
+	return clip;
+}
+
+/// The kit row Glass shows: the locked row on a locked kit, else the kit's selected row
+PLACE_SDRAM_TEXT Drum* glassDrum(Kit* kit) {
+	if (kit != nullptr && lockDrum != nullptr && lockedOutput() == kit) {
+		for (Drum* d = kit->firstDrum; d != nullptr; d = d->next) {
+			if (d == lockDrum) {
+				return d;
+			}
+		}
+		lockDrum = nullptr; // The row went away: show the kit's own
+	}
+	return kit != nullptr ? kit->selectedDrum : nullptr;
+}
+
+/// True when Glass shows what the hardware edits: no lock, or locked on the hardware's own clip and row. Actions that
+/// open a screen on the Deluge (they act on the hardware's sound) only run then.
+PLACE_SDRAM_TEXT bool glassIsHardware() {
+	if (lockedOutput() == nullptr) {
+		return true;
+	}
+	Clip* current = currentSong->getCurrentClip();
+	if (current == nullptr || glassClip() != current) {
+		return false;
+	}
+	if (current->output->type == OutputType::KIT) {
+		auto* kit = static_cast<Kit*>(current->output);
+		return glassDrum(kit) == kit->selectedDrum;
+	}
+	return true;
+}
+
+/// 03 20: lock on the track at OUTPUTS index `index` (and kit row `row`, 127 = the selected one), or unlock
+PLACE_SDRAM_TEXT void setLock(bool on, int32_t index, int32_t row) {
+	lockDropped = false;
+	lockOutput = nullptr;
+	lockDrum = nullptr;
+	lockSong = nullptr;
+	if (!on || currentSong == nullptr) {
+		return;
+	}
+	Output* o = currentSong->firstOutput;
+	for (int32_t n = 0; o != nullptr && n < index; n++) {
+		o = o->next;
+	}
+	if (o == nullptr) {
+		return;
+	}
+	lockOutput = o;
+	lockSong = currentSong;
+	if (o->type == OutputType::KIT && row != 127) {
+		Drum* d = static_cast<Kit*>(o)->firstDrum;
+		for (int32_t n = 0; d != nullptr && n < row; n++) {
+			d = d->next;
+		}
+		lockDrum = d;
+	}
+	else if (o->type == OutputType::KIT) {
+		lockDrum = static_cast<Kit*>(o)->selectedDrum;
+	}
+	if (glassClip() == nullptr || lockOutput == nullptr) {
+		dropLock(); // A track with no clip: nothing to show
+	}
+}
+
+/// The LOCK body. Returns its length.
+PLACE_SDRAM_TEXT int32_t buildLock(uint8_t* out) {
+	Output* locked = lockedOutput();
+	const int32_t index = locked != nullptr ? outputIndexOf(locked) : 0x3FFF;
+	int32_t row = 127;
+	if (locked != nullptr && locked->type == OutputType::KIT) {
+		Drum* drum = glassDrum(static_cast<Kit*>(locked));
+		row = 0;
+		for (Drum* d = static_cast<Kit*>(locked)->firstDrum; d != nullptr && d != drum; d = d->next) {
+			row++;
+		}
+		row = std::min<int32_t>(row, 126);
+	}
+	int32_t i = 0;
+	out[i++] = kStateVersion;
+	out[i++] = locked != nullptr ? 1 : 0;
+	out[i++] = (index >> 7) & 0x7F;
+	out[i++] = index & 0x7F;
+	out[i++] = row;
+	out[i++] = lockDropped ? 1 : 0;
+	return i;
+}
+
 /// The STATE body after the header and sequence byte. Returns its length.
 int32_t buildState(uint8_t* out) {
-	Clip* clip = (currentSong != nullptr) ? currentSong->getCurrentClip() : nullptr;
+	Clip* clip = glassClip();
 	Output* output = (clip != nullptr) ? clip->output : nullptr;
 
 	Sound* sound = nullptr;
@@ -571,7 +738,7 @@ int32_t buildState(uint8_t* out) {
 	}
 	else if (output != nullptr && output->type == OutputType::KIT) {
 		kit = static_cast<Kit*>(output);
-		drum = kit->selectedDrum;
+		drum = glassDrum(kit);
 		if (drum != nullptr && drum->type == DrumType::SOUND) {
 			sound = static_cast<SoundDrum*>(drum);
 		}
@@ -611,7 +778,7 @@ int32_t buildState(uint8_t* out) {
 
 /// The KIT_ROWS body: version, row count, one engine code per row. Returns 0 when not on a kit.
 int32_t buildRows(uint8_t* out) {
-	Clip* clip = (currentSong != nullptr) ? currentSong->getCurrentClip() : nullptr;
+	Clip* clip = glassClip();
 	Output* output = (clip != nullptr) ? clip->output : nullptr;
 	if (output == nullptr || output->type != OutputType::KIT) {
 		return 0;
@@ -1134,7 +1301,7 @@ int32_t lastParamsLen = 0;
 
 /// The sound being played and its params: the synth, or the kit's selected row. False if neither.
 bool currentSoundAndParams(Sound*& sound, ParamManagerForTimeline*& params) {
-	Clip* clip = getCurrentClip();
+	Clip* clip = glassClip();
 	if (clip == nullptr || clip->type != ClipType::INSTRUMENT || clip->output == nullptr) {
 		return false;
 	}
@@ -1144,7 +1311,7 @@ bool currentSoundAndParams(Sound*& sound, ParamManagerForTimeline*& params) {
 		params = &clip->paramManager;
 	}
 	else if (clip->output->type == OutputType::KIT) {
-		Drum* drum = static_cast<Kit*>(clip->output)->selectedDrum;
+		Drum* drum = glassDrum(static_cast<Kit*>(clip->output));
 		if (drum == nullptr || drum->type != DrumType::SOUND) {
 			return false;
 		}
@@ -1285,7 +1452,7 @@ int32_t buildParams(uint8_t* out) {
 	const int32_t countAt = i++;
 	int32_t count = 0;
 	const bool drumEngine = sound->sources[0].oscType == OscType::DRUM_SYNTH;
-	const bool editing = getCurrentUI() == &soundEditor;
+	const bool editing = getCurrentUI() == &soundEditor && glassIsHardware(); // The open knob is the hardware's
 	PatchedParamSet* patched = params->getPatchedParamSet();
 	UnpatchedParamSet* unpatched = params->getUnpatchedParamSet();
 	for (int32_t k = 0; k < kNumKnobs; k++) {
@@ -1468,7 +1635,7 @@ int32_t buildParams(uint8_t* out) {
 
 // ---- Gold knobs: what each of the 8 mod buttons puts on the two gold knobs ----
 constexpr uint8_t kGoldHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x55};
-constexpr int32_t kGoldBodyMax = 4 + 16 * (6 + kStateNameMax);
+constexpr int32_t kGoldBodyMax = 4 + 16 * (6 + kStateNameMax) + 17; // (17: a MIDI track's CC numbers)
 PLACE_SDRAM_BSS uint8_t lastGold[kGoldBodyMax];
 int32_t lastGoldLen = 0;
 
@@ -1515,14 +1682,99 @@ void goldKnobName(Sound* sound, ParamDescriptor descriptor, char* out, size_t si
 	deluge::l10n::chosenLanguage = language;
 }
 
+/// The MIDI track Glass shows and its clip's params, or nullptr if it isn't one
+PLACE_SDRAM_TEXT MIDIInstrument* glassMidi(ParamManagerForTimeline*& params) {
+	Clip* clip = glassClip();
+	if (clip == nullptr || clip->type != ClipType::INSTRUMENT || clip->output == nullptr
+	    || clip->output->type != OutputType::MIDI_OUT || !clip->paramManager.containsAnyMainParamCollections()) {
+		return nullptr;
+	}
+	params = &clip->paramManager;
+	return static_cast<MIDIInstrument*>(clip->output);
+}
+
+/// GOLD for a MIDI track: the CC on each knob. Only reads: a CC that was never turned has no param yet, and stays so.
+/// Returns the length after the two bytes that open it.
+PLACE_SDRAM_TEXT int32_t buildMidiGold(uint8_t* out, MIDIInstrument* midi, ParamManagerForTimeline* params) {
+	int32_t i = 0;
+	out[i++] = midi->modKnobMode < kNumModButtons ? midi->modKnobMode : 127;
+	uint8_t ccs[kNumModButtons * 2];
+	int32_t n = 0;
+	for (int32_t button = 0; button < kNumModButtons; button++) {
+		for (int32_t w = 1; w >= 0; w--) {
+			const int32_t cc = midi->modKnobCCAssignments[button * kNumPhysicalModKnobs + w];
+			const bool none = cc < 0 || cc >= CC_NUMBER_NONE;
+			const bool real = !none && cc < kNumRealCCNumbers;
+			int32_t knobPos = 0;
+			char name[kStateNameMax + 1] = {0};
+			if (real) {
+				MIDIParam* param = params->getMIDIParamCollection()->params.getOrCreateParamFromCC(cc, 0, false);
+				knobPos =
+				    param != nullptr ? MIDIParamCollection::autoparamValueToCC(param->param.getCurrentValue()) : 0;
+				const std::string_view label = midi->getNameFromCC(cc);
+				if (label.empty()) {
+					snprintf(name, sizeof(name), "CC %d", static_cast<int>(cc));
+				}
+				else {
+					snprintf(name, sizeof(name), "%.*s", static_cast<int>(label.size()), label.data());
+				}
+			}
+			else if (!none) {
+				// Pitch bend rests in the middle, the mod wheel and channel pressure at 0
+				const int32_t dimension = cc == CC_NUMBER_PITCH_BEND   ? X_PITCH_BEND
+				                          : cc == CC_NUMBER_AFTERTOUCH ? Z_PRESSURE
+				                                                       : Y_SLIDE_TIMBRE;
+				ExpressionParamSet* expression = params->getExpressionParamSet();
+				const int32_t value = expression != nullptr ? expression->params[dimension].getCurrentValue() : 0;
+				knobPos =
+				    cc == CC_NUMBER_PITCH_BEND ? MIDIParamCollection::autoparamValueToCC(value) : (value >> 24) - 64;
+				strncpy(name,
+				        englishOf(cc == CC_NUMBER_PITCH_BEND   ? deluge::l10n::String::STRING_FOR_PITCH_BEND
+				                  : cc == CC_NUMBER_AFTERTOUCH ? deluge::l10n::String::STRING_FOR_CHANNEL_PRESSURE
+				                                               : deluge::l10n::String::STRING_FOR_MOD_WHEEL)
+				            .data(),
+				        sizeof(name) - 1);
+			}
+			else {
+				strncpy(name, englishOf(deluge::l10n::String::STRING_FOR_NONE).data(), sizeof(name) - 1);
+			}
+			const int32_t pos = none ? 0 : std::clamp<int32_t>(knobPos + kKnobPosOffset, 0, 127);
+			const int32_t shown =
+			    8192
+			    + (real ? pos
+			            : view.calculateKnobPosForDisplay(P::Kind::EXPRESSION, 0,
+			                                              none ? 0 : std::clamp<int32_t>(knobPos + 64, 0, 128)));
+			out[i++] = none ? 4 : real ? 8 : 0;
+			out[i++] = pos;
+			out[i++] = (shown >> 7) & 0x7F;
+			out[i++] = shown & 0x7F;
+			i += putName(out + i, name);
+			ccs[n++] = none ? 127 : cc;
+		}
+	}
+	out[i++] = 1; // Its CC numbers follow
+	memcpy(out + i, ccs, n);
+	return i + n;
+}
+bool goldIsMidi = false; ///< The last GOLD was a MIDI track's: watched on the fast timer, as nothing else polls one
+
 /// GOLD body: version, open, the mod button lit (127 if none), then for each mod button 0-7 its upper knob and its
 /// lower knob: flags (1 bipolar, 2 a patch cable whose position covers -100% to +100%, 4 nothing assigned), position
-/// (0 to 127), the value the Deluge shows (2 bytes, plus 8192) and the English name
+/// (0 to 127), the value the Deluge shows (2 bytes, plus 8192) and the English name. On a MIDI track flag 8 is a CC (0
+/// to 127, shown as it's sent), the name is its label from the track's MIDI device file or "CC 74", and after the 16
+/// knobs come a 1 and their 16 CC numbers in the same order (120 pitch bend, 121 channel pressure, 122 mod wheel, 127
+/// none).
 int32_t buildGold(uint8_t* out) {
 	int32_t i = 0;
 	out[i++] = kStateVersion;
 	Sound* sound = nullptr;
 	ParamManagerForTimeline* params = nullptr;
+	MIDIInstrument* midi = glassMidi(params);
+	goldIsMidi = midi != nullptr;
+	if (midi != nullptr) {
+		out[i++] = 1;
+		return i + buildMidiGold(out + i, midi, params);
+	}
 	if (!currentSoundAndParams(sound, params)) {
 		out[i++] = 0;
 		return i;
@@ -1922,7 +2174,7 @@ int32_t buildPanel(uint8_t* out) {
 
 /// The sound and its params as a knob turn sees them: in its clip, and on its note row for a kit row
 ModelStackWithThreeMainThings* panelModelStack(void* memory, Sound* sound, ParamManagerForTimeline* params) {
-	Clip* clip = getCurrentClip();
+	Clip* clip = glassClip();
 	NoteRow* row = nullptr;
 	int32_t rowIndex = 0;
 	if (clip->output->type == OutputType::KIT) {
@@ -2385,8 +2637,8 @@ void readBrophetPanel(Sound* sound, ParamManagerForTimeline* params, int32_t* v)
 	}
 }
 
-void applyBrophet(ModelStackWithThreeMainThings* modelStack, Sound* sound, ParamManagerForTimeline* params, int32_t id,
-                  int32_t pos) {
+PLACE_SDRAM_TEXT void applyBrophet(ModelStackWithThreeMainThings* modelStack, Sound* sound,
+                                   ParamManagerForTimeline* params, int32_t id, int32_t pos) {
 	const BrophetControl& c = kBrophet[id];
 	auto& patch = sound->sources[0].editDrumPatch();
 	pos = std::clamp<int32_t>(pos, 0, kPanelMax);
@@ -4534,7 +4786,7 @@ void runPendingPanel() {
 		any = true;
 	}
 	if (any) {
-		static_cast<Instrument*>(getCurrentClip()->output)->beenEdited();
+		static_cast<Instrument*>(glassClip()->output)->beenEdited();
 		// The gold knob lights and an open menu follow, as they do for automation
 		view.notifyParamAutomationOccurred(params);
 		uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 10); // Answer soon with where everything landed
@@ -4850,7 +5102,7 @@ void runPendingSound() {
 		any = true;
 	}
 	if (any) {
-		static_cast<Instrument*>(getCurrentClip()->output)->beenEdited();
+		static_cast<Instrument*>(glassClip()->output)->beenEdited();
 		view.notifyParamAutomationOccurred(params);
 		uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 10);
 	}
@@ -4870,8 +5122,8 @@ void runPendingOpenSetting() {
 	pendingOpenSetting = -1;
 	Sound* sound = nullptr;
 	ParamManagerForTimeline* params = nullptr;
-	if (browserIsOpen() || !currentSoundAndParams(sound, params) || getRootUI() == nullptr) {
-		return;
+	if (browserIsOpen() || !currentSoundAndParams(sound, params) || getRootUI() == nullptr || !glassIsHardware()) {
+		return; // Locked on another sound: the setting would open for the hardware's
 	}
 	int32_t source = 0;
 	MenuItem* item = companionSettingItem(which, source);
@@ -4892,6 +5144,9 @@ void runPendingOpenSetting() {
 uint8_t lastTransport[12];
 int32_t lastTransportLen = 0;
 constexpr int32_t kMaxOutputs = 48;
+int32_t put14(uint8_t* out, uint32_t v);
+bool mixerOn = false; ///< Glass's mixer page is open
+uint32_t mixerUntil = 0;
 constexpr int32_t kMaxClips = 64;
 constexpr int32_t kSongNameMax = 12;
 constexpr int32_t kMaxInstances = 64;
@@ -4939,8 +5194,8 @@ uint8_t viewCode() {
 }
 
 /// TRANSPORT body: version, flags (1 playing, 2 recording, 4 arrangement playing, 8 metronome, 16 recording to the
-/// arrangement, 32 the tablet can leave a clip for song view and open clips from there), tempo times 100 (3 bytes),
-/// view code
+/// arrangement, 32 the tablet can leave a clip for song view and open clips from there, 64 it has the mixer), tempo
+/// times 100 (3 bytes), view code
 int32_t buildTransport(uint8_t* out) {
 	int32_t i = 0;
 	const bool playing = playbackHandler.isEitherClockActive();
@@ -4948,7 +5203,8 @@ int32_t buildTransport(uint8_t* out) {
 	out[i++] = (playing ? 1 : 0) | (playbackHandler.isCurrentlyRecording() ? 2 : 0)
 	           | (playing && currentPlaybackMode == &arrangement ? 4 : 0) | (playbackHandler.metronomeOn ? 8 : 0)
 	           | (playbackHandler.recording == RecordingMode::ARRANGEMENT ? 16 : 0)
-	           | 32; // 32 = this firmware takes SONG (8 6) and open clip (31)
+	           | 32  // This firmware takes SONG (8 6) and open clip (31)
+	           | 64; // and has the mixer (36 to 38)
 	const int32_t bpm = std::clamp<int32_t>(
 	    static_cast<int32_t>(playbackHandler.calculateBPMForDisplay() * 100.0f + 0.5f), 0, (1 << 21) - 1);
 	out[i++] = (bpm >> 14) & 0x7F;
@@ -4958,10 +5214,59 @@ int32_t buildTransport(uint8_t* out) {
 	return i;
 }
 
+/// The colour a track's clips have on the pads. Grid view gives the track one; rows view colours each clip by its
+/// notes, so there it's the row with the most of them (a clip with none: what its first or root note would be)
+PLACE_SDRAM_TEXT RGB trackColour(Output* output) {
+	if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid && output->colour != 0) {
+		return RGB::fromHue(output->colour);
+	}
+	Clip* clip = output->getActiveClip();
+	if (clip == nullptr) {
+		clip = currentSong->getClipWithOutput(output);
+	}
+	if (clip == nullptr) {
+		return RGB::fromHue(output->colour);
+	}
+	if (clip->type == ClipType::AUDIO) {
+		return static_cast<AudioClip*>(clip)->getColour();
+	}
+	auto* instrumentClip = static_cast<InstrumentClip*>(clip);
+	const bool isKit = output->type == OutputType::KIT;
+	int32_t y = isKit ? 0 : currentSong->key.rootNote;
+	int8_t offset = 0;
+	int32_t most = 0;
+	for (int32_t r = 0; r < instrumentClip->noteRows.getNumElements(); r++) {
+		NoteRow* row = instrumentClip->noteRows.getElement(r);
+		const int32_t notes = row->notes.getNumElements();
+		if (notes > most || (isKit && r == 0)) {
+			most = notes;
+			y = isKit ? r : row->y;
+			offset = row->getColourOffset(instrumentClip);
+		}
+	}
+	return instrumentClip->getMainColourFromY(y, offset);
+}
+
+/// A MIDI or CV track has no name of its own: its channel
+PLACE_SDRAM_TEXT void channelName(Output* output, char* name, size_t size) {
+	const int32_t channel = static_cast<NonAudioInstrument*>(output)->getChannel();
+	if (output->type == OutputType::CV) {
+		snprintf(name, size, channel < 2 ? "CV %d" : "CV 1+2", static_cast<int>(channel + 1));
+	}
+	else if (channel < 16) {
+		const int32_t suffix = static_cast<MIDIInstrument*>(output)->channelSuffix;
+		const char letter[2] = {suffix >= 0 && suffix < 26 ? static_cast<char>('A' + suffix) : '\0', '\0'};
+		snprintf(name, size, "MIDI %d%s", static_cast<int>(channel + 1), letter);
+	}
+	else {
+		snprintf(name, size, "%s", static_cast<MIDIInstrument*>(output)->sendsToMPE() ? "MIDI MPE" : "MIDI TRANSP");
+	}
+}
+
 /// OUTPUTS body: version, count, index of the current one (127 none), then per output (arranger order, top first):
 /// type, flags (1 muted in the arranger, 2 soloing in the arranger, 4 has a clip active), colour r g b (7 bits each),
 /// name
-int32_t buildOutputs(uint8_t* out) {
+PLACE_SDRAM_TEXT int32_t buildOutputs(uint8_t* out) {
 	int32_t i = 0;
 	out[i++] = kStateVersion;
 	const int32_t countAt = i++;
@@ -4976,13 +5281,16 @@ int32_t buildOutputs(uint8_t* out) {
 		out[i++] = static_cast<uint8_t>(o->type) & 0x7F;
 		out[i++] = (o->mutedInArrangementMode ? 1 : 0) | (o->soloingInArrangementMode ? 2 : 0)
 		           | (o->getActiveClip() != nullptr ? 4 : 0);
-		const RGB rgb = RGB::fromHue(o->colour);
+		const RGB rgb = trackColour(o);
 		out[i++] = rgb.r >> 1;
 		out[i++] = rgb.g >> 1;
 		out[i++] = rgb.b >> 1;
 		char name[kSongNameMax + 1];
 		strncpy(name, o->name.get(), kSongNameMax);
 		name[kSongNameMax] = 0;
+		if (name[0] == 0 && (o->type == OutputType::MIDI_OUT || o->type == OutputType::CV)) {
+			channelName(o, name, sizeof(name));
+		}
 		i += putName(out + i, name);
 	}
 	out[countAt] = n;
@@ -5195,7 +5503,7 @@ uint8_t pendingUsbBus = 0;
 
 /// The kit clip being played, or nullptr
 InstrumentClip* currentKitClip() {
-	Clip* clip = getCurrentClip();
+	Clip* clip = glassClip();
 	if (clip == nullptr || clip->type != ClipType::INSTRUMENT || clip->output == nullptr
 	    || clip->output->type != OutputType::KIT) {
 		return nullptr;
@@ -5229,7 +5537,7 @@ int32_t buildKitSamples(uint8_t* out, uint8_t* active, int32_t& activeLen) {
 	uint32_t sounding = 0;
 	InstrumentClip* clip = currentKitClip();
 	if (clip != nullptr) {
-		Drum* selected = static_cast<Kit*>(clip->output)->selectedDrum;
+		Drum* selected = glassDrum(static_cast<Kit*>(clip->output));
 		for (int32_t r = 0; r < clip->noteRows.getNumElements() && count < kMaxKitSampleRows; r++) {
 			NoteRow* row = clip->noteRows.getElement(r);
 			AudioFile* file = rowSample(row);
@@ -5320,7 +5628,8 @@ bool sendSongAndKnobs(bool force) {
 	sendIfChanged(kSoundHeader, soundBody, soundLen, lastSound, lastSoundLen, force, 0);
 	// An engine panel or the sound's settings are showing: watch them on their own fast timer, so a knob turned on
 	// the Deluge moves them right away
-	if ((panel[1] != 0 || soundBody[1] != 0) && !uiTimerManager.isTimerSet(TimerName::COMPANION_PANEL)) {
+	if ((panel[1] != 0 || soundBody[1] != 0 || mixerOn || goldIsMidi)
+	    && !uiTimerManager.isTimerSet(TimerName::COMPANION_PANEL)) {
 		uiTimerManager.setTimer(TimerName::COMPANION_PANEL, kPanelPollMs);
 	}
 
@@ -5387,6 +5696,352 @@ bool sendSongAndKnobs(bool force) {
 	return songView || playbackHandler.isEitherClockActive() || (paramsBodyLen > 2) || kitSamplesLen > 2;
 }
 
+// ---- Mixer: a strip per track, for Glass's MIXER page. Only while that page is open: 03 24 <1> about once a second
+// keeps it going (it stops 3 s after the last), 03 24 <0> ends it. No audio code: these are the tracks' own settings.
+//
+// MIXER (0x5F) body: version, number of tracks, number of strips in this message, then per strip: its track (OUTPUTS
+// index), flags, and the controls below, two bytes each. Everything on opening, then only the strips that changed.
+// 03 25 <track> <control> <hi> <lo> moves a control; 03 26 <track> <action> is a button: 0 mute, 1 solo,
+// 8 + control puts that control back to its default.
+//
+// Level and the rest live in each clip, so one move goes to the clip the track plays, and its other clips move by as
+// much (LINK's way, whether or not the track is linked): launching another clip doesn't jump the level.
+constexpr uint8_t kMixerHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x5F};
+enum MixerControl : uint8_t {
+	MIXER_LEVEL,
+	MIXER_PAN,
+	MIXER_HPF,
+	MIXER_LPF,
+	MIXER_REVERB,
+	MIXER_DELAY,
+	MIXER_SATURATION,
+	NUM_MIXER_CONTROLS,
+};
+constexpr uint8_t kMixerSettings = 1; ///< It makes sound here (not MIDI or CV), so it has the controls
+constexpr uint8_t kMixerHasHpf = 2;
+constexpr uint8_t kMixerHasLpf = 4;
+constexpr uint8_t kMixerMuted = 8;
+constexpr uint8_t kMixerSolo = 16;
+constexpr uint8_t kMixerArmed = 32; ///< About to start or stop
+constexpr int32_t kMixerStripLen = 1 + 2 * NUM_MIXER_CONTROLS;
+constexpr int32_t kMixerPolls = 2; ///< Every second COMPANION_PANEL poll: 30 ms
+
+int32_t mixerCount = -1; ///< Tracks last sent, -1 = send every strip
+PLACE_SDRAM_BSS uint8_t mixerSent[kMaxOutputs][kMixerStripLen];
+
+struct PendingMixer {
+	uint8_t track;
+	uint8_t control; ///< A MixerControl, or for a button its action
+	bool button;
+	uint16_t pos;
+};
+constexpr int32_t kMaxPendingMixer = 16;
+PendingMixer pendingMixer[kMaxPendingMixer];
+int32_t numPendingMixer = 0;
+
+/// Latest move of each control wins until the UI timer runs; buttons queue up
+PLACE_SDRAM_TEXT void queueMixer(uint8_t track, uint8_t control, bool button, uint16_t pos) {
+	if (!button) {
+		for (int32_t k = 0; k < numPendingMixer; k++) {
+			PendingMixer& p = pendingMixer[k];
+			if (!p.button && p.track == track && p.control == control) {
+				p.pos = pos;
+				return;
+			}
+		}
+	}
+	if (numPendingMixer < kMaxPendingMixer) {
+		pendingMixer[numPendingMixer++] = {track, control, button, pos};
+	}
+}
+
+/// The clip whose settings the strip shows: the one the track plays (or last played), else its first
+PLACE_SDRAM_TEXT Clip* mixerClip(Output* output) {
+	Clip* clip = output->getActiveClip();
+	return clip != nullptr ? clip : currentSong->getClipWithOutput(output);
+}
+
+/// Whether the arranger's mutes and solos are the ones that count now, rather than song view's
+PLACE_SDRAM_TEXT bool mixerInArranger() {
+	if (playbackHandler.playbackState) {
+		return currentPlaybackMode == &arrangement;
+	}
+	return getRootUI() == &arrangerView || currentSong->lastClipInstanceEnteredStartPos != -1;
+}
+
+struct MixerParam {
+	int32_t id;     ///< -1 = this track doesn't have it
+	bool unpatched; ///< In the unpatched set, else the patched one
+	int32_t neutral;
+};
+
+PLACE_SDRAM_TEXT MixerParam mixerParam(Output* output, int32_t control) {
+	constexpr MixerParam kNone{-1, false, 0};
+	if (output->type == OutputType::SYNTH) {
+		Sound* sound = static_cast<SoundInstrument*>(output);
+		const bool tb303 = sound->getSynthMode() == SynthMode::TB303;
+		switch (control) {
+		case MIXER_LEVEL:
+			return {P::GLOBAL_VOLUME_POST_FX, false,
+			        getParamFromUserValue(P::GLOBAL_VOLUME_POST_FX, kDefaultSoundVolumeUserValue)};
+		case MIXER_PAN:
+			return {P::LOCAL_PAN, false, 0};
+		case MIXER_HPF: // The 303 has none
+			return (!tb303 && knobAvailable(KnobRule::HPF, sound)) ? MixerParam{P::LOCAL_HPF_FREQ, false, INT32_MIN}
+			                                                       : kNone;
+		case MIXER_LPF: // The 303's is its cutoff
+			return (tb303 || knobAvailable(KnobRule::LPF, sound)) ? MixerParam{P::LOCAL_LPF_FREQ, false, INT32_MAX}
+			                                                      : kNone;
+		case MIXER_REVERB:
+			return {P::GLOBAL_REVERB_AMOUNT, false, INT32_MIN};
+		case MIXER_DELAY:
+			return {P::GLOBAL_DELAY_FEEDBACK, false, INT32_MIN};
+		case MIXER_SATURATION:
+			return {P::UNPATCHED_SATURATION, true, INT32_MIN};
+		default:
+			return kNone;
+		}
+	}
+	GlobalEffectableForClip* effectable = nullptr;
+	if (output->type == OutputType::KIT) {
+		effectable = static_cast<Kit*>(output);
+	}
+	else if (output->type == OutputType::AUDIO) {
+		effectable = static_cast<AudioOutput*>(output);
+	}
+	else {
+		return kNone;
+	}
+	switch (control) {
+	case MIXER_LEVEL: // As GlobalEffectable sets a new kit's and a new audio track's
+		return {P::UNPATCHED_VOLUME, true, output->type == OutputType::KIT ? 0 : -536870912};
+	case MIXER_PAN:
+		return {P::UNPATCHED_PAN, true, 0};
+	case MIXER_HPF:
+		return effectable->hpfMode != FilterMode::OFF ? MixerParam{P::UNPATCHED_HPF_FREQ, true, INT32_MIN} : kNone;
+	case MIXER_LPF:
+		return effectable->lpfMode != FilterMode::OFF ? MixerParam{P::UNPATCHED_LPF_FREQ, true, INT32_MAX} : kNone;
+	case MIXER_REVERB:
+		return {P::UNPATCHED_REVERB_SEND_AMOUNT, true, INT32_MIN};
+	case MIXER_DELAY:
+		return {P::UNPATCHED_DELAY_AMOUNT, true, INT32_MIN};
+	case MIXER_SATURATION:
+		return {P::UNPATCHED_SATURATION, true, INT32_MIN};
+	default:
+		return kNone;
+	}
+}
+
+/// The track's clip when it has settings to mix, else nullptr
+PLACE_SDRAM_TEXT Clip* mixerSettingsClip(Output* output) {
+	if (output->type != OutputType::SYNTH && output->type != OutputType::KIT && output->type != OutputType::AUDIO) {
+		return nullptr;
+	}
+	Clip* clip = mixerClip(output);
+	return clip != nullptr && clip->paramManager.containsAnyMainParamCollections() ? clip : nullptr;
+}
+
+PLACE_SDRAM_TEXT void buildMixerStrip(Output* output, bool arranger, uint8_t* out) {
+	uint8_t flags = 0;
+	if (arranger) {
+		flags |=
+		    (output->mutedInArrangementMode ? kMixerMuted : 0) | (output->soloingInArrangementMode ? kMixerSolo : 0);
+	}
+	else {
+		flags |= kMixerMuted;
+		for (int32_t c = 0; c < currentSong->sessionClips.getNumElements(); c++) {
+			Clip* clip = currentSong->sessionClips.getClipAtIndex(c);
+			if (clip->output != output) {
+				continue;
+			}
+			if (clip->activeIfNoSolo || clip->soloingInSessionMode) {
+				flags &= ~kMixerMuted;
+			}
+			flags |=
+			    (clip->soloingInSessionMode ? kMixerSolo : 0) | (clip->armState != ArmState::OFF ? kMixerArmed : 0);
+		}
+	}
+	memset(out, 0, kMixerStripLen);
+	Clip* clip = mixerSettingsClip(output);
+	if (clip != nullptr) {
+		flags |= kMixerSettings;
+		for (int32_t c = 0; c < NUM_MIXER_CONTROLS; c++) {
+			const MixerParam param = mixerParam(output, c);
+			if (param.id < 0) {
+				continue;
+			}
+			flags |= (c == MIXER_HPF ? kMixerHasHpf : 0) | (c == MIXER_LPF ? kMixerHasLpf : 0);
+			const int32_t value = param.unpatched ? clip->paramManager.getUnpatchedParamSet()->getValue(param.id)
+			                                      : clip->paramManager.getPatchedParamSet()->getValue(param.id);
+			put14(out + 1 + 2 * c, panelFromStandard(value));
+		}
+	}
+	out[0] = flags;
+}
+
+/// Send the strips that changed (all of them after opening, or when a track came or went). Whatever there wasn't room
+/// for goes on the next poll.
+PLACE_SDRAM_TEXT void sendMixer() {
+	PLACE_SDRAM_BSS static uint8_t body[3 + kMaxOutputs * (1 + kMixerStripLen)];
+	int32_t count = 0;
+	for (Output* o = currentSong->firstOutput; o != nullptr && count < kMaxOutputs; o = o->next) {
+		count++;
+	}
+	const bool all = count != mixerCount;
+	const bool arranger = mixerInArranger();
+	int32_t i = 0;
+	body[i++] = kStateVersion;
+	body[i++] = count;
+	const int32_t stripsAt = i++;
+	int32_t strips = 0;
+	int32_t n = 0;
+	for (Output* o = currentSong->firstOutput; o != nullptr && n < count; o = o->next, n++) {
+		uint8_t* strip = body + i + 1;
+		buildMixerStrip(o, arranger, strip);
+		if (all || memcmp(strip, mixerSent[n], kMixerStripLen) != 0) {
+			body[i] = n;
+			i += 1 + kMixerStripLen;
+			strips++;
+		}
+	}
+	body[stripsAt] = strips;
+	if ((strips == 0 && !all) || !sendFramed(*midiStateCable, kMixerHeader, false, body, i)) {
+		return;
+	}
+	mixerCount = count;
+	for (int32_t k = stripsAt + 1; k < i; k += 1 + kMixerStripLen) {
+		memcpy(mixerSent[body[k]], body + k + 1, kMixerStripLen);
+	}
+}
+
+/// Move one control of a track, in every one of its clips
+PLACE_SDRAM_TEXT void moveMixer(Output* output, int32_t control, int32_t value, MixerParam const& param) {
+	Clip* clip = mixerSettingsClip(output);
+	if (clip == nullptr) {
+		return;
+	}
+	ModControllable* modControllable = output->toModControllable();
+	char memory[MODEL_STACK_MAX_SIZE];
+	if (control == MIXER_DELAY && !param.unpatched) {
+		// A clip whose feedback still follows its amount gets its own first, each clip its own value. Setting the
+		// amount below then finds nothing left to split
+		deluge::link_clips::Suspend eachItsOwn;
+		for (Clip* each : AllClips::everywhere(currentSong)) {
+			if (each->output == output && each->paramManager.containsAnyMainParamCollections()) {
+				splitDelayFeedback(setupModelStackWithThreeMainThingsButNoNoteRow(memory, currentSong, modControllable,
+				                                                                  each, &each->paramManager));
+			}
+		}
+	}
+	ModelStackWithThreeMainThings* modelStack =
+	    setupModelStackWithThreeMainThingsButNoNoteRow(memory, currentSong, modControllable, clip, &clip->paramManager);
+	{
+		deluge::link_clips::WholeTrack wholeTrack;
+		if (param.unpatched) {
+			setUnpatched(modelStack, param.id, value);
+		}
+		else {
+			setPatched(modelStack, param.id, value);
+		}
+	}
+	if (output->type != OutputType::AUDIO) {
+		static_cast<Instrument*>(output)->beenEdited();
+	}
+	view.notifyParamAutomationOccurred(&clip->paramManager); // The gold knobs and an open menu follow
+}
+
+/// Mute, right away as on a mixer: the clip that plays stops, and the same one comes back in time when unmuted
+PLACE_SDRAM_TEXT void muteMixer(Output* output) {
+	if (mixerInArranger()) {
+		arrangerView.toggleMute(output);
+		return;
+	}
+	bool stopped = false;
+	for (int32_t c = 0; c < currentSong->sessionClips.getNumElements(); c++) {
+		Clip* clip = currentSong->sessionClips.getClipAtIndex(c);
+		if (clip->output == output && (clip->activeIfNoSolo || clip->soloingInSessionMode)) {
+			session.toggleClipStatus(clip, nullptr, true, kInternalButtonPressLatency);
+			stopped = true;
+			break; // A track plays one clip at a time, and this may have changed the list
+		}
+	}
+	Clip* clip = output->getActiveClip();
+	if (!stopped) {
+		if (clip == nullptr || currentSong->sessionClips.getIndexForClip(clip) < 0) {
+			clip = nullptr;
+			for (int32_t c = 0; c < currentSong->sessionClips.getNumElements() && clip == nullptr; c++) {
+				Clip* first = currentSong->sessionClips.getClipAtIndex(c);
+				clip = first->output == output ? first : nullptr;
+			}
+		}
+		if (clip != nullptr) {
+			session.toggleClipStatus(clip, nullptr, true, kInternalButtonPressLatency);
+		}
+	}
+	uiNeedsRendering(getCurrentUI(), 0xFFFFFFFF, 0xFFFFFFFF);
+}
+
+PLACE_SDRAM_TEXT void soloMixer(Output* output) {
+	if (mixerInArranger()) {
+		arrangerView.toggleSolo(output);
+		return;
+	}
+	// The clip that's soloing or playing, else the one it last played, else its first
+	Clip* pick = nullptr;
+	int32_t best = 0;
+	for (int32_t c = 0; c < currentSong->sessionClips.getNumElements(); c++) {
+		Clip* clip = currentSong->sessionClips.getClipAtIndex(c);
+		if (clip->output != output) {
+			continue;
+		}
+		const int32_t rank = clip->soloingInSessionMode        ? 4
+		                     : clip->activeIfNoSolo            ? 3
+		                     : clip == output->getActiveClip() ? 2
+		                                                       : 1;
+		if (rank > best) {
+			best = rank;
+			pick = clip;
+		}
+	}
+	if (pick != nullptr) {
+		session.soloClipAction(pick, true, kInternalButtonPressLatency);
+		uiNeedsRendering(getCurrentUI(), 0xFFFFFFFF, 0xFFFFFFFF);
+	}
+}
+
+PLACE_SDRAM_TEXT void runPendingMixer() {
+	const int32_t count = numPendingMixer;
+	numPendingMixer = 0;
+	if (currentSong == nullptr || browserIsOpen()) {
+		return; // Loading a preset or song swaps tracks and params over several steps
+	}
+	for (int32_t k = 0; k < count; k++) {
+		const PendingMixer p = pendingMixer[k];
+		Output* output = currentSong->firstOutput;
+		for (int32_t n = 0; output != nullptr && n < p.track; n++) {
+			output = output->next;
+		}
+		if (output == nullptr) {
+			continue;
+		}
+		if (p.button && p.control == 0) {
+			muteMixer(output);
+		}
+		else if (p.button && p.control == 1) {
+			soloMixer(output);
+		}
+		else {
+			const int32_t control = p.button ? p.control - 8 : p.control;
+			const MixerParam param =
+			    control >= 0 && control < NUM_MIXER_CONTROLS ? mixerParam(output, control) : MixerParam{-1, false, 0};
+			if (param.id >= 0) {
+				moveMixer(output, control, p.button ? param.neutral : standardFromPanel(p.pos), param);
+			}
+		}
+	}
+	uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 10); // The rest of Glass follows
+}
+
 // ---- Tablet actions, run from the COMPANION_PICK UI timer (MIDI can arrive inside the SD card routine) ----
 int32_t pendingMarkerType = -1; ///< Waveform drag: marker type (0-3 MarkerType, 6 start offset)
 int32_t pendingMarkerFraction = 0;
@@ -5399,7 +6054,10 @@ int32_t pendingOpenClip = -1;    ///< Session clip to open in its clip view (fro
 int32_t pendingOpenLane = -1;    ///< Arranger: the track (output index) whose clip instance to open...
 int32_t pendingOpenInstance = 0; ///< ...and which of its instances in the window, counted as ARRANGER lists them
 int32_t pendingSection = -1;     ///< Section to launch
-int32_t pendingModButton = -1;   ///< Gold knob tap: the mod button to press
+int32_t pendingLock = -1;        ///< 03 20: 0 MIRROR, 1 LOCK (run from the UI timer: a song load moves outputs)
+int32_t pendingLockIndex = 0;
+int32_t pendingLockRow = 127;
+int32_t pendingModButton = -1; ///< Gold knob tap: the mod button to press
 
 // ---- Knob moves from the tablet: any PARAMS knob or switch, and the gold knobs. Latest move of each wins until the UI
 // timer runs; applied as a knob turn or menu change on the Deluge would make them, then PARAMS / GOLD answer.
@@ -5413,7 +6071,10 @@ constexpr int32_t kMaxPendingKnobs = 8; ///< Fingers at once
 PendingKnob pendingKnobs[kMaxPendingKnobs];
 int32_t numPendingKnobs = 0;
 int32_t pendingGold[kNumModButtons * 2];
-uint32_t pendingGoldMask = 0; ///< Bit button * 2 + knob (1 upper, 0 lower)
+uint32_t pendingGoldMask = 0;                          ///< Bit button * 2 + knob (1 upper, 0 lower)
+PLACE_SDRAM_BSS uint8_t pendingCc[kNumModButtons * 2]; ///< 03 22: the CC to put on that gold knob
+uint16_t pendingCcMask = 0;                            ///< Which of them, as pendingGoldMask
+int8_t pendingCcNames = -1;                            ///< 03 23: send the CC names from this CC on
 
 void queueKnob(uint8_t group, uint8_t x, uint8_t y, uint16_t pos) {
 	for (int32_t k = 0; k < numPendingKnobs; k++) {
@@ -5541,26 +6202,187 @@ void runPendingKnobs() {
 		any |= applyKnob(modelStack, sound, params, pendingKnobs[k]);
 	}
 	if (any) {
-		static_cast<Instrument*>(getCurrentClip()->output)->beenEdited();
+		static_cast<Instrument*>(glassClip()->output)->beenEdited();
 		// The gold knob lights and an open menu follow, as they do for automation
 		view.notifyParamAutomationOccurred(params);
 		uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 10); // Answer soon with where everything landed
 	}
 }
 
+/// Locked on another sound: its mod button pair lights on Glass (the sound keeps its own lit pair); the hardware's
+/// gold knobs keep turning what they turned
+PLACE_SDRAM_TEXT void lockedModButton(int32_t button) {
+	Sound* sound = nullptr;
+	ParamManagerForTimeline* params = nullptr;
+	if (button < 0 || button >= kNumModButtons || browserIsOpen()) {
+		return;
+	}
+	if (MIDIInstrument* midi = glassMidi(params); midi != nullptr) {
+		midi->modKnobMode = button;
+		return;
+	}
+	if (!currentSoundAndParams(sound, params)) {
+		return;
+	}
+	uint8_t* mode = sound->getModKnobMode();
+	if (mode != nullptr) {
+		*mode = button;
+	}
+}
+
+/// Locked on another sound: a gold knob sets the param it holds on that sound directly, the way the knob would
+/// (setCurrentValueInResponseToUserInput, so undo, snapshots, scenes, LINK and automation recording see it). Knobs
+/// that hold a patch cable are left alone here.
+PLACE_SDRAM_TEXT void runLockedGold(Sound* sound, ParamManagerForTimeline* params, uint32_t mask) {
+	uint8_t* mode = sound->getModKnobMode();
+	char memory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithThreeMainThings* modelStack = panelModelStack(memory, sound, params);
+	bool any = false;
+	for (int32_t k = 0; k < kNumModButtons * 2; k++) {
+		if (!(mask & (1u << k))) {
+			continue;
+		}
+		const int32_t button = k >> 1;
+		const ParamDescriptor descriptor = sound->modKnobs[button][k & 1].paramDescriptor;
+		if (!descriptor.isJustAParam()) {
+			continue;
+		}
+		if (mode != nullptr) {
+			*mode = button; // Its pair lights, as it would on the hardware
+		}
+		const int32_t p = descriptor.getJustTheParam();
+		ModelStackWithAutoParam* withParam = p >= P::UNPATCHED_START
+		                                         ? modelStack->getUnpatchedAutoParamFromId(p - P::UNPATCHED_START)
+		                                         : modelStack->getPatchedAutoParamFromId(p);
+		if (withParam == nullptr || withParam->autoParam == nullptr) {
+			continue;
+		}
+		const int32_t knobPos = std::clamp<int32_t>(pendingGold[k], -64, 64);
+		const int32_t value = withParam->paramCollection->knobPosToParamValue(knobPos, withParam);
+		if (withParam->autoParam->getCurrentValue() != value) {
+			if (p == P::GLOBAL_DELAY_FEEDBACK) {
+				splitDelayFeedback(modelStack); // As a Glass move of the amount anywhere else
+				withParam = modelStack->getPatchedAutoParamFromId(p);
+			}
+			withParam->autoParam->setCurrentValueInResponseToUserInput(value, withParam);
+			any = true;
+		}
+	}
+	if (any) {
+		static_cast<Instrument*>(glassClip()->output)->beenEdited();
+	}
+	uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 10);
+}
+
+/// The same on a MIDI track: the CC the knob holds, sent out as a turn of the knob sends it
+PLACE_SDRAM_TEXT void runLockedMidiGold(MIDIInstrument* midi, ParamManagerForTimeline* params, uint32_t mask) {
+	char memory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithThreeMainThings* modelStack =
+	    setupModelStackWithThreeMainThingsIncludingNoteRow(memory, currentSong, glassClip(), 0, nullptr, midi, params);
+	for (int32_t k = 0; k < kNumModButtons * 2; k++) {
+		if (!(mask & (1u << k))) {
+			continue;
+		}
+		midi->modKnobMode = k >> 1;
+		ModelStackWithAutoParam* withParam = midi->getParamFromModEncoder(k & 1, modelStack);
+		if (withParam == nullptr || withParam->autoParam == nullptr) {
+			continue; // No CC on it
+		}
+		const int32_t value =
+		    withParam->paramCollection->knobPosToParamValue(std::clamp<int32_t>(pendingGold[k], -64, 64), withParam);
+		if (withParam->autoParam->getCurrentValue() != value) {
+			withParam->autoParam->setCurrentValueInResponseToUserInput(value, withParam);
+		}
+	}
+	uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 10);
+}
+
+/// Put CCs on the gold knobs of the MIDI track Glass shows, as holding a knob and turning SELECT does: only what the
+/// knob turns changes, so automation already recorded stays with its CC
+PLACE_SDRAM_TEXT void runPendingCc() {
+	const uint32_t mask = pendingCcMask;
+	pendingCcMask = 0;
+	ParamManagerForTimeline* params = nullptr;
+	MIDIInstrument* midi = glassMidi(params);
+	if (midi == nullptr) {
+		return; // The track changed since
+	}
+	for (int32_t k = 0; k < kNumModButtons * 2; k++) {
+		if (mask & (1u << k)) {
+			// The mod wheel is its own number inside the Deluge, so CC 1 goes there, as in its own list
+			const int32_t cc = pendingCc[k] == CC_EXTERNAL_MOD_WHEEL ? CC_NUMBER_Y_AXIS : pendingCc[k];
+			midi->modKnobCCAssignments[(k >> 1) * kNumPhysicalModKnobs + (k & 1)] =
+			    std::min<int32_t>(cc, CC_NUMBER_NONE);
+			midi->editedByUser = true;
+		}
+	}
+	if (view.activeModControllableModelStack.modControllable == static_cast<ModControllable*>(midi)) {
+		view.setKnobIndicatorLevels(); // The lights beside the lit pair
+	}
+}
+
+/// CC NAMES (0x61), a part at a time: version, the CC asked from, the CC to ask from next (127 at the end), 1 if the
+/// track hides CCs with no name, how many follow, then each CC and its name from the track's MIDI device file
+constexpr uint8_t kCcNamesHeader[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x61};
+PLACE_SDRAM_TEXT void sendCcNames() {
+	const int32_t from = pendingCcNames;
+	pendingCcNames = -1;
+	ParamManagerForTimeline* params = nullptr;
+	MIDIInstrument* midi = glassMidi(params);
+	if (midi == nullptr || midiStateCable == nullptr) {
+		return;
+	}
+	constexpr int32_t kNamesPerPart = 16;
+	uint8_t body[5 + kNamesPerPart * (3 + kStateNameMax)];
+	int32_t i = 5;
+	int32_t n = 0;
+	int32_t cc = from;
+	for (; cc < kNumRealCCNumbers && n < kNamesPerPart; cc++) {
+		const std::string_view label = midi->getNameFromCC(cc);
+		if (!label.empty()) {
+			char name[kStateNameMax + 1];
+			snprintf(name, sizeof(name), "%.*s", static_cast<int>(label.size()), label.data());
+			body[i++] = cc;
+			i += putName(body + i, name);
+			n++;
+		}
+	}
+	body[0] = kStateVersion;
+	body[1] = from;
+	body[2] = cc < kNumRealCCNumbers ? cc : 127;
+	body[3] = midi->hideUnlabeledCC ? 1 : 0;
+	body[4] = n;
+	sendFramed(*midiStateCable, kCcNamesHeader, false, body, i); // No room: Glass asks again
+}
+
 /// Gold knobs: the turn a hand on the knob would make to get there, through the Deluge's own knob path (popups, kit
 /// affect all, notes held for parameter locks, MIDI follow feedback). A knob of another mod button selects that button
 /// first, as only the lit pair turns.
-void runPendingGold() {
+PLACE_SDRAM_TEXT void runPendingGold() {
 	const uint32_t mask = pendingGoldMask;
 	pendingGoldMask = 0;
 	Sound* sound = nullptr;
 	ParamManagerForTimeline* params = nullptr;
-	if (mask == 0 || browserIsOpen() || !currentSoundAndParams(sound, params)
-	    || view.activeModControllableModelStack.modControllable != static_cast<ModControllable*>(sound)) {
+	if (mask == 0 || browserIsOpen()) {
+		return;
+	}
+	MIDIInstrument* midi = glassMidi(params);
+	if (midi == nullptr && !currentSoundAndParams(sound, params)) {
+		return;
+	}
+	if (!glassIsHardware()) {
+		if (midi != nullptr) {
+			runLockedMidiGold(midi, params, mask);
+			return;
+		}
+		runLockedGold(sound, params, mask); // Locked on another sound: straight to its params
+		return;
+	}
+	ModControllable* turned = midi != nullptr ? static_cast<ModControllable*>(midi) : sound;
+	if (view.activeModControllableModelStack.modControllable != turned) {
 		return; // The gold knobs turn something other than the sound GOLD shows (the kit, with affect entire)
 	}
-	uint8_t* mode = sound->getModKnobMode();
+	uint8_t* mode = turned->getModKnobMode();
 	if (mode == nullptr) {
 		return;
 	}
@@ -5579,7 +6401,7 @@ void runPendingGold() {
 		}
 		// AUTOSLICE: a slice knob moves in slices, ms or semitones, so go there in those clicks
 		int32_t clicks;
-		if (view.sliceKnobClicksTo(sound, params, button, which, pendingGold[k] + 64, &clicks)) {
+		if (sound != nullptr && view.sliceKnobClicksTo(sound, params, button, which, pendingGold[k] + 64, &clicks)) {
 			if (clicks != 0) {
 				view.sliceStartOneMsClicks = true;
 				view.modEncoderAction(which, clicks);
@@ -5647,7 +6469,7 @@ int32_t putMenuName(uint8_t* out, std::string_view text) {
 	int32_t n = 0;
 	for (; n < kMenuNameMax && n < static_cast<int32_t>(text.size()) && text[n] != '\0'; n++) {
 		const char c = text[n];
-		out[1 + n] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+		out[1 + n] = (c >= 0x20 && c <= 0x7E) ? c : c == '\n' ? ' ' : '?';
 	}
 	out[0] = n;
 	return n + 1;
@@ -6327,6 +7149,73 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 		}
 		return;
 	}
+	if (data[2] == 32) {
+		// 03 20 00 = MIRROR, 03 20 01 <hi> <lo> <row> = LOCK on that track (and kit row, 127 = its selected one)
+		if (len >= 4 && (data[3] == 0 || len >= 7)) {
+			pendingLock = data[3] != 0 ? 1 : 0;
+			pendingLockIndex = data[3] != 0 ? (data[4] << 7) | data[5] : 0;
+			pendingLockRow = data[3] != 0 ? data[6] : 127;
+			uiTimerManager.setTimer(TimerName::COMPANION_PICK, 1);
+		}
+		return;
+	}
+	if (data[2] == 33) {
+		// 33 <button> <how> = one of the row of Deluge buttons (glass_buttons::Id and How)
+		if (len >= 5) {
+			deluge::glass_buttons::queue(data[3], data[4]);
+			uiTimerManager.setTimer(TimerName::COMPANION_PICK, 1);
+		}
+		return;
+	}
+	if (data[2] == 34) {
+		// 34 <button> <knob> <cc> = put that CC on a MIDI track's gold knob (1 upper, 0 lower), numbered as in GOLD
+		if (len >= 6 && data[3] < kNumModButtons && data[4] <= 1 && data[5] < 0x80) { // (not the end byte)
+			const int32_t k = data[3] * 2 + data[4];
+			pendingCc[k] = data[5];
+			pendingCcMask |= 1u << k;
+			uiTimerManager.setTimer(TimerName::COMPANION_PICK, 1);
+		}
+		return;
+	}
+	if (data[2] == 35) {
+		// 35 <cc> = send the names of the MIDI track's CCs, from that one on
+		if (len >= 4 && data[3] < 0x80) {
+			pendingCcNames = std::min<int32_t>(data[3], kNumRealCCNumbers);
+			uiTimerManager.setTimer(TimerName::COMPANION_PICK, 1);
+		}
+		return;
+	}
+	if (data[2] == 36) {
+		// 36 <on> = the mixer page is open (repeat about once a second) or closed
+		if (len >= 4) {
+			const bool was = mixerOn && AudioEngine::audioSampleTimer <= mixerUntil;
+			mixerOn = data[3] != 0;
+			mixerUntil = AudioEngine::audioSampleTimer + 3 * kSampleRate;
+			if (mixerOn && (!was || data[3] == 2)) {
+				mixerCount = -1; // Every strip (2 = asked for again)
+			}
+			if (mixerOn && !uiTimerManager.isTimerSet(TimerName::COMPANION_PANEL)) {
+				uiTimerManager.setTimer(TimerName::COMPANION_PANEL, 1);
+			}
+		}
+		return;
+	}
+	if (data[2] == 37) {
+		// 37 <track> <control> <hi> <lo> = move a mixer control there
+		if (len >= 7 && data[4] < NUM_MIXER_CONTROLS) {
+			queueMixer(data[3], data[4], false, (data[5] << 7) | data[6]);
+			uiTimerManager.setTimer(TimerName::COMPANION_PICK, 1);
+		}
+		return;
+	}
+	if (data[2] == 38) {
+		// 38 <track> <action> = a mixer button: 0 mute, 1 solo, 8 + control back to its default
+		if (len >= 5) {
+			queueMixer(data[3], data[4], true, 0);
+			uiTimerManager.setTimer(TimerName::COMPANION_PICK, 1);
+		}
+		return;
+	}
 	if (data[2] == 31) {
 		// 31 0 <hi> <lo> = from song view, open that session clip in its clip view (as a tap on its pads);
 		// 31 1 <track> <n> = from the arranger, open the clip of that track's n-th instance in the window
@@ -6458,6 +7347,12 @@ void HIDSysex::requestState(MIDICable& cable, uint8_t* data, int32_t len) {
 	midiStateUntil = AudioEngine::audioSampleTimer + 2 * kSampleRate;
 	if (data[2] == 0 || !wasActive) {
 		featuresSent = false; // A new page (or a reload) learns the feature level again
+		lastLockLen = 0;      // And the lock state
+	}
+	if (data[2] == 0) {
+		setLock(false, 0, 0); // A new page starts in MIRROR
+		mixerOn = false;      // with the mixer closed
+		lockDropped = false;
 	}
 	// Mode 0, or a keepalive that starts a new subscription, sends everything
 	sendStateIfChanged(data[2] == 0 || !wasActive);
@@ -6468,6 +7363,12 @@ void HIDSysex::sendPanelIfChanged() {
 	if (midiStateCable == nullptr || AudioEngine::audioSampleTimer > midiStateUntil || currentSong == nullptr
 	    || sdRoutineLock || browserIsOpen()) {
 		return; // The full state pass starts it again when it's safe
+	}
+	mixerOn = mixerOn && AudioEngine::audioSampleTimer <= mixerUntil;
+	static uint8_t mixerPoll = 0;
+	if (mixerOn && ++mixerPoll >= kMixerPolls) {
+		mixerPoll = 0;
+		sendMixer();
 	}
 	if (midiStateCable->sendBufferSpace() >= 360) {
 		uint8_t panel[sizeof(lastPanel)];
@@ -6486,11 +7387,29 @@ void HIDSysex::sendPanelIfChanged() {
 			sendIfChanged(kSoundHeader, soundBody, soundLen, lastSound, lastSoundLen, false, 0);
 			soundOpen = soundBody[1] != 0;
 		}
-		if (panel[1] == 0 && !soundOpen) {
+		static uint8_t goldPoll = 0;
+		if (goldIsMidi && ++goldPoll >= 3 && midiStateCable->sendBufferSpace() >= kGoldBodyMax + 16) {
+			goldPoll = 0;
+			uint8_t gold[kGoldBodyMax];
+			const int32_t goldLen = buildGold(gold);
+			sendIfChanged(kGoldHeader, gold, goldLen, lastGold, lastGoldLen, false, 0);
+		}
+		if (panel[1] == 0 && !soundOpen && !mixerOn && !goldIsMidi) {
 			return; // Closed
 		}
 	}
 	uiTimerManager.setTimer(TimerName::COMPANION_PANEL, kPanelPollMs);
+}
+
+bool HIDSysex::glassConnected() {
+	return midiStateCable != nullptr && AudioEngine::audioSampleTimer <= midiStateUntil && currentSong != nullptr;
+}
+
+PLACE_SDRAM_TEXT bool HIDSysex::toggleGlassMixer() {
+	const bool open = !(mixerOn && AudioEngine::audioSampleTimer <= mixerUntil);
+	pendingShowMixer = open ? 1 : 0;
+	sendStateIfChanged(false);
+	return open;
 }
 
 void HIDSysex::sendStateIfChanged(bool force) {
@@ -6525,8 +7444,30 @@ void HIDSysex::sendStateIfChanged(bool force) {
 
 	// The feature level: once per subscription (requestState clears it), and again next time round if there wasn't room
 	if (!featuresSent) {
-		const uint8_t features[2] = {kStateVersion, kFeatureLevel};
-		featuresSent = sendFramed(*midiStateCable, kFeaturesHeader, false, features, 2);
+		const uint8_t features[5] = {kStateVersion, kFeatureLevel, kBribesVersion[0], kBribesVersion[1],
+		                             kBribesVersion[2]};
+		featuresSent = sendFramed(*midiStateCable, kFeaturesHeader, false, features, sizeof(features));
+	}
+
+	if (pendingShowMixer >= 0) {
+		const uint8_t show[2] = {kStateVersion, static_cast<uint8_t>(pendingShowMixer)};
+		if (sendFramed(*midiStateCable, kShowMixerHeader, false, show, 2)) {
+			pendingShowMixer = -1;
+		}
+		else {
+			uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 40);
+		}
+	}
+
+	// LOCK: on every subscription and when it changes (a dropped lock is reported once)
+	uint8_t lock[sizeof(lastLock)];
+	const int32_t lockLen = buildLock(lock);
+	if (force || lockLen != lastLockLen || memcmp(lock, lastLock, lockLen) != 0) {
+		if (sendFramed(*midiStateCable, kLockHeader, false, lock, lockLen)) {
+			memcpy(lastLock, lock, lockLen);
+			lastLockLen = lockLen;
+			lockDropped = false;
+		}
 	}
 
 	uint8_t rows[kStateMaxRows + 2];
@@ -7107,7 +8048,7 @@ int32_t panelControlParam(Sound* sound, uint8_t kind, int32_t id, int32_t& slot)
 
 /// A panel control touched: the mod button whose gold knobs hold its param lights, so the knobs turn it; with
 /// SHORTCUT on, its setting opens too, as SHIFT and its shortcut pad would
-void runPendingTouch() {
+PLACE_SDRAM_TEXT void runPendingTouch() {
 	const int32_t kind = pendingTouchKind;
 	const int32_t id = pendingTouchId;
 	const bool shortcut = pendingTouchShortcut;
@@ -7211,16 +8152,45 @@ void runPendingAuditions() {
 
 namespace {
 /// The tablet's other actions. Returns true if one wants to run again.
-bool runPendingActions() {
+PLACE_SDRAM_TEXT bool runPendingActions() {
 	if (sdRoutineLock) {
 		return pendingMarkerType >= 0 || pendingKnobX >= 0 || pendingCommand >= 0 || pendingClip >= 0
 		       || pendingOpenClip >= 0 || pendingOpenLane >= 0 || pendingSection >= 0 || pendingKitRow >= 0
 		       || pendingUsbOutput >= 0 || pendingModButton >= 0 || pendingPanelMask != 0 || pendingBrophetMask != 0
-		       || pendingWaveMask != 0 || numPendingKnobs != 0 || pendingGoldMask != 0 || pendingDrumMask != 0
-		       || pendingDrumRow >= 0 || numPendingAuditions != 0 || pendingTouchKind >= 0 || pendingSoundMask[0] != 0
-		       || pendingSoundMask[1] != 0 || pendingOpenSetting >= 0;
+		       || pendingWaveMask != 0 || numPendingKnobs != 0 || pendingGoldMask != 0 || pendingCcMask != 0
+		       || pendingCcNames >= 0 || pendingDrumMask != 0 || pendingDrumRow >= 0 || numPendingAuditions != 0
+		       || pendingTouchKind >= 0 || pendingSoundMask[0] != 0 || pendingSoundMask[1] != 0
+		       || pendingOpenSetting >= 0 || pendingLock >= 0 || numPendingMixer != 0
+		       || deluge::glass_buttons::pending();
 	}
 	bool again = false;
+	if (pendingLock >= 0) {
+		// First: moves sent after the lock tap were made on the locked sound
+		if (!browserIsOpen()) {
+			setLock(pendingLock == 1, pendingLockIndex, pendingLockRow);
+			refreshPanels = true;
+			HIDSysex::sendStateIfChanged(true); // Everything again, for the locked track (or the hardware's)
+		}
+		else {
+			again = true; // A preset is loading: try again once it's done
+		}
+		if (!again) {
+			pendingLock = -1;
+		}
+	}
+	if (pendingDrumRow >= 0 && lockedOutput() != nullptr) {
+		// Locked: the row is Glass's own choice, the hardware's selected row stays where it is
+		InstrumentClip* clip = currentKitClip();
+		if (clip != nullptr && !browserIsOpen() && pendingDrumRow < clip->noteRows.getNumElements()) {
+			NoteRow* row = clip->noteRows.getElement(pendingDrumRow);
+			if (row != nullptr && row->drum != nullptr && clip->output == lockOutput) {
+				lockDrum = row->drum;
+				refreshPanels = true;
+				uiTimerManager.setTimer(TimerName::COMPANION_WAVE, 10); // Send the new row's state soon
+			}
+		}
+		pendingDrumRow = -1;
+	}
 	if (pendingDrumRow >= 0) {
 		// Before the moves: they were made for the row the tablet showed, so a row change first would put them on the
 		// new one. Moves made after this tap arrive after it.
@@ -7256,9 +8226,20 @@ bool runPendingActions() {
 		runPendingKnobs();
 	}
 	if (pendingModButton >= 0) {
-		view.modButtonAction(pendingModButton, true);
-		view.modButtonAction(pendingModButton, false);
+		if (glassIsHardware()) {
+			view.modButtonAction(pendingModButton, true);
+			view.modButtonAction(pendingModButton, false);
+		}
+		else {
+			lockedModButton(pendingModButton); // The locked sound's own lit pair; the hardware's stays
+		}
 		pendingModButton = -1;
+	}
+	if (pendingCcMask != 0) {
+		runPendingCc();
+	}
+	if (pendingCcNames >= 0) {
+		sendCcNames();
 	}
 	if (pendingGoldMask != 0) {
 		runPendingGold();
@@ -7284,6 +8265,9 @@ bool runPendingActions() {
 			item->companionSet(value);
 		}
 	}
+	if (numPendingMixer != 0) {
+		runPendingMixer();
+	}
 	if (pendingUsbOutput >= 0) {
 		int32_t n = 0;
 		for (Output* o = currentSong != nullptr ? currentSong->firstOutput : nullptr; o != nullptr; o = o->next, n++) {
@@ -7300,6 +8284,11 @@ bool runPendingActions() {
 		}
 		pendingUsbOutput = -1;
 		HIDSysex::sendStateIfChanged(false);
+	}
+	if ((pendingKitRow >= 0 || pendingKnobX >= 0) && !glassIsHardware()) {
+		// Locked on another sound: these open screens on the Deluge for the sound it edits, not the one Glass shows
+		pendingKitRow = -1;
+		pendingKnobX = -1;
 	}
 	if (pendingKitRow >= 0) {
 		InstrumentClip* clip = currentKitClip();
@@ -7394,6 +8383,9 @@ bool runPendingActions() {
 			pendingCommand = -1;
 			break;
 		}
+	}
+	if (deluge::glass_buttons::pending() && deluge::glass_buttons::run()) {
+		again = true;
 	}
 	if (pendingClip >= 0) {
 		if (pendingClip < currentSong->sessionClips.getNumElements()) {

@@ -19,6 +19,10 @@ void readBlock(MIDICable& cable);
 /// And 0x5D FEATURES once per subscription: version 0, feature level (1 = the first build that sends it).
 void requestState(MIDICable& cable, uint8_t* data, int32_t len);
 void sendStateIfChanged(bool force = false);
+/// Whether a Glass page is listening
+bool glassConnected();
+/// Ask Glass to open its mixer, or to close it if it's open (0x60). Returns true for open.
+bool toggleGlassMixer();
 /// Just the engine panel (BRUNO106 / BROPHET), from the COMPANION_PANEL UI timer while one is showing
 void sendPanelIfChanged();
 /// Copy display text for the companion screen (up to 40 characters) and find which l10n string it is, by pointer

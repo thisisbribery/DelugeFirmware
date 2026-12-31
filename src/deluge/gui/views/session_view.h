@@ -138,6 +138,7 @@ public:
 	UIModControllableContext getUIModControllableContext() override { return UIModControllableContext::SONG; }
 
 	Clip* createNewClip(OutputType outputType, int32_t yDisplay);
+	bool createTrackAndOpen(OutputType type);
 	bool createClip{false};
 	OutputType lastTypeCreated{OutputType::NONE};
 
@@ -189,6 +190,7 @@ private:
 	void rowNeedsRenderingDependingOnSubMode(int32_t yDisplay);
 	void setCentralLEDStates();
 
+	Clip* gridInsertNewTrackClip(Clip* newClip, uint8_t section);
 	Clip* createNewAudioClip(int32_t yDisplay);
 	Clip* createNewInstrumentClip(OutputType outputType, int32_t yDisplay);
 

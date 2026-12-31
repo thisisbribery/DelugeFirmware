@@ -48,6 +48,7 @@
 #include "hid/buttons.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
+#include "hid/glass_buttons.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
 #include "hid/matrix/matrix_driver.h"
@@ -700,7 +701,10 @@ doActualSimpleChange:
 		goto changeOutputType;
 	}
 	else if (b == KEYBOARD) {
-		if (on && (currentUIMode == UI_MODE_NONE)) {
+		if (on && currentUIMode == UI_MODE_NONE && deluge::glass_buttons::mixerGesture()) {
+			// LEVEL/PAN held: Glass's mixer
+		}
+		else if (on && (currentUIMode == UI_MODE_NONE)) {
 			performanceView.timeKeyboardShortcutPress = AudioEngine::audioSampleTimer;
 			changeRootUI(&performanceView);
 		}
@@ -1851,6 +1855,63 @@ Clip* SessionView::createNewClip(OutputType outputType, int32_t yDisplay) {
 	}
 
 	return clip;
+}
+
+/// Glass's SYNTH, KIT, MIDI, CV and AUDIO buttons in song view: a new track of that type, opened. In rows it goes above
+/// the last clip, in the grid in the current clip's section.
+PLACE_SDRAM_TEXT bool SessionView::createTrackAndOpen(OutputType type) {
+	if (playbackHandler.recording == RecordingMode::ARRANGEMENT) {
+		display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_RECORDING_TO_ARRANGEMENT));
+		return false;
+	}
+	const int32_t numClips = currentSong->sessionClips.getNumElements();
+	Clip* clip;
+	if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
+		Clip* current = getCurrentClip();
+		const uint8_t section = (current != nullptr && current->section < kMaxNumSections) ? current->section : 0;
+		clip = createNewClip(type, -1);
+		if (clip == nullptr) {
+			return false; // Has shown why
+		}
+		clip = gridInsertNewTrackClip(clip, section);
+	}
+	else {
+		// Scroll so that the row above the last clip is on the pads, and stays there for the way back
+		currentSong->songViewYScroll =
+		    std::clamp<int32_t>(currentSong->songViewYScroll, numClips - (kDisplayHeight - 1), numClips);
+		clip = createNewClip(type, numClips - currentSong->songViewYScroll);
+	}
+	if (clip == nullptr) {
+		return false;
+	}
+	lastTypeCreated = type;
+	currentSong->setCurrentClip(clip);
+	currentSong->lastClipInstanceEnteredStartPos = -1;
+	transitionToViewForClip(clip);
+	return true;
+}
+
+/// The end of gridCreateClip() for a new track's first clip. Returns nullptr (and deletes it) if there was no memory.
+PLACE_SDRAM_TEXT Clip* SessionView::gridInsertNewTrackClip(Clip* newClip, uint8_t section) {
+	newClip->section = section;
+	if (newClip->type == ClipType::INSTRUMENT) {
+		static_cast<InstrumentClip*>(newClip)->onKeyboardScreen = false;
+	}
+	if (currentSong->sessionClips.insertClipAtIndex(newClip, 0) != Error::NONE) {
+		newClip->~Clip();
+		delugeDealloc(newClip);
+		display->displayError(Error::INSUFFICIENT_RAM);
+		return nullptr;
+	}
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithTimelineCounter* modelStack =
+	    setupModelStackWithSong(modelStackMemory, currentSong)->addTimelineCounter(newClip);
+	resyncNewClip(newClip, modelStack);
+	if (newClip->output->getActiveClip() == nullptr) {
+		newClip->output->setActiveClip(modelStack);
+	}
+	gridSelectClipForPulsing(*newClip);
+	return newClip;
 }
 
 Clip* SessionView::createNewAudioClip(int32_t yDisplay) {

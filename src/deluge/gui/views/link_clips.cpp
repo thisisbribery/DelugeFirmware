@@ -49,8 +49,9 @@ namespace deluge::link_clips {
 
 namespace {
 
-int32_t suspendCount = 0; ///< Undo / redo is restoring params: nothing it does is a user edit to mirror
-bool mirroring = false;   ///< Inside a mirror or copy: the notifies it sends to the other clips are not new edits
+int32_t suspendCount = 0;    ///< Undo / redo is restoring params: nothing it does is a user edit to mirror
+int32_t wholeTrackCount = 0; ///< A mixer move: a track's own settings go to its other clips, linked or not
+bool mirroring = false;      ///< Inside a mirror or copy: the notifies it sends to the other clips are not new edits
 
 bool affectEntireDown = false; ///< AFFECT ENTIRE is held, and holdClip / holdAffectEntire describe the press
 Clip* holdClip = nullptr;      ///< The clip it went down in
@@ -350,7 +351,7 @@ struct Source {
 	int32_t loopLength; ///< The row's own length if it has one, else the clip's
 };
 
-bool findLinkedSource(ModelStackWithAutoParam const* modelStack, Source& source) {
+bool findLinkedSource(ModelStackWithAutoParam const* modelStack, Source& source, bool wholeTrack = false) {
 	if (suspendCount != 0 || mirroring || !modelStack->timelineCounterIsSet()) {
 		return false;
 	}
@@ -398,7 +399,7 @@ bool findLinkedSource(ModelStackWithAutoParam const* modelStack, Source& source)
 		return false; // Some other ParamManager (a backup): leave it
 	}
 	// A kit row links on its own switch; everything else on the track's
-	if (drum != nullptr ? !rowLinked(drum, output) : !output->linkClips) {
+	if (drum != nullptr ? !rowLinked(drum, output) : !(output->linkClips || wholeTrack)) {
 		return false;
 	}
 	source = Source{clip, output, drum, summaryIndex, kind, loopLength};
@@ -472,11 +473,18 @@ Suspend::~Suspend() {
 	suspendCount--;
 }
 
+WholeTrack::WholeTrack() {
+	wholeTrackCount++;
+}
+WholeTrack::~WholeTrack() {
+	wholeTrackCount--;
+}
+
 void paramChanged(ModelStackWithAutoParam const* modelStack, int32_t oldValue, int32_t newValue, bool skip) {
 	// Recorded automation, and a knob over this clip's own automation, stay out of this path: automationChanged()
 	// handles recorded automation
 	Source source;
-	if (skip || newValue == oldValue || !findLinkedSource(modelStack, source)) {
+	if (skip || newValue == oldValue || !findLinkedSource(modelStack, source, wholeTrackCount != 0)) {
 		return;
 	}
 

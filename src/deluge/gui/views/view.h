@@ -161,6 +161,9 @@ public:
 
 	// vu meter rendering
 	bool displayVUMeter;
+	bool vuMeterToggledByPress = false; ///< LEVEL/PAN's last press switched the VU meter
+	/// LEVEL/PAN turned out to be held for something else: put the VU meter back
+	void undoVUMeterToggle();
 	bool potentiallyRenderVUMeter(RGB image[][kDisplayWidth + kSideBarWidth]);
 
 	void getParameterNameFromModEncoder(int32_t whichModEncoder, char* parameterName);

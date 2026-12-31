@@ -1389,6 +1389,26 @@ for the Lumi Keys Studio Edition, described below.
   - An M-VAVE FM-1 with the BribeFM1 firmware can play synth and kit tracks for the Deluge over USB.
   - See [FM-1 Satellite](/features/fm1_satellite) for details.
 
+## 4.13 - Bribeluge Glass: Mixer, Lock and Deluge Buttons <Badge text="Bribeluge v1.81" variant="tip" />
+
+These work with [Bribeluge Glass](https://www.thisisbribery.com/bribeluge/glass/), the browser page that talks to the
+Deluge over USB. Without Glass connected nothing here changes how the Deluge behaves.
+
+- **Mixer.** Every track in the song as a channel strip on Glass, working both ways: level, pan, filter, reverb, delay,
+  saturation, mute and solo.
+  - In Song View (rows or grid) and Arranger View, hold the :key[Level/Pan] mod button and press :key[Keyboard] to open
+    or close it on Glass. The display shows `MIX` or `SONG` (OLED: `Glass mixer` / `Glass song`). With no Glass
+    connected the combination does what it did before.
+- **Lock.** Glass stays on one track while you work on another on the Deluge. The lock goes when the track is deleted or
+  another song is loaded.
+- **Deluge buttons.** `SONG`, `CLIP`, `BACK`, `UNDO`, `REDO`, `SELECT` (with `SHIFT`), `SYNTH`, `KIT`, `MIDI`, `CV` and
+  `AUDIO`. The track types change the current track, open its types or presets, or make a new track.
+  - `BACK` goes up one level and never undoes.
+- **Gold knobs on MIDI tracks.** Glass shows the 16 gold knobs of a MIDI track with the CC each one sends, named from the
+  track's [MIDI device definition file](#472---saveload-midi-cc-labels--midi-device-definition-file) if it has one, and
+  can put a CC, pitch bend, channel pressure or the mod wheel on any of them. It's saved with the song, as when you
+  choose it on the Deluge (hold the gold knob and turn :key[Select]).
+
 ## 5. Community Features Menu (aka Runtime Settings)
 
 In the main menu of the Deluge (accessed by pressing both "SHIFT" + the "SELECT" encoder) there is
@@ -1479,6 +1499,13 @@ centric features.
   debugging. (`./dbt sysex-logging <port_number>`)
 - (#295) <Badge text="c1.0" variant="tip" /> Load firmware over USB. As this could be a security risk, it must be enabled in community feature
   settings. (`./dbt loadfw <port_number> <hex_key> <firmware_file_path>`)
+- Bribeluge v1.81: the messages behind [Glass](#413---bribeluge-glass-mixer-lock-and-deluge-buttons) are listed at
+  [thisisbribery.com/bribeluge/glass](https://www.thisisbribery.com/bribeluge/glass/#protocol). New in this version, after
+  the display header `F0 00 21 7B 01 02`:
+  - To the Deluge: `03 1F` open a clip, `03 20` mirror or lock, `03 21` a button, `03 22` put a CC on a MIDI track's gold
+    knob, `03 23` ask for CC names, `03 24` to `03 26` the mixer.
+  - From the Deluge: `5D` now ends with the feature level (4) and the Bribeluge version, `5E` lock, `5F` mixer, `60` show
+    the mixer, `61` CC names.
 
 ## 7. Compiletime settings
 
