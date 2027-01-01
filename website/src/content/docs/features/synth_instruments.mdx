@@ -35,3 +35,20 @@ BRIBERSAW's and CHIP's INIT get the gold knobs their presets have: SHAPE and por
 A second voice for the 303, beside the first: the same knobs, pads, menus and Shikaka Piranha, with accents that build on each other and spill into the next notes, thinner bass and more squeal as **Resonance** goes up, a square that changes shape with the pitch, a short accent decay that doesn't follow **Decay**, and some of the level made up as the cutoff closes. It's listed just before the 303 in **SHIFT + SYNTH**, **SYNTH MODE** and **SYNTH INSTRUMENT**, and its presets are in `SYNTHS/303 V2`. In **SYNTH MODE**, moving between the two keeps every knob, switch and note.
 
 The sound saves as a 303 with `tb303V2="1"`, so firmware without V2 plays it as the 303. The 303 itself, and every song saved with it, is unchanged. The order on screen is `kSynthPickerOrder`; the default synth instrument saves a type's place in `kSynthInstruments`, so new types go at the end of that table.
+
+## PALM (v1.81)
+
+A palm mute for synth tracks: one control, 0 to 50, that shortens and darkens each note, as the side of a hand on the strings does. It's off on every sound until it's turned on, and while it's off the sound is worked out exactly as before.
+
+- **Where:** **SHIFT** + the LPF drive pad (above ENV1 ATTACK), pressed twice. The first press is the drive, as before.
+- **On:** turn **SELECT** left from **OFF**. 50 is on with the patch as it is; lower is shorter and darker. One click past 50 is **OFF** again.
+- **On a gold knob:** hold **LEARN** and turn a gold knob on the PALM screen. That also switches it on. If PALM is **OFF**, turning its knob down, or holding a step and turning it, switches it back on.
+- The switch belongs to the sound, the amount to each clip. The amount is a parameter: automate it, lock it to a step, take it into snapshots, scenes and LINK. **OFF** leaves recorded automation in place, unheard.
+
+Each note dies on its own. On a clean patch with the filter open, one filter dulls the whole track, so a new note briefly brightens older ones still ringing. With drive, or a filter that's already working, it's done inside each voice, ahead of the drive. Below 50 a held note always ends.
+
+**On the 303s** PALM works on the 303's own envelopes and filter. Accents get a lighter palm, by as much as the **Accent** knob has them. A slide lifts the palm, so the note sounds even after a hard mute, and rings on longer than a picked one. Drive comes after it.
+
+Synths only: kit rows don't have it. The FM-1 doesn't have it either, so a satellite track with PALM on plays on the Deluge.
+
+The sound saves `palmOn` and the clip saves `palm`, only when it's on or has been moved. Firmware without PALM plays the sound open, and drops it if the song is saved there. The synths' side is `dsp/palm.h`, the 303's is in `Open303`, and the feel they share is `dsp/palm_feel.h`.

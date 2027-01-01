@@ -9,4 +9,4 @@
 
 /// The Bribeluge version, as Glass is told it (FEATURES, 0x5D) to say when a newer one is out. CHANGE IT IN EVERY
 /// RELEASE: left behind, Glass calls the newest firmware out of date. The release checklist has it.
-constexpr uint8_t kBribesVersion[3] = {1, 81, 4};
+constexpr uint8_t kBribesVersion[3] = {1, 81, 5};
