@@ -30,6 +30,7 @@ set_source_files_properties(
   ${CMAKE_CURRENT_LIST_DIR}/filter/light_ladders.cpp
   ${CMAKE_CURRENT_LIST_DIR}/oscillators/bribersaw.cpp
   ${CMAKE_CURRENT_LIST_DIR}/oscillators/chip.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/palm.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 

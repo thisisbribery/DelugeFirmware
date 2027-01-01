@@ -20,6 +20,7 @@
 #include "definitions_cxx.hpp"
 #include "dsp/drum_synth/drum_synth.h"
 #include "dsp/filter/filter_set.h"
+#include "dsp/palm.h"
 #include "dsp/saturator.h"
 #include "model/voice/voice_sample_playback_guide.h"
 #include "model/voice/voice_unison_part.h"
@@ -96,6 +97,9 @@ public:
 	uint32_t orderSounded;
 
 	int32_t overrideAmplitudeEnvelopeReleaseRate;
+
+	// PALM's hold on this voice
+	dsp::PalmDamper palm;
 
 	// VOICE > SPREAD offset added to this voice's pan (+-1073741824 = full width), set at note-on
 	int32_t spreadPan{0};
@@ -184,7 +188,7 @@ private:
 	/// The patched pitch with that from outside (the Kit's) and the bends
 	int32_t bentPitch(ParamManagerForTimeline& paramManager, int32_t externalPitchAdjust) const;
 	/// With filterSet off and nothing else in the way, whether the LPF, a 24 dB ladder, is open enough to leave out
-	[[nodiscard]] bool lpfIsOpen() const;
+	[[nodiscard]] bool lpfIsOpen(int32_t frequency) const;
 	void playSynthEngine(ParamManagerForTimeline& paramManager, int32_t s, const deluge::dsp::drum_synth::Patch& patch,
 	                     deluge::dsp::drum_synth::Voice& drumVoice, int32_t* buffer, int32_t numSamples,
 	                     uint32_t phaseIncrement, int32_t amplitude, int32_t amplitudeIncrement);

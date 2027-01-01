@@ -19,6 +19,7 @@
 
 #include "definitions_cxx.hpp"
 #include "dsp/drum_synth/bruno106_hpf.h"
+#include "dsp/palm.h"
 #include "dsp/soft_ceiling.h"
 #include "dsp/tb303/open303.h"
 #include "memory/lazy_block.h"
@@ -199,6 +200,21 @@ public:
 	}
 	[[nodiscard]] bool voiceSpreadActive() const { return voiceStereoSpread != 0 && canSpreadVoices(); }
 	int32_t nextVoiceSpreadPan(int32_t noteCode);
+
+	/// PALM's switch, the sound's own (its amount is a param, each clip's). Off until asked for: turned down in its
+	/// menu, a knob learned to it, or a knob or automation that has it turned down
+	bool palmOn = false;
+	/// PALM as the voices are to take it: open while it's off
+	[[nodiscard]] int32_t palmParam(ParamManagerForTimeline& paramManager) const;
+	/// A change to a sound's PALM param by hand: below the top, it wants PALM on
+	static void palmChanged(ModelStackWithAutoParam const* modelStack, int32_t value);
+	/// Synths only: a kit row hasn't got PALM. (The 303 has its own, inside: see Open303)
+	[[nodiscard]] bool hasPalm() const { return !isDrum(); }
+	/// Whether its voices need PALM, on or not at the top: then no other machine can play them (share_link.h)
+	[[nodiscard]] bool palmInUse() const { return palmOn && hasPalm(); }
+	deluge::dsp::PalmRoute palmRoute = deluge::dsp::PalmRoute::UNDECIDED;
+	/// Settles palmRoute, from the first voice PALM bites on. `lpfIsOut`: that voice does without its LPF
+	void choosePalmRoute(bool lpfIsOut, bool midNote);
 
 	// For sending MIDI notes for SoundDrums
 	uint8_t outputMidiChannel = MIDI_CHANNEL_NONE;
@@ -517,6 +533,11 @@ private:
 		deluge::dsp::soft_ceiling::Limiter ceiling, compressedCeiling;
 	};
 	deluge::memory::LazyBlock<EngineFxState> engineFx_;
+	/// PALM's filter on the summed voices, made the first time it's needed
+	deluge::memory::LazyBlock<deluge::dsp::PalmTone> palmTone_;
+	/// PALM on the summed voices, mono or stereo, if that's where it is
+	template <typename Sample>
+	void processPalm(std::span<Sample> voices, ParamManagerForTimeline& paramManager);
 	uint32_t getGlobalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::params::Global param);
 	void recalculateFineTuner();
 	void recalculateModulatorTransposer(uint8_t m, ModelStackWithSoundFlags* modelStack);

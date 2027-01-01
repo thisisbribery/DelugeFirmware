@@ -26,6 +26,7 @@
 #include "gui/l10n/l10n.h"
 #include "gui/ui/root_ui.h"
 #include "gui/ui/sound_editor.h"
+#include "gui/views/affect_all.h"
 #include "gui/views/scenes.h"
 #include "gui/views/view.h"
 #include "hid/buttons.h"
@@ -152,6 +153,7 @@ void Sound::initParams(ParamManager* paramManager) {
 	unpatchedParams->kind = params::Kind::UNPATCHED_SOUND;
 
 	unpatchedParams->params[params::UNPATCHED_PORTAMENTO].setCurrentValueBasicForSetup(-2147483648);
+	unpatchedParams->params[params::UNPATCHED_PALM].setCurrentValueBasicForSetup(2147483647); // Open: the patch as is
 
 	PatchedParamSet* patchedParams = paramManager->getPatchedParamSet();
 	patchedParams->params[params::LOCAL_VOLUME].setCurrentValueBasicForSetup(0);
@@ -653,14 +655,21 @@ void Sound::setTb303Knobs(bool tb303) {
 	constexpr int32_t kDecimation = params::UNPATCHED_START + params::UNPATCHED_SAMPLE_RATE_REDUCTION;
 	constexpr int32_t kBitcrush = params::UNPATCHED_START + params::UNPATCHED_BITCRUSHING;
 	if (tb303) {
-		modKnobs[2][1].paramDescriptor.setToHaveParamOnly(kTb303DriveParam);
-		modKnobs[2][0].paramDescriptor.setToHaveParamOnly(kTb303AmpDecayParam);
-		modKnobs[5][1].paramDescriptor.setToHaveParamOnly(kTb303DecayParam);
-		modKnobs[5][0].paramDescriptor.setToHaveParamOnly(kTb303EnvModParam);
-		modKnobs[6][0].paramDescriptor.setToHaveParamOnly(kTb303SlideParam);
+		// PALM stays on whichever knob it was put: this runs each time a 303 loads too
+		auto put = [&](int32_t mode, int32_t upper, int32_t p) {
+			ParamDescriptor& knob = modKnobs[mode][upper].paramDescriptor;
+			if (!knob.isSetToParamWithNoSource(params::UNPATCHED_START + params::UNPATCHED_PALM)) {
+				knob.setToHaveParamOnly(p);
+			}
+		};
+		put(2, 1, kTb303DriveParam);
+		put(2, 0, kTb303AmpDecayParam);
+		put(5, 1, kTb303DecayParam);
+		put(5, 0, kTb303EnvModParam);
+		put(6, 0, kTb303SlideParam);
 		// Custom 2 is Shikaka Piranha's filter FM (Accent was here until v1.51; it has its pad and the menu)
-		modKnobs[7][1].paramDescriptor.setToHaveParamOnly(kTb303FilterFmParam);
-		modKnobs[7][0].paramDescriptor.setToHaveParamOnly(kTb303WaveformParam);
+		put(7, 1, kTb303FilterFmParam);
+		put(7, 0, kTb303WaveformParam);
 		return;
 	}
 	// Each knob's Deluge default, put back where a 303 knob is (this layout's, or v1.7's)
@@ -1137,6 +1146,15 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 			}
 		}
 		reader.exitTag("unison", true);
+	}
+
+	// PALM's switch
+	else if (!strcmp(tagName, "palmOn")) {
+		palmOn = reader.readTagOrAttributeValueInt() != 0 && !isDrum();
+		if (palmOn) {
+			(void)palmTone_.getOrMake(); // (Ready for the first note, rather than made after it)
+		}
+		reader.exitTag("palmOn");
 	}
 
 	// Bribes VOICE > SPREAD
@@ -2246,6 +2264,9 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 		(*voiceForLegato)->changeNoteCode(modelStack, noteCodePreArp, noteCodePostArp, fromMIDIChannel, mpeValues);
 	}
 	else {
+		if (voices_.empty()) {
+			palmRoute = deluge::dsp::PalmRoute::UNDECIDED;
+		}
 		try {
 			const ActiveVoice& voice = voiceToReuse != nullptr ? *voiceToReuse : this->acquireVoice();
 			int32_t envelopePositions[kNumEnvelopes];
@@ -2259,6 +2280,10 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 				// The osc phases and stuff will remain
 				for (int32_t e = 0; e < kNumEnvelopes; e++) {
 					envelopePositions[e] = (*voiceToReuse)->envelopes[e].settle();
+				}
+				if ((*voiceToReuse)->palm.damped()) {
+					// The attack picks up from what was heard, not from the level the note had before PALM
+					envelopePositions[0] = (*voiceToReuse)->palm.damp(envelopePositions[0]);
 				}
 			}
 			else {
@@ -3157,6 +3182,7 @@ bool Sound::renderStraight(ModelStackWithSoundFlags* modelStack, std::span<Stere
 		}
 	}
 	if (monoUsed) {
+		processPalm(std::span<q31_t>{sound_memory, output.size()}, paramManager);
 		addMonoWithVolume({sound_memory, output.size()}, output, reverbBuffer, postFXVolume, postReverbVolume,
 		                  reverbSendAmount, doPanning ? sidePan.data() : nullptr);
 	}
@@ -3453,6 +3479,12 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 				this->freeActiveVoice(voice, modelStackWithSoundFlags, false);
 			}
 			++it;
+		}
+		if (voice_rendered_in_stereo) {
+			processPalm(sound_stereo, *paramManager);
+		}
+		else {
+			processPalm(sound_mono, *paramManager);
 		}
 		std::erase_if(voices_, [](const ActiveVoice& voice) { return voice->shouldBeDeleted(); });
 
@@ -3955,8 +3987,60 @@ void Sound::resyncGlobalLFOs(bool reset_state) {
 // whichKnob is either which physical mod knob, or which MIDI CC code.
 // For mod knobs, supply midiChannel as 255
 // Returns false if fail due to insufficient RAM.
+int32_t Sound::palmParam(ParamManagerForTimeline& paramManager) const {
+	return palmOn ? paramManager.getUnpatchedParamSet()->getValue(params::UNPATCHED_PALM)
+	              : deluge::dsp::PalmDamper::kOpenParam;
+}
+
+void Sound::palmChanged(ModelStackWithAutoParam const* modelStack, int32_t value) {
+	if (modelStack->paramId == params::UNPATCHED_PALM && modelStack->modControllable != nullptr
+	    && modelStack->paramCollection->getParamKind() == params::Kind::UNPATCHED_SOUND
+	    && !deluge::dsp::PalmDamper::isOpen(value)) {
+		auto* sound = static_cast<Sound*>(modelStack->modControllable);
+		sound->palmOn = !sound->isDrum();
+	}
+}
+
+void Sound::choosePalmRoute(bool lpfIsOut, bool midNote) {
+	using deluge::dsp::PalmRoute;
+	palmRoute = PalmRoute::VOICES;
+	// Drive comes after a voice's filter, and what's dulled before it still has its bite. (FM has no filter for that)
+	if (!hasFilters() || (lpfIsOut && saturation.drive == 0.f)) {
+		if (deluge::dsp::PalmTone* tone = palmTone_.get()) {
+			tone->start(midNote);
+			palmRoute = PalmRoute::TRACK;
+		}
+		else { // Made straight after this render (no allocator in the render): from the next pick after silence on
+			deluge::memory::requestMakeAfterRender(
+			    this, [](void* sound) { (void)static_cast<Sound*>(sound)->palmTone_.getOrMake(); });
+		}
+	}
+}
+
+template <typename Sample>
+void Sound::processPalm(std::span<Sample> voices, ParamManagerForTimeline& paramManager) {
+	deluge::dsp::PalmTone* tone = palmTone_.get();
+	if (palmRoute != deluge::dsp::PalmRoute::TRACK || tone == nullptr || voices_.empty()) {
+		return;
+	}
+	// The loudest string, and the highest of those picked together
+	const Voice* top = nullptr;
+	for (const ActiveVoice& voice : voices_) {
+		const float ahead = (top != nullptr) ? voice->palm.octaves() - top->palm.octaves() : 1.f;
+		if (ahead > 0.f || (ahead == 0.f && voice->noteCodeAfterArpeggiation > top->noteCodeAfterArpeggiation)) {
+			top = &*voice;
+		}
+	}
+	tone->process(voices, palmParam(paramManager), top->palm.octaves(), top->palm.pluck(),
+	              top->noteCodeAfterArpeggiation + transpose);
+}
+
 bool Sound::learnKnob(MIDICable* cable, ParamDescriptor paramDescriptor, uint8_t whichKnob, uint8_t modKnobMode,
                       uint8_t midiChannel, Song* song) {
+	// A knob for PALM: it's wanted. (At the top, where it starts, nothing's heard of it yet)
+	if (paramDescriptor.isSetToParamWithNoSource(params::UNPATCHED_START + params::UNPATCHED_PALM) && !isDrum()) {
+		palmOn = true;
+	}
 
 	// If a mod knob
 	if (midiChannel >= 16) {
@@ -4427,6 +4511,8 @@ void Sound::renderTb303(ParamManagerForTimeline* paramManager, std::span<q31_t> 
 	if (tb303_->moved(raw)) [[unlikely]] {
 		updateTb303Controls(patchedParams, sceneShift);
 	}
+	const int32_t palm = palmParam(*paramManager);
+	tb303_->setPalm(deluge::dsp::PalmDamper::isOpen(palm) ? 0.f : deluge::dsp::PalmFeel::weightOf(palm));
 	tb303_->render(buffer, kOutputGain);
 
 	saturateEngine(buffer);
@@ -5380,6 +5466,10 @@ bool Sound::readParamTagFromFile(Deserializer& reader, char const* tagName, Para
 		unpatchedParams->readParam(reader, unpatchedParamsSummary, params::UNPATCHED_PORTAMENTO, readAutomationUpToPos);
 		reader.exitTag("portamento");
 	}
+	else if (!strcmp(tagName, "palm")) {
+		unpatchedParams->readParam(reader, unpatchedParamsSummary, params::UNPATCHED_PALM, readAutomationUpToPos);
+		reader.exitTag("palm");
+	}
 	else if (!strcmp(tagName, "compressorShape")) {
 		unpatchedParams->readParam(reader, unpatchedParamsSummary, params::UNPATCHED_SIDECHAIN_SHAPE,
 		                           readAutomationUpToPos);
@@ -5687,6 +5777,14 @@ void Sound::writeParamsToFile(Serializer& writer, ParamManager* paramManager, bo
 	unpatchedParams->writeParamAsAttribute(writer, "portamento", params::UNPATCHED_PORTAMENTO, writeAutomation);
 	unpatchedParams->writeParamAsAttribute(writer, "compressorShape", params::UNPATCHED_SIDECHAIN_SHAPE,
 	                                       writeAutomation);
+	// Only when moved or automated, so files stay as they were for everyone not using it
+	// (asked of the value that will be written: a snapshot or scene can be holding it open over a track's own setting)
+	if (AutoParam& palm = unpatchedParams->params[params::UNPATCHED_PALM];
+	    palm.isAutomated()
+	    || !deluge::dsp::PalmDamper::isOpen(deluge::affect_all::affectAll.valueForFile(
+	        &palm, deluge::scenes::scenes.valueForFile(&palm, palm.getCurrentValue())))) {
+		unpatchedParams->writeParamAsAttribute(writer, "palm", params::UNPATCHED_PALM, writeAutomation);
+	}
 
 	patchedParams->writeParamAsAttribute(writer, "oscAVolume", params::LOCAL_OSC_A_VOLUME, writeAutomation);
 	patchedParams->writeParamAsAttribute(writer, "oscAPulseWidth", params::LOCAL_OSC_A_PHASE_WIDTH, writeAutomation);
@@ -5894,6 +5992,11 @@ void Sound::writeToFile(Serializer& writer, bool savingSong, ParamManager* param
 	// Community Firmware parameters (always write them after the official ones, just before closing the parent tag)
 	writer.writeAttribute("spread", unisonStereoSpread, false);
 	writer.closeTag();
+
+	// PALM's switch, only written when it's on
+	if (palmOn) {
+		writer.writeTag("palmOn", 1);
+	}
 
 	// Bribes VOICE > SPREAD, only written when it's been touched
 	if (voiceStereoSpread != 0 || voiceSpreadMode != VoiceSpreadMode::ALTERNATE) {

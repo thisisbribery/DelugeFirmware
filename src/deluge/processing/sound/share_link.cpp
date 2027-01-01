@@ -510,8 +510,11 @@ bool anyHeld(Slot const& slot) {
 	return (slot.held[0] | slot.held[1] | slot.held[2] | slot.held[3]) != 0;
 }
 
-/// The files a sound plays are on our card, so it has to play them
+/// The files a sound plays are on our card, so it has to play them. And PALM is only done here
 PLACE_SDRAM_TEXT bool shareable(Sound const& sound) {
+	if (sound.palmInUse()) {
+		return false;
+	}
 	if (sound.synthMode == SynthMode::TB303) {
 		return satellite || !sound.tb303V2; // (the computer has the first 303 only)
 	}
@@ -1086,6 +1089,9 @@ PLACE_SDRAM_TEXT void syncValues(Values& slot, Sound& sound, ParamManagerForTime
 		if (satellite && p != params::UNPATCHED_PORTAMENTO && p != params::UNPATCHED_SATURATION) {
 			continue; // (the FM-1's voices have no use for the others)
 		}
+		if (p == params::UNPATCHED_PALM) {
+			continue; // (a shared sound has it off: see shareable())
+		}
 		AutoParam& param = unpatched->params[p];
 		push1(UNPATCHED, p,
 		      (slot.aheadLength != 0 && param.isAutomated()) ? ahead::valueAt(param, slot.aheadPos, slot.aheadLength)
@@ -1306,6 +1312,9 @@ PLACE_SDRAM_TEXT ParamManagerForTimeline* knobsOf(SoundInstrument& sound) {
 PLACE_SDRAM_TEXT int32_t setupFor(SoundInstrument& sound, ParamManagerForTimeline* paramManager, Slot const* slot) {
 	if (paramManager == nullptr || !paramManager->containsAnyMainParamCollections()) {
 		return 0;
+	}
+	if (sound.palmInUse()) {
+		return 0; // (the FM-1's voices haven't got it)
 	}
 	if (sound.synthMode == SynthMode::TB303) {
 		return write303Setup(sound, paramManager, 0, setup);

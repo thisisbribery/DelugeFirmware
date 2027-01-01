@@ -361,6 +361,10 @@ bool Voice::noteOn(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBefo
 		lastSaturationTanHWorkingValue[0] = 2147483648;
 		lastSaturationTanHWorkingValue[1] = 2147483648;
 		saturatorChannels.fill({});
+		palm.reset();
+	}
+	else {
+		palm.pick();
 	}
 
 	// Porta
@@ -565,6 +569,8 @@ void Voice::changeNoteCode(ModelStackWithSoundFlags* modelStack, int32_t newNote
 		// TODO: what if there's just channel aftertouch, and it's still held down...
 	}
 	expressionSourcesCurrentlySmoothing = 0b111;
+
+	palm.pick(); // A legato note is a hammer-on: under PALM it sounds again
 
 	ParamManagerForTimeline* paramManager = (ParamManagerForTimeline*)modelStack->paramManager;
 	Sound& sound = *static_cast<Sound*>(modelStack->modControllable);
@@ -979,7 +985,7 @@ int32_t Voice::bentPitch(ParamManagerForTimeline& paramManager, int32_t external
 	return getExp(overallPitchAdjust, totalBendAmount >> 1);
 }
 
-bool Voice::lpfIsOpen() const {
+bool Voice::lpfIsOpen(int32_t frequency) const {
 	constexpr int32_t kOpenFilterSkipMaxResonance = 268435456; // resonance knob 25 (of 50)
 	static int32_t openFreq = 0;                               // Worked out once
 	if (openFreq == 0) [[unlikely]] {
@@ -988,8 +994,7 @@ bool Voice::lpfIsOpen() const {
 	}
 	return paramFinalValues[params::LOCAL_LPF_MORPH] <= 0
 	       && paramFinalValues[params::LOCAL_LPF_RESONANCE] <= kOpenFilterSkipMaxResonance
-	       && paramFinalValues[params::LOCAL_VOICE_FEEDBACK] <= 0
-	       && paramFinalValues[params::LOCAL_LPF_FREQ] >= openFreq;
+	       && paramFinalValues[params::LOCAL_VOICE_FEEDBACK] <= 0 && frequency >= openFreq;
 }
 
 // Before calling this, you must set the filterSetConfig's doLPF and doHPF to default values
@@ -1037,6 +1042,8 @@ bool Voice::lpfIsOpen() const {
 	}
 
 	// Do envelopes - if they're patched to something (always do the first one though)
+	// PALM, off unless the sound has it switched on: then there's nothing more to it than this
+	const int32_t palmParam = sound.palmParam(*paramManager);
 	for (int32_t e = 0; e < kNumEnvelopes; e++) {
 		if (e == 0
 		    || (paramManager->getPatchCableSet()->sourcesPatchedToAnything[GLOBALITY_LOCAL]
@@ -1046,10 +1053,13 @@ bool Voice::lpfIsOpen() const {
 			if (e == 0 && overrideAmplitudeEnvelopeReleaseRate) {
 				release = overrideAmplitudeEnvelopeReleaseRate;
 			}
+			uint32_t decay = paramFinalValues[params::LOCAL_ENV_0_DECAY + e];
+			if (e == 1 && !deluge::dsp::PalmDamper::isOpen(palmParam)) {
+				decay = std::max(decay, deluge::dsp::PalmDamper::envelopeRate(palmParam)); // Dies with the string
+			}
 			sourceValues[util::to_underlying(PatchSource::ENVELOPE_0) + e] = envelopes[e].render(
-			    numSamples, paramFinalValues[params::LOCAL_ENV_0_ATTACK + e],
-			    paramFinalValues[params::LOCAL_ENV_0_DECAY + e], paramFinalValues[params::LOCAL_ENV_0_SUSTAIN + e],
-			    release, decayTableSmall8, e == 0 && snappyAmp);
+			    numSamples, paramFinalValues[params::LOCAL_ENV_0_ATTACK + e], decay,
+			    paramFinalValues[params::LOCAL_ENV_0_SUSTAIN + e], release, decayTableSmall8, e == 0 && snappyAmp);
 			uint32_t anyChange = (old != sourceValues[util::to_underlying(PatchSource::ENVELOPE_0) + e]);
 			sourcesChanged |= anyChange << (util::to_underlying(PatchSource::ENVELOPE_0) + e);
 		}
@@ -1285,12 +1295,37 @@ skipAutoRelease: {}
 		}
 	}
 
+	// PALM: the string dies on top of whatever envelope 1 does, and gets duller with it: by this voice's own cutoff, or
+	// by one filter on the whole track (see PalmRoute)
+	int32_t lpfFrequency = paramFinalValues[params::LOCAL_LPF_FREQ];
+	const bool palmActive = palm.active(palmParam);
+	if (palmActive) {
+		using deluge::dsp::PalmRoute;
+		palm.step(palmParam, numSamples, envelopes[0].state != EnvelopeStage::ATTACK);
+		if (sound.palmRoute == PalmRoute::UNDECIDED) {
+			sound.choosePalmRoute(!doLPF
+			                          || (sound.lpfMode == FilterMode::TRANSISTOR_24DB && !filterSet.isLPFOn()
+			                              && lpfIsOpen(lpfFrequency)),
+			                      doneFirstRender);
+		}
+		if (sound.palmRoute == PalmRoute::VOICES) {
+			lpfFrequency =
+			    palm.cutoff(palmParam, numSamples, noteCodeAfterArpeggiation + sound.transpose, lpfFrequency);
+			doLPF = true;
+		}
+		unassignVoiceAfter |= palm.silent();
+	}
+
 	// Apply envelope 0 to volume. This takes effect as a cut only; when the envelope is at max height, volume is
 	// unaffected. Important that we use lshiftAndSaturate here - otherwise, number can overflow if combining high
 	// velocity patching with big LFO
 	int32_t overallOscAmplitude = lshiftAndSaturate<2>(
 	    multiply_32x32_rshift32(paramFinalValues[params::LOCAL_VOLUME],
 	                            (sourceValues[util::to_underlying(PatchSource::ENVELOPE_0)] >> 1) + 1073741824));
+
+	if (palmActive) {
+		overallOscAmplitude = palm.damp(overallOscAmplitude);
+	}
 
 	// This is the gain which gets applied to compensate for any change in gain that the filter is going to cause
 	int32_t filterGain;
@@ -1309,13 +1344,13 @@ skipAutoRelease: {}
 	// for the rest of the voice, so there's never an on -> off jump mid-note; off -> on fades in as when the knob
 	// leaves fully open. Only the 24 dB ladder (the default): 12 dB, DRIVE, SVF and the engine filters always run as
 	// before.
-	if (lpfMode == FilterMode::TRANSISTOR_24DB && !filterSet.isLPFOn() && lpfIsOpen()) {
+	if (lpfMode == FilterMode::TRANSISTOR_24DB && !filterSet.isLPFOn() && lpfIsOpen(lpfFrequency)) {
 		lpfMode = FilterMode::OFF;
 	}
 	const bool lpfWasOn = filterSet.isLPFOn();
 	filterGain = filterSet.setConfig(
-	    paramFinalValues[params::LOCAL_LPF_FREQ], paramFinalValues[params::LOCAL_LPF_RESONANCE], lpfMode,
-	    paramFinalValues[params::LOCAL_LPF_MORPH], paramFinalValues[params::LOCAL_HPF_FREQ],
+	    lpfFrequency, paramFinalValues[params::LOCAL_LPF_RESONANCE], lpfMode, paramFinalValues[params::LOCAL_LPF_MORPH],
+	    paramFinalValues[params::LOCAL_HPF_FREQ],
 	    (paramFinalValues[params::LOCAL_HPF_RESONANCE]), // >> StorageManager::devVarA) << StorageManager::devVarA,
 	    hpfMode, paramFinalValues[params::LOCAL_HPF_MORPH], sound.volumeNeutralValueForUnison << 1, sound.filterRoute,
 	    false, nullptr); // Level adjustment for unison now happens *before* the filter!
@@ -2621,8 +2656,9 @@ Voice::StraightResult Voice::renderStraight(ModelStackWithSoundFlags* modelStack
 	    || !part.drumVoice->isGoing(patch) || filterSet.isOn() || portaEnvelopePos < 8388608
 	    || saturatorChannels[0].prevHardness >= 0.f
 	    || (expressionSourcesCurrentlySmoothing | expressionSourcesFinalValueChanged).any()
-	    || paramFinalValues[params::LOCAL_NOISE_VOLUME] != 0 || paramFinalValues[params::LOCAL_FOLD] > 0
-	    || ((sound.lpfMode == FilterMode::TRANSISTOR_24DB) ? !lpfIsOpen()
+	    || paramFinalValues[params::LOCAL_NOISE_VOLUME] != 0 || paramFinalValues[params::LOCAL_FOLD] > 0 || palm.busy()
+	    || (sound.palmOn && palm.active(sound.palmParam(*(ParamManagerForTimeline*)modelStack->paramManager)))
+	    || ((sound.lpfMode == FilterMode::TRANSISTOR_24DB) ? !lpfIsOpen(paramFinalValues[params::LOCAL_LPF_FREQ])
 	                                                       : paramFinalValues[params::LOCAL_VOICE_FEEDBACK] > 0)) {
 		return StraightResult::NO;
 	}
@@ -2748,7 +2784,10 @@ Voice::StraightResult Voice::renderStraight(ModelStackWithSoundFlags* modelStack
 	constexpr int32_t kSlot = ds::DrumControls::BROPHET_PM_ENV;
 	const bool heard =
 	    now.controls.values[kSlot] > ds::DrumControls::fromValue(0) || (now.cabledSlots & (1u << kSlot)) != 0;
-	const uint32_t decay = paramFinalValues[params::LOCAL_ENV_1_DECAY];
+	uint32_t decay = paramFinalValues[params::LOCAL_ENV_1_DECAY];
+	if (const int32_t palmParam = sound.palmParam(paramManager); !deluge::dsp::PalmDamper::isOpen(palmParam)) {
+		decay = std::max(decay, deluge::dsp::PalmDamper::envelopeRate(palmParam)); // Dies with the string
+	}
 	const uint32_t sustain = paramFinalValues[params::LOCAL_ENV_1_SUSTAIN];
 	if ((!heard && envelope.decayUnheard(numSamples, decay, sustain)) || envelope.isHolding(value, sustain)) {
 		return;
@@ -3591,6 +3630,9 @@ uint32_t Voice::stateForPriority() const {
 	constexpr auto kRelease = util::to_underlying(EnvelopeStage::RELEASE);
 	if (state >= kRelease) {
 		return state;
+	}
+	if (palm.quiet()) {
+		return kRelease; // Damped by PALM, likewise
 	}
 	bool anyDrum = false;
 	for (int32_t s = 0; s < kNumSources; s++) {

@@ -67,6 +67,10 @@ void ParamSet::notifyParamModifiedInSomeWay(ModelStackWithAutoParam const* model
 			paramHasNoAutomationNow(modelStack, modelStack->paramId);
 		}
 	}
+	if (automationChanged) {
+		// Drawn, recorded, pasted or undone: automation counts as turned down, whatever it is just now
+		Sound::palmChanged(modelStack, automatedNow ? INT32_MIN : params[modelStack->paramId].getCurrentValue());
+	}
 	ParamCollection::notifyParamModifiedInSomeWay(modelStack, oldValue, automationChanged, automatedBefore,
 	                                              automatedNow);
 }

@@ -40,6 +40,7 @@
 #include "playback/mode/playback_mode.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/sound/sound.h"
 #include "storage/storage_manager.h"
 #include "util/functions.h"
 #include <algorithm>
@@ -114,6 +115,7 @@ void AutoParam::setCurrentValueInResponseToUserInput(int32_t value, ModelStackWi
 
 	// Scenes: if a scene is holding this setting, the new value is the track's own, kept underneath, and what gets set
 	// is where the fader puts it
+	Sound::palmChanged(modelStack, value);
 	value = deluge::scenes::scenes.userSetting(modelStack, value);
 
 	bool isPlaying =

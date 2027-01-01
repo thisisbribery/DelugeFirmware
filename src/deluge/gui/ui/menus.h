@@ -43,6 +43,7 @@ class HorizontalMenuContainer;
 
 /// "Chop length" in ms: the CRUSH shortcut opens it on CHOP samples and audio clips
 extern MenuItem* chopLengthMenu;
+extern MenuItem* palmMenu;
 extern gui::menu_item::UnpatchedParam bitcrushMenu;
 extern gui::menu_item::patched_param::IntegerNonFM noiseMenu;
 extern gui::menu_item::mod_fx::BrunoChorusOnOff brunoChorusOnMenu;

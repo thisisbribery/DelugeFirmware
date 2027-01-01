@@ -166,6 +166,7 @@
 #include "gui/menu_item/osc/source/wave_index.h"
 #include "gui/menu_item/osc/sync.h"
 #include "gui/menu_item/osc/type.h"
+#include "gui/menu_item/palm.h"
 #include "gui/menu_item/patch_cable_strength/fixed.h"
 #include "gui/menu_item/patch_cables.h"
 #include "gui/menu_item/patched_param/integer.h"
@@ -720,6 +721,11 @@ PLACE_SDRAM_BSS ChopLengthParam chopLengthMenuObject{STRING_FOR_CHOP_LENGTH, par
                                                      RenderingStyle::BAR};
 } // namespace
 MenuItem* chopLengthMenu = &chopLengthMenuObject;
+
+namespace {
+PLACE_SDRAM_BSS PalmParam palmMenuObject{STRING_FOR_PALM, params::UNPATCHED_PALM, RenderingStyle::BAR};
+} // namespace
+MenuItem* palmMenu = &palmMenuObject;
 PLACE_SDRAM_BSS fx::CrushType crushTypeMenu{STRING_FOR_CRUSH_TYPE, STRING_FOR_CRUSH_TYPE};
 PLACE_SDRAM_BSS patched_param::Integer foldMenu{STRING_FOR_WAVEFOLD, STRING_FOR_WAVEFOLD, params::LOCAL_FOLD,
                                                 RenderingStyle::BAR};
@@ -2929,6 +2935,7 @@ PLACE_SDRAM_BSS Submenu soundEditorRootMenu{
         &modulator0Menu,
         &modulator1Menu,
         &oscMixerMenu,
+        &palmMenuObject,
         &env1Menu,
         &env2Menu,
         &env3Menu,
@@ -3380,7 +3387,7 @@ PLACE_SDRAM_DATA MenuItem* paramShortcutsForSoundsSecondLayer[][kDisplayHeight] 
     {nullptr,	        nullptr,	            nullptr,	        nullptr,	        nullptr,	                nullptr,	nullptr,	&stutterDirectionMenu},
     {nullptr,	        nullptr,	            nullptr,	        &voice::panSpreadMenu,	nullptr,	        nullptr,	nullptr,	nullptr              },
     {nullptr,	        &voice::polyphonicVoiceCountMenu, nullptr,  nullptr,	        &unison::stereoSpreadMenu,  &compRatio,	nullptr,	nullptr              },
-    {&env3ReleaseMenu,	&env3SustainMenu,	    &env3DecayMenu,	    &env3AttackMenu,	nullptr,	                nullptr,	nullptr,	nullptr              },
+    {&env3ReleaseMenu,	&env3SustainMenu,	    &env3DecayMenu,	    &env3AttackMenu,	&palmMenuObject,            nullptr,	nullptr,	nullptr              },
     {&env4ReleaseMenu,	&env4SustainMenu,	    &env4DecayMenu,	    &env4AttackMenu,	nullptr,	                nullptr,	nullptr,	nullptr              },
     {nullptr,	        nullptr,	            nullptr,	        nullptr,	        nullptr,	                nullptr,	nullptr,	nullptr              },
     {nullptr,	        nullptr,	            nullptr,	        nullptr,	        nullptr,					nullptr,	nullptr,	nullptr              },

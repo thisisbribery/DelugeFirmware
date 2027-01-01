@@ -224,6 +224,8 @@ enum UnpatchedShared : ParamType {
 /// Unpatched params which are only used for Sounds
 enum UnpatchedSound : ParamType {
 	UNPATCHED_PORTAMENTO = UNPATCHED_NUM_SHARED,
+	/// How open the string is: the patch as is at the top, palm-muted at the bottom (see dsp/palm.h)
+	UNPATCHED_PALM,
 	UNPATCHED_SOUND_MAX_NUM,
 };
 

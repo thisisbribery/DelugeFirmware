@@ -254,6 +254,14 @@ constexpr float kAccentFloor = 0.362f; // Where the accent sweep circuit starts 
 // The level it makes up as the cutoff knob closes: from this cutoff (log2) down, in octaves of level per octave
 constexpr float kMakeUpFrom = 9.7f;
 constexpr float kMakeUpPerOctave = 0.2f;
+
+// PALM on a 303. Its feel is every synth's (PalmFeel); these are what a 303 does with it
+constexpr float kPalmAccent = 0.25f;     // How much lighter it is on an accent, with the accent knob at the top
+constexpr float kPalmSlide = 0.7f;       // How heavy it is on a slid note
+constexpr float kPalmLift = 0.05f;       // Octaves of level a sample, up, for a slide: 7 ms from the very bottom
+constexpr float kPalmFloor = -16.f;      // 96 dB down
+constexpr float kPalmDull = 8.813781f;   // The cutoff it pulls toward, log2: 450 Hz
+constexpr float kPalmDullOverNote = 2.f; // or four times the note, for notes over 112 Hz
 constexpr size_t kOutputFilterFloats = sizeof(OutputFilters) / sizeof(float);
 Declicker declicker;
 
@@ -918,6 +926,7 @@ void Open303::triggerNote(int32_t note, bool accent) {
 	}
 	oscFreq = noteToFrequency(note);
 	pitchSlew = oscFreq;
+	pickPalm(false);
 	mainEnv = 1.f / mainEnvCoeff;
 	ampAttackPending = true;
 	ampNoteOn = true;
@@ -927,7 +936,57 @@ void Open303::triggerNote(int32_t note, bool accent) {
 void Open303::slideToNote(int32_t note, bool accent) {
 	oscFreq = noteToFrequency(note);
 	setAccentState(accent);
+	pickPalm(true);
 	sounding = true;
+}
+
+PLACE_SDRAM_TEXT void Open303::feelPalm() {
+	// Accents poke through, by as much as the accent knob has them, and a slid note rings on
+	const float lighter = (1.f - kPalmAccent * accentGain) * (palm.slid ? kPalmSlide : 1.f);
+	palm.feel = isPositive(palm.weight) ? PalmFeel::of(palm.weight * lighter) : PalmFeel{};
+}
+
+PLACE_SDRAM_TEXT [[gnu::noinline]] void Open303::pickPalm(bool slide) {
+	palm.slid = slide;
+	palm.lifting = slide;
+	feelPalm();
+	if (!slide) {
+		palm.level = 0.f;
+		palm.dark = 0.f;
+		palm.pluck = 1.f;
+		palm.pull = palm.feel.weight * (1.f - palm.feel.pluck);
+	}
+}
+
+/// Moves the palm on by the next n samples. Its level and its pull on the cutoff go in straight lines across them
+PLACE_SDRAM_TEXT [[gnu::noinline]] Open303::PalmLines Open303::movePalm(int32_t n) {
+	const auto samples = (float)n;
+	const float perSample = 1.f / samples;
+	PalmLines lines{.level = palmPow2(palm.level), .pull = palm.pull, .dark = palm.dark};
+	if (palm.lifting) {
+		palm.level += samples * kPalmLift;
+		if (floatBits(palm.level) >= 0) {
+			palm.level = 0.f;
+			palm.lifting = false;
+		}
+	}
+	else if (!isBelow(attackRamp, 1.f)) { // It only starts to die once it's swelled in
+		palm.level = std::max(palm.level - samples * palm.feel.rate, kPalmFloor);
+	}
+	palm.pluck -= palm.pluck * (samples * PalmFeel::kPluckFade);
+	const float pull = palm.feel.weight * (1.f - palm.feel.pluck * palm.pluck);
+	const float dark = palm.level * palm.feel.weight * (PalmFeel::kDarkening * kPitchScale);
+	const float some = samples * PalmFeel::kSmoothing;
+	palm.pull += (pull - palm.pull) * some;
+	palm.dark += (dark - palm.dark) * some;
+	if (!isPositive(palm.weight) && isBelow(palm.pull, 0.001f)) {
+		palm.pull = 0.f; // Off the string
+	}
+	lines.levelStep = (palmPow2(palm.level) - lines.level) * perSample;
+	lines.pullStep = (palm.pull - lines.pull) * perSample;
+	lines.darkStep = (palm.dark - lines.dark) * perSample;
+	lines.dull = std::max(kPalmDull, std::log2(oscFreq) + kPalmDullOverNote) * kPitchScale;
+	return lines;
 }
 
 void Open303::releaseNote() {
@@ -973,6 +1032,9 @@ void Open303::noteOff(int32_t note) {
 		return; // Wasn't playing
 	}
 	numNotes = kept;
+	if (numNotes != 0 && noteList[0] != currentNote) {
+		pickPalm(true); // A pull-off sounds the string as a slide does
+	}
 	currentNote = numNotes ? noteList[0] : -1;
 	releaseNote();
 }
@@ -995,6 +1057,9 @@ void Open303::reset() {
 	attackRamp = 1.f;
 	sweepFatigue = 0.f;
 	sweepAmount = 0.f;
+	palm.level = 0.f;
+	palm.dark = 0.f;
+	palm.pull = 0.f;
 }
 
 // The ladder
@@ -1594,6 +1659,13 @@ template <int32_t oversampling, typename Mode, typename Shaped>
 	float32x2_t state = vld1_f32(declickState.data());
 	float charge = rc2; // 303 V2's
 
+	const bool palming = palmed();
+	PalmLines palmLines;
+	if (palming) [[unlikely]] {
+		palmLines = movePalm(n);
+		palmLines.dull -= (rateOctaves + (float)kLowestPitch) * kPitchScale;
+	}
+
 	// Most of the time none of these is on, and the loop below is one straight line
 	const bool more = gliding || sweepHeld || tracking || isBelow(attackRamp, 1.f);
 
@@ -1656,6 +1728,13 @@ template <int32_t oversampling, typename Mode, typename Shaped>
 			}
 		}
 		octaves = vmlaq_f32(octaves, sweep, sweepOctaves);
+		if (palming) [[unlikely]] {
+			const float32x4_t at = vaddq_f32(vdupq_n_f32((float)i), oneToFour);
+			level = vmulq_f32(level, vmlaq_n_f32(vdupq_n_f32(palmLines.level), at, palmLines.levelStep));
+			const float32x4_t above = vmaxq_f32(vsubq_f32(octaves, vdupq_n_f32(palmLines.dull)), vdupq_n_f32(0.f));
+			octaves = vmlsq_f32(octaves, above, vmlaq_n_f32(vdupq_n_f32(palmLines.pull), at, palmLines.pullStep));
+			octaves = vaddq_f32(octaves, vmlaq_n_f32(vdupq_n_f32(palmLines.dark), at, palmLines.darkStep));
+		}
 		vst1q_s32(pitch + i, vminq_s32(vmaxq_s32(vcvtq_s32_f32(octaves), lowest), highest));
 
 		float32x2_t next = vmul_lane_f32(vld1_f32(declicker.stateToState[0].data()), state, 0);

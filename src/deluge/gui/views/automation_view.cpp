@@ -158,7 +158,7 @@ const uint32_t mutePadActionUIModes[] = {UI_MODE_NOTES_PRESSED, UI_MODE_AUDITION
 
 const uint32_t verticalScrollUIModes[] = {UI_MODE_NOTES_PRESSED, UI_MODE_AUDITIONING, UI_MODE_RECORD_COUNT_IN, 0};
 
-constexpr int32_t kNumNonGlobalParamsForAutomation = 89;
+constexpr int32_t kNumNonGlobalParamsForAutomation = 90;
 constexpr int32_t kNumGlobalParamsForAutomation = 42;
 
 // synth and kit rows FX - sorted in the order that Parameters are scrolled through on the display
@@ -284,6 +284,8 @@ const std::array<std::pair<params::Kind, ParamType>, kNumNonGlobalParamsForAutom
     // OSC 1 / OSC 2 Sample Start Offset (at the end so saved list positions stay valid)
     {params::Kind::PATCHED, params::LOCAL_OSC_A_START_OFFSET},
     {params::Kind::PATCHED, params::LOCAL_OSC_B_START_OFFSET},
+    // PALM
+    {params::Kind::UNPATCHED_SOUND, params::UNPATCHED_PALM},
 }};
 
 // global FX - sorted in the order that Parameters are scrolled through on the display
@@ -2909,7 +2911,7 @@ void AutomationView::selectNonGlobalParam(int32_t offset, Clip* clip) {
 		{
 			auto [kind, id] = nonGlobalParamsForAutomation[idx];
 			if ((clip->output->type == OutputType::KIT) && (kind == params::Kind::UNPATCHED_SOUND)
-			    && (id == params::UNPATCHED_PORTAMENTO)) {
+			    && (id == params::UNPATCHED_PORTAMENTO || id == params::UNPATCHED_PALM)) {
 				if (offset < 0) {
 					offset -= 1;
 				}

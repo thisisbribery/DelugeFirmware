@@ -884,6 +884,8 @@ PLACE_SDRAM_DATA Language english{
         {STRING_FOR_SATURATION, "Saturation"},
         {STRING_FOR_CHOP, "Chop"},
         {STRING_FOR_CHOP_LENGTH, "Chop length"},
+        {STRING_FOR_PALM, "Palm mute"},
+        {STRING_FOR_PALM_HINT, "Turn left to start"},
         {STRING_FOR_SAT_TYPE, "Sat type"},
         {STRING_FOR_SAT_CLASSIC, "Classic"},
         {STRING_FOR_SAT_TAPE, "Tape"},

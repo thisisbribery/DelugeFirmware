@@ -1904,7 +1904,9 @@ ActionResult SoundEditor::potentialShortcutPadAction(int32_t x, int32_t y, bool 
 					if (const auto secondLayerItem = paramShortcutsForSoundsSecondLayer[x][y];
 					    secondLayerItem != nullptr
 					    && (secondLayerItem != chopLengthMenu
-					        || (shortcutSound() != nullptr && shortcutSound()->isChopSelected()))) {
+					        || (shortcutSound() != nullptr && shortcutSound()->isChopSelected()))
+					    && (secondLayerItem != palmMenu
+					        || (shortcutSound() != nullptr && shortcutSound()->hasPalm()))) {
 						item = secondLayerItem;
 					}
 				}

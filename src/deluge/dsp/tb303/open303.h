@@ -35,6 +35,7 @@
  */
 #pragma once
 
+#include "dsp/palm_feel.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -189,6 +190,14 @@ public:
 		}
 	}
 
+	/// PALM: how heavy the palm is on the string, 0 (off) to 1. Before each render, whether it's moved or not
+	void setPalm(float weight) {
+		if (floatBits(weight) != floatBits(palm.weight)) [[unlikely]] {
+			palm.weight = weight;
+			feelPalm();
+		}
+	}
+
 	bool isSounding() const { return sounding; }
 	bool isNoteHeld(int32_t note) const {
 		for (int32_t i = 0; i < numNotes; i++) {
@@ -266,6 +275,19 @@ private:
 	void setCoupling();
 	const OutputFilters& outputFiltersNow() const;
 	float noteToFrequency(int32_t note) const;
+	/// A new note under the palm: picked, or slid to
+	void pickPalm(bool slide);
+	/// The palm as the note playing has it
+	void feelPalm();
+	struct PalmLines {
+		float level = 1.f, levelStep = 0.f; ///< To multiply by, and how that moves each sample
+		float pull = 0.f, pullStep = 0.f;
+		float dark = 0.f, darkStep = 0.f;
+		float dull = 0.f; ///< The cutoff it's pulled toward, in table positions (from 1 Hz)
+	};
+	PalmLines movePalm(int32_t n);
+	/// Whether there's anything for it to do: it's down, or it was and this note hasn't got over it
+	bool palmed() const { return isPositive(palm.weight) || floatBits(palm.level) < 0 || isPositive(palm.pull); }
 
 	Controls controls;
 	std::array<int32_t, kNumRawControls> rawControls{};
@@ -315,6 +337,19 @@ private:
 	float driveOut = 1.f;
 	ShaperSetup shaperSetup;
 	ShaperState shaperState;
+
+	/// PALM, on top of the 303's own envelopes and knobs, which carry on beneath it: so a slide, which doesn't start
+	/// the 303's again, can lift the palm and the note is there
+	struct Palm {
+		float weight = 0.f; ///< As asked for
+		PalmFeel feel;      ///< As this note has it: accents and slides get less
+		float level = 0.f;  ///< In octaves (6 dB): 0 at the pick, then down
+		float pluck = 1.f;  ///< 1 at the pick, gone in about 20 ms
+		float pull = 0.f;   ///< How much of the cutoff above dull is taken off, 0 to 1
+		float dark = 0.f;   ///< And how far down it goes as the note dies, in table positions
+		bool slid = false;
+		bool lifting = false; ///< On its way back up for a slide
+	} palm;
 
 	// Leaky integrators
 	float pitchSlew = 440.f;
