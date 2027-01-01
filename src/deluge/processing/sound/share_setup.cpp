@@ -38,7 +38,8 @@ static_assert(params::LOCAL_OSC_A_VOLUME == 0 && params::LOCAL_VOLUME == 2 && pa
               && params::LOCAL_OSC_A_PITCH_ADJUST == 29 && params::LOCAL_LFO_LOCAL_FREQ_1 == 34
               && params::LOCAL_ENV_0_ATTACK == 36 && params::LOCAL_ENV_0_DECAY == 40
               && params::LOCAL_ENV_0_RELEASE == 44 && params::FIRST_GLOBAL == 48 && params::GLOBAL_LFO_FREQ_1 == 55
-              && params::UNPATCHED_PORTAMENTO == 30 && params::UNPATCHED_SATURATION == 13);
+              && params::UNPATCHED_PORTAMENTO == 30 && params::UNPATCHED_SATURATION == 13
+              && params::UNPATCHED_PALM == 31);
 static_assert(util::to_underlying(PatchSource::LFO_GLOBAL_1) == 0 && util::to_underlying(PatchSource::SIDECHAIN) == 2
               && util::to_underlying(PatchSource::ENVELOPE_0) == 3 && util::to_underlying(PatchSource::LFO_LOCAL_1) == 7
               && util::to_underlying(PatchSource::X) == 9 && util::to_underlying(PatchSource::VELOCITY) == 12

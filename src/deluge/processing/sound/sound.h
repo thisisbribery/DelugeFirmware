@@ -210,7 +210,7 @@ public:
 	static void palmChanged(ModelStackWithAutoParam const* modelStack, int32_t value);
 	/// Synths only: a kit row hasn't got PALM. (The 303 has its own, inside: see Open303)
 	[[nodiscard]] bool hasPalm() const { return !isDrum(); }
-	/// Whether its voices need PALM, on or not at the top: then no other machine can play them (share_link.h)
+	/// Whether its voices need PALM, on or not at the top: then the computer can't play them (share_link.h)
 	[[nodiscard]] bool palmInUse() const { return palmOn && hasPalm(); }
 	deluge::dsp::PalmRoute palmRoute = deluge::dsp::PalmRoute::UNDECIDED;
 	/// Settles palmRoute, from the first voice PALM bites on. `lpfIsOut`: that voice does without its LPF

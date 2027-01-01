@@ -329,7 +329,8 @@ struct Held {
 	uint32_t until;
 };
 std::array<Held, 12> heldBack{};
-std::array<uint8_t, 2> coreLoad{}; ///< The FM-1's cores', %
+uint8_t coreLoad = 0;   ///< The FM-1's, %
+bool palmThere = false; ///< Its tracks have PALM: an FM-1 from before beta 1.81.6 hasn't
 int32_t numEarly = 0;
 int64_t aheadTick = 0; ///< The last one looked at
 bool aheadRunning = false;
@@ -510,9 +511,14 @@ bool anyHeld(Slot const& slot) {
 	return (slot.held[0] | slot.held[1] | slot.held[2] | slot.held[3]) != 0;
 }
 
-/// The files a sound plays are on our card, so it has to play them. And PALM is only done here
+/// Whether the other machine has PALM, if the sound wants it. (The computer's voices haven't)
+bool palmPlayable(Sound const& sound) {
+	return !sound.palmInUse() || (satellite && palmThere);
+}
+
+/// The files a sound plays are on our card, so it has to play them
 PLACE_SDRAM_TEXT bool shareable(Sound const& sound) {
-	if (sound.palmInUse()) {
+	if (!palmPlayable(sound)) {
 		return false;
 	}
 	if (sound.synthMode == SynthMode::TB303) {
@@ -1046,7 +1052,8 @@ PLACE_SDRAM_TEXT bool allSent(Values const& slot, Sound const& sound, ParamManag
 			automated |= bits;
 		}
 	}
-	for (int32_t p : {(int32_t)params::UNPATCHED_PORTAMENTO, (int32_t)params::UNPATCHED_SATURATION}) {
+	for (int32_t p : {(int32_t)params::UNPATCHED_PORTAMENTO, (int32_t)params::UNPATCHED_SATURATION,
+	                  (int32_t)params::UNPATCHED_PALM}) {
 		automated |= knobs.getUnpatchedParamSetSummary()->whichParamsAreAutomated[p >> 5] >> (p & 31) & 1u;
 	}
 	return automated == 0 && (slot.chain == 0 || (chains[slot.chain - 1].synced && !fxMoves(knobs)));
@@ -1086,11 +1093,17 @@ PLACE_SDRAM_TEXT void syncValues(Values& slot, Sound& sound, ParamManagerForTime
 	}
 	UnpatchedParamSet* unpatched = paramManager->getUnpatchedParamSet();
 	for (int32_t p = 0; p < params::UNPATCHED_SOUND_MAX_NUM; p++) {
-		if (satellite && p != params::UNPATCHED_PORTAMENTO && p != params::UNPATCHED_SATURATION) {
-			continue; // (the FM-1's voices have no use for the others)
-		}
 		if (p == params::UNPATCHED_PALM) {
-			continue; // (a shared sound has it off: see shareable())
+			if (!satellite || !palmThere || levels != nullptr) {
+				continue; // (a shared sound has it off, and a kit's row hasn't got it)
+			}
+			if (!sound.palmInUse()) {
+				push1(UNPATCHED, p, deluge::dsp::PalmDamper::kOpenParam, slot.unpatched[p]);
+				continue;
+			}
+		}
+		else if (satellite && p != params::UNPATCHED_PORTAMENTO && p != params::UNPATCHED_SATURATION) {
+			continue; // (the FM-1's voices have no use for the others)
 		}
 		AutoParam& param = unpatched->params[p];
 		push1(UNPATCHED, p,
@@ -1313,8 +1326,8 @@ PLACE_SDRAM_TEXT int32_t setupFor(SoundInstrument& sound, ParamManagerForTimelin
 	if (paramManager == nullptr || !paramManager->containsAnyMainParamCollections()) {
 		return 0;
 	}
-	if (sound.palmInUse()) {
-		return 0; // (the FM-1's voices haven't got it)
+	if (!palmPlayable(sound)) {
+		return 0;
 	}
 	if (sound.synthMode == SynthMode::TB303) {
 		return write303Setup(sound, paramManager, 0, setup);
@@ -1739,7 +1752,7 @@ PLACE_SDRAM_TEXT void tendFx(Values& whose, ModControllableAudio& of, Stages sta
                              bool kit) {
 	if (whose.chain == 0) {
 		// (one that's been given back waits a while, and so do all while it's near full)
-		if (stages.useful != 0 && !isHeldBack(&of) && std::max(coreLoad[0], coreLoad[1]) < 65) {
+		if (stages.useful != 0 && !isHeldBack(&of) && coreLoad < 65) {
 			takeChain(whose, kit);
 		}
 		return;
@@ -1821,7 +1834,7 @@ PLACE_SDRAM_TEXT void tendAllFx() {
 	// Full: the effects go back before it has to let notes go, one at a time, the dearest first. (Not the ones on its
 	// own output, which has them from nowhere else)
 	static uint32_t gaveBackAt = 0;
-	if (std::max(coreLoad[0], coreLoad[1]) < 80 || now() - gaveBackAt < kSampleRate / 2) {
+	if (coreLoad < 80 || now() - gaveBackAt < kSampleRate / 2) {
 		return;
 	}
 	Values* most = nullptr;
@@ -3823,10 +3836,12 @@ PLACE_SDRAM_TEXT void received(MIDICable& from, uint8_t const* data, int32_t len
 		if (satellite) {
 			rowsHeard(data[2]); // (then its version, its load, its second core's, and the notes it's let go early)
 			cutNotes = data[6];
-			coreLoad = {data[4], data[5]};
-			mirrorWanted = data[7] == 1; // (it's on GLO)
-			linesWanted = data[7] == 2;  // (SEL)
-			if (!cutNotesKnown) {        // (it may have been on, and counting, before this Deluge was)
+			coreLoad = data[4];
+			palmThere = (data[5] & 1) != 0; // (0 from those before, and older ones' second core's load, which never
+			                                // got here: they have another version)
+			mirrorWanted = data[7] == 1;    // (it's on GLO)
+			linesWanted = data[7] == 2;     // (SEL)
+			if (!cutNotesKnown) {           // (it may have been on, and counting, before this Deluge was)
 				cutNotesKnown = true;
 				cutNotesSeen = cutNotes;
 				cutNotesFrom = now();
